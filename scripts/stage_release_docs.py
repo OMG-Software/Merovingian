@@ -96,19 +96,30 @@ def rewrite_links(markdown: str, *, source: str, archive_root: Path, repo_root: 
     source is the document's repository path, which is also its path in the archive.
     """
     source_dir = posixpath.dirname(source)
+    archive_real = archive_root.resolve()
+    repo_real = repo_root.resolve()
 
     def rewrite(target: str) -> str:
         if not target or target.startswith("#") or URL_SCHEME.match(target):
             return target
-        if target.startswith("/"):
-            raise StagingError(f"{source}: link {target!r} is an absolute path")
         path, hash_mark, fragment = target.partition("#")
-        repo_path = posixpath.normpath(posixpath.join(source_dir, unquote(path)))
+        # Judge the decoded path: "%2Fetc" is "/etc", which posixpath.join would
+        # put in place of the document's directory.
+        decoded = unquote(path)
+        if decoded.startswith("/"):
+            raise StagingError(f"{source}: link {target!r} is an absolute path")
+        repo_path = posixpath.normpath(posixpath.join(source_dir, decoded))
         if repo_path == ".." or repo_path.startswith("../"):
             raise StagingError(f"{source}: link {target!r} points outside the repository")
-        if (archive_root / repo_path).is_file():
+        in_archive = archive_root / repo_path
+        if in_archive.is_file():
+            # A symlink in the staged tree must not make a file outside it count as shipped.
+            if not in_archive.resolve().is_relative_to(archive_real):
+                raise StagingError(f"{source}: link {target!r} leads outside the archive")
             return target
         location = repo_root / repo_path
+        if location.exists() and not location.resolve().is_relative_to(repo_real):
+            raise StagingError(f"{source}: link {target!r} points outside the repository")
         if location.is_file():
             kind = "blob"
         elif location.is_dir():

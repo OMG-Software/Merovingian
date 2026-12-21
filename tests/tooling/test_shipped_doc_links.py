@@ -130,6 +130,9 @@ def broken_links(archive: Path) -> list[str]:
                 problems.append(f"{where} is an absolute path")
                 continue
             path = unquote(target.partition("#")[0])
+            if path.startswith("/"):
+                problems.append(f"{where} decodes to an absolute path")
+                continue
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(relative_document), path))
             if resolved == ".." or resolved.startswith("../"):
                 problems.append(f"{where} leaves the archive")
@@ -328,6 +331,28 @@ class StagerRuleTests(unittest.TestCase):
         # THEN staging refuses it.
         with self.assertRaisesRegex(self.stager.StagingError, "outside the repository"):
             self.rewrite(markdown)
+
+    def test_an_encoded_absolute_path_is_refused(self) -> None:
+        # GIVEN links whose percent-decoded path is absolute, to a file that exists on the host.
+        for target in ("%2Fetc%2Fpasswd", "<%2fetc/passwd>", "/etc/passwd"):
+            markdown = f"[host]({target})\n"
+
+            # WHEN the links are rewritten for the archive.
+            # THEN staging refuses each, rather than keep it or pin a path outside the repository.
+            with self.subTest(target=target), self.assertRaisesRegex(self.stager.StagingError, "absolute path"):
+                self.rewrite(markdown)
+
+    def test_a_link_through_a_symlink_out_of_the_archive_is_refused(self) -> None:
+        # GIVEN an archive directory that is a symlink to a directory outside the archive.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "secret.md").write_text("x", encoding="utf-8")
+        (self.archive / "docs" / "elsewhere").symlink_to(outside.name, target_is_directory=True)
+
+        # WHEN a link through it is rewritten for the archive.
+        # THEN staging refuses it: the archive holds no such file of its own.
+        with self.assertRaisesRegex(self.stager.StagingError, "outside the archive"):
+            self.rewrite("[secret](elsewhere/secret.md)\n")
 
     def test_only_a_full_commit_id_is_accepted_as_the_ref(self) -> None:
         # GIVEN refs that can move or are not commit IDs.

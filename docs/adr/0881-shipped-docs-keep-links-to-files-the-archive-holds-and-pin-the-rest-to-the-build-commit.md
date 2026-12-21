@@ -45,7 +45,9 @@ pins every other link to the release's own text without growing the archive.
 It copies each doc to the same path in the archive and judges each relative link against the finished archive: a
 target the archive holds keeps its relative link; any other repository file or directory becomes
 `<repo_url>/blob/<commit>/<path>` or `/tree/`, with `repo_url` read from `mkdocs.yml`; a link to nothing, or out
-of the repository, refuses the staging, so a broken link stops the build instead of shipping. Links are found by
+of the repository, refuses the staging, so a broken link stops the build instead of shipping. A path is judged after
+percent-decoding, so `%2Fetc` is the absolute path `/etc` and is refused, and through symlinks, so a symlink in the
+staged tree cannot make a file outside the archive count as shipped. Links are found by
 `scripts/markdown_links.py`, the reader the documentation site's hooks also use.
 
 Rules a future change must keep:

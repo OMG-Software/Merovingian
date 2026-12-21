@@ -208,7 +208,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A CI failure report shows each failed test's Catch2 output, however early it ran, within a 4000-line cap that it
   reports; a tail of the log lost it behind later tests. The `tsan` job gets a report too (ADR-0877).
 * Links in the docs the static tarball and CI artifacts ship now resolve: a shipped target stays relative, any other
-  opens on GitHub at the build commit, and a link to nothing fails the build (ADR-0881).
+  opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0881).
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0881).
 
