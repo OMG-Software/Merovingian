@@ -27,8 +27,10 @@ What fails (exit 1):
 
 - an advisory at 7.0 or above against a wrap's pinned release, fixed upstream or not;
 - an advisory at 7.0 or above against a system package that its distribution has
-  fixed in a later version (an advisory with no fix yet is reported, not failed:
-  CASA allows it, and the package cannot be moved to a fix that does not exist);
+  fixed in a later version, or whose affected range ends at a last_affected version
+  (no fixed release is known, so the check cannot tell whether one exists, and fails
+  closed); an advisory with no range bound at all is reported, not failed: CASA
+  allows it, and the package cannot be moved to a fix that does not exist;
 - an exception whose review date has passed, whether or not it still matches an advisory.
 
 An advisory is excepted only by an entry in the exception list
@@ -161,6 +163,8 @@ class Finding:
     summary: str
     blocking: bool
     excepted_by: AdvisoryException | None = None
+    # The only range bound is last_affected: no fixed release is known (see fix_state).
+    bounded: bool = False
 
     @property
     def names(self) -> set[str]:
@@ -373,14 +377,16 @@ def target_body(target: Target) -> dict:
     return {"package": {"name": target.package, "ecosystem": target.ecosystem}, "version": target.query_version}
 
 
-def has_fix(vuln: dict, target: Target) -> bool:
-    """Whether the advisory names a version of the target's package that is not affected. A
-    last_affected event counts: OSV defines the versions after it as not affected, and reading
-    it as no fix would let a system package pass that a fixed release exists for (ADR-0883).
+def fix_state(vuln: dict, target: Target) -> str:
+    """What the advisory's ranges say about a fix for the target's package: "fixed" when a range has a
+    fixed event; "bounded" when ranges end only in last_affected, which OSV's schema defines as the
+    affected ceiling at publication when no fixed version is known, so it does not show that an
+    unaffected release exists; "none" otherwise.
 
-    A system package fails only when it has a fix, so a record that gives no range events for the
-    queried package (and so cannot say whether a fix exists) is refused, never read as unfixed. A
-    wrap fails either way, so for a wrap such a record is read as unfixed."""
+    A system package with a "bounded" advisory fails as a "fixed" one does: the check cannot tell
+    whether a later package exists, so it fails closed (ADR-0883). A system package fails only when
+    this says something, so a record that gives no range events for the queried package is refused,
+    never read as "none". A wrap fails either way, so for a wrap such a record is read as "none"."""
     events = [
         event
         for affected in vuln.get("affected") or []
@@ -393,7 +399,11 @@ def has_fix(vuln: dict, target: Target) -> bool:
     if not events and target.fixed_only:
         raise Refused(f"OSV's record {vuln['id']} gives no affected range for {target.package} in "
                       f"{target.ecosystem}, so it cannot say whether a fix exists")
-    return any("fixed" in event or "last_affected" in event for event in events)
+    if any("fixed" in event for event in events):
+        return "fixed"
+    if any("last_affected" in event for event in events):
+        return "bounded"
+    return "none"
 
 
 # --- Inventory -----------------------------------------------------------------------
@@ -573,7 +583,9 @@ def merge_records(records: list[Finding]) -> list[Finding]:
         names = set().union(*(record.names for record in group)) - {primary.advisory}
         findings.append(Finding(primary.component, primary.version, primary.advisory, tuple(sorted(names)),
                                 max(scores) if scores else None, any(record.fixed for record in group),
-                                primary.summary, blocking=False))
+                                primary.summary, blocking=False,
+                                bounded=not any(record.fixed for record in group)
+                                and any(record.bounded for record in group)))
     return findings
 
 
@@ -609,14 +621,17 @@ def check(
         for vuln in query(fetch, target_body(target)):
             # query() has refused any record whose alias lists are not lists of strings.
             aliases = tuple(alias for key in ("aliases", "upstream") for alias in vuln.get(key) or [])
+            state = fix_state(vuln, target)
             records.append(
                 Finding(target.component, target.version, str(vuln["id"]), aliases, advisory_score(vuln),
-                        has_fix(vuln, target), _summary_line(vuln), blocking=False)
+                        state == "fixed", _summary_line(vuln), blocking=False, bounded=state == "bounded")
             )
     found = merge_records(records)
     for finding in found:
         at_or_above = finding.score is None or finding.score >= THRESHOLD
-        finding.blocking = at_or_above and (finding.fixed or not fixed_only[finding.component])
+        # A system package fails on a fixed advisory, and on a last_affected-bounded one because the
+        # check cannot tell whether a later package exists (fail closed, ADR-0883 rule 5).
+        finding.blocking = at_or_above and (finding.fixed or finding.bounded or not fixed_only[finding.component])
 
     # Every expired entry fails the run, whether or not OSV still returns its advisory, and none
     # excepts a finding. Of the live entries that name one finding (by its ID or an alias), the one
@@ -744,10 +759,12 @@ def main(
             file=sys.stderr,
         )
     if unfixed:
-        # Only a wrap fails without a fix (a system package's unfixed advisory is reported, not failed).
+        # A wrap's advisory fails with no fix; a system package's fails with no fix only when its range
+        # is bounded by last_affected. Neither has a release to move to.
         print(
-            f"{len(unfixed)} advisories at CVSS {THRESHOLD} or above in a wrap have no fixed release yet: "
-            "record a dated exception giving why the build is not exposed, or replace the component (ADR-0883)",
+            f"{len(unfixed)} advisories at CVSS {THRESHOLD} or above have no fixed release yet: record a dated "
+            "exception giving why the build is not exposed or until a fixed release is published, or replace "
+            "the component (ADR-0883)",
             file=sys.stderr,
         )
     if report.expired:

@@ -57,14 +57,18 @@ The rules:
    If NVD later scores a copy higher than curl's rating, the higher score wins.
 4. **Wraps fail whether or not upstream has a fix.** The project chose the pin, so keeping a pin with an unfixed
    advisory of 7.0 or above needs an exception that says why (for example, the vulnerable feature is not built).
-5. **System packages fail only when the distribution has a fix.** A distribution advisory with no fixed version is
-   reported, not failed: CASA allows it, and the package cannot be moved to a release that does not exist. A
-   `last_affected` event counts as a fix, because OSV defines every version after it as not affected; reading it as
-   no fix would let a package pass when a release without the flaw exists. This can fail a build before the fixed
-   package reaches the mirror; an exception covers that wait. The owner confirmed this choice on 2026-12-21. A
-   distribution record that gives no range events for the queried package cannot say whether a fix exists, so it
-   is refused rather than read as unfixed, which would pass it. A wrap's record with no ranges is read as unfixed,
-   because a wrap fails either way.
+5. **System packages fail when the distribution has a fix, or may have one.** A distribution advisory whose
+   range has a `fixed` event fails. One whose range has no bound at all (no `fixed`, no `last_affected`) is
+   reported, not failed: CASA allows it, and the package cannot be moved to a release that does not exist. An
+   advisory whose only bound is `last_affected` also fails, on purpose. OSV's schema defines `last_affected` as the
+   affected ceiling "at the time of publication in the absence of a fixed version", so it records an affected range
+   with no fixed release; it does not show that an unaffected release exists. A later package may or may not exist,
+   and the check cannot tell, so it fails closed. This is stricter than the rule for an advisory with no bound, and
+   the difference is intended. The failure message does not name a fixed release to move to; a dated exception
+   covers the time until a fixed package is on the mirror. The owner decided this on 2026-12-21. A distribution
+   record that gives no range events for the queried package cannot say whether a fix exists, so it is refused
+   rather than read as unfixed, which would pass it. A wrap's record with no ranges is read as unfixed, because a
+   wrap fails either way.
 6. **Proof that the source still looks.** For each wrap, a release known to be affected (curl 8.3.0, SQLite 3.44.0,
    yyjson 0.8.0) is queried under every repository spelling OSV uses; an empty answer refuses the check. For an
    Alpine release, OpenSSL is queried without a version; an empty answer means OSV does not know the ecosystem name,

@@ -107,6 +107,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   the fix for each kind of failure: a fixed release, an exception for an unfixed wrap, or a review (ADR-0883).
 * The advisory check refuses a malformed OSV answer or record, and an Alpine record with no range for the queried
   package, rather than skipping it, reading it as unfixed or crashing (ADR-0883).
+* An Alpine advisory bounded only by `last_affected` fails closed as one with no known fix, not as a fixed one, and
+  its message names no release to move to (ADR-0883).
 
 ## Bug fixes
 

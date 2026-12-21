@@ -233,8 +233,7 @@ class WrapCheckTests(unittest.TestCase):
         # says no fixed release exists, rather than asking for a move to one.
         self.assertEqual(status, 1)
         self.assertIn("FAIL | yyjson", out)
-        self.assertIn("1 advisories at CVSS 7.0 or above in a wrap have no fixed release yet: record a dated "
-                      "exception", err)
+        self.assertIn("1 advisories at CVSS 7.0 or above have no fixed release yet: record a dated exception", err)
         self.assertNotIn("have a fixed release", err)
 
     def test_a_wrap_record_with_no_affected_ranges_still_fails(self) -> None:
@@ -584,18 +583,25 @@ class AlpineCheckTests(unittest.TestCase):
         self.assertEqual(status, 1)
         self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-1", out)
 
-    def test_a_last_affected_bound_counts_as_a_fix(self) -> None:
-        # GIVEN a CVSS 7.5 OpenSSL advisory whose range ends at the installed release with last_affected,
-        # so OSV defines every later release as not affected, and names no fixed release.
+    def test_a_last_affected_bound_without_a_fixed_version_fails_the_check(self) -> None:
+        # GIVEN a CVSS 7.5 OpenSSL advisory whose range ends at the installed release with last_affected
+        # and names no fixed release: OSV's schema makes last_affected the affected ceiling at publication
+        # when no fixed version is known, so it does not show that an unaffected package exists.
         record = vuln("ALPINE-CVE-2099-3", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", fixed=False,
                       ecosystem="Alpine:v3.23", package="openssl")
         record["affected"][0]["ranges"][0]["events"].append({"last_affected": "3.5.4-r0"})
         self.answers[("Alpine:v3.23", "openssl", "3.5.4-r0")] = [record]
 
-        # WHEN the check runs. THEN it fails, as for a fixed advisory (ADR-0883 rule 5).
-        status, out, _, _ = self.run_alpine("openssl-libs-static")
+        # WHEN the check runs.
+        status, out, err, _ = self.run_alpine("openssl-libs-static")
+
+        # THEN it fails closed, though an advisory with no range bound at all is only reported, because
+        # the check cannot tell whether a later package exists (ADR-0883 rule 5). The message does not
+        # claim a fixed release to move to.
         self.assertEqual(status, 1, out)
         self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-3", out)
+        self.assertIn("1 advisories at CVSS 7.0 or above have no fixed release yet", err)
+        self.assertNotIn("have a fixed release", err)
 
     def test_a_record_that_cannot_say_whether_alpine_has_a_fix_is_refused(self) -> None:
         # GIVEN CVSS 9.8 OpenSSL records with no affected entry, with an affected entry for another
