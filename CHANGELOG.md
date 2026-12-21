@@ -58,6 +58,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   and Merovingian's project icon, copied from the brand package with only line endings changed (ADR-0878).
 * CASA v2.1.1 (OWASP ASVS 4.0.3) is the security minimum: `docs/casa-requirements.md` gives each requirement's status,
   evidence and gaps; `casa-requirements-tooling` needs a repository file as evidence in each row (ADR-0879).
+* `casa-requirements-tooling` also reports a gap-list row with no requirement numbers, a missing `security/` path and
+  a root-level evidence file name whose extension is misspelt, such as `.ymll` (ADR-0879).
+* The Cloudflare example routes to the origin's nginx on `:443` and `:8448` and turns on Always Use HTTPS; the proxy
+  smoke test checks that TLS 1.2 is refused and TLS 1.3 accepted on each public port.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
 * TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
