@@ -40,25 +40,27 @@ SCENARIO("Executables establish a private file creation mask before initializati
         }
     }
 }
-SCENARIO("Packages write registration tokens under a private mask", "[platform][iso6_defaults]")
+SCENARIO("Packages create no registration token, and the service keeps a private file creation mask",
+         "[platform][iso6_defaults][registration-token]")
 {
-    GIVEN("all package token generators and the systemd service")
+    GIVEN("every package install script and the systemd service")
     {
-        WHEN("their creation policies are inspected")
+        WHEN("their install steps are inspected")
         {
-            THEN("the token write is already private before chmod and systemd enforces the same mask")
+            THEN("no script generates a token file, and systemd sets the private mask")
             {
+                // ADR-0880: an administrator mints registration tokens, which expire within 48 hours. A package that
+                // wrote a random token at install made a secret that never expired (CASA 1.1.2).
                 for (auto const* path :
                      std::array{"packaging/deb/postinst", "packaging/freebsd/+MANIFEST", "packaging/openbsd/+INSTALL",
                                 "packaging/rpm/merovingian.spec", "packaging/rhel/merovingian.spec",
                                 "packaging/opensuse/merovingian.spec"})
                 {
                     auto const text = source(path);
-                    auto const generate = text.find("openssl rand -base64 48");
-                    REQUIRE(generate != std::string::npos);
-                    auto const mask = text.rfind("umask 077", generate);
-                    auto const private_before_write = mask != std::string::npos;
-                    REQUIRE(private_before_write);
+                    INFO(path);
+                    REQUIRE(text.find("openssl rand") == std::string::npos);
+                    REQUIRE(text.find("TOKEN_FILE") == std::string::npos);
+                    REQUIRE(text.find("registration-token is no longer used") != std::string::npos);
                 }
                 auto const private_service =
                     source("packaging/systemd/merovingian.service").find("UMask=0077") != std::string::npos;

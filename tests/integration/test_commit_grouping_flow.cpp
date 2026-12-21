@@ -42,7 +42,7 @@ namespace
 
 } // namespace
 
-SCENARIO("A registration commits the account, its profile and its audit row in two transactions, not three",
+SCENARIO("A registration commits the account and its profile in one transaction, beside its audit row and token use",
          "[integration][commits][p13]")
 {
     GIVEN("a running server")
@@ -62,9 +62,11 @@ SCENARIO("A registration commits the account, its profile and its audit row in t
 
             THEN("the account and an empty profile exist, written in a single transaction beside the audit row")
             {
+                // Three commits: the token use (taken before the password is hashed, ADR-0880), the account with its
+                // profile, and the audit row. A separate profile write would make four.
                 REQUIRE(registration.ok);
                 REQUIRE(merovingian::database::find_profile(store, registration.value).has_value());
-                REQUIRE(commits == 2U);
+                REQUIRE(commits == 3U);
             }
         }
 

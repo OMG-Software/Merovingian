@@ -788,7 +788,7 @@ SCENARIO("Persistent homeserver runtime bootstraps a fresh migrated schema", "[d
                 REQUIRE(applied.size() == merovingian::database::current_schema_version());
                 REQUIRE(applied.front().direction == merovingian::database::MigrationDirection::upgrade);
                 REQUIRE(applied.front().name == "initial_schema");
-                REQUIRE(applied.back().name == "sticky_events");
+                REQUIRE(applied.back().name == "registration_tokens");
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "oauth_clients"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "delayed_events"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "livekit_delegations"));
@@ -796,6 +796,7 @@ SCENARIO("Persistent homeserver runtime bootstraps a fresh migrated schema", "[d
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database,
                                                                     "delayed_event_sticky_durations"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "oauth_sessions"));
+                REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "registration_tokens"));
             }
         }
     }

@@ -1283,9 +1283,9 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         runtime.appservices = std::move(loaded.registry);
     }
     // ADR-0880: a test's known registration token. Nothing is seeded unless the test-only
-    // `registration.test_seed_token` is set, which no configuration file can do; the federation worker (signing
-    // disabled) never holds the token table.
-    if (!opts.signing_disabled && !seed_registration_token_for_tests(runtime))
+    // `registration.test_seed_token` is set, which no configuration file can do, so the federation worker, which
+    // reads its configuration from a file, never seeds one.
+    if (!seed_registration_token_for_tests(runtime))
     {
         log_diagnostic("start.rejected", {
                                              {"reason", "the test registration token could not be stored", false}
