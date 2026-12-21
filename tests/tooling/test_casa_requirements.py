@@ -79,7 +79,8 @@ def document_problems(text: str, root: Path) -> list[str]:
             problems.append(f"CASA {requirement} is a Gap but is not in the gap list")
         if status != "Gap" and requirement in gap_listed:
             problems.append(f"the gap list names CASA {requirement}, whose status is {status!r}, not Gap")
-        if not EVIDENCE_PATH.search(row[5]):
+        # A directory may give context, but each row must name at least one file that exists.
+        if not any((root / path).is_file() for path in EVIDENCE_PATH.findall(row[5])):
             problems.append(f"CASA {requirement} names no repository file as evidence")
     for requirement in rows:
         if requirement not in CASA_REQUIREMENTS:
@@ -232,6 +233,17 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN that row is reported, because evidence is checked per row.
         self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+
+    def test_a_row_whose_only_evidence_is_a_directory_is_reported(self) -> None:
+        # GIVEN a row whose evidence names only an existing directory.
+        rows = [row if not row.startswith("| 4.1.3 |") else "| 4.1.3 | 6.2.5 | summary | Met | how | `src/crypto/` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the row is reported, because a directory is not a file that proves the requirement.
+        self.assertIn("CASA 4.1.3 names no repository file as evidence", problems)
 
     def test_a_row_with_an_extra_cell_is_reported(self) -> None:
         # GIVEN a row split into seven cells by a stray pipe.
