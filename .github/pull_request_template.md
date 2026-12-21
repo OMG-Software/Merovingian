@@ -39,7 +39,7 @@ or a doc change can weaken a control.
 ## Author's check
 
 - [ ] Before raising this pull request, I checked the change against `docs/casa-requirements.md`. It erodes nothing:
-  it lowers no requirement's status, removes or weakens no code or test named as evidence, widens no "Not
-  applicable" reason or makes one untrue, adds no switch, build option or environment variable that turns a control
-  off or loosens it, and loosens none of the project's own security rules. Every requirement it affects is updated
-  in `docs/casa-requirements.md` in this pull request.
+  it lowers no requirement's status (a correction of a wrong status to Gap is a found gap, not erosion), removes or
+  weakens no code or test named as evidence, widens no "Not applicable" reason or makes one untrue, adds no switch,
+  build option or environment variable that turns a control off or loosens it, and loosens none of the project's own
+  security rules. Every requirement it affects is updated in `docs/casa-requirements.md` in this pull request.
