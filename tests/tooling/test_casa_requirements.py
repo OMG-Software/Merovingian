@@ -31,14 +31,31 @@ STATUSES = ("Met", "By design", "Not applicable", "Owner", "Gap")
 REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
 GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
+GAP_ROW_START = re.compile(r"^\|\s*(G\d+)\s*\|")
+# The extensions a backticked file at the repository root is recognised by.
+EVIDENCE_EXTENSIONS = ("build", "options", "py", "yml", "yaml", "md", "txt", "toml", "json")
 # A backticked repository path: a top-level directory the project keeps, then a
 # path; or a file at the repository root. Globs and placeholders (`*`, `<`) are
 # not checked.
 EVIDENCE_PATH = re.compile(
     r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|subprojects|\.github|\.agent)"
     r"/[^`*<>\s]+"
-    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:build|options|py|yml|yaml|md|txt|toml|json))`"
+    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r"))`"
 )
+# A backticked `name.ext` with no folder. The document also cites identifiers in
+# this shape (`m.oauth`), so only an extension one edit away from a recognised one
+# is taken for a misspelt file name.
+NAME_DOT_EXTENSION = re.compile(r"`([A-Za-z][A-Za-z0-9_-]*\.([A-Za-z]+))`")
+
+
+def at_most_one_edit_apart(first: str, second: str) -> bool:
+    """Whether one insertion, deletion or substitution turns first into second."""
+    if abs(len(first) - len(second)) > 1:
+        return False
+    if len(first) == len(second):
+        return sum(a != b for a, b in zip(first, second)) <= 1
+    shorter, longer = sorted((first, second), key=len)
+    return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
 
 
 def in_repository(root: Path, path: str) -> Path | None:
@@ -73,6 +90,8 @@ def document_problems(text: str, root: Path) -> list[str]:
             match = GAP_ROW.match(line)
             if match:
                 gap_listed.update(part.strip() for part in match.group(1).split(",") if part.strip())
+            elif start := GAP_ROW_START.match(line):
+                problems.append(f"gap {start.group(1)} does not name its CASA requirements as numbers")
             continue
         match = REQUIREMENT_ROW.match(line)
         if not match:
@@ -111,6 +130,10 @@ def document_problems(text: str, root: Path) -> list[str]:
     for path in sorted(set(EVIDENCE_PATH.findall(text))):
         if in_repository(root, path) is None:
             problems.append(f"evidence path {path} does not exist in the repository")
+    for name, extension in sorted(set(NAME_DOT_EXTENSION.findall(text))):
+        if extension not in EVIDENCE_EXTENSIONS and any(
+                at_most_one_edit_apart(extension.lower(), known) for known in EVIDENCE_EXTENSIONS):
+            problems.append(f"{name} looks like a file name with a misspelt extension")
     return problems
 
 
@@ -242,6 +265,31 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN the misspelt file is reported, though the row still names a file that exists.
         self.assertIn("evidence path mkdocz.yml does not exist in the repository", problems)
+
+    def test_a_misspelt_root_level_extension_is_reported(self) -> None:
+        # GIVEN a row that names a root-level file with a misspelt extension beside one that exists,
+        # and a Matrix identifier in the same `name.ext` shape.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | `m.oauth` | `meson.build`; `mkdocs.ymll`; `AGENTS.MD` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN both misspelt extensions are reported, and the identifier is not.
+        self.assertIn("mkdocs.ymll looks like a file name with a misspelt extension", problems)
+        self.assertIn("AGENTS.MD looks like a file name with a misspelt extension", problems)
+        self.assertFalse([problem for problem in problems if "m.oauth" in problem])
+
+    def test_a_gap_row_that_names_no_requirement_number_is_reported(self) -> None:
+        # GIVEN a gap-list row whose CASA cell is not a list of requirement numbers.
+        text = sample(full_rows(), ["| G9 | CASA 1.1.x | missing | plan |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the row is reported rather than skipped.
+        self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
 
     def test_evidence_that_climbs_out_of_the_repository_is_reported(self) -> None:
         # GIVEN a row whose only evidence climbs out of the repository with `..` to a file that exists.

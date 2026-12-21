@@ -56,9 +56,11 @@ and it wins if they disagree ([ADR-0879](adr/0879-casa-is-the-security-minimum-a
 A change that strengthens a control, or closes a gap, updates the affected rows in the same pull request.
 `casa-requirements-tooling` (`tests/tooling/test_casa_requirements.py`) checks that every CASA v2.1.1 requirement has
 exactly one well-formed row with a defined status, that each row names at least one repository file as evidence (a
-directory alone is not enough), that the gap list names exactly the requirements whose status is Gap, and that every
-repository path named here exists inside the repository (a `..` or symlink that leads out of it is refused). It cannot
-tell whether the evidence still proves the requirement: the author and the reviewer do that.
+directory alone is not enough), that the gap list names exactly the requirements whose status is Gap and that each of
+its rows gives requirement numbers, and that every repository path named here exists inside the repository (a `..` or
+symlink that leads out of it is refused). A root-level file name whose extension is one edit away from a recognised one,
+such as mkdocs.ymll, is reported as misspelt. It cannot tell whether the evidence still proves the requirement: the
+author and the reviewer do that.
 
 ## Statuses
 
