@@ -135,9 +135,9 @@ directory network (appservice, protocol) it names without asking the appservice 
 - **A registration file is a secret file (CASA 6.7.1, ADR-0888).** `load_registration_file` reads it only through
   `platform::read_secure_secret_file` with the name `appservice.registration_files`: no symbolic link, a regular file
   owned by the server's user, mode `0400`, at most `max_registration_file_bytes`, locked memory, the load logged. The
-  bytes go to the parsers as a view (`secret_view`), not first copied into a `std::string`. `main.cpp` also refuses an insecure
-  file at `--check-config` and start (exit 79), so a world-readable token never runs; a missing file stays a per-file
-  finding. The refusal message names the path and the rule, never the content. Never go back to `std::ifstream`, and
+  bytes go to the parsers as a view (`secret_view`), not first copied into a `std::string`. `main.cpp` also refuses
+  an insecure, empty or oversized file at `--check-config` and start (exit 79), so a world-readable token never runs
+  and a refused file never silently drops its appservice; a missing file stays a per-file finding. The refusal message names the path and the rule, never the content. Never go back to `std::ifstream`, and
   never offer group access (`0440`): the bridge keeps its own copy.
 - `as_token` and `hs_token` live in `core::SecretBuffer`. Never log them. The
   `hs_token` must stay reversible because it is transmitted to the appservice;

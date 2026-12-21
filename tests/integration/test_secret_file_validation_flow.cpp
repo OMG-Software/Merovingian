@@ -12,11 +12,13 @@
 // (TOCTOU-safe `lstat`) rather than a mock.
 
 #include "../support/TempDirectory.hpp"
+#include "merovingian/appservice/Registration.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
@@ -129,6 +131,29 @@ auto write_registration_file(std::filesystem::path const& path) -> void
               "  users: []\n"
               "  rooms: []\n"
               "  aliases: []\n";
+}
+
+// A registration file padded with YAML comment lines to exactly `size` bytes.
+auto write_registration_file_of_size(std::filesystem::path const& path, std::size_t const size) -> void
+{
+    write_registration_file(path);
+    auto const written = static_cast<std::size_t>(std::filesystem::file_size(path));
+    auto output = std::ofstream{path, std::ios::binary | std::ios::app};
+    auto remaining = size - written;
+    while (remaining > 0U)
+    {
+        // Each padding line is "#xxx...\n", at most 64 bytes; a 1-byte remainder is a bare newline.
+        auto const line_length = remaining < 64U ? remaining : std::size_t{64U};
+        if (line_length == 1U)
+        {
+            output << '\n';
+        }
+        else
+        {
+            output << '#' << std::string(line_length - 2U, 'x') << '\n';
+        }
+        remaining -= line_length;
+    }
 }
 
 // A minimal configuration with a secure master key and one appservice registration file.
@@ -418,6 +443,76 @@ SCENARIO("Owner-only read-only appservice registration file is accepted",
         auto const tmp = TempDir{};
         auto const registration_path = tmp.path / "secure.yaml";
         write_registration_file(registration_path);
+        ::chmod(registration_path.c_str(), 0400); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation passes")
+            {
+                REQUIRE(exit_code == 0);
+            }
+        }
+    }
+}
+
+SCENARIO("An empty appservice registration file is rejected", "[secret_files][appservice][security][integration]")
+{
+    GIVEN("an empty registration file with mode 0400")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "empty.yaml";
+        {
+            auto const output = std::ofstream{registration_path, std::ios::binary};
+        }
+        ::chmod(registration_path.c_str(), 0400); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails, so start never leaves that appservice out without stopping")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("An appservice registration file over the size bound is rejected",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a mode-0400 registration file one byte over 256 KiB")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "oversized.yaml";
+        write_registration_file_of_size(registration_path, merovingian::appservice::max_registration_file_bytes + 1U);
+        ::chmod(registration_path.c_str(), 0400); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails, so start never leaves that appservice out without stopping")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("An appservice registration file exactly at the size bound is accepted",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a mode-0400 registration file of exactly 256 KiB")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "at-bound.yaml";
+        write_registration_file_of_size(registration_path, merovingian::appservice::max_registration_file_bytes);
         ::chmod(registration_path.c_str(), 0400); // NOLINT(google-runtime-int)
         auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
 

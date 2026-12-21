@@ -95,8 +95,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
-* Application-service registration files, which hold `as_token` and `hs_token`, are read as secret files: owner-only
-  mode `0400`, no symbolic link, locked memory. An insecure one fails `--check-config` and start (CASA G7, ADR-0888).
+* Application-service registration files (`as_token`, `hs_token`) are read as secret files: owner-only mode `0400`, no
+  symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
   when new or changed, debug when unchanged (CASA 6.7.1, ADR-0888).
 
@@ -225,7 +225,8 @@ is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, b
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
 merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. Application-service
 registration files must now be owned by the service user with mode `0400` (`chown merovingian` and `chmod 0400` each
-file): a group- or world-readable, writable or symlinked one stops `--check-config` and start with exit 79.
+file): a group- or world-readable, writable or symlinked one, an empty one or one over 256 KiB stops `--check-config`
+and start with exit 79.
 
 # Version 1.1.2
 
