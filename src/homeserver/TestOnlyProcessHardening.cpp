@@ -3,6 +3,8 @@
 
 #include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 
+#include "merovingian/observability/SingleLog.hpp"
+
 #include <atomic>
 
 namespace merovingian::homeserver
@@ -19,12 +21,22 @@ namespace
 
 auto test_only_leave_process_unhardened() noexcept -> void
 {
-    left_unhardened_for_tests.store(true, std::memory_order_release);
+    left_unhardened_for_tests.store(true);
 }
 
 auto process_left_unhardened_for_tests() noexcept -> bool
 {
-    return left_unhardened_for_tests.load(std::memory_order_acquire);
+    return left_unhardened_for_tests.load();
+}
+
+auto server_start_refused_for_unhardened_process() -> bool
+{
+    auto const refused = process_left_unhardened_for_tests();
+    if (refused)
+    {
+        LOG_CRITICAL("Startup refused: the test-only hardening opt-out is on in merovingian-server");
+    }
+    return refused;
 }
 
 } // namespace merovingian::homeserver

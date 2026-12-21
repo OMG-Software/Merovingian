@@ -1226,9 +1226,8 @@ struct ListenerBinding final
     // Only a test executable may leave its process unhardened (ADR-0884); no
     // code in this binary turns the switch on. Refuse rather than serve if it
     // is ever on, so a future caller cannot slip it into the server.
-    if (merovingian::homeserver::process_left_unhardened_for_tests())
+    if (merovingian::homeserver::server_start_refused_for_unhardened_process())
     {
-        LOG_CRITICAL("Startup refused: the test-only hardening opt-out is on in merovingian-server");
         return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
     }
 

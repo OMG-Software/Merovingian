@@ -582,6 +582,7 @@ shell = find_program('sh')
       'unit/test_runtime_database.cpp',
       'unit/test_runtime_federation.cpp',
       'unit/test_runtime_hardening.cpp',
+      'unit/test_test_only_process_hardening.cpp',
       'unit/test_runtime_listeners.cpp',
       'unit/test_runtime_signing_key_store.cpp',
       'unit/test_runtime_media.cpp',

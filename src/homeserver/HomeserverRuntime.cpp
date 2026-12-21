@@ -1297,7 +1297,8 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         }
         if (process_left_unhardened_for_tests())
         {
-            log_diagnostic("hardening.test_disable",
+            // GCC's cleanup of the braced field list is unreachable by any test (ADR-0874).
+            log_diagnostic("hardening.test_disable", // GCOVR_EXCL_BR_LINE
                            {
                                {"reason", std::string{"runtime hardening left off by the test executable"}, false}
             },
