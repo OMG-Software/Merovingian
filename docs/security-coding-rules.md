@@ -1840,6 +1840,16 @@ media-fetch-pool task.
 
 ## Push notifications
 
+- **A pusher may name only a gateway host the operator lists.** `server.push.allowed_gateway_hosts`
+  (default `matrix.org`) is compared by `push::push_gateway_host_is_allowed` alone: exact, case-folded
+  host names, port ignored, never a wildcard or suffix. `POST /pushers/set` refuses any other host and
+  `PushGatewayClient::notify` checks again before any lookup. The list is in addition to the SSRF gate,
+  never instead of it.
+  Why: the Push Gateway API gives a gateway no way to show that it wants this server's notifications,
+  so without the list any user could make the server send traffic to any public host (CASA 7.1.2,
+  CWE-918 in its non-private form, ADR-0882). A suffix match would admit hosts below a listed domain
+  that someone else controls.
+  Source: `src/push/AGENTS.md`.
 - **Glob matching for push rules is linear and never uses `std::regex`.** A pattern without
   wildcards is compared exactly; whole-value matching backtracks only to the last `*`;
   `content.body` matching is one pass over the body.

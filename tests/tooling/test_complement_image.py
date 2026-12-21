@@ -307,6 +307,16 @@ class RenderedConfigTests(unittest.TestCase):
         # and nothing else (ADR-0515, ADR-0750).
         self.assertEqual(hosts, "host.docker.internal,localhost")
 
+    def test_complements_pusher_gateway_alone_is_allowed(self) -> None:
+        # GIVEN the rendered config.
+        # WHEN the push gateway list and the delivery switch are read.
+        hosts = self.config.get("server.push.allowed_gateway_hosts")
+        enabled = self.config.get("server.push.enabled")
+        # THEN it names dummy.url, where TestChangePasswordPushers registers its pushers, and
+        # nothing else, and delivery stays off (CASA 7.1.2, ADR-0882).
+        self.assertEqual(hosts, "dummy.url")
+        self.assertIn(enabled, (None, "false"))
+
     def test_parallel_remote_joins_from_one_address_are_not_refused(self) -> None:
         # GIVEN the rendered config.
         # WHEN the per-client outbound call cap is read.

@@ -88,13 +88,48 @@ using namespace merovingian::tests;
     merovingian::tests::enable_token_registration(security);
     // push.enabled defaults to false; scenarios that need delivery flip it on
     // explicitly against started.runtime.homeserver.config.
+    // The operator allows every gateway host these scenarios use (CASA 7.1.2, ADR-0882); the
+    // "gateway not allowed" scenario takes its host off the list itself.
+    auto server = merovingian::config::ServerConfig{};
+    server.push.allowed_gateway_hosts = {
+        "push-cap-must-not-be-contacted.invalid",
+        "push-custom-data.localhost.test",
+        "push-f79-slow.localhost.test",
+        "push-f79-stalled.localhost.test",
+        "push-f79-working.localhost.test",
+        "push-f80-two-bob.localhost.test",
+        "push-f80-two-carol.localhost.test",
+        "push-f80.localhost.test",
+        "push-f81-fast.localhost.test",
+        "push-f81-slow.localhost.test",
+        "push-f81-stop.localhost.test",
+        "push-federation.localhost.test",
+        "push-ignored-invite-must-not-be-contacted.invalid",
+        "push-ignored-sender-must-not-be-contacted.invalid",
+        "push-invite-unreachable.localhost.test",
+        "push-invite.localhost.test",
+        "push-no-double.localhost.test",
+        "push-out3-answering.localhost.test",
+        "push-out3-breaker.localhost.test",
+        "push-out3-cap.localhost.test",
+        "push-out3-carol.localhost.test",
+        "push-out3-must-not-be-contacted.invalid",
+        "push-pusher-cap.localhost.test",
+        "push-reap.localhost.test",
+        "push-reject-other.localhost.test",
+        "push-reject.localhost.test",
+        "push-retry-reject.localhost.test",
+        "push-retry-stall.localhost.test",
+        "push-retry.localhost.test",
+        "push-slots-bob.localhost.test",
+        "push-slots-carol.localhost.test",
+        "push-unreachable.localhost.test",
+        "push.disabled.test",
+        "push.localhost.test",
+    };
     return {
-        merovingian::config::ServerConfig{},
-        merovingian::config::ListenersConfig{},
-        merovingian::tests::in_memory_database_config(),
-        security,
-        merovingian::config::ClientRateLimitsConfig{},
-        merovingian::config::LogModulesConfig{},
+        server,   merovingian::config::ListenersConfig{},        merovingian::tests::in_memory_database_config(),
+        security, merovingian::config::ClientRateLimitsConfig{}, merovingian::config::LogModulesConfig{},
     };
 }
 
@@ -2854,6 +2889,78 @@ SCENARIO("a recipient on an unproven gateway cannot take the share of the delive
             {
                 CHECK(carol_requests.size() == 1U);
                 CHECK(bob_connections.load() == 0U);
+            }
+        }
+    }
+}
+
+// CASA 7.1.2 (G8), ADR-0882: a pusher stored before its gateway host was taken off
+// server.push.allowed_gateway_hosts is never sent to. Nothing is resolved or connected, and the
+// notification is neither queued for a retry nor counted against the host's circuit.
+SCENARIO("a stored pusher whose gateway host the operator no longer allows is never contacted",
+         "[integration][push][g8]")
+{
+    GIVEN("alice and bob in a room, bob's pusher set on an allowed host, and that host then taken off the list")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        started.runtime.homeserver.config.server().push.enabled = true;
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+
+        auto const gateway_host = std::string{"push-g8-removed.localhost.test"};
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {gateway_host};
+        auto cert = merovingian::tests::tls_mock::write_test_tls_certificate(gateway_host);
+        auto acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        auto const port = acceptor.bound_port();
+        REQUIRE(port > 0U);
+        auto const gateway_url = "https://" + gateway_host + ":" + std::to_string(port) + "/_matrix/push/v1/notify";
+        started.runtime.homeserver.test_forced_push_gateway_resolution[gateway_host] =
+            merovingian::push::TestForcedPushGatewayResolution{{"127.0.0.1"}, cert.certificate_pem};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-g8-removed", gateway_url);
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {"matrix.org"};
+
+        auto connections = std::atomic<unsigned>{0U};
+        auto server_thread = std::thread{[&] {
+            auto const client_fd = merovingian::tests::tls_mock::accept_loopback(acceptor, 1000);
+            if (client_fd >= 0)
+            {
+                auto const dropped = merovingian::core::SocketHandle{client_fd};
+                connections.fetch_add(1U);
+            }
+        }};
+        auto const server_join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
+
+        WHEN("alice sends a message that would notify bob")
+        {
+            auto const send = send_text_message(started.runtime, alice, room_id, "txn-g8-removed", "hello bob");
+            REQUIRE(send.response.status == 200U);
+            wait_for_background_tasks(started.runtime.homeserver);
+            if (server_thread.joinable())
+            {
+                server_thread.join();
+            }
+
+            THEN("the gateway was never connected to and nothing was queued to send again")
+            {
+                CHECK(connections.load() == 0U);
+                REQUIRE(started.runtime.homeserver.push_retry_queue_ != nullptr);
+                CHECK(started.runtime.homeserver.push_retry_queue_->size() == 0U);
+            }
+
+            THEN("bob's pusher is kept, so it delivers again if the operator lists the host again")
+            {
+                CHECK(pusher_count(started.runtime, bob) == 1U);
+            }
+
+            THEN("the message was still recorded as a notification for bob")
+            {
+                auto const notifications = get_notifications(started.runtime, bob);
+                auto const* entries = object_member_as_array(notifications, "notifications");
+                REQUIRE(entries != nullptr);
+                CHECK(entries->size() == 1U);
             }
         }
     }

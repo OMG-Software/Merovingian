@@ -14,6 +14,7 @@
 
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/http/OutboundError.hpp"
 #include "merovingian/push/GatewayCircuitOutcome.hpp"
 #include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushGatewayDevice.hpp"
@@ -421,6 +422,8 @@ SCENARIO("PushGatewayClient::notify fails closed on attacker-influenced private 
                                                                         }};
         auto config = merovingian::config::PushConfig{};
         config.enabled = true;
+        // The operator allows the host (ADR-0882), so the address filter is what refuses it.
+        config.allowed_gateway_hosts = {"push.example.org"};
         auto client = merovingian::push::PushGatewayClient{outbound, discovery, config};
 
         WHEN("notify is called with a gateway URL pointing at the private address")
@@ -432,6 +435,8 @@ SCENARIO("PushGatewayClient::notify fails closed on attacker-influenced private 
             {
                 REQUIRE_FALSE(result.ok);
                 REQUIRE_FALSE(result.disabled);
+                REQUIRE_FALSE(result.gateway_not_allowed);
+                REQUIRE(result.error == merovingian::http::OutboundError::unresolved_host);
                 REQUIRE(result.status == 0U);
             }
         }
@@ -451,6 +456,7 @@ SCENARIO("PushGatewayClient::notify holds back a request while its gateway host 
                                                                         }};
         auto config = merovingian::config::PushConfig{};
         config.enabled = true;
+        config.allowed_gateway_hosts = {"push.example.org"};
         auto limiter = merovingian::push::GatewayInFlightLimiter{};
         auto const host_key = std::vector<std::string>{"host:push.example.org:443"};
         auto held = std::vector<merovingian::push::GatewayInFlightLimiter::Slot>{};
@@ -604,6 +610,168 @@ SCENARIO("A notification with no unread count omits unread", "[push][push-gatewa
                 REQUIRE_FALSE(without.first);
                 REQUIRE(without.second);
                 REQUIRE(with.first);
+            }
+        }
+    }
+}
+
+// CASA 7.1.2 (G8), ADR-0882: the Push Gateway API has no handshake by which a gateway shows it wants a server's
+// notifications, so only a host the operator lists is sent to.
+SCENARIO("server.push.allowed_gateway_hosts names matrix.org unless the operator changes it",
+         "[push][push-gateway][g8]")
+{
+    GIVEN("a PushConfig with nothing set")
+    {
+        auto const config = merovingian::config::PushConfig{};
+
+        THEN("the only allowed gateway host is matrix.org")
+        {
+            REQUIRE(config.allowed_gateway_hosts == std::vector<std::string>{"matrix.org"});
+        }
+    }
+}
+
+SCENARIO("push_gateway_host_is_allowed compares a gateway URL's host name with the operator's list exactly",
+         "[push][push-gateway][g8]")
+{
+    GIVEN("a list naming matrix.org and push.example.org")
+    {
+        auto const allowed = std::vector<std::string>{"matrix.org", "push.example.org"};
+
+        WHEN("a URL names a listed host, in any case, with a trailing dot or with a port")
+        {
+            auto const urls = std::vector<std::string>{
+                "https://matrix.org/_matrix/push/v1/notify",           "https://MATRIX.Org/_matrix/push/v1/notify",
+                "https://matrix.org./_matrix/push/v1/notify",          "https://matrix.org:8443/_matrix/push/v1/notify",
+                "https://push.example.org/_matrix/push/v1/notify?x=1",
+            };
+
+            THEN("each is allowed")
+            {
+                for (auto const& url : urls)
+                {
+                    CAPTURE(url);
+                    CHECK(merovingian::push::push_gateway_host_is_allowed(url, allowed));
+                }
+            }
+        }
+
+        WHEN("a URL names a subdomain, a parent domain, a look-alike, user information or an address")
+        {
+            auto const urls = std::vector<std::string>{
+                "https://push.matrix.org/_matrix/push/v1/notify",
+                "https://example.org/_matrix/push/v1/notify",
+                "https://matrix.org.evil.example/_matrix/push/v1/notify",
+                "https://evilmatrix.org/_matrix/push/v1/notify",
+                "https://matrix.org@evil.example/_matrix/push/v1/notify",
+                "https://evil.example@matrix.org/_matrix/push/v1/notify",
+                "https://203.0.113.1/_matrix/push/v1/notify",
+                "https://[2001:db8::1]/_matrix/push/v1/notify",
+            };
+
+            THEN("none is allowed")
+            {
+                for (auto const& url : urls)
+                {
+                    CAPTURE(url);
+                    CHECK_FALSE(merovingian::push::push_gateway_host_is_allowed(url, allowed));
+                }
+            }
+        }
+
+        WHEN("a URL names a listed host but is not a URL notify would send to")
+        {
+            auto const urls = std::vector<std::string>{
+                "http://matrix.org/_matrix/push/v1/notify",
+                "https://matrix.org/_matrix/push/v1/other",
+                "https://matrix.org",
+                "",
+            };
+
+            THEN("none is allowed")
+            {
+                for (auto const& url : urls)
+                {
+                    CAPTURE(url);
+                    CHECK_FALSE(merovingian::push::push_gateway_host_is_allowed(url, allowed));
+                }
+            }
+        }
+    }
+
+    GIVEN("an empty list")
+    {
+        auto const allowed = std::vector<std::string>{};
+
+        THEN("no host is allowed, matrix.org included")
+        {
+            CHECK_FALSE(
+                merovingian::push::push_gateway_host_is_allowed("https://matrix.org/_matrix/push/v1/notify", allowed));
+        }
+    }
+}
+
+SCENARIO("PushGatewayClient::notify refuses a gateway host the operator has not allowed, before any lookup",
+         "[push][push-gateway][g8]")
+{
+    GIVEN("a client with push enabled, a limiter, and only matrix.org allowed")
+    {
+        auto outbound = merovingian::http::OutboundClient{};
+        auto network = CountingDiscoveryNetwork{};
+        auto discovery = merovingian::federation::CachedServerDiscovery{network, 60000U, []() -> std::uint64_t {
+                                                                            return 0U;
+                                                                        }};
+        auto config = merovingian::config::PushConfig{};
+        config.enabled = true;
+        auto limiter = merovingian::push::GatewayInFlightLimiter{};
+        auto client = merovingian::push::PushGatewayClient{outbound, discovery, config, nullptr, std::ref(limiter)};
+
+        WHEN("notify is called for a host that is not listed")
+        {
+            auto const result = client.notify("https://push.example.org/_matrix/push/v1/notify",
+                                              merovingian::push::PushGatewayNotification{});
+
+            THEN("it is refused as not allowed, with no lookup and no in-flight slot taken")
+            {
+                CHECK(result.gateway_not_allowed);
+                CHECK_FALSE(result.ok);
+                CHECK_FALSE(result.disabled);
+                CHECK_FALSE(result.busy);
+                CHECK(result.error == merovingian::http::OutboundError::invalid_url);
+                CHECK(network.lookup_calls == 0U);
+                auto const host_key = std::vector<std::string>{"host:push.example.org:443"};
+                CHECK(limiter.try_acquire(host_key, 1U).has_value());
+            }
+
+            THEN("it is not retried and does not count against the host's circuit")
+            {
+                CHECK_FALSE(merovingian::push::push_delivery_should_retry(result));
+                CHECK(merovingian::push::gateway_circuit_outcome(result) ==
+                      merovingian::push::GatewayCircuitOutcome::not_attempted);
+            }
+        }
+    }
+
+    GIVEN("a client with push disabled and the default list")
+    {
+        auto outbound = merovingian::http::OutboundClient{};
+        auto network = CountingDiscoveryNetwork{};
+        auto discovery = merovingian::federation::CachedServerDiscovery{network, 60000U, []() -> std::uint64_t {
+                                                                            return 0U;
+                                                                        }};
+        auto const config = merovingian::config::PushConfig{};
+        auto client = merovingian::push::PushGatewayClient{outbound, discovery, config};
+
+        WHEN("notify is called for a host that is not listed")
+        {
+            auto const result = client.notify("https://push.example.org/_matrix/push/v1/notify",
+                                              merovingian::push::PushGatewayNotification{});
+
+            THEN("the disabled gate answers first, as before")
+            {
+                CHECK(result.disabled);
+                CHECK_FALSE(result.gateway_not_allowed);
+                CHECK(network.lookup_calls == 0U);
             }
         }
     }

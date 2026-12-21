@@ -176,7 +176,7 @@ application services (an address the operator configures), and a webhook consume
 | CASA | ASVS 4.0.3 | Requirement | Status | How it is met | Evidence |
 |---|---|---|---|---|---|
 | 7.1.1 | none (CASA's own) | Webhooks travel only over HTTPS with TLS 1.2 or later. | Gap | The project requires TLS 1.3 (ADR-0880). Push gateways must be `https`. LiveKit webhooks arrive on the client listener, under the inbound rules of 4.1.1. **But** outbound deliveries have no TLS floor in code (as in 4.1.1), and `appservice.allow_cleartext_hosts` lets the operator send application-service transactions, with `hs_token`, over `http` to listed hosts (ADR-0515) ([G4](#gaps)). | `src/push/PushGatewayClient.cpp` (`parse_push_gateway_url`); `src/appservice/CleartextPolicy.cpp`. Tests: `tests/unit/test_appservice_client.cpp` "AppserviceClient refuses cleartext http to a host that is not permitted"; `tests/unit/test_config_appservice_cleartext_hosts.cpp` |
-| 7.1.2 | none (CASA's own) | A webhook provider checks that the subscriber controls the address before delivering. | Gap | **No ownership check exists.** The Matrix Push Gateway API defines none, so a user's client can register any `https` push gateway. Mitigations: the fixed notify path, the SSRF filter, per-user caps and the circuit breaker. Application-service addresses come only from the operator ([G8](#gaps)). | `src/push/PushGatewayClient.cpp`. Test: as for 7.3.1 |
+| 7.1.2 | none (CASA's own) | A webhook provider checks that the subscriber controls the address before delivering. | Met | An equivalent control, chosen by the owner because the Matrix Push Gateway API defines no handshake and no existing gateway would answer a challenge (ADR-0882): the operator lists the push gateway hosts it vouches for in `server.push.allowed_gateway_hosts` (default `matrix.org`, the default gateway of Element X on iOS and on Android with Firebase; an empty list refuses every http pusher). `POST /pushers/set` refuses a pusher naming any other host with `400 M_INVALID_PARAM`, and delivery checks the list again, so a pusher stored before its host was taken off the list is never resolved, sent to or retried. Hosts compare exactly, without the port: no subdomain, parent domain or address matches. A user still chooses the pushkey, which only the listed gateway interprets (see the [threat model](threat-model.md)). Application-service addresses come only from the operator. | `src/push/PushGatewayClient.cpp` (`push_gateway_host_is_allowed`, `PushGatewayClient::notify`); `src/homeserver/ClientServerRuntime.cpp` (`POST /pushers/set`); `src/config/Config.cpp` (`push_gateway_hosts_error`). Tests: `tests/conformance/test_push_notifications_conformance.cpp` "POST /pushers/set refuses an http pusher whose gateway host the operator has not allowed"; `tests/integration/test_push_delivery_flow.cpp` "a stored pusher whose gateway host the operator no longer allows is never contacted"; `tests/unit/test_push_gateway_client.cpp` "PushGatewayClient::notify refuses a gateway host the operator has not allowed, before any lookup"; `tests/unit/test_config_push_gateway_hosts.cpp` |
 | 7.2.1 | none (CASA's own) | An inbound webhook is authenticated with HMAC-SHA256 or stronger. | Met | A LiveKit webhook must carry exactly one `Authorization` token, verified as HS256 (HMAC-SHA256) under the operator's key, whose `sha256` claim must match the body. An authentic event only prompts a check against LiveKit. | `src/homeserver/LiveKitDelegations.cpp` (`receive_livekit_webhook`); `src/crypto/LiveKitToken.cpp` (`verify_hs256_token`). Test: `tests/integration/test_livekit_delegation_flow.cpp` "A LiveKit webhook is believed only when LiveKit signed it, and then only prompts a check" |
 | 7.2.2 | none (CASA's own) | Signature checks compare in constant time. | Met | The MAC, the issuer and the body hash are compared with `constant_time_equal`. | `src/crypto/LiveKitToken.cpp`; `src/crypto/ConstantTime.cpp`. Test: `tests/unit/test_crypto_livekit_token.cpp` "The verifier refuses a token that is altered, malformed or under another key" |
 | 7.2.3 | none (CASA's own) | Inbound webhooks are protected against replay by a signed timestamp. | Met | The signed token's `exp` and `nbf` are checked; the event's `createdAt`, bound to the signature through the body hash, must be within five minutes; the last 1024 event IDs are remembered. | `src/homeserver/LiveKitDelegations.cpp`. Test: `tests/integration/test_livekit_delegation_flow.cpp` "A signed webhook that is replayed, stale, of another kind or for no delegation prompts no check", "The webhook remembers a bounded number of event IDs, the oldest forgotten first" |
@@ -208,7 +208,7 @@ changes are areas too.
 | `src/database/`, `migrations/` | 1.1.3, 2.2.1, 5.1.8, 6.7.1 |
 | `src/canonicaljson/`, `src/core/` (query, form, cookie, header parsing) | 2.3.1, 2.3.2, 5.1.1, 6.6.1 |
 | `src/observability/` (logging, redaction, audit) | 2.1.1, 6.5.1, 6.7.1 |
-| `src/config/`, `config/` examples, defaults and validation | 1.1.1, 1.2.1, 2.2.3, 4.1.1, 5.1.5, 5.2.1, 6.2.1, 6.3.1, and every [switch](#switches-that-loosen-a-control) |
+| `src/config/`, `config/` examples, defaults and validation | 1.1.1, 1.2.1, 2.2.3, 4.1.1, 5.1.5, 5.2.1, 6.2.1, 6.3.1, 7.1.2, and every [switch](#switches-that-loosen-a-control) |
 | `src/platform/`, `src/main.cpp`, hardening and sandboxing | 5.1.9, 6.2.1, 6.7.1 |
 | `meson.build`, `meson.options`, `build.py`, `scripts/` | 4.1.3, 6.1.1, 6.2.1 |
 | `subprojects/`, dependency changes, `requirements-*.txt` | 6.1.1, and every requirement the dependency implements (TLS: 4.1.1, 4.1.2; libsodium: 1.1.3, 4.1.3, 4.1.4) |
@@ -220,7 +220,8 @@ changes are areas too.
 ## Gaps
 
 Every Gap row above is listed here. Under [the CASA minimum](#the-casa-minimum) each is fixed before feature work.
-These were found by the first assessment against CASA v2.1.1 (ADR-0879); none is yet fixed.
+These were found by the first assessment against CASA v2.1.1 (ADR-0879). A closed gap leaves the list and its number
+is not reused: G8 (7.1.2, push gateways) was closed by an operator allowlist of push gateway hosts (ADR-0882).
 
 | Gap | CASA | What is missing | What would close it |
 |---|---|---|---|
@@ -231,7 +232,6 @@ These were found by the first assessment against CASA v2.1.1 (ADR-0879); none is
 | G5 | 6.1.1 | No automated vulnerability check is shown to cover the C and C++ dependencies, and the scheduled scan never fails. | Add a check of the wrap and system library versions against an advisory database (for example OSV) that fails at CVSS 7.0, and make the scheduled scan fail or open an issue. |
 | G6 | 6.2.1 | The production binary honours `MEROVINGIAN_TEST_DISABLE_HARDENING`, which turns off its runtime hardening. | Compile the opt-out out of release and package builds, or refuse to start with it outside a test build; log it at CRITICAL meanwhile. |
 | G7 | 6.7.1 | Application-service registration files, which hold `as_token` and `hs_token`, are read without the owner-only, `0400`, no-symlink checks; reads of secrets are not shown to be logged or monitored. | Read registration files through the secure secret-file reader, with tests, and log each secret load; document the access policy in the user manual. |
-| G8 | 7.1.2 | The server delivers to a push gateway without checking that the pusher's owner controls it; the Matrix Push Gateway API defines no such check. | The owner decides between an ownership challenge beyond the Matrix specification and an allowlist of push gateways, recorded in an ADR. |
 
 ## Weaknesses that do not fail CASA
 
@@ -267,6 +267,7 @@ agreement first.
 | Meson option `hardening=false` | Drops compile and link hardening flags; the startup self-check and `scripts/check-elf-hardening.sh` catch it | 6.2.1 |
 | `federation.worker.allow_without_landlock` | Runs the federation worker without Landlock; logged CRITICAL | 6.2.1 |
 | `appservice.allow_cleartext_hosts` | Allows `http` and a cleartext `hs_token` to the listed hosts (ADR-0515) | 4.1.1, 7.1.1 |
+| `server.push.allowed_gateway_hosts` | Each listed host is trusted to want this server's push notifications; the default is `matrix.org`. Added with the owner's agreement as the 7.1.2 control (ADR-0882); listing a host never opens a private address | 7.1.2 |
 | `security.federation.allow_private_ip_ranges` | Opens RFC 1918 and ULA ranges to federation, never loopback or link-local, never push; logged CRITICAL | 5.1.5 |
 | `server.email.require_tls=false` | Cleartext SMTP to a loopback relay with no credentials only | 4.1.1 |
 | `listeners.*.reverse_proxy=true` with `tls=false` | Cleartext on a loopback listener behind a proxy that terminates TLS | 4.1.1 |

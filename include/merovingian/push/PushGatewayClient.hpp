@@ -19,6 +19,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,6 +41,12 @@ namespace merovingian::push
 // nullopt for a URL notify() would refuse. Keys the gateway circuit breaker
 // (OUT-3, ADR-0151).
 [[nodiscard]] auto push_gateway_host(std::string_view gateway_url) -> std::optional<std::string>;
+
+// Whether `gateway_url` is a URL notify() would accept whose host, case-folded and without a trailing dot, is exactly
+// one of `allowed_hosts` (server.push.allowed_gateway_hosts, CASA 7.1.2, ADR-0882). The port is not compared, and
+// neither a subdomain nor a parent domain of an allowed host is allowed. Pure: no network.
+[[nodiscard]] auto push_gateway_host_is_allowed(std::string_view gateway_url,
+                                                std::span<std::string const> allowed_hosts) -> bool;
 
 [[nodiscard]] auto gateway_circuit_outcome(PushGatewayResult const& result) noexcept -> GatewayCircuitOutcome;
 
