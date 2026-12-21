@@ -227,11 +227,15 @@ class WrapCheckTests(unittest.TestCase):
             vuln("CVE-2099-0002", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", fixed=False)]
 
         # WHEN the check runs.
-        status, out, _ = workspace.run(FakeOsv(answers))
+        status, out, err = workspace.run(FakeOsv(answers))
 
-        # THEN it fails: the project chose this pin, so leaving it needs a dated exception.
+        # THEN it fails: the project chose this pin, so leaving it needs a dated exception. The message
+        # says no fixed release exists, rather than asking for a move to one.
         self.assertEqual(status, 1)
         self.assertIn("FAIL | yyjson", out)
+        self.assertIn("1 advisories at CVSS 7.0 or above in a wrap have no fixed release yet: record a dated "
+                      "exception", err)
+        self.assertNotIn("have a fixed release", err)
 
     def test_an_unscored_copy_of_a_rated_advisory_takes_the_rating(self) -> None:
         # GIVEN curl's own record of a flaw, rated Low, and NVD's unscored copy of it, as OSV held
@@ -417,7 +421,8 @@ class ExceptionTests(unittest.TestCase):
 
         # THEN the message asks for a fixed release, and says nothing of expired exceptions.
         self.assertEqual(status, 1)
-        self.assertIn("1 advisories at CVSS 7.0 or above: move the component to a fixed release", err)
+        self.assertIn("1 advisories at CVSS 7.0 or above have a fixed release: move the component to it", err)
+        self.assertNotIn("no fixed release yet", err)
         self.assertNotIn("past their review date", err)
 
     def test_the_repository_exception_list_is_well_formed(self) -> None:
@@ -464,6 +469,32 @@ class RefusalTests(unittest.TestCase):
         status, _, err = workspace.run(lambda _body: {"vulns": [{"summary": "no id"}]})
         self.assertEqual(status, 2)
         self.assertIn("malformed", err)
+
+    def test_a_record_with_malformed_nested_fields_is_refused(self) -> None:
+        # GIVEN records that are JSON objects with an id, but whose aliases, severity, affected
+        # entries, ranges or events are not the lists of strings or objects OSV's schema defines.
+        good = vuln("CVE-2099-0040", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+        broken = []
+        for path, value in ((("aliases",), "CVE-1"), (("aliases",), [7]), (("severity",), ["9.8"]),
+                            (("affected",), [None]), (("affected", 0, "package"), "openssl"),
+                            (("affected", 0, "ranges"), [None]), (("affected", 0, "ranges", 0, "events"), [None]),
+                            (("affected", 0, "ranges", 0, "events"), "fixed"), (("id",), "")):
+            record = json.loads(json.dumps(good))
+            target = record
+            for key in path[:-1]:
+                target = target[key]
+            target[path[-1]] = value
+            broken.append((path, record))
+        for path, record in broken:
+            workspace = Workspace(self)
+            answers = known_affected()
+            answers[("GIT", CURL[1], pinned_tags()["libcurl"])] = [record]
+
+            # WHEN the check runs. THEN it refuses with exit 2, naming the malformed record, and
+            # does not crash.
+            status, _, err = workspace.run(FakeOsv(answers))
+            self.assertEqual(status, 2, (path, err))
+            self.assertIn("malformed record", err, path)
 
     def test_a_shipped_wrap_without_an_advisory_source_is_refused(self) -> None:
         # GIVEN a new wrap that generate_sbom.py neither ships nor lists as test-only.

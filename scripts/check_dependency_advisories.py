@@ -310,6 +310,37 @@ def osv_post(body: dict) -> dict:
     raise Refused(f"cannot reach the OSV API after {ATTEMPTS} attempts: {last_error}")
 
 
+def _list_of(value: object, kind: type) -> bool:
+    """True when value is absent (None) or a list whose every item is a kind."""
+    return value is None or (isinstance(value, list) and all(isinstance(item, kind) for item in value))
+
+
+def record_shape_error(vuln: dict) -> str | None:
+    """What is malformed in an OSV record's fields this script reads, or None. A malformed field is
+    refused rather than skipped: skipping a range could hide a fix, and skipping an alias list could
+    keep a record from the score of its copy."""
+    if not isinstance(vuln.get("id"), str) or not vuln["id"]:
+        return "an id that is not a non-empty string"
+    for key in ("aliases", "upstream"):
+        if not _list_of(vuln.get(key), str):
+            return f"{key} that is not a list of strings"
+    if not _list_of(vuln.get("severity"), dict):
+        return "severity that is not a list of objects"
+    if not _list_of(vuln.get("affected"), dict):
+        return "affected that is not a list of objects"
+    for affected in vuln.get("affected") or []:
+        if not (affected.get("package") is None or isinstance(affected["package"], dict)):
+            return "an affected package that is not an object"
+        if not _list_of(affected.get("severity"), dict):
+            return "an affected severity that is not a list of objects"
+        if not _list_of(affected.get("ranges"), dict):
+            return "affected ranges that are not a list of objects"
+        for affected_range in affected.get("ranges") or []:
+            if not _list_of(affected_range.get("events"), dict):
+                return "range events that are not a list of objects"
+    return None
+
+
 def query(fetch: Fetch, body: dict, first_page_only: bool = False) -> list[dict]:
     """Every advisory OSV returns for one query, following its page tokens."""
     vulns: list[dict] = []
@@ -320,8 +351,13 @@ def query(fetch: Fetch, body: dict, first_page_only: bool = False) -> list[dict]
             request["page_token"] = page_token
         answer = fetch(request)
         page = answer.get("vulns") or []
-        if not isinstance(page, list) or not all(isinstance(vuln, dict) and "id" in vuln for vuln in page):
+        if not isinstance(page, list) or not all(isinstance(vuln, dict) for vuln in page):
             raise Refused(f"OSV answered {json.dumps(body)} with a malformed vulns list")
+        for vuln in page:
+            problem = record_shape_error(vuln)
+            if problem is not None:
+                raise Refused(f"OSV answered {json.dumps(body)} with a malformed record ({problem}): "
+                              f"{json.dumps(vuln)[:200]}")
         vulns.extend(page)
         page_token = answer.get("next_page_token")
         if not page_token or (first_page_only and vulns):
@@ -563,15 +599,8 @@ def check(
         # Every record goes to merge_records, repeats included: the same ID returned for two
         # repository spellings merges there, keeping the highest score and any fix.
         for vuln in query(fetch, target_body(target)):
-            # A malformed alias list is ignored: the record then merges with nothing, which can only
-            # leave it unscored and failing, never hide it.
-            aliases = tuple(
-                alias
-                for key in ("aliases", "upstream")
-                if isinstance(vuln.get(key), list)
-                for alias in vuln[key]
-                if isinstance(alias, str)
-            )
+            # query() has refused any record whose alias lists are not lists of strings.
+            aliases = tuple(alias for key in ("aliases", "upstream") for alias in vuln.get(key) or [])
             records.append(
                 Finding(target.component, target.version, str(vuln["id"]), aliases, advisory_score(vuln),
                         has_fix(vuln, target), _summary_line(vuln), blocking=False)
@@ -698,10 +727,19 @@ def main(
     if report.passed:
         print(f"no unexcepted advisory at CVSS {THRESHOLD} or above in {len(report.checked)} components")
         return 0
-    if report.failures:
+    fixed = [finding for finding in report.failures if finding.fixed]
+    unfixed = [finding for finding in report.failures if not finding.fixed]
+    if fixed:
         print(
-            f"{len(report.failures)} advisories at CVSS {THRESHOLD} or above: move the component to a fixed "
-            "release, or record a dated exception (ADR-0883)",
+            f"{len(fixed)} advisories at CVSS {THRESHOLD} or above have a fixed release: move the component "
+            "to it, or record a dated exception (ADR-0883)",
+            file=sys.stderr,
+        )
+    if unfixed:
+        # Only a wrap fails without a fix (a system package's unfixed advisory is reported, not failed).
+        print(
+            f"{len(unfixed)} advisories at CVSS {THRESHOLD} or above in a wrap have no fixed release yet: "
+            "record a dated exception giving why the build is not exposed, or replace the component (ADR-0883)",
             file=sys.stderr,
         )
     if report.expired:

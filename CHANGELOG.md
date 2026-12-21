@@ -100,7 +100,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * An advisory exception past its review date fails the check even when its advisory is gone, never excepts a finding,
   and a recorded date after the day of the run is refused (ADR-0883).
 * A failed scheduled scan reads every page of open issues before it opens one, and the advisory check's message names
-  the fix for each kind of failure: a fixed release, or a review of an expired exception (ADR-0883).
+  the fix for each kind of failure: a fixed release, an exception for an unfixed wrap, or a review (ADR-0883).
+* The advisory check refuses an OSV record whose aliases, severities, ranges or events are malformed, rather than
+  skipping the field or crashing (ADR-0883).
 
 ## Bug fixes
 
