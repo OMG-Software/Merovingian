@@ -29,14 +29,15 @@ What fails (exit 1):
 - an advisory at 7.0 or above against a system package that its distribution has
   fixed in a later version (an advisory with no fix yet is reported, not failed:
   CASA allows it, and the package cannot be moved to a fix that does not exist);
-- an exception whose review date has passed.
+- an exception whose review date has passed, whether or not it still matches an advisory.
 
 An advisory is excepted only by an entry in the exception list
 (.github/dependency-advisory-exceptions.json) that names it and the component, gives
-the reason, the date it was recorded and a review date at most 180 days later.
+the reason, the date it was recorded (not later than the day of the run) and a review
+date at most 180 days later. An expired entry never excepts anything.
 
 Refused (exit 2), so that the check cannot pass without having looked: unreadable or
-unmapped inputs, a malformed exception list, a network or API failure, or OSV no
+unmapped inputs, a malformed exception list (a recorded date in the future included), a network or API failure, or OSV no
 longer indexing a source (a version known to be affected returns no advisory).
 
 Usage: check_dependency_advisories.py [--apk-package NAME ...] [--summary FILE]
@@ -461,7 +462,7 @@ def _parse_date(value: object, where: str) -> date:
         raise Refused(f"{where} is not a date: {error}") from error
 
 
-def load_exceptions(path: Path) -> list[AdvisoryException]:
+def load_exceptions(path: Path, today: date) -> list[AdvisoryException]:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
@@ -483,6 +484,9 @@ def load_exceptions(path: Path) -> list[AdvisoryException]:
         review_by = _parse_date(entry["review_by"], f"{where} review_by")
         if review_by < recorded or review_by - recorded > timedelta(days=MAX_EXCEPTION_DAYS):
             raise Refused(f"{where} review_by must be on or after recorded and at most {MAX_EXCEPTION_DAYS} days later")
+        if recorded > today:
+            # A future recorded date would let an entry run up to 180 days past any review.
+            raise Refused(f"{where} recorded {recorded.isoformat()} is after today, {today.isoformat()}")
         key = (entry["advisory"], entry["component"])
         if key in seen:
             raise Refused(f"{where} repeats the exception for {key[0]} in {key[1]}")
@@ -577,18 +581,19 @@ def check(
         at_or_above = finding.score is None or finding.score >= THRESHOLD
         finding.blocking = at_or_above and (finding.fixed or not fixed_only[finding.component])
 
+    # Every expired entry fails the run, whether or not OSV still returns its advisory, and none
+    # excepts a finding. Of the live entries that name one finding (by its ID or an alias), the one
+    # with the earliest review date applies, so a second entry cannot extend the first.
+    report.expired = [exception for exception in exceptions if exception.review_by < today]
+    live = [exception for exception in exceptions if exception.review_by >= today]
     used: set[AdvisoryException] = set()
     for finding in found:
-        for exception in exceptions:
-            if exception.component == finding.component and exception.advisory in finding.names:
-                if exception.review_by < today:
-                    if exception not in report.expired:
-                        report.expired.append(exception)
-                else:
-                    finding.excepted_by = exception
-                used.add(exception)
-                break
-    report.unused = [exception for exception in exceptions if exception not in used]
+        matching = [exception for exception in live
+                    if exception.component == finding.component and exception.advisory in finding.names]
+        if matching:
+            finding.excepted_by = min(matching, key=lambda exception: (exception.review_by, exception.advisory))
+            used.update(matching)
+    report.unused = [exception for exception in live if exception not in used]
     report.findings = sorted(found, key=lambda finding: (finding.component, finding.advisory))
     return report
 
@@ -677,7 +682,7 @@ def main(
     today = today or datetime.now(timezone.utc).date()
 
     try:
-        exceptions = load_exceptions(exceptions_file)
+        exceptions = load_exceptions(exceptions_file, today)
         targets, canaries = wrap_targets(subprojects)
         system_targets, ecosystem_canaries = apk_targets(args.apk_package, apk_db, alpine_release) if args.apk_package else ([], [])
         report = check(fetch, targets + system_targets, canaries, ecosystem_canaries, exceptions, today)

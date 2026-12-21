@@ -65,8 +65,11 @@ The rules:
    and refuses the check. OSV answers a query for an unknown ecosystem with an empty list, not an error (checked on
    2026-12-21 with `Alpine:v9.99`), so without this query a misspelt or future ecosystem would pass.
 7. **Exceptions** live in `.github/dependency-advisory-exceptions.json`. Each names the advisory (its ID or an
-   alias) and the component, gives the reason, the date it was recorded and a review date at most 180 days later. An
-   exception past its review date fails the check. An exception that matches nothing is reported.
+   alias) and the component, gives the reason, the date it was recorded and a review date at most 180 days later.
+   A recorded date after the day of the run is refused, so an entry cannot be dated ahead to run past its review.
+   Every exception past its review date fails the check, whether or not OSV still returns its advisory, and an
+   expired entry never excepts a finding, so a live entry for an alias cannot hide it. When two live entries name
+   one finding, the earlier review date applies. A live exception that matches nothing is reported.
 8. **Where it runs.** The `library-advisories` job of `dependency-vulnerability-triage.yml` checks the wraps on every
    push, pull request, merge-queue entry and weekly schedule. The static Linux job of `packages.yml` checks the wraps
    and the Alpine libraries it links before it builds. Grype's `fail-build` is `true`, so a fixed high advisory in a

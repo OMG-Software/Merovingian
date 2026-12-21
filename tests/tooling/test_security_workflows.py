@@ -268,6 +268,7 @@ class SecurityWorkflowTests(unittest.TestCase):
                         job.index("run: sh scripts/build-static-linux.sh"))
         self.assertLessEqual(checked - {"libstdc++-dev"}, installed)
         self.assertIn("g++", installed, "libstdc++-dev is checked because g++ installs it")
+        self.assertIn("python3", installed, "the advisory check needs an interpreter the job installs")
         self.assertTrue({"musl-dev", "libstdc++-dev", "libpq-dev"} <= checked, checked)
         for package in sorted(installed):
             if package.endswith("-static") and package not in not_linked:

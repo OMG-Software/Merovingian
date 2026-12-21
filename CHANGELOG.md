@@ -95,6 +95,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0880).
 * The weekly dependency scan now fails: Grype fails on a fixed high advisory, and a failed scheduled run opens an issue
   (ADR-0880).
+* An advisory exception past its review date fails the check even when its advisory is gone, never excepts a finding,
+  and a recorded date after the day of the run is refused (ADR-0880).
 
 ## Bug fixes
 

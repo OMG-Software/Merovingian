@@ -86,9 +86,12 @@ Bumping a wrap is the fix. When that is not possible, add an entry to
 
 `advisory` is the OSV ID or any alias of it. `component` is the
 `generate_sbom.py` name of a wrap, or `<origin> (Alpine:vX.Y)` for an Alpine
-library, as the check prints it. `review_by` is at most 180 days after
-`recorded`; once it passes, the check fails until the entry is renewed with a
-new reason or removed. The pull request that adds an entry names it under CASA
+library, as the check prints it. `recorded` is no later than the day the check
+runs, and `review_by` is at most 180 days after it. Once `review_by` passes, the
+check fails until the entry is renewed with a new reason or removed, even if
+the advisory no longer appears; an expired entry never excepts anything. Two
+entries for one advisory (by its ID and an alias) apply the earlier review
+date. The pull request that adds an entry names it under CASA
 6.1.1.
 
 The distribution packages link their system libraries dynamically: the copy

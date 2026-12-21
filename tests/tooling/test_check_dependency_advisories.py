@@ -14,7 +14,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import date
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 
@@ -311,9 +311,57 @@ class ExceptionTests(unittest.TestCase):
         # WHEN the check runs.
         status, out, _ = self.workspace.run(self.fetch)
 
-        # THEN it fails and names the expired exception.
+        # THEN it fails, names the expired exception, and the advisory is not excepted.
         self.assertEqual(status, 1)
         self.assertIn("passed its review date 2026-12-20", out)
+        self.assertIn("FAIL | libcurl 8.3.0 | CVE-2023-38545 | score 9.8", out)
+        self.assertNotIn("EXCEPTED", out)
+
+    def test_an_expired_exception_fails_even_when_it_matches_no_advisory(self) -> None:
+        # GIVEN a live exception for the one advisory curl 8.3.0 fails on, and an expired one for an
+        # advisory OSV no longer returns.
+        self.workspace.write_exceptions([
+            self.entry("CVE-2023-38545"),
+            self.entry("CVE-2020-0001", recorded="2026-07-01", review_by="2026-12-20"),
+        ])
+
+        # WHEN the check runs.
+        status, out, _ = self.workspace.run(self.fetch)
+
+        # THEN it fails on the expired entry alone, which is not reported as merely unused.
+        self.assertEqual(status, 1, out)
+        self.assertIn("EXCEPTED until 2027-03-01", out)
+        self.assertIn("exception for CVE-2020-0001 in libcurl passed its review date 2026-12-20", out)
+        self.assertNotIn("CVE-2020-0001 in libcurl matches no advisory", out)
+
+    def test_a_live_alias_exception_does_not_hide_an_expired_one(self) -> None:
+        # GIVEN a live exception naming NVD's ID, listed first, and an expired one naming curl's own
+        # record of the same vulnerability.
+        self.workspace.write_exceptions([
+            self.entry("CVE-2023-38545"),
+            self.entry("CURL-CVE-2023-38545", review_by="2026-12-20"),
+        ])
+
+        # WHEN the check runs. THEN the expired entry fails it.
+        status, out, _ = self.workspace.run(self.fetch)
+        self.assertEqual(status, 1, out)
+        self.assertIn("exception for CURL-CVE-2023-38545 in libcurl passed its review date 2026-12-20", out)
+
+    def test_of_two_live_exceptions_for_one_advisory_the_earlier_review_date_applies(self) -> None:
+        # GIVEN two live exceptions for the same vulnerability, by ID and by alias, with different
+        # review dates.
+        self.workspace.write_exceptions([
+            self.entry("CVE-2023-38545", review_by="2027-05-01"),
+            self.entry("CURL-CVE-2023-38545", review_by="2027-01-15"),
+        ])
+
+        # WHEN the check runs.
+        status, out, err = self.workspace.run(self.fetch)
+
+        # THEN it passes under the earlier date, and neither entry is reported as unused.
+        self.assertEqual(status, 0, out + err)
+        self.assertIn("EXCEPTED until 2027-01-15", out)
+        self.assertNotIn("matches no advisory", out)
 
     def test_an_exception_for_another_component_does_not_apply(self) -> None:
         # GIVEN an exception for the same advisory, recorded against SQLite.
@@ -326,7 +374,7 @@ class ExceptionTests(unittest.TestCase):
 
     def test_a_malformed_exception_list_is_refused(self) -> None:
         # GIVEN exception entries that miss a reason, run longer than 180 days, end before they begin,
-        # carry an unknown key, repeat, or are not dates.
+        # carry an unknown key, repeat, are not dates, or were recorded after the day of the run.
         bad_entries = [
             [self.entry("CVE-1", reason=" ")],
             [self.entry("CVE-1", review_by="2027-06-01")],
@@ -334,6 +382,7 @@ class ExceptionTests(unittest.TestCase):
             [dict(self.entry("CVE-1"), approved="yes")],
             [self.entry("CVE-1"), self.entry("CVE-1")],
             [self.entry("CVE-1", recorded="1 Dec 2026")],
+            [self.entry("CVE-1", recorded="2026-12-22", review_by="2027-03-01")],
         ]
         for entries in bad_entries:
             self.workspace.write_exceptions(entries)
@@ -347,7 +396,7 @@ class ExceptionTests(unittest.TestCase):
     def test_the_repository_exception_list_is_well_formed(self) -> None:
         # GIVEN the exception list the workflows use.
         # WHEN it is loaded. THEN every entry has an advisory, component, reason and dates within 180 days.
-        entries = advisories.load_exceptions(EXCEPTIONS)
+        entries = advisories.load_exceptions(EXCEPTIONS, datetime.now(timezone.utc).date())
         for entry in entries:
             # A wrap is named as generate_sbom.py names it, an Alpine package as "origin (Alpine:vX.Y)".
             self.assertTrue(entry.component in advisories.UPSTREAMS
