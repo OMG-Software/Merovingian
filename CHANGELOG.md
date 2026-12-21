@@ -91,6 +91,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
+* The shipped wraps (curl, SQLite, yyjson) and the static tarball's Alpine libraries are checked against OSV and fail at
+  CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0880).
+* The weekly dependency scan now fails: Grype fails on a fixed high advisory, and a failed scheduled run opens an issue
+  (ADR-0880).
 
 ## Bug fixes
 

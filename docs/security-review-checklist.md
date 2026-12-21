@@ -228,6 +228,13 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   not a pass. A finding in an analysed path is
   fixed or reviewed in SonarQube, never hidden by widening that list.
 - Dependency vulnerability triage artifacts were reviewed before tagging.
+- `scripts/check_dependency_advisories.py` passed for the release candidate
+  commit: in the `library-advisories` job of
+  `dependency-vulnerability-triage.yml` (the shipped wraps) and in the static
+  Linux job of `packages.yml` (the wraps and the Alpine libraries the tarball
+  links). No exception in `.github/dependency-advisory-exceptions.json` is past
+  its review date, and every one was reviewed (CASA 6.1.1, ADR-0880). No
+  scheduled-scan failure issue is open.
 - The SBOM (`merovingian.spdx.json`, `merovingian.cdx.json`) and package
   checksums are attached, each with its `.asc` signature (ADR-0598).
 - Release artifacts are signed with a detached GPG `.asc` signature by the

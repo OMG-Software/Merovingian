@@ -140,6 +140,12 @@ shell = find_program('sh')
   )
 
   test(
+    'dependency-advisory-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_check_dependency_advisories.py'],
+  )
+
+  test(
     'stage-release-tarball-tooling',
     python,
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_stage_release_tarball.py'],

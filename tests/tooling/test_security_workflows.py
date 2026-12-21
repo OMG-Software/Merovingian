@@ -19,6 +19,10 @@ CODEQL_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "codeql.yml"
 GITLEAKS_CONFIG = REPO_ROOT / ".gitleaks.toml"
 DEPENDENCY_REVIEW_CONFIG = REPO_ROOT / ".github" / "dependency-review-config.yml"
 RELEASE_READINESS_SCRIPT = REPO_ROOT / "scripts" / "check-release-readiness.sh"
+ADVISORY_CHECK = REPO_ROOT / "scripts" / "check_dependency_advisories.py"
+ADVISORY_EXCEPTIONS = REPO_ROOT / ".github" / "dependency-advisory-exceptions.json"
+CURL_WRAP_BUILD = REPO_ROOT / "subprojects" / "packagefiles" / "curl" / "meson.build"
+STATIC_BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-static-linux.sh"
 SERVER_MAIN = REPO_ROOT / "src" / "main.cpp"
 SMOKE_TESTS = REPO_ROOT / "tests" / "smoke" / "meson.build"
 
@@ -73,6 +77,31 @@ def workflow_steps(workflow: str) -> list[dict[str, object]]:
         elif in_with and indent == step_indent + 4:
             current["with"][key] = value  # type: ignore[index]
     return steps
+
+
+def job_block(workflow: str, job: str) -> str:
+    """The text of one job under `jobs:`, comment lines removed; empty when there is no such job."""
+    lines: list[str] = []
+    inside = False
+    for raw in workflow.splitlines():
+        if raw.lstrip().startswith("#"):
+            continue
+        if raw.startswith("  ") and not raw.startswith("   ") and raw.rstrip().endswith(":"):
+            inside = raw.strip() == f"{job}:"
+            continue
+        if raw and not raw.startswith(" "):
+            inside = False
+        if inside:
+            lines.append(raw)
+    return "\n".join(lines)
+
+
+def apk_add_packages(job: str) -> set[str]:
+    """The packages the job's `apk add --no-cache` command installs."""
+    match = re.search(r"apk add --no-cache((?:\s*\\\n\s*[A-Za-z0-9+_.-]+)+)", job)
+    if match is None:
+        return set()
+    return {word for word in re.split(r"[\s\\]+", match.group(1)) if word}
 
 
 def codeql_upload_problems(workflow: str) -> list[str]:
@@ -171,6 +200,82 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertIn("anchore/scan-action@", workflow)
         self.assertIn("github/codeql-action/upload-sarif@v4", workflow)
         self.assertIn("output-format: sarif", workflow)
+
+    def test_dependency_triage_checks_the_shipped_wraps_on_every_event(self) -> None:
+        # GIVEN the dependency-triage workflow (CASA 6.1.1, ADR-0880).
+        workflow = DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8")
+        job = job_block(workflow, "library-advisories")
+
+        # WHEN a push, pull request, merge queue entry or the weekly schedule runs it.
+        # THEN the OSV advisory check runs unconditionally with a read-only token, and
+        # the workflow is triggered by every one of those events.
+        self.assertTrue(job, "the library-advisories job is missing")
+        self.assertIn("run: python3 scripts/check_dependency_advisories.py", job)
+        self.assertNotIn("\n    if:", job)
+        self.assertNotIn("continue-on-error", job)
+        self.assertIn("    permissions:\n      contents: read\n\n", job)
+        self.assertIn("persist-credentials: false", job)
+        for trigger in ("  push:", "  pull_request:", "  merge_group:", "  schedule:"):
+            self.assertIn(trigger, workflow.split("\njobs:")[0])
+        self.assertTrue(ADVISORY_CHECK.is_file())
+        self.assertTrue(ADVISORY_EXCEPTIONS.is_file())
+
+    def test_dependency_triage_scan_fails_on_a_fixed_high_advisory(self) -> None:
+        # GIVEN the Grype scan of the Syft inventory.
+        steps = workflow_steps(DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8"))
+        scan = [step for step in steps if str(step.get("uses", "")).startswith("anchore/scan-action@")]
+
+        # WHEN it finds a high or critical advisory with a fix.
+        # THEN the job fails instead of passing silently, and the SARIF is still uploaded.
+        self.assertEqual(len(scan), 1)
+        self.assertEqual(scan[0]["with"].get("fail-build"), "true")
+        self.assertEqual(scan[0]["with"].get("severity-cutoff"), "high")
+        self.assertEqual(scan[0]["with"].get("only-fixed"), "true")
+        upload = [step for step in steps if str(step.get("uses", "")).startswith("github/codeql-action/upload-sarif@")]
+        self.assertEqual(upload[0].get("if"), "always()")
+        self.assertEqual(upload[0]["with"].get("sarif_file"), scan[0]["with"].get("output-file"))
+
+    def test_a_failed_scheduled_scan_opens_an_issue(self) -> None:
+        # GIVEN the dependency-triage workflow's scheduled runs.
+        workflow = DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8")
+        job = job_block(workflow, "report-scheduled-failure")
+
+        # WHEN either scan fails on the schedule.
+        # THEN a job holding only the issues permission, running no repository code,
+        # opens an issue or comments on the open one.
+        self.assertTrue(job, "the report-scheduled-failure job is missing")
+        self.assertIn("      - dependency-triage\n      - library-advisories\n", job)
+        self.assertIn("    if: failure() && github.event_name == 'schedule'\n", job)
+        self.assertIn("    permissions:\n      issues: write\n\n", job)
+        self.assertNotIn("actions/checkout", job)
+        self.assertIn('gh api "repos/${REPOSITORY}/issues"', job)
+        self.assertIn('gh api "repos/${REPOSITORY}/issues/${number}/comments"', job)
+
+    def test_the_static_tarball_checks_every_library_it_links(self) -> None:
+        # GIVEN the static Linux fallback job, which links Alpine's libraries into the tarball.
+        job = job_block(PACKAGES_WORKFLOW.read_text(encoding="utf-8"), "static-linux-fallback")
+        installed = apk_add_packages(job)
+        checked = set(re.findall(r"--apk-package ([A-Za-z0-9+_.-]+)", job))
+        # Installed but not linked: the build uses the curl wrap, configured without these.
+        not_linked = {"curl-static": None, "brotli-static": "--without-brotli",
+                      "nghttp2-static": "--without-nghttp2", "zstd-static": "--without-zstd"}
+
+        # WHEN the job runs.
+        # THEN it runs the advisory check before the build, for every static archive it
+        # installs that the build links, the C runtime, the C++ runtime and libpq.
+        self.assertTrue(installed, "cannot read the job's apk add list")
+        self.assertLess(job.index("scripts/check_dependency_advisories.py"),
+                        job.index("run: sh scripts/build-static-linux.sh"))
+        self.assertLessEqual(checked - {"libstdc++-dev"}, installed)
+        self.assertIn("g++", installed, "libstdc++-dev is checked because g++ installs it")
+        self.assertTrue({"musl-dev", "libstdc++-dev", "libpq-dev"} <= checked, checked)
+        for package in sorted(installed):
+            if package.endswith("-static") and package not in not_linked:
+                self.assertIn(package, checked, f"{package} is linked statically but not checked")
+        self.assertIn("-Dstatic_curl_wrap=true", STATIC_BUILD_SCRIPT.read_text(encoding="utf-8"))
+        curl_wrap = CURL_WRAP_BUILD.read_text(encoding="utf-8")
+        for flag in (flag for flag in not_linked.values() if flag):
+            self.assertIn(f"'{flag}'", curl_wrap)
 
     def test_dependency_review_configuration_enables_license_checks(self) -> None:
         # GIVEN the dependency-review action configuration.
@@ -272,6 +377,8 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertIn(".github/workflows/secret-scan.yml", script)
         self.assertIn(".github/workflows/dependency-vulnerability-triage.yml", script)
         self.assertIn("scripts/generate_sbom.py", script)
+        self.assertIn("scripts/check_dependency_advisories.py", script)
+        self.assertIn(".github/dependency-advisory-exceptions.json", script)
         self.assertNotIn(".github/workflows/sbom.yml", script)
         self.assertIn(".gitleaks.toml", script)
         self.assertIn(".github/dependency-review-config.yml", script)

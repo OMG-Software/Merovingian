@@ -39,3 +39,58 @@ or tooling boundary so upstream APIs do not leak across the homeserver.
   Meson `[wrap-file]` entries with SHA-256 hashes. See the per-dependency review
   notes and [licenses.md](licenses.md) for the license compatibility matrix.
 - Test-only dependencies must not be linked into production targets.
+
+## Known vulnerabilities
+
+No shipped library may sit at a version with a known vulnerability of CVSS 7.0
+or above (CASA 6.1.1, [ADR-0880](../adr/0880-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)).
+`scripts/check_dependency_advisories.py` enforces it against the
+[OSV](https://osv.dev) API:
+
+- Every wrap a shipped binary builds in (the shipped wraps of
+  `scripts/generate_sbom.py`: curl, SQLite, yyjson) is looked up at its pinned
+  release by upstream repository and tag. Catch2 is test-only and not checked.
+  The `library-advisories` job of `dependency-vulnerability-triage.yml` runs it
+  on every push, pull request, merge-queue entry and weekly.
+- The static Linux job of `packages.yml` also checks the Alpine libraries the
+  tarball links (musl, libstdc++, OpenSSL, libsodium, libpq, zlib), at the
+  installed versions, before it builds.
+- An advisory at 7.0 or above fails. A CVSS v3 vector is scored; a qualitative
+  rating counts as the bottom of its CVSS band; an advisory with neither counts
+  as 7.0 or above. Records of one flaw that share an ID or alias (curl's own
+  record and NVD's copy) are one advisory, at the highest score any carries.
+  A wrap fails whether or not upstream has a fix; an Alpine library fails only
+  when Alpine has one.
+- The check refuses (exit 2) when OSV cannot be reached, answers something it
+  cannot read, or returns nothing for a release known to be affected.
+- Grype, on the Syft inventory, fails on a fixed high advisory in the manifest
+  dependencies (Python and GitHub Actions). A failed scheduled run of the
+  workflow opens an issue, or comments on the open one.
+
+Bumping a wrap is the fix. When that is not possible, add an entry to
+`.github/dependency-advisory-exceptions.json`:
+
+```json
+{
+  "exceptions": [
+    {
+      "advisory": "CVE-2023-38545",
+      "component": "libcurl",
+      "reason": "Why the code does not reach the flaw, or why no fixed release exists.",
+      "recorded": "2026-12-21",
+      "review_by": "2027-03-21"
+    }
+  ]
+}
+```
+
+`advisory` is the OSV ID or any alias of it. `component` is the
+`generate_sbom.py` name of a wrap, or `<origin> (Alpine:vX.Y)` for an Alpine
+library, as the check prints it. `review_by` is at most 180 days after
+`recorded`; once it passes, the check fails until the entry is renewed with a
+new reason or removed. The pull request that adds an entry names it under CASA
+6.1.1.
+
+The distribution packages link their system libraries dynamically: the copy
+that runs is the operator's distribution's, kept current by its security
+updates, so no check queries the version a package was built against.

@@ -177,6 +177,22 @@ jobs:
             libpq-dev \
             pkgconf \
             zlib-static
+      # The tarball links these Alpine libraries statically, so the versions installed
+      # here ship in it: check them, and the wraps it builds in, against OSV before
+      # building (CASA 6.1.1, ADR-0880). musl-dev and libstdc++-dev (pulled in by g++)
+      # are the C and C++ runtimes; libpq-dev also holds libpgcommon and libpgport.
+      # curl-static and the brotli, nghttp2 and zstd archives are not linked: the build
+      # uses the curl wrap, configured without them.
+      - name: Check the linked libraries against OSV advisories
+        run: >-
+          python3 scripts/check_dependency_advisories.py
+          --apk-package musl-dev
+          --apk-package libstdc++-dev
+          --apk-package openssl-libs-static
+          --apk-package libsodium-static
+          --apk-package libpq-dev
+          --apk-package zlib-static
+          --summary "$GITHUB_STEP_SUMMARY"
       - name: Cache compiler output with ccache
         uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
         with:
