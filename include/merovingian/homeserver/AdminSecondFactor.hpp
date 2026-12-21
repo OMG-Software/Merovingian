@@ -27,8 +27,9 @@ inline constexpr auto admin_step_up_lifetime = std::chrono::minutes{15};
 inline constexpr auto admin_step_up_max_failures = std::uint32_t{5U};
 inline constexpr auto admin_step_up_failure_window = std::chrono::minutes{15};
 
-// The wall clock the TOTP codes are judged against: the system clock plus
-// `HomeserverRuntime::test_admin_second_factor_clock_advance_ms` (0 in production).
+// The wall clock the TOTP codes are judged against: the system clock, or
+// `HomeserverRuntime::test_admin_second_factor_frozen_clock_ms` when a test sets it, plus
+// `HomeserverRuntime::test_admin_second_factor_clock_advance_ms` (empty and 0 in production).
 [[nodiscard]] auto admin_second_factor_now(HomeserverRuntime const& runtime) -> std::chrono::system_clock::time_point;
 
 // Enrols (or enrols again) the administrator `localpart` of this server: a new random secret, sealed under the master

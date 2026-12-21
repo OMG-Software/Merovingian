@@ -548,6 +548,7 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     admin_step_ups = std::move(other.admin_step_ups);
     admin_mfa_failures = std::move(other.admin_mfa_failures);
     test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
+    test_admin_second_factor_frozen_clock_ms = other.test_admin_second_factor_frozen_clock_ms;
     admin_scrape_token_hash = std::move(other.admin_scrape_token_hash);
     other.crypto_provider = nullptr;
 }
@@ -612,6 +613,7 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     admin_step_ups = std::move(other.admin_step_ups);
     admin_mfa_failures = std::move(other.admin_mfa_failures);
     test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
+    test_admin_second_factor_frozen_clock_ms = other.test_admin_second_factor_frozen_clock_ms;
     admin_scrape_token_hash = std::move(other.admin_scrape_token_hash);
     return *this;
 }

@@ -441,19 +441,21 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
 
 SCENARIO("A code chosen before a 30-second boundary is still accepted after it", "[g3][admin-mfa]")
 {
-    GIVEN("an enrolled administrator, a clock one second into a step, and the code the test helper chooses then")
+    GIVEN("an enrolled administrator, a TOTP clock frozen one second into a step, and the code the helper chooses then")
     {
         auto world = make_world(make_config());
         auto& runtime = world.started.runtime.homeserver;
-        std::ignore = merovingian::tests::admin_second_factor_secret(runtime, "@admin:example.org");
-        // The second-factor clock is the system clock plus an offset, so real time keeps passing. Starting one second
-        // into a step leaves 29 seconds of real time before the move below could become two steps.
+        // The TOTP clock is frozen, so real time does not move it: the test alone chooses each step. It is frozen one
+        // second into the step after the current one, so no step this administrator has used comes later.
         constexpr auto step_ms = static_cast<std::int64_t>(merovingian::crypto::totp_step_seconds) * 1000;
         auto const now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                 merovingian::homeserver::admin_second_factor_now(runtime).time_since_epoch())
                                 .count();
-        runtime.test_admin_second_factor_clock_advance_ms += step_ms - (now_ms % step_ms) + 1000;
+        auto const frozen_ms = ((now_ms / step_ms) + 1) * step_ms + 1000;
+        runtime.test_admin_second_factor_frozen_clock_ms = frozen_ms;
         auto const code = merovingian::tests::next_admin_second_factor_code(runtime, "@admin:example.org");
+        REQUIRE(merovingian::homeserver::admin_second_factor_now(runtime).time_since_epoch() ==
+                std::chrono::milliseconds{frozen_ms});
 
         WHEN("the clock moves on exactly one step before the code is posted, as a slow run can")
         {

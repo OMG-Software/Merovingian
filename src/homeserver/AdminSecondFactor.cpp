@@ -173,8 +173,14 @@ namespace
 
 auto admin_second_factor_now(HomeserverRuntime const& runtime) -> std::chrono::system_clock::time_point
 {
-    return std::chrono::system_clock::now() +
-           std::chrono::milliseconds{runtime.test_admin_second_factor_clock_advance_ms};
+    auto const advance = std::chrono::milliseconds{runtime.test_admin_second_factor_clock_advance_ms};
+    if (runtime.test_admin_second_factor_frozen_clock_ms.has_value())
+    {
+        return std::chrono::system_clock::time_point{
+                   std::chrono::milliseconds{*runtime.test_admin_second_factor_frozen_clock_ms}} +
+               advance;
+    }
+    return std::chrono::system_clock::now() + advance;
 }
 
 auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,

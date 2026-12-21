@@ -282,6 +282,10 @@ struct HomeserverRuntime final
     // Test-only: added to the clocks of the second factor (the TOTP time, the step-up expiry and the wrong-code
     // window), so a test moves time without sleeping. Always 0 in production.
     std::int64_t test_admin_second_factor_clock_advance_ms{0};
+    // Test-only: when set, the TOTP clock (`admin_second_factor_now`) reads this Unix time in ms instead of the
+    // system clock, so a test chooses the exact TOTP step and real time does not move it. The advance above is still
+    // added. Always empty in production.
+    std::optional<std::int64_t> test_admin_second_factor_frozen_clock_ms{};
     // The keyed hash of the scrape token read from `listeners.admin.metrics_token_file` at start; empty when none is
     // configured. The token itself is not kept.
     std::string admin_scrape_token_hash{};
