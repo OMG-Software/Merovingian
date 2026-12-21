@@ -18,7 +18,7 @@ This is the largest and most complex module — read this file carefully before 
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |
 | `RuntimeLockRelease.cpp` | `RuntimeLockRelease`: releases the runtime lock around blocking calls (see below) |
 | `AuthService.cpp` | Login, session grant, token issuance and revocation, admin bootstrap (delegates primitives to `src/auth/`) |
-| `AdminSecondFactor.cpp` | The administrator second factor (G3, ADR-0887): `step_up_admin_session` (`POST /_merovingian/admin/mfa`), `admin_session_is_stepped_up`, `enrol_admin_totp` (the `--enrol-admin-totp` command), and the scrape token (`load_admin_scrape_token`, `admin_scrape_token_matches`). Constants (lifetime 15 minutes, 5 failures per 15 minutes) are in `AdminSecondFactor.hpp` and have no config key. A used step is committed to the database before authority is granted |
+| `AdminSecondFactor.cpp` | The administrator second factor (G3, ADR-0887): `step_up_admin_session` (`POST /_merovingian/admin/mfa`), `admin_session_is_stepped_up`, `enrol_admin_totp` (the `--enrol-admin-totp` command), and the scrape token (`load_admin_scrape_token`, `admin_scrape_token_matches`). Constants (lifetime 15 minutes, 5 failures per 15 minutes) are in `AdminSecondFactor.hpp` and have no config key. A used step is committed to the database before authority is granted, and the step-up reads the session once, before the step is spent. Enrolment hands the otpauth URI to its `deliver` callback before the secret is committed; a delivery that fails stores nothing |
 | `AdminStepUpTable.cpp` | `AdminStepUpTable`: the step-ups that are live, in memory only, at most 256, keyed by the session's `access_token_hash`. Lookup scans every entry in constant time. Lost at restart, so the administrator steps up again |
 | `ClamdMediaScan.cpp` | `clamd_media_cleared` (G15, ADR-0565): the one place media is sent to clamd. Returns nullopt when no scan applies, else true only for a clean verdict; releases `runtime.mutex` for the scan, logs and audits `media.scan_infected` / `media.scan_failed`. Callers hold no runtime state across it |
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
@@ -350,7 +350,9 @@ The table `observability::admin_routes()` is the only list of operator routes. A
 
 Operator routes are served only on the admin listener (`listeners.admin`, `HttpDispatchMode::admin`, ADR-0887).
 `handle_client_server_request` answers 404 `route not found` to `/_merovingian/admin/*` unless
-`ClientServerDispatchOptions::admin_listener` is set, and answers 404 to every other path when it is set. Operator
+`ClientServerDispatchOptions::admin_listener` is set, and answers 404 to every other path, and to OPTIONS (no CORS
+preflight), when it is set. Both are answered before the rate limiter, as a CORS preflight is on the client listener;
+an undeclared operator path or method is rate limited first, so invented paths spend the admin allowance. Operator
 responses carry no CORS header. A scrape token (`scrape_auth_denied` in `LocalHttpRouter.cpp`) is accepted only for
 `GET /_merovingian/admin/health`, `/metrics` and `/media/metrics`; a new route never accepts it.
 

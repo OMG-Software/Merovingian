@@ -2401,7 +2401,7 @@ merovingian-server --version
 | `--bootstrap-admin <localpart>` | Create an admin account during startup, then continue serving. Requires `--bootstrap-admin-password-file`. |
 | `--bootstrap-admin-password-file <path>` | Nonempty, service-owned mode-0400 regular password file, at most 4096 bytes; symlinks are rejected and the first line is read into locked memory. |
 | `--enrol-admin-totp <localpart>` | Give the administrator `@<localpart>:<server.name>` a new TOTP secret, replacing any earlier one, and exit without serving (ADR-0887). Requires `--admin-totp-uri-file`; cannot be combined with `--dry-run`, `--after-restore` or `--bootstrap-admin`. Needs `security.secrets.master_key_file`. See [Admin API](#admin-api). |
-| `--admin-totp-uri-file <path>` | Where to write the new secret's `otpauth://` URI: a new file (it must not exist; a symbolic link is refused), created mode `0400`. The file is created before the secret changes, so a path that is refused leaves the earlier secret in place. The URI holds the secret. Load it into an authenticator, then delete the file. |
+| `--admin-totp-uri-file <path>` | Where to write the new secret's `otpauth://` URI: a new file (it must not exist; a symbolic link is refused), created mode `0400`. The file is created first, and the URI is written and synced before the new secret is stored, so a path that is refused or a write that fails leaves the earlier secret in place. The URI holds the secret. Load it into an authenticator, then delete the file. |
 | `--plan-config-reload <current> <next>` | Compare two configs and report reloadability. |
 | `--debug` | Enable debug-level console diagnostics. |
 | `--log-file <path>` | Write trace/debug diagnostics to a file. |

@@ -61,8 +61,8 @@ value. Test fixtures that do not exercise persistence select it through
   code is used once, also across a restart. `PersistentStore::admin_totp_secrets` is the in-memory map, hydrated on
   both backends (not for the federation worker profile); a row not read exactly is skipped and counted in
   `admin_totp_rows_skipped_at_load`. Writes are `commit_admin_totp_enrolment_with_audit`,
-  `commit_admin_totp_step_with_audit` and `delete_admin_totp_secret` (account deactivation); each commit carries its
-  audit row.
+  `commit_admin_totp_step_with_audit`, `commit_user_deactivation_with_audit` (the row is deleted in the deactivation's
+  transaction) and `delete_admin_totp_secret` (a repeat deactivation); each commit carries its audit row.
 - Version `2` (`oauth_tables`, 1.1.0) adds the OAuth 2.0 tables
   ([ADR-0776](adr/0776-an-oauth-session-is-a-row-keyed-by-user-and-device-and-the-token-tables-do-not-change.md)),
   and changes no existing table:

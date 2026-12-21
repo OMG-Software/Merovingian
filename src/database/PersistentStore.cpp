@@ -1982,12 +1982,20 @@ namespace
     auto const statements = std::vector<PreparedStatement>{
         record_statement("update_user_deactivated", "UPDATE users SET deactivated = 'true' WHERE user_id = $1",
                          {public_value(user_id)}),
+        // G3 (ADR-0887): a deactivated account holds no administrator second factor. The secret goes in the same
+        // transaction, so no committed deactivation leaves it behind.
+        record_statement("delete_admin_totp_secret_on_deactivation",
+                         "DELETE FROM admin_totp_secrets WHERE user_id = $1", {public_value(user_id)}),
         audit_insert_statement("deactivate_user_audit", audit)};
     if (!commit_persistent_transaction(store, statements))
     {
         return false;
     }
     it->deactivated = true;
+    if (auto const found = store.admin_totp_secrets.find(user_id); found != store.admin_totp_secrets.end())
+    {
+        store.admin_totp_secrets.erase(found);
+    }
     remember_audit_event(store, std::move(audit));
     return true;
 }

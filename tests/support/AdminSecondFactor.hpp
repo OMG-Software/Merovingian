@@ -58,7 +58,8 @@ inline auto admin_second_factor_secret(homeserver::HomeserverRuntime& runtime, s
     if (!rows.contains(user_id))
     {
         auto const localpart = user_id.substr(1U, user_id.find(':') - 1U);
-        auto const enrolled = homeserver::enrol_admin_totp(runtime, localpart);
+        // The URI is not kept: the secret is read back from the store below.
+        auto const enrolled = homeserver::enrol_admin_totp(runtime, localpart, [](std::string_view) { return true; });
         INFO(enrolled.reason);
         REQUIRE(enrolled.ok);
     }

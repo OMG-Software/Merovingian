@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <string_view>
 
 namespace merovingian::homeserver
@@ -32,10 +33,14 @@ inline constexpr auto admin_step_up_failure_window = std::chrono::minutes{15};
 
 // Enrols (or enrols again) the administrator `localpart` of this server: a new random secret, sealed under the master
 // key, replaces any earlier one in one transaction with its audit row (`admin.totp_enrolled`), and every step-up of
-// the account ends. `value` is the otpauth URI to give the administrator's authenticator (it holds the secret: the
-// caller writes it to an owner-only file and never logs it). Refused, storing nothing, for a malformed localpart, an
-// unknown, deactivated or non-administrator account, or a server with no usable master key (fail closed).
-[[nodiscard]] auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart) -> OperationResult;
+// the account ends. `deliver` is given the otpauth URI for the administrator's authenticator (it holds the secret:
+// the caller writes it to an owner-only file and never logs it) after the secret is sealed and BEFORE anything is
+// committed; it returns whether the URI is safely delivered. A false return is a 500 with nothing stored, so a URI
+// that never reached the operator never replaces the secret in use. If the commit then fails, the caller discards what
+// it delivered. Refused, storing nothing and delivering nothing, for a malformed localpart, an unknown, deactivated or
+// non-administrator account, or a server with no usable master key (fail closed). `value` is empty.
+[[nodiscard]] auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,
+                                    std::function<bool(std::string_view)> const& deliver) -> OperationResult;
 
 // `POST /_merovingian/admin/mfa` with `{"code":"<6 digits>"}`. In order: 401 for a missing or unknown token, 403 for a
 // token that is not an administrator's own (locked, suspended or asserted by an application service included), 400

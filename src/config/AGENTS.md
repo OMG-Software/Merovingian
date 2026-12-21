@@ -24,7 +24,8 @@ Parses and validates the server configuration and plans (but does not yet apply)
   `Config.cpp`, G3, ADR-0887). With `listeners.admin.tls=false` the bind is `127.0.0.1` or `[::1]`
   (`AdminSurface::loopback_http`). With `tls=true` it is a loopback or private (RFC 1918, IPv6 ULA) address literal
   (`AdminSurface::private_https`). Never a wildcard, a public address or a host name, and it never shares a bind with
-  the client or federation listener. Do not add a key, option or environment variable that allows another bind:
+  the client or federation listener: compared as parsed addresses (`same_socket_as`), so another spelling of the
+  same address, or a wildcard or host name on the same port, is a conflict too. Do not add a key, option or environment variable that allows another bind:
   the check is a CASA control (3.3.1) and may not be loosened. The config library therefore depends on
   `observability_lib`, and `src/meson.build` builds `observability` before `config`. Every `listeners.admin.*` key
   is restart-required in `ReloadPolicy.cpp`.

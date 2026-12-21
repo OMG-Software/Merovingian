@@ -2236,8 +2236,11 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
     // admin lookup.
     auto const user_id = authenticated_user(const_cast<HomeserverRuntime&>(runtime), access_token);
     auto const* user = user_id.has_value() ? find_user(runtime.database, *user_id) : nullptr;
-    // ADR-0611: an application service asserting a user never holds that user's administrator authority.
-    if (user == nullptr || !user->admin || appservice::decode_masquerade_token(access_token).has_value())
+    // ADR-0611: an application service asserting a user never holds that user's administrator authority. A locked or
+    // suspended administrator holds none either, as `require_admin_identity` judges (G3, ADR-0887): a step-up taken
+    // before the account was locked does not outlive the lock.
+    if (user == nullptr || !user->admin || user->locked || user->suspended ||
+        appservice::decode_masquerade_token(access_token).has_value())
     {
         return std::nullopt;
     }
@@ -2638,8 +2641,10 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
                        observability::LogEventSeverity::warning);
     }
     // An administrator's TOTP secret goes too (G3, ADR-0887): a deactivated account holds no authority, and a later
-    // account of the same name must enrol its own. A failure is logged and deactivation goes on: the deactivated
-    // account cannot authenticate, so the secret alone grants nothing.
+    // account of the same name must enrol its own. The first deactivation deletes it in its own transaction
+    // (`commit_user_deactivation_with_audit`); this delete covers an account deactivated before that, and runs on
+    // every repeat. A failure is logged and deactivation goes on: the deactivated account cannot authenticate, so the
+    // secret alone grants nothing.
     if (!database::delete_admin_totp_secret(runtime.database.persistent_store, user_id))
     {
         log_diagnostic("account.deactivated.admin_totp_removal_failed",

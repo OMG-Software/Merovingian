@@ -279,8 +279,9 @@ rows of a room only from main's room snapshot (ADR-0858), and never writes one.
 `PersistentStore::admin_totp_secrets` maps a user ID to a `PersistentAdminTotpSecret` (the sealed secret, the last step
 used and the enrolment time). Write it only through `commit_admin_totp_enrolment_with_audit` (replaces any earlier row,
 with its audit row), `commit_admin_totp_step_with_audit` (refuses a step that is not later than the recorded one, and
-commits it with its audit row before the caller grants authority) and `delete_admin_totp_secret` (always runs the
-`DELETE`; account deactivation calls it). Memory changes only after the commit returns true. The federation worker's table
+commits it with its audit row before the caller grants authority), `commit_user_deactivation_with_audit` (deletes the
+row in the deactivation's own transaction) and `delete_admin_totp_secret` (always runs the `DELETE`; account
+deactivation calls it again, for a repeat deactivation). Memory changes only after the commit returns true. The federation worker's table
 load profile never loads the table: keep `admin_totp_secrets` out of the worker allowlist.
 
 ## Delayed events (migration 003, ADR-0824)

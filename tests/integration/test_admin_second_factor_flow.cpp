@@ -8,6 +8,7 @@
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/SqliteInsertFault.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/config/AdminListenerConfig.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -26,6 +27,7 @@
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -36,6 +38,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <mutex>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -159,6 +162,24 @@ constexpr auto scrape_token = std::string_view{"scrape-0123456789abcdef012345678
     return path;
 }
 
+struct Enrolment final
+{
+    merovingian::homeserver::OperationResult result;
+    std::string uri;
+};
+
+// Enrols `localpart`, keeping the otpauth URI the enrolment delivers. `deliver` says whether the delivery succeeds.
+[[nodiscard]] auto enrol(ClientServerRuntime& runtime, std::string_view localpart, bool deliver = true) -> Enrolment
+{
+    auto enrolment = Enrolment{};
+    enrolment.result = merovingian::homeserver::enrol_admin_totp(runtime.homeserver, localpart,
+                                                                 [&enrolment, deliver](std::string_view uri) {
+                                                                     enrolment.uri = std::string{uri};
+                                                                     return deliver;
+                                                                 });
+    return enrolment;
+}
+
 struct World final
 {
     merovingian::homeserver::ClientServerStartResult started;
@@ -223,6 +244,22 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
             THEN("it is served")
             {
                 REQUIRE(response.status == 200U);
+            }
+        }
+
+        WHEN("an OPTIONS request names a declared or an undeclared operator path on the admin listener")
+        {
+            auto const target = GENERATE(audit_path, std::string_view{"/_merovingian/admin/not-a-route"});
+            auto const response = admin_send(world.runtime(), "OPTIONS", target);
+
+            THEN("it is the plain 404 of an undeclared route, with no CORS header: the table has no OPTIONS row")
+            {
+                INFO(target);
+                REQUIRE(response.status == 404U);
+                REQUIRE(response.body == "route not found");
+                REQUIRE(std::ranges::none_of(response.headers, [](auto const& header) {
+                    return header.first.starts_with("Access-Control-");
+                }));
             }
         }
     }
@@ -360,6 +397,28 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                 THEN("the step-up does not keep the locked administrator's authority")
                 {
                     REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
+                    auto const guard = std::lock_guard{world.runtime().homeserver.mutex};
+                    REQUIRE_FALSE(
+                        merovingian::homeserver::authenticated_admin_user(world.runtime().homeserver, world.admin)
+                            .has_value());
+                }
+            }
+
+            AND_WHEN("the administrator's account is suspended")
+            {
+                REQUIRE(merovingian::homeserver::set_local_user_moderation(world.runtime().homeserver,
+                                                                           "@ops:example.org", "@admin:example.org",
+                                                                           true, false, "account.suspended",
+                                                                           "suspended")
+                            .ok);
+
+                THEN("the step-up does not keep the suspended administrator's authority either")
+                {
+                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
+                    auto const guard = std::lock_guard{world.runtime().homeserver.mutex};
+                    REQUIRE_FALSE(
+                        merovingian::homeserver::authenticated_admin_user(world.runtime().homeserver, world.admin)
+                            .has_value());
                 }
             }
         }
@@ -428,12 +487,12 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
 
         WHEN("the operator enrols the administrator")
         {
-            auto const enrolled = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "admin");
+            auto const enrolled = enrol(world.runtime(), "admin");
 
             THEN("the URI names the issuer, the account and the SHA-256 parameters, and nothing stores it plain")
             {
-                REQUIRE(enrolled.ok);
-                auto const& uri = enrolled.value;
+                REQUIRE(enrolled.result.ok);
+                auto const& uri = enrolled.uri;
                 REQUIRE(uri.starts_with("otpauth://totp/Merovingian%20example.org:%40admin%3Aexample.org?"));
                 REQUIRE(uri.find("algorithm=SHA256") != std::string::npos);
                 REQUIRE(uri.find("digits=6") != std::string::npos);
@@ -454,29 +513,47 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
             {
                 auto const old_code = merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver,
                                                                                         "@admin:example.org");
-                auto const again = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "admin");
+                auto const again = enrol(world.runtime(), "admin");
 
                 THEN("the new secret replaces the old one")
                 {
-                    REQUIRE(again.ok);
-                    REQUIRE(again.value != enrolled.value);
+                    REQUIRE(again.result.ok);
+                    REQUIRE(again.uri != enrolled.uri);
                     REQUIRE(step_up(world.runtime(), world.admin, old_code).status == 403U);
                     merovingian::tests::step_up_admin_token(world.runtime(), world.admin);
+                }
+            }
+
+            AND_WHEN("the administrator is enrolled again and the new URI cannot be delivered")
+            {
+                auto const& rows = world.runtime().homeserver.database.persistent_store.admin_totp_secrets;
+                auto const sealed_before = rows.at("@admin:example.org").sealed_secret;
+                auto const old_code = merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver,
+                                                                                        "@admin:example.org");
+                auto const failed = enrol(world.runtime(), "admin", false);
+
+                THEN("enrolment fails, nothing is committed, and the old secret still steps up")
+                {
+                    REQUIRE_FALSE(failed.result.ok);
+                    REQUIRE(failed.result.status == 500U);
+                    REQUIRE(rows.at("@admin:example.org").sealed_secret == sealed_before);
+                    REQUIRE(audit_rows_of(world.runtime(), "admin.totp_enrolled") == 1U);
+                    REQUIRE(step_up(world.runtime(), world.admin, old_code).status == 200U);
                 }
             }
         }
 
         WHEN("the operator enrols an ordinary user, an unknown user and a malformed name")
         {
-            auto const ordinary = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "alice");
-            auto const unknown = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "nobody");
-            auto const malformed = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "Bad Name");
+            auto const ordinary = enrol(world.runtime(), "alice");
+            auto const unknown = enrol(world.runtime(), "nobody");
+            auto const malformed = enrol(world.runtime(), "Bad Name");
 
             THEN("each is refused and no secret is stored")
             {
-                REQUIRE_FALSE(ordinary.ok);
-                REQUIRE_FALSE(unknown.ok);
-                REQUIRE_FALSE(malformed.ok);
+                REQUIRE_FALSE(ordinary.result.ok);
+                REQUIRE_FALSE(unknown.result.ok);
+                REQUIRE_FALSE(malformed.result.ok);
                 REQUIRE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.empty());
             }
         }
@@ -509,11 +586,11 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
 
         WHEN("the operator enrols the administrator")
         {
-            auto const enrolled = merovingian::homeserver::enrol_admin_totp(world.runtime().homeserver, "admin");
+            auto const enrolled = enrol(world.runtime(), "admin");
 
             THEN("enrolment fails closed")
             {
-                REQUIRE_FALSE(enrolled.ok);
+                REQUIRE_FALSE(enrolled.result.ok);
                 REQUIRE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.empty());
             }
         }
@@ -551,6 +628,63 @@ SCENARIO("The secret and the last used step survive a restart, and step-ups do n
                 REQUIRE(step_up(runtime, admin, used_code).status == 403U);
                 merovingian::tests::step_up_admin_token(runtime, admin);
                 REQUIRE(admin_send(runtime, "GET", audit_path, admin).status == 200U);
+            }
+        }
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
+SCENARIO("Deactivation deletes the administrator's secret in its own transaction", "[g3][admin-mfa][persistence]")
+{
+    GIVEN("a file-backed SQLite store with an enrolled administrator, and a fault on every delete of a secret")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-admin-mfa-deactivate", ".sqlite3");
+        auto database = merovingian::config::DatabaseConfig{};
+        database.backend = merovingian::config::DatabaseBackend::sqlite;
+        database.sqlite_path = path.string();
+        auto const config = make_config(database);
+        {
+            auto world = make_world(config);
+            std::ignore =
+                merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
+            auto fault = merovingian::tests::SqliteInsertFault{path, "admin_totp_secrets", "fail_admin_totp_delete",
+                                                                {}, "DELETE"};
+
+            WHEN("the administrator's account is deactivated")
+            {
+                auto const guard = merovingian::homeserver::RuntimeLock{world.runtime().homeserver.mutex};
+                auto const deactivated = merovingian::homeserver::deactivate_user_account(
+                    world.runtime().homeserver, "@admin:example.org",
+                    {"@admin:example.org", "@admin:example.org", "test"});
+
+                THEN("the deactivation fails whole: the account stays active and its secret stays")
+                {
+                    REQUIRE_FALSE(deactivated.ok);
+                    auto const& store = world.runtime().homeserver.database.persistent_store;
+                    REQUIRE(store.admin_totp_secrets.contains("@admin:example.org"));
+                    auto const user = std::ranges::find_if(store.users, [](auto const& row) {
+                        return row.user_id == "@admin:example.org";
+                    });
+                    REQUIRE(user != store.users.end());
+                    REQUIRE_FALSE(user->deactivated);
+                }
+
+                AND_WHEN("the fault is lifted and the account is deactivated again")
+                {
+                    fault.clear();
+                    auto const retried = merovingian::homeserver::deactivate_user_account(
+                        world.runtime().homeserver, "@admin:example.org",
+                        {"@admin:example.org", "@admin:example.org", "test"});
+
+                    THEN("the account is deactivated and its secret is gone")
+                    {
+                        INFO(retried.reason);
+                        REQUIRE(retried.ok);
+                        REQUIRE_FALSE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.contains(
+                            "@admin:example.org"));
+                    }
+                }
             }
         }
         std::error_code ignored;

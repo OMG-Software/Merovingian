@@ -33,6 +33,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
@@ -176,7 +177,8 @@ auto admin_second_factor_now(HomeserverRuntime const& runtime) -> std::chrono::s
            std::chrono::milliseconds{runtime.test_admin_second_factor_clock_advance_ms};
 }
 
-auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart) -> OperationResult
+auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,
+                      std::function<bool(std::string_view)> const& deliver) -> OperationResult
 {
     if (!auth::localpart_is_valid_new(localpart))
     {
@@ -204,6 +206,23 @@ auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart) ->
                        observability::LogEventSeverity::error);
         return refusal(500U, "the secret cannot be sealed: is security.secrets.master_key_file set?");
     }
+    // The URI reaches the operator before the secret replaces the one in use: an enrolment whose URI was lost never
+    // leaves the administrator with a secret no authenticator holds.
+    {
+        auto uri = otpauth_uri(server_name, user_id, secret->bytes());
+        auto const delivered = deliver(uri);
+        std::ranges::fill(uri, '\0');
+        if (!delivered)
+        {
+            log_diagnostic("admin.totp.enrolment_failed",
+                           {
+                               {"user_id", user_id,                       false},
+                               {"reason",  "the URI could not be delivered", false}
+            },
+                           observability::LogEventSeverity::error);
+            return refusal(500U, "the otpauth URI cannot be delivered; nothing was changed");
+        }
+    }
     auto const audit =
         local_audit_row(observability::AuditCategory::auth, "admin.totp_enrolled", user_id, user_id, "enrolled");
     auto row = database::PersistentAdminTotpSecret{user_id, std::move(*sealed), 0U, unix_ms_now()};
@@ -219,7 +238,7 @@ auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart) ->
                        {"user_id", user_id, false}
     },
                    observability::LogEventSeverity::info);
-    return make_operation_result(true, otpauth_uri(server_name, user_id, secret->bytes()));
+    return make_operation_result(true, {});
 }
 
 auto step_up_admin_session(HomeserverRuntime& runtime, std::string_view access_token, std::string_view body)
@@ -233,6 +252,13 @@ auto step_up_admin_session(HomeserverRuntime& runtime, std::string_view access_t
                    : refusal(403U, "admin privileges required");
     }
     auto const& user_id = *admin.user_id;
+    // The session is read once, here: the grant below names this session, so a code is never spent on a request that
+    // then cannot be granted. A later use of the authority judges the token again.
+    auto const session = authenticated_session(runtime, access_token);
+    if (!session.has_value() || session->user_id != user_id)
+    {
+        return refusal(401U, "admin authentication required");
+    }
     auto const code = step_up_code(body);
     if (!code.has_value())
     {
@@ -297,11 +323,6 @@ auto step_up_admin_session(HomeserverRuntime& runtime, std::string_view access_t
     remember_local_audit(runtime.database, observability::AuditCategory::auth, "admin.mfa_verified", user_id, user_id,
                          "stepped up");
     runtime.admin_mfa_failures.clear(*failure_key);
-    auto const session = authenticated_session(runtime, access_token);
-    if (!session.has_value())
-    {
-        return refusal(401U, "admin authentication required");
-    }
     auto const now = step_up_clock_now(runtime);
     runtime.admin_step_ups.grant(session->access_token_hash, user_id, now + admin_step_up_lifetime, now);
     log_diagnostic("admin.mfa.verified",

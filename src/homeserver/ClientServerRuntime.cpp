@@ -25334,8 +25334,12 @@ auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest cons
     }
     // G3 (ADR-0887): the operator routes are served on the admin listener and nowhere else, and the admin listener
     // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
-    // authentication, so neither listener tells a caller what the other serves.
-    if (path.starts_with("/_merovingian/admin/") != options.admin_listener)
+    // authentication, so neither listener tells a caller what the other serves. On the admin listener an OPTIONS
+    // request is that 404 too: no route declares OPTIONS and no CORS preflight is answered there, so the admin
+    // listener never sends an `Access-Control-` header. Any other undeclared path or method on it reaches the rate
+    // limiter first and then its 404, so invented paths spend the admin allowance.
+    if (path.starts_with("/_merovingian/admin/") != options.admin_listener ||
+        (options.admin_listener && req.method == "OPTIONS"))
     {
         auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
         auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};

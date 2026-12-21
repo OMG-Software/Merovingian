@@ -17,6 +17,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -222,6 +223,57 @@ SCENARIO("The admin listener never shares a bind with the client or federation l
                 REQUIRE(admin_findings(config_with(on_client)) == std::vector<std::string>{"listeners.admin.bind"});
                 REQUIRE(admin_findings(config_with(on_federation)) ==
                         std::vector<std::string>{"listeners.admin.bind"});
+            }
+        }
+    }
+
+    GIVEN("admin listeners whose bind is the client's spelled another way, or under the client's wildcard")
+    {
+        struct Case final
+        {
+            std::string_view client;
+            std::string_view admin;
+        };
+        auto const cases = std::array{
+            Case{"[0:0:0:0:0:0:0:1]:8010", "[::1]:8010"    },
+            Case{"::1:8010",               "[::1]:8010"    },
+            Case{"0.0.0.0:8010",           "127.0.0.1:8010"},
+            Case{"[::]:8010",              "127.0.0.1:8010"},
+            Case{"localhost:8010",         "127.0.0.1:8010"},
+            Case{"127.000.000.001:8010",   "127.0.0.1:8010"},
+        };
+
+        WHEN("they are validated")
+        {
+            THEN("each is refused on listeners.admin.bind, because the two listeners would need one socket")
+            {
+                for (auto const& entry : cases)
+                {
+                    auto listeners = merovingian::config::ListenersConfig{};
+                    listeners.client.bind = std::string{entry.client};
+                    listeners.admin.bind = std::string{entry.admin};
+                    INFO(std::string{entry.client} + " / " + std::string{entry.admin});
+                    REQUIRE(admin_findings(config_with(listeners)) == std::vector<std::string>{"listeners.admin.bind"});
+                }
+            }
+        }
+    }
+
+    GIVEN("an admin listener on the client's address with another port, and one on [::1] beside an IPv4 wildcard")
+    {
+        auto other_port = merovingian::config::ListenersConfig{};
+        other_port.client.bind = "127.0.0.1:8008";
+        other_port.admin.bind = "127.0.0.1:8010";
+        auto other_family = merovingian::config::ListenersConfig{};
+        other_family.client.bind = "0.0.0.0:8010";
+        other_family.admin.bind = "[::1]:8010";
+
+        WHEN("they are validated")
+        {
+            THEN("neither is refused")
+            {
+                REQUIRE(admin_findings(config_with(other_port)).empty());
+                REQUIRE(admin_findings(config_with(other_family)).empty());
             }
         }
     }

@@ -49,6 +49,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -84,6 +85,88 @@ namespace
         }
     }
 
+    // A bind's host (brackets removed) and port, split at the last ':'. The port is 0 when it does not read.
+    struct BindParts final
+    {
+        std::string_view host;
+        std::uint32_t port = 0U;
+    };
+
+    [[nodiscard]] auto split_bind(std::string_view bind) noexcept -> BindParts
+    {
+        auto const separator = bind.rfind(':');
+        if (separator == std::string_view::npos)
+        {
+            return {};
+        }
+        auto host = bind.substr(0U, separator);
+        if (host.size() >= 2U && host.front() == '[' && host.back() == ']')
+        {
+            host = host.substr(1U, host.size() - 2U);
+        }
+        return {host, parse_port(bind.substr(separator + 1U))};
+    }
+
+    // An IP literal as the socket layer reads it. An IPv4-mapped IPv6 address is read as the IPv4 address it maps.
+    struct BindAddress final
+    {
+        bool ipv6 = false;
+        bool unspecified = false;
+        std::array<unsigned char, 16U> bytes{};
+    };
+
+    [[nodiscard]] auto read_bind_address(std::string_view host) -> std::optional<BindAddress>
+    {
+        auto const text = std::string{host};
+        auto address = BindAddress{};
+        if (::inet_pton(AF_INET, text.c_str(), address.bytes.data()) == 1)
+        {
+            address.unspecified = std::ranges::all_of(address.bytes, [](unsigned char byte) { return byte == 0U; });
+            return address;
+        }
+        if (::inet_pton(AF_INET6, text.c_str(), address.bytes.data()) != 1)
+        {
+            return std::nullopt;
+        }
+        constexpr auto mapped_prefix =
+            std::array<unsigned char, 12U>{0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0xffU, 0xffU};
+        if (std::ranges::equal(std::span{address.bytes}.first(12U), mapped_prefix))
+        {
+            auto mapped = BindAddress{};
+            std::ranges::copy(std::span{address.bytes}.subspan(12U), mapped.bytes.begin());
+            mapped.unspecified = std::ranges::all_of(mapped.bytes, [](unsigned char byte) { return byte == 0U; });
+            return mapped;
+        }
+        address.ipv6 = true;
+        address.unspecified = std::ranges::all_of(address.bytes, [](unsigned char byte) { return byte == 0U; });
+        return address;
+    }
+
+    // G3 (ADR-0887): whether the admin listener's bind (a validated IP literal and port) needs the socket another
+    // listener's bind takes. Judged on parsed addresses, never on the text, and on the safe side: a host name may
+    // resolve to the admin address, `::` takes IPv4 too on a dual-stack system, and `0.0.0.0` takes every IPv4
+    // address. An `other` whose port does not read is judged by that listener's own validation.
+    [[nodiscard]] auto same_socket_as(std::string_view admin_bind, std::string_view other_bind) -> bool
+    {
+        auto const admin = split_bind(admin_bind);
+        auto const other = split_bind(other_bind);
+        if (other.port == 0U || other.port != admin.port)
+        {
+            return false;
+        }
+        auto const admin_address = read_bind_address(admin.host);
+        auto const other_address = read_bind_address(other.host);
+        if (!admin_address.has_value() || !other_address.has_value())
+        {
+            return true;
+        }
+        if (other_address->unspecified)
+        {
+            return other_address->ipv6 || !admin_address->ipv6;
+        }
+        return admin_address->ipv6 == other_address->ipv6 && admin_address->bytes == other_address->bytes;
+    }
+
     // G3 (ADR-0887): the admin listener must be a surface `observability::admin_surface_is_safe` accepts, an IP
     // literal with a port, and never a bind another listener uses. A disabled one is not judged.
     auto validate_admin_listener(std::vector<ConfigValidationFinding>& findings,
@@ -94,15 +177,7 @@ namespace
         {
             return;
         }
-        auto const separator = admin.bind.rfind(':');
-        auto host =
-            separator == std::string::npos ? std::string_view{} : std::string_view{admin.bind}.substr(0U, separator);
-        auto const port =
-            separator == std::string::npos ? 0U : parse_port(std::string_view{admin.bind}.substr(separator + 1U));
-        if (host.size() >= 2U && host.front() == '[' && host.back() == ']')
-        {
-            host = host.substr(1U, host.size() - 2U);
-        }
+        auto const [host, port] = split_bind(admin.bind);
         auto surface = observability::AdminControlSurface{};
         surface.surface =
             admin.tls ? observability::AdminSurface::private_https : observability::AdminSurface::loopback_http;
@@ -118,7 +193,8 @@ namespace
                                           : "a cleartext admin listener must bind 127.0.0.1 or [::1] and a port; "
                                             "any other private address needs listeners.admin.tls=true"});
         }
-        else if (admin.bind == listeners.client.bind || admin.bind == listeners.federation.bind)
+        else if (same_socket_as(admin.bind, listeners.client.bind) ||
+                 same_socket_as(admin.bind, listeners.federation.bind))
         {
             findings.push_back({"listeners.admin.bind", "admin listener must not share a bind with another listener"});
         }

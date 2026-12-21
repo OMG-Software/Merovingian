@@ -660,8 +660,10 @@ auto configure_logging(ParsedArgs const& args) -> void
         }
         written += static_cast<std::size_t>(result);
     }
+    // Synced before it is closed: the caller commits the secret only once the URI is on disk.
+    auto const synced = written == text.size() && ::fsync(file.get()) == 0;
     auto const closed = ::close(file.release()) == 0;
-    if (written != text.size() || !closed)
+    if (!synced || !closed)
     {
         std::ignore = ::unlink(path.c_str());
         return false;
@@ -1415,22 +1417,27 @@ struct ListenerBinding final
                          "that exists or a symbolic link. Nothing was changed.");
             return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
         }
-        auto enrolled = merovingian::homeserver::enrol_admin_totp(runtime_result.runtime.homeserver,
-                                                                  *args.enrol_admin_totp_localpart);
+        // The URI is written, synced and closed before the secret is committed, so a failed write changes nothing.
+        auto delivered = false;
+        auto const enrolled = merovingian::homeserver::enrol_admin_totp(
+            runtime_result.runtime.homeserver, *args.enrol_admin_totp_localpart,
+            [&uri_file, &args, &delivered](std::string_view uri) {
+                auto line = std::string{uri} + "\n";
+                delivered = write_and_close_new_file(std::move(uri_file), *args.admin_totp_uri_file, line);
+                std::fill(line.begin(), line.end(), '\0');
+                return delivered;
+            });
         if (!enrolled.ok)
         {
+            // The path is removed only while the file is ours: still open (refused before delivery), or written for a
+            // secret the commit then refused. A failed write already removed it.
+            auto const ours = uri_file.valid() || delivered;
             uri_file.reset();
-            std::ignore = ::unlink(args.admin_totp_uri_file->c_str());
-            LOG_CRITICAL("Administrator TOTP enrolment failed: " + enrolled.reason);
-            return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
-        }
-        auto const written =
-            write_and_close_new_file(std::move(uri_file), *args.admin_totp_uri_file, enrolled.value + "\n");
-        std::fill(enrolled.value.begin(), enrolled.value.end(), '\0');
-        if (!written)
-        {
-            LOG_CRITICAL("Administrator TOTP enrolled, but the URI could not be written. Run the enrolment again "
-                         "with a new path; the secret just enrolled is unusable.");
+            if (ours)
+            {
+                std::ignore = ::unlink(args.admin_totp_uri_file->c_str());
+            }
+            LOG_CRITICAL("Administrator TOTP enrolment failed, and nothing was changed: " + enrolled.reason);
             return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
         }
         LOG_INFO("Administrator TOTP enrolled for " + *args.enrol_admin_totp_localpart + "; otpauth URI written to " +

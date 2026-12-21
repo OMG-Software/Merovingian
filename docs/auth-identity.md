@@ -718,7 +718,8 @@ CASA 3.3.1 (G3, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up
 only while its access token holds a live step-up. `require_admin` and `authenticated_admin_user`
 (`src/homeserver/AuthService.cpp`) are the only two gates and both refuse a token with no step-up (403 `admin second
 factor required`, `AdminAuthResult::Denial::second_factor_required`). `require_admin_identity` is the identity-only
-check, used by the step-up route alone. The Matrix routes that need it are lock, suspend, whois and the safety
+check, used by the step-up route alone. All three refuse a locked or suspended account, even while its step-up is
+live. The Matrix routes that need it are lock, suspend, whois and the safety
 routes, and the powers inside ordinary routes (aliases, directory visibility, redacting another local user's event).
 An asserted identity (an application service) never holds it, and a delayed event never carries it.
 
@@ -729,12 +730,14 @@ An asserted identity (an application service) never holds it, and a delayed even
 - **Throttle.** Five refused codes for one account in 15 minutes answer 429 with `Retry-After` before any code is
   judged, so the right code is refused too until the window ends.
 - **Code.** RFC 6238 TOTP, HMAC-SHA256, 6 digits, 30-second step, one step either side accepted. The step is committed
-  to the database before authority is granted, so a code is used once, also across a restart.
+  to the database before authority is granted, so a code is used once, also across a restart. The step-up reads the
+  session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
 - **Enrolment.** `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>` with the server
   stopped. It creates a new `0400` file first (a path that exists or is a symbolic link is refused and changes nothing),
-  enrols, writes the `otpauth://` URI to the file, and exits. Running it again replaces the secret and ends
+  writes and syncs the `otpauth://` URI to it, and only then commits the new secret, so a failed write changes
+  nothing; then it exits. Running it again replaces the secret and ends
   the account's step-ups. There is no enrolment route. Without a master key there is no enrolment and no step-up.
-  Deactivating the account deletes its secret.
+  Deactivating the account deletes its secret, in the same transaction as the deactivation.
 - **Audit.** `admin.totp_enrolled`, `admin.mfa_verified`, `admin.mfa_failed` (see `docs/observability-audit.md`).
 
 ## Account deactivation

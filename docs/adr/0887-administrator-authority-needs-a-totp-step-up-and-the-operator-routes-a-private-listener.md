@@ -53,12 +53,13 @@ Chosen option: "(c) both", with a session step-up and a separate scrape token, c
 
 1. **Every use of administrator authority needs a live step-up.** `require_admin` and `authenticated_admin_user`
    (`src/homeserver/AuthService.cpp`), the only two gates (`src/homeserver/AGENTS.md`), refuse a token that has not
-   stepped up. `require_admin_identity` is the old check without the step-up, and only the step-up route calls it.
+   stepped up, and both refuse a locked or suspended administrator even while a step-up is live.
+   `require_admin_identity` is the old check without the step-up, and only the step-up route calls it.
    The redaction power reaches `send_event_as_user` as a flag computed by `authenticated_admin_user`, not by reading
    `LocalUser::admin`. A delayed event never carries administrator authority: it is sent later, when no step-up is
    live.
 2. **The step-up is `POST /_merovingian/admin/mfa`** with `{"code": "<6 digits>"}`. A correct code marks that one
-   access token, by its stored hash, as stepped up for 15 minutes (`admin_step_up_lifetime`, fixed: no config key).
+   access token, by the stored hash read once at the start of the request, as stepped up for 15 minutes (`admin_step_up_lifetime`, fixed: no config key).
    Another session of the same administrator, a refreshed token or a new login with the same device ID holds nothing.
    Five refused codes for one account in 15 minutes refuse every further attempt until the window ends (429), before
    any code is checked. The step-up table is in memory only, bounded, and is lost at restart (re-verify).
@@ -73,12 +74,16 @@ Chosen option: "(c) both", with a session step-up and a separate scrape token, c
 5. **Enrolment is an operator command** run with the server stopped:
    `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>`. It writes the `otpauth://` URI to
    a new owner-only (`0400`) file that must not exist, records an audit row, and exits without serving. The file is
-   created before the secret changes, so a refused path leaves the earlier secret in place. Running it again replaces
+   created first, and the URI is written, synced and closed before the new secret is committed, so a refused path or
+   a failed write leaves the earlier secret in place. Running it again replaces
    the secret. No route enrols a second factor: a route that could would let a stolen token enrol one.
 6. **The operator routes are served only on `listeners.admin`** (on by default, `127.0.0.1:8010`). The client
    listener answers them `404`, and the admin listener answers every other path `404`. Config validation enforces
    `admin_surface_is_safe`: the bind is a loopback address, or a private address (RFC 1918 or IPv6 ULA) with TLS;
-   never a wildcard, a public address or a host name.
+   never a wildcard, a public address or a host name. Its address and port must not be one another listener binds,
+   compared as addresses (`[::1]` and `[0:0:0:0:0:0:0:1]` are one), and a listener on a wildcard or a host name on
+   the same port is a conflict too. The admin listener answers `OPTIONS` with the same `404` as any other method the
+   route table does not declare: it serves no browser, so it answers no CORS preflight.
 7. **The Matrix admin routes stay on the client listener**, as the specification expects, and need the same step-up.
    An administrator who uses them from a client steps up first on the admin listener with the same access token.
 8. **Prometheus reads metrics with a scrape token** (`listeners.admin.metrics_token_file`, empty by default). It is
