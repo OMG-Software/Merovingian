@@ -3059,13 +3059,24 @@ connections from Cloudflare.
 
 ### Smoke test for every proxy
 
-After deploying, first check the TLS minimum on each public port. The TLS 1.2 attempt MUST fail
-and the TLS 1.3 attempt MUST succeed:
+After deploying, first check the TLS minimum on each public port. Every line
+it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2 or
+refuses TLS 1.3. `openssl s_client` exits non-zero when the handshake fails:
 
 ```sh
 for port in 443 8448; do
-    openssl s_client -connect matrix.example.org:$port -servername matrix.example.org -tls1_2 </dev/null
-    openssl s_client -connect matrix.example.org:$port -servername matrix.example.org -tls1_3 </dev/null
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_2 </dev/null >/dev/null 2>&1; then
+        echo "FAIL: port $port accepts TLS 1.2"
+    else
+        echo "ok: port $port refuses TLS 1.2"
+    fi
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_3 </dev/null >/dev/null 2>&1; then
+        echo "ok: port $port accepts TLS 1.3"
+    else
+        echo "FAIL: port $port refuses TLS 1.3"
+    fi
 done
 ```
 

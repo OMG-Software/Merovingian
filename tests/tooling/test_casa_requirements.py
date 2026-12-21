@@ -32,15 +32,18 @@ REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
 GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
 GAP_ROW_START = re.compile(r"^\|\s*(G\d+)\s*\|")
-# The extensions a backticked file at the repository root is recognised by.
+# The extensions a backticked file at the repository root is recognised by, and
+# the root-level file names with no extension that are recognised by name.
 EVIDENCE_EXTENSIONS = ("build", "options", "py", "yml", "yaml", "md", "txt", "toml", "json")
+ROOT_FILES_WITHOUT_EXTENSION = ("CODEOWNERS", "COPYING", "Dockerfile", "LICENSE", "Makefile", "NOTICE")
 # A backticked repository path: a top-level directory the project keeps, then a
 # path; or a file at the repository root. Globs and placeholders (`*`, `<`) are
 # not checked.
 EVIDENCE_PATH = re.compile(
     r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|security|subprojects|\.github|\.agent)"
     r"/[^`*<>\s]+"
-    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r"))`"
+    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r")"
+    r"|" + "|".join(ROOT_FILES_WITHOUT_EXTENSION) + r")`"
 )
 # A backticked `name.ext` with no folder. The document also cites identifiers in
 # this shape (`m.oauth`), so only an extension one edit away from a recognised one
@@ -266,6 +269,30 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN the misspelt file is reported, though the row still names a file that exists.
         self.assertIn("evidence path mkdocz.yml does not exist in the repository", problems)
+
+    def test_a_missing_root_level_file_without_an_extension_is_reported(self) -> None:
+        # GIVEN a row that names a missing extensionless root-level file beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `NOTICE` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the missing file is reported, though the row still names a file that exists.
+        self.assertIn("evidence path NOTICE does not exist in the repository", problems)
+
+    def test_an_existing_root_level_file_without_an_extension_counts_as_evidence(self) -> None:
+        # GIVEN a row whose only evidence is the repository's LICENSE file.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `LICENSE` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the row has its evidence file and nothing is reported.
+        self.assertEqual([], problems)
 
     def test_a_misspelt_root_level_extension_is_reported(self) -> None:
         # GIVEN a row that names a root-level file with a misspelt extension beside one that exists,
