@@ -105,8 +105,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   and a recorded date after the day of the run is refused (ADR-0883).
 * A failed scheduled scan reads every page of open issues before it opens one, and the advisory check's message names
   the fix for each kind of failure: a fixed release, an exception for an unfixed wrap, or a review (ADR-0883).
-* The advisory check refuses an OSV record whose aliases, severities, ranges or events are malformed, rather than
-  skipping the field or crashing (ADR-0883).
+* The advisory check refuses a malformed OSV answer or record, and an Alpine record with no range for the queried
+  package, rather than skipping it, reading it as unfixed or crashing (ADR-0883).
 
 ## Bug fixes
 

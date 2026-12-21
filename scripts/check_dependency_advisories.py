@@ -338,6 +338,9 @@ def record_shape_error(vuln: dict) -> str | None:
         for affected_range in affected.get("ranges") or []:
             if not _list_of(affected_range.get("events"), dict):
                 return "range events that are not a list of objects"
+            for event in affected_range.get("events") or []:
+                if not all(isinstance(value, str) for value in event.values()):
+                    return "a range event whose version is not a string"
     return None
 
 
@@ -350,7 +353,8 @@ def query(fetch: Fetch, body: dict, first_page_only: bool = False) -> list[dict]
         if page_token:
             request["page_token"] = page_token
         answer = fetch(request)
-        page = answer.get("vulns") or []
+        # OSV omits vulns when there are none; any other non-list value is refused, not read as none.
+        page = answer.get("vulns", [])
         if not isinstance(page, list) or not all(isinstance(vuln, dict) for vuln in page):
             raise Refused(f"OSV answered {json.dumps(body)} with a malformed vulns list")
         for vuln in page:
@@ -372,20 +376,24 @@ def target_body(target: Target) -> dict:
 def has_fix(vuln: dict, target: Target) -> bool:
     """Whether the advisory names a version of the target's package that is not affected. A
     last_affected event counts: OSV defines the versions after it as not affected, and reading
-    it as no fix would let a system package pass that a fixed release exists for (ADR-0883)."""
-    for affected in vuln.get("affected") or []:
-        if not isinstance(affected, dict):
-            continue
-        package = affected.get("package") or {}
-        if target.ecosystem != "GIT" and (
-            package.get("ecosystem") != target.ecosystem or package.get("name") != target.package
-        ):
-            continue
-        for affected_range in affected.get("ranges") or []:
-            for event in affected_range.get("events") or []:
-                if "fixed" in event or "last_affected" in event:
-                    return True
-    return False
+    it as no fix would let a system package pass that a fixed release exists for (ADR-0883).
+
+    A system package fails only when it has a fix, so a record that gives no range events for the
+    queried package (and so cannot say whether a fix exists) is refused, never read as unfixed. A
+    wrap fails either way, so for a wrap such a record is read as unfixed."""
+    events = [
+        event
+        for affected in vuln.get("affected") or []
+        if target.ecosystem == "GIT"
+        or ((affected.get("package") or {}).get("ecosystem") == target.ecosystem
+            and (affected.get("package") or {}).get("name") == target.package)
+        for affected_range in affected.get("ranges") or []
+        for event in affected_range.get("events") or []
+    ]
+    if not events and target.fixed_only:
+        raise Refused(f"OSV's record {vuln['id']} gives no affected range for {target.package} in "
+                      f"{target.ecosystem}, so it cannot say whether a fix exists")
+    return any("fixed" in event or "last_affected" in event for event in events)
 
 
 # --- Inventory -----------------------------------------------------------------------

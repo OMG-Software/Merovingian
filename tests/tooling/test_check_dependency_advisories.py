@@ -237,6 +237,20 @@ class WrapCheckTests(unittest.TestCase):
                       "exception", err)
         self.assertNotIn("have a fixed release", err)
 
+    def test_a_wrap_record_with_no_affected_ranges_still_fails(self) -> None:
+        # GIVEN a CVSS 9.8 record against the pinned yyjson that carries no affected data at all.
+        workspace = Workspace(self)
+        answers = known_affected()
+        record = vuln("CVE-2099-0050", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
+        del record["affected"]
+        answers[("GIT", YYJSON, pinned_tags()["yyjson"])] = [record]
+
+        # WHEN the check runs. THEN it fails: a wrap fails whether or not a fix exists, so the record is
+        # read as unfixed rather than refused.
+        status, out, err = workspace.run(FakeOsv(answers))
+        self.assertEqual(status, 1, out + err)
+        self.assertIn("FAIL | yyjson", out)
+
     def test_an_unscored_copy_of_a_rated_advisory_takes_the_rating(self) -> None:
         # GIVEN curl's own record of a flaw, rated Low, and NVD's unscored copy of it, as OSV held
         # both for curl 8.23.0 on 2026-12-21.
@@ -478,7 +492,8 @@ class RefusalTests(unittest.TestCase):
         for path, value in ((("aliases",), "CVE-1"), (("aliases",), [7]), (("severity",), ["9.8"]),
                             (("affected",), [None]), (("affected", 0, "package"), "openssl"),
                             (("affected", 0, "ranges"), [None]), (("affected", 0, "ranges", 0, "events"), [None]),
-                            (("affected", 0, "ranges", 0, "events"), "fixed"), (("id",), "")):
+                            (("affected", 0, "ranges", 0, "events"), "fixed"),
+                            (("affected", 0, "ranges", 0, "events"), [{"fixed": 7}]), (("id",), "")):
             record = json.loads(json.dumps(good))
             target = record
             for key in path[:-1]:
@@ -495,6 +510,16 @@ class RefusalTests(unittest.TestCase):
             status, _, err = workspace.run(FakeOsv(answers))
             self.assertEqual(status, 2, (path, err))
             self.assertIn("malformed record", err, path)
+
+    def test_a_vulns_value_that_is_not_a_list_is_refused(self) -> None:
+        # GIVEN OSV answering with a vulns value that is present but not a list, falsey ones included.
+        for value in (0, False, "", {}, None, "CVE-1"):
+            workspace = Workspace(self)
+
+            # WHEN the check runs. THEN it refuses rather than reading the answer as no advisories.
+            status, _, err = workspace.run(lambda _body, value=value: {"vulns": value})
+            self.assertEqual(status, 2, value)
+            self.assertIn("malformed vulns list", err, value)
 
     def test_a_shipped_wrap_without_an_advisory_source_is_refused(self) -> None:
         # GIVEN a new wrap that generate_sbom.py neither ships nor lists as test-only.
@@ -571,6 +596,24 @@ class AlpineCheckTests(unittest.TestCase):
         status, out, _, _ = self.run_alpine("openssl-libs-static")
         self.assertEqual(status, 1, out)
         self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-3", out)
+
+    def test_a_record_that_cannot_say_whether_alpine_has_a_fix_is_refused(self) -> None:
+        # GIVEN CVSS 9.8 OpenSSL records with no affected entry, with an affected entry for another
+        # package, or with an affected entry for openssl that has no ranges: none says whether Alpine
+        # has a fix, and a system package fails only when it has one.
+        high = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
+        no_affected = vuln("ALPINE-CVE-2099-4", cvss3=high, ecosystem="Alpine:v3.23", package="openssl")
+        del no_affected["affected"]
+        other_package = vuln("ALPINE-CVE-2099-4", cvss3=high, ecosystem="Alpine:v3.23", package="libressl")
+        no_ranges = vuln("ALPINE-CVE-2099-4", cvss3=high, ecosystem="Alpine:v3.23", package="openssl")
+        del no_ranges["affected"][0]["ranges"]
+        for record in (no_affected, other_package, no_ranges):
+            self.answers[("Alpine:v3.23", "openssl", "3.5.4-r0")] = [record]
+
+            # WHEN the check runs. THEN it refuses with exit 2 rather than reading it as unfixed and passing.
+            status, _, err, _ = self.run_alpine("openssl-libs-static")
+            self.assertEqual(status, 2, (record, err))
+            self.assertIn("cannot say whether a fix exists", err)
 
     def test_an_unfixed_distribution_advisory_is_reported_not_failed(self) -> None:
         # GIVEN a CVSS 9.8 advisory against the installed libsodium with no fix in Alpine yet.

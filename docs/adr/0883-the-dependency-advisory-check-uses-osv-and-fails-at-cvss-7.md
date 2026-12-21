@@ -61,7 +61,10 @@ The rules:
    reported, not failed: CASA allows it, and the package cannot be moved to a release that does not exist. A
    `last_affected` event counts as a fix, because OSV defines every version after it as not affected; reading it as
    no fix would let a package pass when a release without the flaw exists. This can fail a build before the fixed
-   package reaches the mirror; an exception covers that wait.
+   package reaches the mirror; an exception covers that wait. The owner confirmed this choice on 2026-12-21. A
+   distribution record that gives no range events for the queried package cannot say whether a fix exists, so it
+   is refused rather than read as unfixed, which would pass it. A wrap's record with no ranges is read as unfixed,
+   because a wrap fails either way.
 6. **Proof that the source still looks.** For each wrap, a release known to be affected (curl 8.3.0, SQLite 3.44.0,
    yyjson 0.8.0) is queried under every repository spelling OSV uses; an empty answer refuses the check. For an
    Alpine release, OpenSSL is queried without a version; an empty answer means OSV does not know the ecosystem name,
