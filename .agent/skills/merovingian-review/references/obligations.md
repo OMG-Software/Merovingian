@@ -90,10 +90,10 @@ raising the PR; the reviewer checks again.
 
 - The PR names each CASA requirement the change touches and how it still holds, or says why it touches none. A PR
   without this is sent back, whatever kind of change it is.
-- No erosion: no requirement's status is lowered, no code or test named as evidence is removed or weakened, no "Not
-  applicable" reason is widened or made untrue, no switch, build option or environment variable turns a control off
-  or loosens it, and no project security rule is loosened. Any of these without the owner's recorded agreement is a
-  Blocker.
+- No erosion: no requirement's status is lowered (correcting a wrong status to Gap records a found gap and is not
+  erosion), no code or test named as evidence is removed or weakened, no "Not applicable" reason is widened or made
+  untrue, no switch, build option or environment variable turns a control off or loosens it, and no project security
+  rule is loosened. Any of these without the owner's recorded agreement is a Blocker.
 - Each affected row of `docs/casa-requirements.md` is updated in the same PR, and a newly found gap is in its gap
   list.
 

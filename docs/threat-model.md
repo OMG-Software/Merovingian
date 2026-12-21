@@ -1107,7 +1107,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   reach libcurl or a header. (3) **disclosure** — an email carries only the
   unread count and the server name, never room, sender or message content.
   (4) **cleartext interception and STARTTLS stripping** — `smtp://` requires
-  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum; cleartext
+  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum in code
+  (the project minimum is TLS 1.3, ADR-0880; CASA gap G4); cleartext
   is allowed only to a loopback IP literal by explicit `require_tls=false`, and
   never with credentials. (5) **credential exposure** — the SMTP password is in
   an owner-only secret file read for each send; it never enters the config

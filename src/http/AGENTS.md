@@ -30,6 +30,10 @@ implementation and no users. The listening server lives in `homeserver/HttpServe
   (`homeserver/RequestHeaders.hpp`, over `LocalHttpRequest`) is the lookup to use; never compare
   header names with a case-sensitive match. `request_header_values` returns every value, for a check that must
   refuse a header sent twice (the OAuth 2.0 pages' `Origin`, `Sec-Fetch-Site` and `Cookie`, ADR-0788).
+- **Every TLS connection requires TLS 1.3 or later, inbound and outbound (ADR-0880).** No config key,
+  host list or fallback may lower it. The listener (`homeserver/Tls.cpp`) still accepts TLS 1.2 and
+  `configure_security_options` sets no floor yet: that is CASA gap G4 (`docs/casa-requirements.md`).
+  Until it closes, a change must not lower any floor or add a TLS connection without one.
 - **`outbound_client` does not resolve hosts.** `perform()` requires `pinned_addresses` and binds
   them with `CURLOPT_RESOLVE`, so the SSRF policy in `federation::security` stays the single
   source of truth. Resolve server names through `federation/ServerDiscovery.cpp` first, then

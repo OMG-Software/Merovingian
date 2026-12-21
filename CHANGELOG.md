@@ -57,9 +57,15 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The documentation site uses OMG Software's outlined-toggle brand: switch orange and charcoal, the G knob,
   and Merovingian's project icon, copied from the brand package with only line endings changed (ADR-0878).
 * CASA v2.1.1 (OWASP ASVS 4.0.3) is the security minimum: `docs/casa-requirements.md` gives each requirement's status,
-  evidence and gaps, and `casa-requirements-tooling` checks its rows, gap list and evidence paths (ADR-0879).
+  evidence and gaps; `casa-requirements-tooling` needs a repository file as evidence in each row (ADR-0879).
+* `casa-requirements-tooling` also reports a gap-list row with no requirement numbers, a missing `security/` path and
+  a root-level evidence file whose extension is misspelt, such as `.ymll`, but not one whose case differs (ADR-0879).
+* The user manual's Cloudflare example routes to nginx on `:443` and `:8448` and requires Always Use HTTPS; its proxy
+  smoke test checks each public port refuses TLS 1.2, fails a port silent for 10 seconds and exits non-zero on failure.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
+  the server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
   registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0881).
 
