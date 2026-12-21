@@ -1508,9 +1508,10 @@ This is the access policy for every secret the server reads from a file (CASA
   where the table says so.
 - **How its use is logged.** Each read logs `secret_file.loaded` under the
   `secret_files` logger module, with `name` (the key or flag below), `path` and
-  `change`; the content is never logged. The first read of a file in a process,
-  and any read after the file changed (device, inode, size, or modification or
-  change time), logs at `INFO` with `change=new` or `change=changed`. A read of
+  `change`; the content is never logged. The first read of a file under each
+  key in a process, and any read after the file changed (device, inode, size,
+  or modification or change time), logs at `INFO` with `change=new` or
+  `change=changed`. A read of
   an unchanged file logs at `DEBUG` with `change=unchanged`, because some files
   are read per request. A refused read is reported by the feature that needed
   the file, at `WARNING` or `ERROR`. To watch every read, set

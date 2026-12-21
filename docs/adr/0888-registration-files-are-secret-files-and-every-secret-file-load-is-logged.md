@@ -72,9 +72,11 @@ Logging: option 2. `read_secure_secret_file` and `read_secure_secret_line` take 
 configuration key, and log `secret_file.loaded` under the `secret_files` module with `name`, `path` and `change`
 (`new`, `changed` or `unchanged`). Every read is logged; only an unchanged repeat is at debug. A read the reader
 refuses logs no load: each caller already reports its own failure, several of them once per outage, and a refusal
-logged here would undo that. The record of what was read is held in memory, at most 256 paths. Past the cap the
-oldest path is forgotten, so its next read logs at info as `new` again: the cap can only add info lines, never hide a
-load. A real configuration has a dozen secret files at most; the test binaries, which read many temporary files, are
+logged here would undo that. The record of what was read is held in memory per name and path, at most 256 pairs, so
+two keys that name one file each log their own `new`. Past the cap the oldest pair is forgotten, so its next read
+logs at info as `new` again: the cap can only add info lines, never hide a load. Recording a load allocates; a load
+that cannot be recorded is refused (`std::nullopt`), like any other allocation failure in the reader, so no secret
+is handed out without its log line. A real configuration has a dozen secret files at most; the test binaries, which read many temporary files, are
 what reach it.
 
 ### Positive Consequences

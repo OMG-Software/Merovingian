@@ -682,10 +682,14 @@ accepted: without the password it grants nothing (ADR-0871).
 Every read of a secret file goes through `platform::read_secure_secret_file` or `read_secure_secret_line`, which log
 `secret_file.loaded` under the `secret_files` module on success, with three fields: `name`, the configuration key or flag
 that names the file (for example `appservice.registration_files` or `--bootstrap-admin-password-file`); `path`, the
-file's path; and `change`. `change` is `new` for the first read of that path in the process and `changed` when the
-file's identity (device, inode, size, modification and change times) differs from the last read: both at info. It is
+file's path; and `change`. `change` is `new` for the first read of that path under that name in the process and
+`changed` when the file's identity (device, inode, size, modification and change times) differs from the last read
+under that name and path: both at info. Two keys that name one file (two listeners sharing a TLS key) each log their
+own `new`. It is
 `unchanged` otherwise, at debug, because the SMTP password, the TURN secret and the LiveKit secret are read per use. The
-process remembers at most 256 paths; past that the oldest is forgotten and its next read logs at info again. The content
+process remembers at most 256 name and path pairs; past that the oldest is forgotten and its next read logs at info
+again. A load that cannot be logged, because memory ran out while recording it, is refused like any other allocation
+failure in the reader. The content
 of the file is never logged, and neither is a value derived from it. A refused read logs no `secret_file.loaded` line;
 the feature that needed the file reports the refusal (for example `registration.token_file_unusable`,
 `master_key.load_failed` or `start.appservice_registration_rejected`). These lines are diagnostics, not durable audit

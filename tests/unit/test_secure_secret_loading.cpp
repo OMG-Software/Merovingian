@@ -279,6 +279,41 @@ SCENARIO("Secret file reads are logged by name and path, at info when new or cha
     }
 }
 
+SCENARIO("One secret file read under two configuration keys logs a new load for each key",
+         "[platform][secret_files][logging]")
+{
+    GIVEN("a mode-0400 secret file that two settings name, as two listeners may share one TLS key")
+    {
+        auto scratch = SecretScratch{};
+        auto const file = scratch.path / "shared-secret";
+        write_fixture(file, "shared-secret-value-0123456789abcdef\n");
+        auto const module_level =
+            merovingian::tests::ModuleLogLevel{"secret_files", merovingian::observability::LogLevel::debug};
+        auto const capture = merovingian::tests::ConsoleLogCapture{merovingian::observability::LogLevel::debug};
+        auto const path_field = "path=" + file.string();
+
+        WHEN("it is read under the first key and then under the second")
+        {
+            auto const first =
+                merovingian::platform::read_secure_secret_file("test.first_shared_key", file.string(), 64);
+            auto const second =
+                merovingian::platform::read_secure_secret_file("test.second_shared_key", file.string(), 64);
+
+            THEN("each key's first read logs an info line with change=new, so a monitor keyed by name sees both")
+            {
+                REQUIRE(first.has_value());
+                REQUIRE(second.has_value());
+                auto const text = capture.text();
+                CHECK(count_lines_with(text, {"<INFO>", "event=secret_file.loaded", "name=test.first_shared_key",
+                                              path_field, "change=new"}) == 1U);
+                CHECK(count_lines_with(text, {"<INFO>", "event=secret_file.loaded", "name=test.second_shared_key",
+                                              path_field, "change=new"}) == 1U);
+                CHECK(count_lines_with(text, {"change=unchanged"}) == 0U);
+            }
+        }
+    }
+}
+
 SCENARIO("A refused secret file read is not logged as a load", "[platform][secret_files][logging]")
 {
     GIVEN("a group-readable secret file and the console log captured at debug")

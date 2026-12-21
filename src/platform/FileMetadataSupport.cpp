@@ -80,8 +80,11 @@ namespace
                                              SecretFileIdentity const&) noexcept -> bool = default;
     };
 
+    // Remembered per configuration key and path, so two keys that name one file
+    // (two listeners sharing a TLS key) each log their own first read (ADR-0888).
     struct SeenSecretFile final
     {
+        std::string name{};
         std::string path{};
         SecretFileIdentity identity{};
     };
@@ -120,15 +123,16 @@ namespace
         unchanged,
     };
 
-    // Records the identity read for `path` and says how it compares with the
-    // last read. One lock covers the lookup and the update, so concurrent first
-    // reads of one file give exactly one `added`.
-    [[nodiscard]] auto remember_secret_file(std::string_view path,
+    // Records the identity read for `path` under `name` and says how it compares
+    // with the last read under that name and path. One lock covers the lookup
+    // and the update, so concurrent first reads of one file give exactly one
+    // `added`.
+    [[nodiscard]] auto remember_secret_file(std::string_view name, std::string_view path,
                                             SecretFileIdentity const& identity) -> SecretFileChange
     {
         auto const lock = std::scoped_lock{seen_secret_files_mutex};
-        auto const seen = std::ranges::find_if(seen_secret_files, [path](SeenSecretFile const& entry) {
-            return entry.path == path;
+        auto const seen = std::ranges::find_if(seen_secret_files, [name, path](SeenSecretFile const& entry) {
+            return entry.name == name && entry.path == path;
         });
         if (seen != seen_secret_files.end())
         {
@@ -143,7 +147,7 @@ namespace
         {
             seen_secret_files.erase(seen_secret_files.begin());
         }
-        seen_secret_files.push_back(SeenSecretFile{std::string{path}, identity});
+        seen_secret_files.push_back(SeenSecretFile{std::string{name}, std::string{path}, identity});
         return SecretFileChange::added;
     }
 
@@ -151,7 +155,7 @@ namespace
     // path, never its content (ADR-0888).
     auto log_secret_file_loaded(std::string_view name, std::string_view path, struct stat const& info) -> void
     {
-        auto const change = remember_secret_file(path, secret_file_identity(info));
+        auto const change = remember_secret_file(name, path, secret_file_identity(info));
         auto const change_text = change == SecretFileChange::added     ? std::string{"new"}
                                  : change == SecretFileChange::changed ? std::string{"changed"}
                                                                        : std::string{"unchanged"};
@@ -257,6 +261,7 @@ auto open_secure_secret_file(std::string_view path) -> std::optional<core::FileD
 
 auto read_secure_secret_file(core::FileDescriptor const& file, std::string_view name, std::string_view path,
                              std::size_t max_bytes) -> std::optional<core::SecretBuffer>
+try
 {
     struct stat info
     {
@@ -268,9 +273,17 @@ auto read_secure_secret_file(core::FileDescriptor const& file, std::string_view 
     }
     return secret;
 }
+catch (std::bad_alloc const&)
+{
+    // Recording the load allocates. A load that cannot be logged is refused,
+    // like any other allocation failure here: the secret is wiped and the
+    // caller gets its normal unavailable-secret answer (ADR-0888).
+    return std::nullopt;
+}
 
 auto read_secure_secret_file(std::string_view name, std::string_view path,
                              std::size_t max_bytes) -> std::optional<core::SecretBuffer>
+try
 {
     struct stat info
     {
@@ -281,6 +294,13 @@ auto read_secure_secret_file(std::string_view name, std::string_view path,
         log_secret_file_loaded(name, path, info);
     }
     return secret;
+}
+catch (std::bad_alloc const&)
+{
+    // Recording the load allocates. A load that cannot be logged is refused,
+    // like any other allocation failure here: the secret is wiped and the
+    // caller gets its normal unavailable-secret answer (ADR-0888).
+    return std::nullopt;
 }
 
 auto read_secure_secret_line(std::string_view name, std::string_view path,

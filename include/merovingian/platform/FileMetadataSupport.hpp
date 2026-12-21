@@ -25,8 +25,9 @@ namespace merovingian::platform
 // may be secret. A successful read logs `secret_file.loaded` under the
 // `secret_files` module with `name`, `path` and `change`: at info when the file
 // is new to this process or its identity (device, inode, size, modification
-// and change times) differs from the last read of that path, at debug when it
-// is unchanged. A refused read logs nothing here; the caller reports it. The
+// and change times) differs from the last read under that name and path, at
+// debug when it is unchanged. A refused read logs nothing here; the caller
+// reports it. A load that cannot be logged (allocation failure) is refused. The
 // content is never logged.
 [[nodiscard]] auto read_secure_secret_file(core::FileDescriptor const& file, std::string_view name,
                                            std::string_view path,
