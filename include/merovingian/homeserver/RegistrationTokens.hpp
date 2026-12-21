@@ -59,6 +59,13 @@ inline constexpr auto max_registration_token_uses = std::uint64_t{100000U};
 [[nodiscard]] auto claim_registration_token_use(HomeserverRuntime& runtime, std::string_view token)
     -> std::optional<std::string>;
 
+// Whether a use already taken by `claim_registration_token_use` may still create its account: the token `token_id` is
+// still stored (not revoked) and not expired. Registration asks this again, under the lock, after the password hash
+// and just before the account commits, because the lock is released while the password is hashed and a revoke or the
+// expiry can come in that time. Its use count is not judged: the claimed use is already in it.
+[[nodiscard]] auto registration_token_use_still_holds(HomeserverRuntime const& runtime, std::string_view token_id)
+    -> bool;
+
 // Gives back a use taken by `claim_registration_token_use` for an account that was not created. Does nothing when the
 // token is gone (revoked meanwhile) or has no use counted; a failed commit is logged and leaves the use counted, which
 // errs towards fewer registrations.

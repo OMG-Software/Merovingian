@@ -266,6 +266,10 @@ struct HomeserverRuntime final
     // registration token clock and moves a token to its expiry exactly, without sleeping (ADR-0886). Always empty in
     // production.
     std::optional<std::uint64_t> test_registration_token_clock_ms{};
+    // Test-only: called by account creation while the password is hashed, with runtime.mutex released, so a test can
+    // revoke or expire a claimed registration token as a concurrent request would (ADR-0886). Always empty in
+    // production.
+    std::function<void()> test_registration_password_hash_hook{};
     // What each local account's devices last asked of its presence, and when its presence last changed (ADR-0875,
     // ADR-0876). In memory only, bounded. Guarded by `mutex`. Takes its time from `presence_limit_clock_ms`.
     AccountPresenceTracker presence_tracker{};

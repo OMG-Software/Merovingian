@@ -21,12 +21,11 @@ namespace merovingian::database
 inline constexpr auto max_registration_tokens = std::size_t{1024U};
 // Caps on a row's text fields, enforced where a row is stored and where it is read back.
 inline constexpr auto max_registration_token_id_bytes = std::size_t{64U};
-inline constexpr auto max_registration_token_hash_bytes = std::size_t{128U};
 inline constexpr auto max_registration_token_creator_bytes = std::size_t{255U};
 
-// Whether `row` may be stored: a token ID of lowercase hex digits, a hash with the registration-token prefix, a
-// creator with no NUL byte, each within its cap; an expiry after the creation time; and, with a use limit, no more
-// uses completed than allowed.
+// Whether `row` may be stored: a token ID of lowercase hex digits within its cap; a hash of the registration-token
+// prefix and exactly `auth::registration_token_hash_digest_hex_size` lowercase hex digits; a creator with no NUL byte
+// within its cap; an expiry after the creation time; and, with a use limit, no more uses completed than allowed.
 [[nodiscard]] auto registration_token_is_storable(PersistentRegistrationToken const& row) noexcept -> bool;
 
 // Whether `row` can register an account at `now_ms`: before its expiry and, with a use limit, not used up.

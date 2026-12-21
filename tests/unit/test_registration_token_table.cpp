@@ -12,6 +12,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -25,7 +26,8 @@ using db::PersistentRegistrationToken;
 
 [[nodiscard]] auto hash_of(char digit) -> std::string
 {
-    return std::string{merovingian::auth::registration_token_hash_prefix} + std::string(64U, digit);
+    return std::string{merovingian::auth::registration_token_hash_prefix} +
+           std::string(merovingian::auth::registration_token_hash_digest_hex_size, digit);
 }
 
 [[nodiscard]] auto token_row(std::string token_id, char hash_digit, std::uint64_t expires_ms = 2'000U,
@@ -84,11 +86,16 @@ SCENARIO("A registration token row is storable only inside its rules", "[databas
                                      row.token_hash.back() = 'F';
                                      return row;
                                  }()},
-                         RowCase{"an over-long hash",
+                         RowCase{"a hash one hex digit too long",
                                  [] {
                                      auto row = token_row("0a", 'a');
-                                     row.token_hash = std::string{merovingian::auth::registration_token_hash_prefix} +
-                                                      std::string(db::max_registration_token_hash_bytes, 'a');
+                                     row.token_hash.push_back('a');
+                                     return row;
+                                 }()},
+                         RowCase{"a hash one hex digit too short",
+                                 [] {
+                                     auto row = token_row("0a", 'a');
+                                     row.token_hash.pop_back();
                                      return row;
                                  }()},
                          RowCase{"an empty creator",

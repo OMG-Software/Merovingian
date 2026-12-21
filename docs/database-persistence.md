@@ -184,7 +184,7 @@ value. Test fixtures that do not exercise persistence select it through
     the counts whole numbers, as decimal text). No index: the table holds at most 1024 live rows and is read whole at
     start-up. `token_hash` is `registration-token-hash:v1:` and a keyed BLAKE2b hash; the token itself is never stored.
   - Caps, enforced by `store_registration_token` and again when hydrating (`RegistrationTokenTable.hpp`): `token_id`
-    1 to 64 bytes, `token_hash` 1 to 128 bytes with the prefix, `created_by` 1 to 255 bytes, no NUL byte, `expires_ms`
+    1 to 64 bytes, `token_hash` the prefix and exactly 64 lowercase hex digits, `created_by` 1 to 255 bytes, no NUL byte, `expires_ms`
     after `created_ms`, and `uses_completed` not over a non-zero `uses_allowed`. A row outside them is refused, never
     repaired. A row is live while `now < expires_ms` and it has a use left (`registration_token_is_live`).
   - Writes (`RegistrationTokenStore.hpp`, bound parameters only, the hash bound as sensitive, memory changed only after

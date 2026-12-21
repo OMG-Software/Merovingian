@@ -24,7 +24,9 @@
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
+#include "merovingian/homeserver/LocalUser.hpp"
 #include "merovingian/homeserver/MintedRegistrationToken.hpp"
+#include "merovingian/homeserver/RegistrationTokenRevocation.hpp"
 #include "merovingian/homeserver/RegistrationTokens.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -506,6 +508,69 @@ SCENARIO("A revoked registration token registers nothing more", "[registration-t
             {
                 REQUIRE(refused.status == 403U);
                 REQUIRE(is_valid(runtime, minted.token));
+            }
+        }
+    }
+}
+
+SCENARIO("A registration token revoked or expired while the password is hashed creates no account",
+         "[registration-token][revoke][expiry][race]")
+{
+    GIVEN("a minted token, and a registration that reaches the password hash with the token use claimed")
+    {
+        auto started = merovingian::homeserver::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const admin = admin_login(runtime);
+        auto const minted = mint(runtime, admin);
+
+        WHEN("the administrator revokes the token while the password is hashed")
+        {
+            // The hook runs with runtime.mutex released, as a concurrent revoke request would.
+            runtime.homeserver.test_registration_password_hash_hook = [&runtime, &minted]() {
+                auto const guard = std::lock_guard{runtime.homeserver.mutex};
+                auto const revoked = merovingian::homeserver::revoke_registration_token(
+                    runtime.homeserver, "@admin:example.org", minted.token_id);
+                REQUIRE(revoked == merovingian::homeserver::RegistrationTokenRevocation::revoked);
+            };
+            auto const status = register_with(runtime, "racer", minted.token);
+            runtime.homeserver.test_registration_password_hash_hook = {};
+
+            THEN("the registration is refused with 403 and no account exists")
+            {
+                REQUIRE(status == 403U);
+                auto const& users = runtime.homeserver.database.users;
+                REQUIRE(std::ranges::none_of(users, [](merovingian::homeserver::LocalUser const& user) {
+                    return user.user_id == "@racer:example.org";
+                }));
+                auto const body = std::string{R"({"type":"m.login.password","identifier":{"type":"m.id.user",)"
+                                              R"("user":"@racer:example.org"},"password":")"} +
+                                  std::string{password} + R"("})";
+                REQUIRE(send(runtime, "POST", "/_matrix/client/v3/login", {}, body).status == 403U);
+            }
+        }
+
+        WHEN("the token expires while the password is hashed")
+        {
+            runtime.homeserver.test_registration_token_clock_ms = static_cast<std::uint64_t>(minted.created_ms);
+            runtime.homeserver.test_registration_password_hash_hook = [&runtime, &minted]() {
+                auto const guard = std::lock_guard{runtime.homeserver.mutex};
+                runtime.homeserver.test_registration_token_clock_ms = static_cast<std::uint64_t>(minted.expires_ms);
+            };
+            auto const status = register_with(runtime, "slow", minted.token);
+            runtime.homeserver.test_registration_password_hash_hook = {};
+
+            THEN("the registration is refused with 403, no account exists and no use is counted")
+            {
+                REQUIRE(status == 403U);
+                auto const& users = runtime.homeserver.database.users;
+                REQUIRE(std::ranges::none_of(users, [](merovingian::homeserver::LocalUser const& user) {
+                    return user.user_id == "@slow:example.org";
+                }));
+                auto const* row =
+                    runtime.homeserver.database.persistent_store.registration_tokens.find(minted.token_id);
+                REQUIRE(row != nullptr);
+                REQUIRE(row->uses_completed == 0U);
             }
         }
     }

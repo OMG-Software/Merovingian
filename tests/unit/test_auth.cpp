@@ -498,6 +498,7 @@ SCENARIO("Auth registration token hashing is keyed, labelled and deterministic",
                 REQUIRE(other.value_or(std::string{}) != first_hash);
                 REQUIRE(as_access_token.has_value());
                 auto const digest = first_hash.substr(merovingian::auth::registration_token_hash_prefix.size());
+                REQUIRE(digest.size() == merovingian::auth::registration_token_hash_digest_hex_size);
                 REQUIRE(as_access_token.value_or(std::string{}).find(digest) == std::string::npos);
             }
         }

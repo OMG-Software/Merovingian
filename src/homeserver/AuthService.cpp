@@ -687,9 +687,11 @@ namespace
         return refused;
     }
 
+    // `claimed_registration_token_id`, when not empty, names the registration token whose use `register_password_account`
+    // claimed for this account: the account commits only if that token still holds once the password is hashed.
     [[nodiscard]] auto make_user(HomeserverRuntime& runtime, std::string_view localpart, std::string_view password,
-                                 bool admin, std::string_view audit_outcome, bool enforce_password_policy = true)
-        -> OperationResult
+                                 bool admin, std::string_view audit_outcome, bool enforce_password_policy = true,
+                                 std::string_view claimed_registration_token_id = {}) -> OperationResult
     {
         auto const user_id = user_id_from_localpart(runtime.config.server().server_name, localpart);
         if (!auth::user_id_is_valid(user_id))
@@ -730,6 +732,10 @@ namespace
         }
         auto const password_hash = [&]() {
             auto const released = merovingian::homeserver::RuntimeLockRelease{};
+            if (runtime.test_registration_password_hash_hook)
+            {
+                runtime.test_registration_password_hash_hook();
+            }
             return auth::hash_password(password);
         }();
         if (!password_hash.has_value())
@@ -743,6 +749,19 @@ namespace
         if (find_user(runtime.database, user_id) != nullptr)
         {
             return make_operation_result(false, {}, "user already exists");
+        }
+        // The claimed registration token was judged before the lock was released. An administrator may have revoked
+        // it, or it may have expired, while the password was hashed: judge it again now, with the lock held until the
+        // account commits, so a revoked or expired token never creates an account (ADR-0886).
+        if (!claimed_registration_token_id.empty() &&
+            !registration_token_use_still_holds(runtime, claimed_registration_token_id))
+        {
+            log_diagnostic("registration.token_lapsed_during_hash",
+                           {
+                               {"token_id", std::string{claimed_registration_token_id}, false}
+            },
+                           observability::LogEventSeverity::warning);
+            return make_operation_result(false, {}, "registration token rejected", 403U);
         }
         // The account and its empty profile (so GET /profile returns real data from first login) commit together.
         if (!database::store_user_with_profile(runtime.database.persistent_store,
@@ -1190,7 +1209,8 @@ namespace
 
         // ADR-0886: a token is valid only while it is unexpired and not used up. Its use is counted before the
         // account is made (make_user releases runtime.mutex to hash the password, so two registrations could
-        // otherwise both pass a one-use token), and given back if the account is not made.
+        // otherwise both pass a one-use token), and given back if the account is not made. make_user judges the token
+        // again, under the lock, just before the account commits, so a revoke or the expiry during the hash wins.
         auto claimed = std::optional<std::string>{};
         if (registration.require_token)
         {
@@ -1204,7 +1224,8 @@ namespace
             }
         }
 
-        auto made = make_user(runtime, localpart, password, false, "created");
+        auto const claimed_id = claimed.has_value() ? std::string_view{*claimed} : std::string_view{};
+        auto made = make_user(runtime, localpart, password, false, "created", true, claimed_id);
         if (!made.ok && claimed.has_value())
         {
             auto const guard = std::lock_guard{runtime.mutex};

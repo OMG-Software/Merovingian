@@ -196,6 +196,12 @@ auto claim_registration_token_use(HomeserverRuntime& runtime, std::string_view t
     return token_id;
 }
 
+auto registration_token_use_still_holds(HomeserverRuntime const& runtime, std::string_view token_id) -> bool
+{
+    auto const* row = runtime.database.persistent_store.registration_tokens.find(token_id);
+    return row != nullptr && registration_token_clock_ms(runtime) < row->expires_ms;
+}
+
 auto release_registration_token_use(HomeserverRuntime& runtime, std::string_view token_id) -> void
 {
     auto const* row = runtime.database.persistent_store.registration_tokens.find(token_id);

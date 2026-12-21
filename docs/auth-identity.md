@@ -229,9 +229,10 @@ production-gated.
   `src/homeserver/RegistrationTokens.cpp`): 32 random bytes, returned once as 43 characters of
   URL-safe base64, inside the spec's opaque-identifier grammar. Every token has an expiry: 24 hours
   by default, from one minute to at most 48 hours, and no setting removes or widens the cap. A token
-  may carry a use limit (`uses_allowed`, 0 for none, at most 100 000). The `registration_tokens`
-  table (migration 006) keeps only `hash_registration_token`, a keyed BLAKE2b hash under the v4
-  token key with its own domain label, never the token. A slow hash is not needed: the server makes
+  may carry a use limit (`uses_allowed`, 0 for none, at most 100 000). The `token_hash` column of
+  the `registration_tokens` table (migration 006) keeps only the output of
+  `auth::hash_registration_token`: the prefix `registration-token-hash:v1:` and the 64 hex digits of
+  a keyed BLAKE2b hash under the v4 token key with its own domain label, never the token. A slow hash is not needed: the server makes
   the 256-bit token, so it cannot be guessed offline. Lookup uses a digest index and confirms each
   candidate with `crypto::constant_time_equal`. `GET /_merovingian/admin/registration_tokens` lists
   tokens without the token or hash; `DELETE …/{tokenId}` revokes one. Mint and revoke each commit a
@@ -239,7 +240,10 @@ production-gated.
 - A registration takes one use of its token before the account is created
   (`claim_registration_token_use`, under `runtime.mutex`, committed before `make_user` releases the
   lock to hash the password), so two concurrent registrations cannot spend one last use twice. A
-  registration that then fails gives the use back (`release_registration_token_use`). An unknown,
+  registration that then fails gives the use back (`release_registration_token_use`). Once the
+  password is hashed and the lock is held again, `make_user` asks
+  `registration_token_use_still_holds` before the account commits: a token revoked or expired while
+  the password was hashed creates no account, and the use is given back. An unknown,
   expired, used-up or revoked token is the same `403 M_FORBIDDEN`. The
   `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint
   (`registration_token_is_valid`) answers whether a token would register an account now and spends

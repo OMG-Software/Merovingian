@@ -108,6 +108,9 @@ auto hash_access_token_v4(std::string_view token, merovingian::crypto::TokenHmac
     return "token-hash:v4:" + *digest;
 }
 
+static_assert(registration_token_hash_digest_hex_size == std::size_t{crypto_generichash_BYTES} * 2U,
+              "a stored registration-token hash holds the hex of one generic-hash digest");
+
 auto hash_registration_token(std::string_view token, merovingian::crypto::TokenHmacKey const& key)
     -> std::optional<std::string>
 {

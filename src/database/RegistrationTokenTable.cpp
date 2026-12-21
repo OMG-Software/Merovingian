@@ -34,8 +34,8 @@ auto registration_token_is_storable(PersistentRegistrationToken const& row) noex
     auto const id_ok =
         !row.token_id.empty() && row.token_id.size() <= max_registration_token_id_bytes && is_lower_hex(row.token_id);
     auto const hash = std::string_view{row.token_hash};
-    auto const hash_ok = hash.size() > auth::registration_token_hash_prefix.size() &&
-                         hash.size() <= max_registration_token_hash_bytes &&
+    auto const hash_ok = hash.size() == auth::registration_token_hash_prefix.size() +
+                                            auth::registration_token_hash_digest_hex_size &&
                          hash.starts_with(auth::registration_token_hash_prefix) &&
                          is_lower_hex(hash.substr(auth::registration_token_hash_prefix.size()));
     auto const creator_ok = !row.created_by.empty() && row.created_by.size() <= max_registration_token_creator_bytes &&

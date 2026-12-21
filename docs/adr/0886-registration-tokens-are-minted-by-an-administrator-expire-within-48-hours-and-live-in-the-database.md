@@ -108,4 +108,8 @@ The rules the code depends on:
 ## Links
 
 * Refines [ADR-0879](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
+* Supersedes in part [ADR-0090](0090-bound-argon2id-work-with-admission.md): registration tokens are no longer
+  verified with Argon2id, so token checks take no admission slot
+* Supersedes in part [ADR-0814](0814-the-registration-page-applies-the-legacy-registration-settings.md): its
+  `token_file` setting is retired
 * Follows the operator-route table of [ADR-0504](0504-the-operator-route-table-is-the-only-list-of-operator-routes.md)

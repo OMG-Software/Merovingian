@@ -59,6 +59,11 @@ a slot before running the Argon2id verification outside the runtime mutex. If
 no slot is available they return 429 before any hash work is performed and do
 not increment the per-account failed-login counter.
 
+*Superseded in part by [ADR-0886](0886-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md):
+a registration token is no longer verified with Argon2id. It is a 256-bit secret the server drew, kept as a keyed
+BLAKE2b hash, so the `validity` endpoint and the token check of `/register` take no admission slot. The password
+hash of a new account still takes one.*
+
 ### Positive Consequences
 
 * The global runtime mutex is never held during bounded Argon2id work.

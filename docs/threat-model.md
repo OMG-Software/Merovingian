@@ -2509,7 +2509,7 @@ classes); an empty password never passes and validation refuses a zero minimum; 
 CRITICAL on every start and needs a restart, so a reload cannot loosen it unannounced; the failed-login throttle
 (AUTH-2) still bounds guessing. Residual risk: a deliberately weakened policy is the operator's choice.
 
-### A registration token that never expired (1.1.3, CASA G1, ADR-0886)
+### A registration token that never expired (1.1.3, CASA 1.1.2 and G1, ADR-0886)
 
 - **Threat:** the one registration token in `security.registration.token_file`, written by the packages at install
   time, never expired and had no use limit. Anyone who once saw it (a leaked message, a backup, a former operator)
@@ -2517,7 +2517,9 @@ CRITICAL on every start and needs a restart, so a reload cannot loosen it unanno
   within 48 hours.
 - **Mitigation:** an administrator mints each token through `POST /_merovingian/admin/registration_tokens`. Every token
   expires (24 hours by default, 48 hours at most, with no setting that removes the cap) and may carry a use limit. A use
-  is counted in the database before the account is created, so concurrent registrations cannot overspend a token. The
+  is counted in the database before the account is created, so concurrent registrations cannot overspend a token, and
+  the token is judged again under the lock just before the account commits, so a revoke or the expiry during the
+  password hash wins. The
   database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is a
   startup error and the packages write no token.
 - **Residual risk:** an administrator account can mint tokens, and administrator routes still have no second factor
