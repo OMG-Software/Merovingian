@@ -194,7 +194,8 @@ SCENARIO("PostgreSQL diagnostics never include connection options", "[database][
 }
 
 // The project's minimum is TLS 1.3 on every connection (ADR-0880), above CASA 4.1.1's TLS 1.2. A connection string
-// may repeat the floor, but never lower it, on a remote or a local destination alike.
+// may repeat the floor, but never lower it, on a remote or a local destination alike. A keyword given with an empty
+// value is a setting too, and is refused like any other value that is not TLSv1.3.
 SCENARIO("PostgreSQL connection options that lower the TLS 1.3 floor are refused", "[database][tls][casa]")
 {
     GIVEN("remote and local destinations that set ssl_min_protocol_version or ssl_max_protocol_version")
@@ -203,13 +204,13 @@ SCENARIO("PostgreSQL connection options that lower the TLS 1.3 floor are refused
 
         WHEN("the policy validates them")
         {
-            THEN("any floor or ceiling other than TLS 1.3 is refused, and TLS 1.3 itself is admitted")
+            THEN("any floor or ceiling other than TLS 1.3, empty included, is refused, and TLS 1.3 itself is admitted")
             {
                 for (auto const* const destination : destinations)
                 {
                     auto const base = std::string{destination};
                     for (auto const* const lower :
-                         std::array{"TLSv1", "TLSv1.1", "TLSv1.2", "tlsv1.2", "SSLv3", "TLSv1.4"})
+                         std::array{"TLSv1", "TLSv1.1", "TLSv1.2", "tlsv1.2", "SSLv3", "TLSv1.4", "", "''"})
                     {
                         auto const floor = validate_postgresql_conninfo_with(base, "ssl_min_protocol_version", lower);
                         auto const ceiling = validate_postgresql_conninfo_with(base, "ssl_max_protocol_version", lower);
@@ -227,6 +228,9 @@ SCENARIO("PostgreSQL connection options that lower the TLS 1.3 floor are refused
                 auto const uri = merovingian::database::validate_postgresql_conninfo(
                     "postgresql://db.example.org/matrix?sslmode=verify-full&ssl_min_protocol_version=TLSv1.2");
                 REQUIRE_FALSE(uri.allowed);
+                auto const empty_uri = merovingian::database::validate_postgresql_conninfo(
+                    "postgresql://db.example.org/matrix?sslmode=verify-full&ssl_max_protocol_version=");
+                REQUIRE_FALSE(empty_uri.allowed);
             }
         }
     }

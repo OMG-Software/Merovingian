@@ -40,7 +40,8 @@ whatever the system configuration is and adds no option a TLS backend may not of
 * Every PostgreSQL connection is opened with `ssl_min_protocol_version=TLSv1.3`, added by
   `postgresql_connection_parameters` after the options of the connection string, so the environment and libpq's
   default never apply. `validate_postgresql_conninfo` refuses a connection string whose `ssl_min_protocol_version` or
-  `ssl_max_protocol_version` is anything but `TLSv1.3`, local or remote: a string may repeat the floor, never move it.
+  `ssl_max_protocol_version` is anything but `TLSv1.3`, local or remote, an empty value included: a string may repeat
+  the floor, never move it.
   The floor has no effect on a connection that uses no TLS (a local socket, or `sslmode=disable` to a local host).
 * TLS 1.3's suites are the library's defaults. Every TLS 1.3 suite is an AEAD suite with ephemeral key exchange, so
   none is weak in the way the TLS 1.2 list guards against. OpenSSL enables `TLS_AES_256_GCM_SHA384`,

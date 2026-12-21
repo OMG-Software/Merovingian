@@ -95,7 +95,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * Every TLS connection requires TLS 1.3: the listeners, outbound requests and SMTP pin it in code and fail closed,
   and PostgreSQL connections carry `ssl_min_protocol_version=TLSv1.3` (CASA G4 closed, ADR-0880, ADR-0882).
 * A PostgreSQL connection string that sets `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
-  `TLSv1.3` is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
+  `TLSv1.3`, empty included, is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
 * Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
   backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 

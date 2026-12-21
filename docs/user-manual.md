@@ -1392,7 +1392,7 @@ Every PostgreSQL connection, local or remote, is opened with
 `ssl_min_protocol_version=TLSv1.3` (ADR-0880, ADR-0882): the server must offer
 TLS 1.3 whenever the connection uses TLS. A connection string that sets
 `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
-`TLSv1.3` is refused before connecting, and `PGSSLMINPROTOCOLVERSION` is
+`TLSv1.3`, an empty value included, is refused before connecting, and `PGSSLMINPROTOCOLVERSION` is
 ignored. A PostgreSQL server that offers only TLS 1.2 can no longer be reached:
 its OpenSSL must support TLS 1.3 (OpenSSL 1.1.1 or newer), and its
 `ssl_max_protocol_version`, if set, must not be below `TLSv1.3`.

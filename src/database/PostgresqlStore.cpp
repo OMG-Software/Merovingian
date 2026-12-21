@@ -161,20 +161,29 @@ namespace
     };
     using ConninfoOptions = std::unique_ptr<PQconninfoOption, ConninfoDeleter>;
 
-    [[nodiscard]] auto option_value(PQconninfoOption const* options, std::string_view keyword) -> std::string_view
+    // The value of a keyword the string names, empty included; nullopt when the string does not name it. libpq leaves
+    // val null for a keyword it did not see and sets it to "" for `keyword=`.
+    [[nodiscard]] auto named_option_value(PQconninfoOption const* options, std::string_view keyword)
+        -> std::optional<std::string_view>
     {
         if (options == nullptr)
         {
-            return {};
+            return std::nullopt;
         }
         for (auto const* option = options; option->keyword != nullptr; ++option)
         {
             if (keyword == option->keyword && option->val != nullptr)
             {
-                return option->val;
+                return std::string_view{option->val};
             }
         }
-        return {};
+        return std::nullopt;
+    }
+
+    // As named_option_value, but a keyword the string does not name reads as empty.
+    [[nodiscard]] auto option_value(PQconninfoOption const* options, std::string_view keyword) -> std::string_view
+    {
+        return named_option_value(options, keyword).value_or(std::string_view{});
     }
 
     // libpq's name for TLS 1.3, the only floor and ceiling a connection may carry (ADR-0880).
@@ -1938,11 +1947,12 @@ auto validate_postgresql_conninfo(std::string_view conninfo) -> PostgresqlConnec
     }
     // The project's floor is TLS 1.3 on every connection (ADR-0880). open_postgresql_connection always passes
     // ssl_min_protocol_version=TLSv1.3, so a string may repeat it but never set another floor or a lower ceiling.
+    // An empty value is a setting too: it is refused, not read as "not given".
     for (auto const keyword :
          {std::string_view{"ssl_min_protocol_version"}, std::string_view{"ssl_max_protocol_version"}})
     {
-        auto const value = option_value(options.get(), keyword);
-        if (!value.empty() && !equals_ignoring_ascii_case(value, postgresql_tls_floor))
+        auto const value = named_option_value(options.get(), keyword);
+        if (value.has_value() && !equals_ignoring_ascii_case(*value, postgresql_tls_floor))
         {
             return {false, "PostgreSQL connections require TLS 1.3; ssl_min_protocol_version and "
                            "ssl_max_protocol_version may only be TLSv1.3"};
