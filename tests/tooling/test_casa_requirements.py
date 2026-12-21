@@ -12,7 +12,8 @@ CASA_DOC = REPO_ROOT / "docs" / "casa-requirements.md"
 
 # Every requirement of the App Defense Alliance CASA specification v2.1.1
 # (2026-06-03), by its CASA number. A new CASA version changes this list and the
-# document together.
+# document together, and EXPECTED_REQUIREMENT_COUNT with them.
+EXPECTED_REQUIREMENT_COUNT = 55
 CASA_REQUIREMENTS = (
     "1.1.1", "1.1.2", "1.1.3", "1.2.1", "1.3.1", "1.3.2", "1.3.3", "1.3.4",
     "2.1.1", "2.2.1", "2.2.2", "2.2.3", "2.3.1", "2.3.2", "2.3.3", "2.3.4", "2.4.1",
@@ -68,7 +69,7 @@ def document_problems(text: str, root: Path) -> list[str]:
         if row is None:
             problems.append(f"CASA {requirement} has no row")
             continue
-        if len(row) < 6:
+        if len(row) != 6:
             problems.append(f"CASA {requirement} row has {len(row)} cells, expected 6")
             continue
         status = row[3].strip("*")
@@ -76,8 +77,10 @@ def document_problems(text: str, root: Path) -> list[str]:
             problems.append(f"CASA {requirement} has status {status!r}, expected one of {list(STATUSES)}")
         if status == "Gap" and requirement not in gap_listed:
             problems.append(f"CASA {requirement} is a Gap but is not in the gap list")
-        if not row[5]:
-            problems.append(f"CASA {requirement} names no evidence")
+        if status != "Gap" and requirement in gap_listed:
+            problems.append(f"the gap list names CASA {requirement}, whose status is {status!r}, not Gap")
+        if not EVIDENCE_PATH.search(row[5]):
+            problems.append(f"CASA {requirement} names no repository file as evidence")
     for requirement in rows:
         if requirement not in CASA_REQUIREMENTS:
             problems.append(f"CASA {requirement} is not a CASA v2.1.1 requirement")
@@ -111,6 +114,13 @@ def full_rows(status_of: dict[str, str] | None = None, evidence: str = "`meson.b
 
 
 class CasaDocumentShapeTests(unittest.TestCase):
+    def test_the_requirement_list_has_every_casa_requirement_once(self) -> None:
+        # GIVEN the list of CASA v2.1.1 requirements this test holds the document to.
+        # WHEN it is counted.
+        # THEN it has all 55 requirements, each once, so a dropped entry cannot shrink the check.
+        self.assertEqual(len(CASA_REQUIREMENTS), EXPECTED_REQUIREMENT_COUNT)
+        self.assertEqual(len(set(CASA_REQUIREMENTS)), EXPECTED_REQUIREMENT_COUNT)
+
     def test_the_casa_document_holds_its_shape(self) -> None:
         # GIVEN the CASA requirements document as committed.
         text = CASA_DOC.read_text(encoding="utf-8")
@@ -210,7 +220,39 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(sample(rows, []), REPO_ROOT)
 
         # THEN the empty evidence is reported.
-        self.assertIn("CASA 5.1.8 names no evidence", problems)
+        self.assertIn("CASA 5.1.8 names no repository file as evidence", problems)
+
+    def test_prose_only_evidence_is_reported_even_when_other_rows_name_files(self) -> None:
+        # GIVEN one row whose evidence is prose, while every other row names an existing file.
+        rows = [row if not row.startswith("| 3.3.1 |") else "| 3.3.1 | 4.3.1 | summary | Met | how | trust me |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN that row is reported, because evidence is checked per row.
+        self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+
+    def test_a_row_with_an_extra_cell_is_reported(self) -> None:
+        # GIVEN a row split into seven cells by a stray pipe.
+        rows = [row if not row.startswith("| 2.4.1 |") else "| 2.4.1 | 2.4.1 | sum | mary | Met | how | `meson.build` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the malformed row is reported.
+        self.assertIn("CASA 2.4.1 row has 7 cells, expected 6", problems)
+
+    def test_a_gap_list_entry_for_a_requirement_that_is_not_a_gap_is_reported(self) -> None:
+        # GIVEN a gap list that still names CASA 6.2.1 after its row was set to Met.
+        text = sample(full_rows(), ["| G6 | 6.2.1 | missing | plan |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the stale gap-list entry is reported.
+        self.assertIn("the gap list names CASA 6.2.1, whose status is 'Met', not Gap", problems)
 
 
 if __name__ == "__main__":

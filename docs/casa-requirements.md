@@ -46,13 +46,16 @@ and it wins if they disagree ([ADR-0879](adr/0879-casa-is-the-security-minimum-a
 
    If the work cannot be done without one of these, stop and ask the owner before raising the pull request. The
    owner's agreement and its reason are recorded in the pull request and, where it changes a row, in that row.
-4. **A failure against CASA blocks the change**, whatever its severity. A newly found gap is recorded in the
-   [gap list](#gaps), with its row set to Gap, and it is fixed before feature work.
+4. **A failure against CASA blocks the change**, whatever its severity: a change that makes a requirement fail, or
+   makes a gap worse, is not merged. A newly found gap is recorded in the [gap list](#gaps), with its row set to Gap,
+   and it is fixed before feature work. Recording a gap that the code already has is not a failure of the change that
+   records it, because it makes this document true. The gaps found by the first assessment, when this minimum was
+   adopted, are fixed before feature work in the same way.
 
 A change that strengthens a control, or closes a gap, updates the affected rows in the same pull request.
 `casa-requirements-tooling` (`tests/tooling/test_casa_requirements.py`) checks that every CASA v2.1.1 requirement has
-exactly one row with a defined status and evidence, that every Gap is in the gap list, and that every repository file
-named here exists. It cannot tell whether the evidence still proves the requirement: the author and the reviewer do
+exactly one well-formed row with a defined status, that each row names at least one repository file as evidence, that
+the gap list names exactly the requirements whose status is Gap, and that every repository file named here exists. It cannot tell whether the evidence still proves the requirement: the author and the reviewer do
 that.
 
 ## Statuses

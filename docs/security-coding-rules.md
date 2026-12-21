@@ -2036,6 +2036,17 @@ media-fetch-pool task.
   evaluate for continued relevance.
   Source: `security/AGENTS.md`.
 
+- **CASA v2.1.1 is the security minimum, and a rule that goes beyond it is still binding:
+  a change must not loosen it without the owner's agreement, asked for before the PR is
+  raised.** [`casa-requirements.md`](casa-requirements.md) gives each CASA requirement's
+  status and evidence; [its CASA minimum](casa-requirements.md#the-casa-minimum) is the
+  binding text (ADR-0879).
+  Why: many rules in this document are stricter than CASA, such as the TLS 1.3 minimum
+  (ADR-0880). Without this rule, "CASA still holds" could be read as leave to relax one of
+  them, and the project's security would drift down to the external minimum one change at a
+  time.
+  Source: `security/AGENTS.md`.
+
 - **Changes to the security rule set require a security review comment in the PR.**
   Why: this is the gate that prevents an unreviewed weakening of a security rule from
   merging quietly alongside an unrelated change.
