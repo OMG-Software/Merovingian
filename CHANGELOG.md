@@ -64,7 +64,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   smoke-test steps now show operators how to check that each public port refuses TLS 1.2.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
-* TLS 1.3 is the minimum on every connection, and every reverse-proxy example now accepts TLS 1.3 only (ADR-0880).
+* TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
+  documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 
 ## Security Fixes
 
