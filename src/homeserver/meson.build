@@ -106,7 +106,6 @@ homeserver_sources = files(
   'LiveKitTokenService.cpp',
   'TurnCredentials.cpp',
   'MinimalWorkerEnv.cpp',
-  'ServerProcessHardening.cpp',
   'TestOnlyProcessHardening.cpp',
   'WorkerIpcLimits.cpp',
   'WorkerPool.cpp',

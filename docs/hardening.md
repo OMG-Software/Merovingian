@@ -668,7 +668,7 @@ Linux receives the richest set of in-process controls.
 
 | Defence | Implementation | Notes |
 | --- | --- | --- |
-| seccomp-bpf syscall allowlist | `src/platform/SeccompHardening.cpp` | Installed by `homeserver::harden_server_process()`, the first step of `run_server()` in `main.cpp`, before listeners bind, and inside the thumbnail worker, always with `SECCOMP_FILTER_FLAG_TSYNC` so every existing thread is covered (ADR-0082). |
+| seccomp-bpf syscall allowlist | `src/platform/SeccompHardening.cpp` | Installed in `main.cpp` before listeners bind and inside the thumbnail worker, always with `SECCOMP_FILTER_FLAG_TSYNC` so every existing thread is covered (ADR-0082). |
 | Architecture guard | `src/platform/SeccompHardening.cpp` | Filter starts with an `AUDIT_ARCH_X86_64` or `AUDIT_ARCH_AARCH64` guard and fails closed on unsupported architectures. |
 | Fail-closed default | `src/platform/SeccompHardening.cpp` | Unlisted syscalls return `SECCOMP_RET_KILL_PROCESS`. |
 | No new privileges | `prctl(PR_SET_NO_NEW_PRIVS, 1, ...)` | Applied by `apply_seccomp_filter()` and `apply_runtime_hardening_controls()`. |

@@ -2,7 +2,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../support/ConsoleLogCapture.hpp"
-#include "merovingian/homeserver/ServerProcessHardening.hpp"
 #include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -26,18 +25,6 @@ SCENARIO("merovingian-server refuses to start, at CRITICAL, in a process left un
             THEN("it refuses and says why at CRITICAL")
             {
                 REQUIRE(refused);
-                REQUIRE(capture.has_line("CRITICAL", "test-only hardening opt-out is on in merovingian-server"));
-            }
-        }
-
-        WHEN("the server's first hardening step runs")
-        {
-            auto const capture = merovingian::tests::ConsoleLogCapture{};
-            auto const hardened = merovingian::homeserver::harden_server_process();
-
-            THEN("it refuses before it hardens anything, so the test process keeps running unhardened")
-            {
-                REQUIRE_FALSE(hardened);
                 REQUIRE(capture.has_line("CRITICAL", "test-only hardening opt-out is on in merovingian-server"));
             }
         }
