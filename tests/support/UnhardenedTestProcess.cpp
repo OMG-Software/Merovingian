@@ -5,8 +5,9 @@
 //
 // The scenarios start the runtime many times in one Catch2 process. The runtime
 // hardening plan is permanent for a process, so start_runtime() must not apply
-// it here. Every test executable that links the homeserver library lists this
-// file in its sources (`hardening-opt-out-tooling` checks it). The switch is
+// it here. Every Catch2 test executable that links the homeserver library lists
+// this file in its sources (`hardening-opt-out-tooling` checks it). The fuzz
+// targets never start the runtime, so they do not list it. The switch is
 // set during static initialisation, before main() runs any scenario; its flag
 // is constant-initialised, so the order of initialisation does not matter.
 //

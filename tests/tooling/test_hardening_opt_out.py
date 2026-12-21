@@ -11,6 +11,9 @@ calling `homeserver::test_only_leave_process_unhardened()`, which nothing under
 * no source under `src/` or `include/` names the variable, and the build and CI
   files no longer set it;
 * the seam is defined once and called only from the test support file;
+* every Catch2 test executable in `tests/meson.build` that links
+  `homeserver_lib` lists that file, and no fuzz target starts the runtime, so
+  the fuzz targets need no exception from the hardening plan;
 * the packaged-binary gate boots the server with the variable set, so every
   package job proves the packaged server ignores it;
 * when Meson passes the built executables as arguments, none of them contains
@@ -31,6 +34,8 @@ SEAM_SOURCE = REPO_ROOT / "src" / "homeserver" / "TestOnlyProcessHardening.cpp"
 SEAM_CALLER = REPO_ROOT / "tests" / "support" / "UnhardenedTestProcess.cpp"
 GATE_SCRIPT = REPO_ROOT / "scripts" / "check-startup-hardening-gate.sh"
 TEST_MESON = REPO_ROOT / "tests" / "meson.build"
+FUZZ_ROOT = REPO_ROOT / "tests" / "fuzz"
+RUNTIME_STARTERS = ("start_runtime(", "start_client_server(")
 CODE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx", ".inc", ".ipp"}
 
 # Meson passes the built executables as arguments. Read them before unittest
@@ -118,15 +123,28 @@ class SourceTests(unittest.TestCase):
         callers = files_naming(SEAM + "()", code_files(REPO_ROOT / "tests"))
         self.assertEqual(callers, [str(SEAM_CALLER.relative_to(REPO_ROOT))])
 
-    def test_every_test_executable_that_links_the_homeserver_library_leaves_itself_unhardened(self) -> None:
+    def test_every_catch2_test_executable_that_links_the_homeserver_library_leaves_itself_unhardened(self) -> None:
         # A test executable that calls start_runtime() without the seam would
         # harden its own process and break every later scenario. Each
-        # executable() call that links homeserver_lib lists the support file.
+        # executable() call in tests/meson.build that links homeserver_lib
+        # lists the support file. The fuzz targets are the other executables
+        # that link it; the next test keeps them from starting the runtime.
         linking = [call for call in executable_calls(TEST_MESON.read_text(encoding="utf-8")) if "homeserver_lib" in call]
         self.assertGreater(len(linking), 0)
         for call in linking:
             name = call.split("'", 2)[1]
             self.assertTrue("support/UnhardenedTestProcess.cpp" in call, f"{name} does not list support/UnhardenedTestProcess.cpp")
+
+    def test_no_fuzz_target_starts_the_runtime(self) -> None:
+        # The fuzz targets link homeserver_lib but do not list the support file:
+        # they never start the runtime, so nothing hardens their process. A fuzz
+        # target that needs the runtime must add the support file to its sources
+        # and change this test in the same change. Every code file under
+        # tests/fuzz is scanned, not only the current targets.
+        sources = code_files(FUZZ_ROOT)
+        self.assertGreater(len(sources), 0)
+        offenders = sorted({path for starter in RUNTIME_STARTERS for path in files_naming(starter, sources)})
+        self.assertEqual(offenders, [], "a fuzz target starts the runtime without support/UnhardenedTestProcess.cpp")
 
     def test_the_packaged_binary_gate_boots_the_server_with_the_variable_set(self) -> None:
         gate = GATE_SCRIPT.read_text(encoding="utf-8")

@@ -1023,11 +1023,13 @@ Hardening is exercised by automated tests:
 
 Because seccomp/pledge/unveil are permanent in-process, a test executable must
 not let `start_runtime()` harden the Catch2 process that runs all its scenarios.
-Each test executable that links the homeserver library calls
+Each Catch2 test executable that links the homeserver library calls
 `homeserver::test_only_leave_process_unhardened()` once, during static
 initialisation, from `tests/support/UnhardenedTestProcess.cpp`; `start_runtime()`
-then skips the plan and logs `hardening.test_disable` at info. No environment
-variable, config key or argument can do this (CASA 6.2.1,
+then skips the plan and logs `hardening.test_disable` at info. The fuzz targets
+never start the runtime, so they do not list that file; `hardening-opt-out-tooling`
+fails if a fuzz source calls `start_runtime()` or `start_client_server()`. No
+environment variable, config key or argument can do this (CASA 6.2.1,
 [ADR-0881](adr/0881-only-a-test-executable-can-leave-its-process-unhardened.md)):
 
 * no production source reads an opt-out, and `merovingian-server` always applies

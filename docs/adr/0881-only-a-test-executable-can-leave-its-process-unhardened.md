@@ -49,11 +49,13 @@ keeps the secure default and needs no change at the test call sites.
 * No production source names the variable. `merovingian-server` always applies its Linux runtime controls before
   the early self-check, and `start_runtime()` asks only `process_left_unhardened_for_tests()`.
 * The seam's flag is a constant-initialised atomic, so the support file can set it before `main()` with no
-  initialisation-order risk. Every test executable that links `homeserver_lib` lists the support file.
+  initialisation-order risk. Every Catch2 test executable in `tests/meson.build` that links `homeserver_lib` lists
+  the support file. The fuzz targets also link it but never start the runtime, so they do not list it.
 * As defence in depth, `run_server()` refuses to start, at CRITICAL, if the flag is ever on.
 * `hardening-opt-out-tooling` (`tests/tooling/test_hardening_opt_out.py`) fails if a source under `src/` or
   `include/` names the variable, if a build script or workflow still sets it, if anything but the seam's own files
-  under `src/` names the seam, if a test executable that links the homeserver library lacks the support file, or if
+  under `src/` names the seam, if a Catch2 test executable that links the homeserver library lacks the support file,
+  if any source under `tests/fuzz/` calls `start_runtime()` or `start_client_server()`, or if
   a built `merovingian-server`, `merovingian-fed-worker` or `merovingian-thumbnail-worker` contains the variable's
   name.
 * `scripts/check-startup-hardening-gate.sh` boots the packaged server with `MEROVINGIAN_TEST_DISABLE_HARDENING=1` in
@@ -71,8 +73,9 @@ keeps the secure default and needs no change at the test call sites.
 * The seam's code is still linked into the server (the library is shared), so the defence is that no production
   code calls it, checked by a source scan, plus the refusal in `run_server()`. Code that already runs inside the
   process could flip it, but such code has already won.
-* A new test executable that links the homeserver library must list `tests/support/UnhardenedTestProcess.cpp`. The
-  tooling test catches a missing entry, and a missing entry also fails loudly, because the first scenario hardens
+* A new Catch2 test executable that links the homeserver library must list `tests/support/UnhardenedTestProcess.cpp`.
+  A fuzz target that needs the runtime must list it too, and change the tooling test's fuzz check in the same change.
+  The tooling test catches a missing entry, and a missing entry also fails loudly, because the first scenario hardens
   the test process.
 
 ## Pros and Cons of the Options
