@@ -38,6 +38,7 @@
 #include "merovingian/homeserver/RetentionSweep.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
+#include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/media/ClamdScanner.hpp"
@@ -1222,6 +1223,15 @@ struct ListenerBinding final
 
 [[nodiscard]] auto run_server(BootstrapConfigResult const& result, ParsedArgs const& args) -> int
 {
+    // Only a test executable may leave its process unhardened (ADR-0881); no
+    // code in this binary turns the switch on. Refuse rather than serve if it
+    // is ever on, so a future caller cannot slip it into the server.
+    if (merovingian::homeserver::process_left_unhardened_for_tests())
+    {
+        LOG_CRITICAL("Startup refused: the test-only hardening opt-out is on in merovingian-server");
+        return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
+    }
+
     // Apply the seccomp-bpf syscall allowlist before listeners bind. On non-Linux
     // or kernels without CONFIG_SECCOMP_FILTER this is a no-op; the self-check
     // probe below will then report `unknown` rather than `enabled`.
@@ -1230,14 +1240,11 @@ struct ListenerBinding final
 #ifdef __linux__
     // Apply Linux runtime controls (core-dump policy, no_new_privs, capability
     // bounding) before the gate self-check so their probes report `enabled`.
-    // Skipped when MEROVINGIAN_TEST_DISABLE_HARDENING is set so in-process unit
-    // tests are not permanently restricted. start_client_server() also calls
+    // Always applied: nothing read from the environment can skip them
+    // (ADR-0881). start_client_server() also calls
     // apply_runtime_hardening_controls(); the double call is idempotent.
-    if (std::getenv("MEROVINGIAN_TEST_DISABLE_HARDENING") == nullptr)
-    {
-        std::ignore = merovingian::platform::apply_runtime_hardening_controls(
-            merovingian::platform::default_linux_hardening_profile());
-    }
+    std::ignore = merovingian::platform::apply_runtime_hardening_controls(
+        merovingian::platform::default_linux_hardening_profile());
 #endif
 
     // ADR-0082: the logger has started no thread so far (it writes synchronously

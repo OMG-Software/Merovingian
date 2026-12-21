@@ -280,11 +280,6 @@ if [ "$compile_only" -eq 1 ] || [ "$run_tests" -eq 0 ]; then
     exit 0
 fi
 
-# Runtime hardening (seccomp/pledge/unveil) is permanent in-process. The Catch2
-# test runner executes many scenarios in one process, so disable it for the
-# test suite while still applying it in production server binaries.
-export MEROVINGIAN_TEST_DISABLE_HARDENING=1
-
 # Meson does not read MESON_TEST_TIMEOUT_MULTIPLIER from the environment.
 # Translate the env var used by the sanitizers workflow into the matching
 # command-line flag so long-running integration tests get the extra time.
@@ -316,7 +311,7 @@ fi
 
 test_status=0
 # shellcheck disable=SC2086
-run env MEROVINGIAN_TEST_DISABLE_HARDENING=1 MEROVINGIAN_CATCH_REPORT_DIR="$skip_reports" meson test -C "$builddir" --print-errorlogs ${meson_test_timeout_args} ${meson_test_jobs_args} || test_status=$?
+run env MEROVINGIAN_CATCH_REPORT_DIR="$skip_reports" meson test -C "$builddir" --print-errorlogs ${meson_test_timeout_args} ${meson_test_jobs_args} || test_status=$?
 
 gate_status=0
 if [ -n "$skip_job" ]; then

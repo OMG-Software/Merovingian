@@ -284,8 +284,9 @@ python build.py vm --clean --compile-only
 python build.py vm --exec ./build-vm/tests/merovingian-unit-tests "[push]"
 ```
 
-`--exec` runs with `MEROVINGIAN_TEST_DISABLE_HARDENING=1`, as `meson test` does,
-under the same lock. `--dry-run` reads the VM's manifest and prints the number of
+`--exec` runs the command as given, under the same lock. A test binary needs no
+environment variable to stay unhardened: each one leaves its own process
+unhardened ([ADR-0881](adr/0881-only-a-test-executable-can-leave-its-process-unhardened.md)). `--dry-run` reads the VM's manifest and prints the number of
 files it would send and the script the VM would run, without sending anything.
 
 Without `--jobs`, a run compiles and tests with one job per 1.5 GiB of the VM's

@@ -40,6 +40,7 @@ FAKE_SERVER = textwrap.dedent(
     key=$(sed -n 's/^security\\.secrets\\.master_key_file=//p' "$config")
     wc -c < "$key" | tr -d ' ' > "$FAKE_OUT/key_bytes"
     ls -l "$key" | cut -c1-10 > "$FAKE_OUT/key_mode"
+    printf '%s\\n' "${MEROVINGIAN_TEST_DISABLE_HARDENING-unset}" > "$FAKE_OUT/opt_out"
 
     log() { printf '{"level":"info","message":"%s"}\\n' "$1"; }
     case "$FAKE_MODE" in
@@ -125,6 +126,8 @@ class StartupHardeningGateTests(unittest.TestCase):
 
     def run_gate(self, mode: str, *extra: str) -> subprocess.CompletedProcess[str]:
         env = dict(os.environ, FAKE_MODE=mode, FAKE_OUT=str(self.out))
+        # The gate must set the old opt-out itself; never inherit it from here.
+        env.pop("MEROVINGIAN_TEST_DISABLE_HARDENING", None)
         return subprocess.run(
             ["sh", str(GATE_SCRIPT), "--timeout", "5", "--worker-settle", "0", *extra, str(self.server)],
             env=env,
@@ -156,6 +159,17 @@ class StartupHardeningGateTests(unittest.TestCase):
         self.assertRegex(config, r"(?m)^listeners\.federation\.bind=127\.0\.0\.1:\d+$")
         self.assertEqual((self.out / "key_bytes").read_text(encoding="utf-8").strip(), "32")
         self.assertEqual((self.out / "key_mode").read_text(encoding="utf-8").strip(), "-r--------")
+
+    def test_boots_the_server_with_the_old_hardening_opt_out_set(self) -> None:
+        # GIVEN a server binary under test, and no opt-out in the gate's own
+        # environment.
+        # WHEN the gate starts it.
+        result = self.run_gate("ready")
+
+        # THEN the server sees MEROVINGIAN_TEST_DISABLE_HARDENING=1, so a pass
+        # proves a shipped server ignores it (CASA 6.2.1, ADR-0881).
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual((self.out / "opt_out").read_text(encoding="utf-8").strip(), "1")
 
     def test_keeps_the_master_key_out_of_the_config_and_database_directories(self) -> None:
         # GIVEN the federation worker refuses to start when its Landlock rule

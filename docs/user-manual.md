@@ -2228,6 +2228,11 @@ compile-time macros or runtime probes (ELF inspection, `/proc/self/status`,
 only when its probe cannot run on the current platform (e.g. the Linux-only
 probes on non-Linux, non-BSD platforms), never as a placeholder.
 
+No environment variable, config key or command-line flag turns the runtime
+hardening off. The server ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, which
+older versions honoured; remove it from a unit or container if it is still set
+([ADR-0881](adr/0881-only-a-test-executable-can-leave-its-process-unhardened.md)).
+
 | Check | Current signal source |
 |---|---|
 | `compiler hardening` | Compile-time stack-protector + FORTIFY_SOURCE + PIE macros |

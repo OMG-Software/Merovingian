@@ -36,6 +36,7 @@
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
+#include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
 #include "merovingian/media/LocalMediaBlob.hpp"
 #include "merovingian/media/LocalMediaRecord.hpp"
@@ -1283,8 +1284,9 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     }
     // Tests run in a long-lived Catch2 process. Applying seccomp/pledge/unveil
     // there would permanently restrict that process and break every subsequent
-    // test. The build scripts set MEROVINGIAN_TEST_DISABLE_HARDENING=1 when they
-    // invoke the test suite; production binaries never see it.
+    // test, so each test executable leaves its process unhardened through the
+    // test-only seam (ADR-0881). No production executable calls it, and nothing
+    // read from the environment, a file or an argument can turn the plan off.
     auto const hardening_controls = [&]() {
         if (opts.process_hardening_applied_by_caller)
         {
@@ -1293,17 +1295,14 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
             // would call (ISO-2, ADR-0112).
             return platform::HardeningPlanDecision{true, false, "applied by the caller before start_runtime"};
         }
-        if (std::getenv("MEROVINGIAN_TEST_DISABLE_HARDENING") != nullptr)
+        if (process_left_unhardened_for_tests())
         {
-            log_diagnostic(
-                "hardening.test_disable",
-                {
-                    {
-                     "reason", std::string{"runtime hardening controls disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"},
-                     false, }
+            log_diagnostic("hardening.test_disable",
+                           {
+                               {"reason", std::string{"runtime hardening left off by the test executable"}, false}
             },
-                observability::LogEventSeverity::info);
-            return platform::HardeningPlanDecision{true, false, "disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"};
+                           observability::LogEventSeverity::info);
+            return platform::HardeningPlanDecision{true, false, "left off by the test executable"};
         }
 #if defined(__linux__)
         return platform::apply_runtime_hardening_controls(platform::default_linux_hardening_profile());

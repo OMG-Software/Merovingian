@@ -74,8 +74,8 @@ Sources: `tests/unit/AGENTS.md#Unit vs. other test directories`, `tests/integrat
 - The log is evidence only if its modification time is after the build started. A failed compile leaves the
   previous log and the previous binaries in place.
 - Prove a scenario ran with a tag filter:
-  `python build.py vm --exec ./build-vm/tests/merovingian-unit-tests "[push]"`. `--exec` sets
-  `MEROVINGIAN_TEST_DISABLE_HARDENING=1`, which any direct run of a test binary needs. Expect
+  `python build.py vm --exec ./build-vm/tests/merovingian-unit-tests "[push]"`. A test binary leaves its own process
+  unhardened (`tests/support/UnhardenedTestProcess.cpp`, ADR-0881), so a direct run needs no environment variable. Expect
   `All tests passed (N assertions in M test cases)` with M at least 1. Empty output for a new tag means the binary
   is stale. A zero-byte binary exits 0.
 - Binaries and meson timeouts: `merovingian-unit-tests` (600 s), `merovingian-conformance-tests` (900 s),

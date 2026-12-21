@@ -93,6 +93,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
+* `merovingian-server` ignores `MEROVINGIAN_TEST_DISABLE_HARDENING` and always applies its runtime hardening; only a
+  test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0881).
 
 ## Bug fixes
 
@@ -217,7 +219,8 @@ carries its whole state once. A SQLite server no longer refuses writes under sus
 `database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
 is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. The server now ignores
+`MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by hand no longer needs it.
 
 # Version 1.1.2
 
