@@ -121,7 +121,7 @@ public:
                                                                 certificate_.private_key_file)}
     {
         REQUIRE(tls_.ok());
-        if (tls12_only_suites != nullptr)
+        if (tls12_only_suites != nullptr && tls_.context.has_value())
         {
             auto& native = tls_.context->native_handle();
             SSL_CTX_set_security_level(&native, 0);

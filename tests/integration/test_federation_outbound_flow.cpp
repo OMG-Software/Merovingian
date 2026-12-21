@@ -228,8 +228,10 @@ SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.1", "[http][outbo
         auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                             certificate.private_key_file);
-        REQUIRE(tls_context.ok());
-        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_1_VERSION, "ALL:@SECLEVEL=0"));
+        // Reached through a guarded expression: clang-tidy does not take a REQUIRE as a check.
+        auto* const peer = tls_context.context.has_value() ? &*tls_context.context : nullptr;
+        REQUIRE(peer != nullptr);
+        REQUIRE(pin_peer_tls(*peer, TLS1_1_VERSION, "ALL:@SECLEVEL=0"));
 
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
@@ -242,7 +244,7 @@ SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.1", "[http][outbo
         {
             auto captured_request = std::string{};
             auto server_thread = std::thread{[&]() {
-                run_one_shot_tls_server(acceptor, *tls_context.context, response, &captured_request);
+                run_one_shot_tls_server(acceptor, *peer, response, &captured_request);
             }};
             auto const join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
 
@@ -275,8 +277,10 @@ SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.2, even with a fo
         auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                             certificate.private_key_file);
-        REQUIRE(tls_context.ok());
-        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_2_VERSION, suite));
+        // Reached through a guarded expression: clang-tidy does not take a REQUIRE as a check.
+        auto* const peer = tls_context.context.has_value() ? &*tls_context.context : nullptr;
+        REQUIRE(peer != nullptr);
+        REQUIRE(pin_peer_tls(*peer, TLS1_2_VERSION, suite));
 
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
@@ -289,7 +293,7 @@ SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.2, even with a fo
         {
             auto captured_request = std::string{};
             auto server_thread = std::thread{[&]() {
-                run_one_shot_tls_server(acceptor, *tls_context.context, response, &captured_request);
+                run_one_shot_tls_server(acceptor, *peer, response, &captured_request);
             }};
             auto const join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
 
@@ -317,8 +321,10 @@ SCENARIO("OutboundClient completes a request to a peer that speaks only TLS 1.3"
         auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                             certificate.private_key_file);
-        REQUIRE(tls_context.ok());
-        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_3_VERSION, nullptr));
+        // Reached through a guarded expression: clang-tidy does not take a REQUIRE as a check.
+        auto* const peer = tls_context.context.has_value() ? &*tls_context.context : nullptr;
+        REQUIRE(peer != nullptr);
+        REQUIRE(pin_peer_tls(*peer, TLS1_3_VERSION, nullptr));
 
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
@@ -331,7 +337,7 @@ SCENARIO("OutboundClient completes a request to a peer that speaks only TLS 1.3"
         WHEN("OutboundClient::perform is invoked against it")
         {
             auto server_thread = std::thread{[&]() {
-                run_one_shot_tls_server(acceptor, *tls_context.context, response);
+                run_one_shot_tls_server(acceptor, *peer, response);
             }};
             auto const join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
 

@@ -252,11 +252,13 @@ SCENARIO("Every PostgreSQL connection is opened with ssl_min_protocol_version TL
                 for (auto const* const conninfo : conninfos)
                 {
                     auto const parameters = merovingian::database::postgresql_connection_parameters(conninfo);
-                    REQUIRE(parameters.has_value());
+                    // Reached through a guarded expression: clang-tidy does not take a REQUIRE as a check.
+                    auto const* const list = parameters.has_value() ? &*parameters : nullptr;
+                    REQUIRE(list != nullptr);
                     auto floors = std::vector<std::string>{};
                     auto gss = std::vector<std::string>{};
                     auto has_host = false;
-                    for (auto const& [keyword, value] : *parameters)
+                    for (auto const& [keyword, value] : *list)
                     {
                         if (keyword == "ssl_min_protocol_version")
                         {
@@ -284,9 +286,10 @@ SCENARIO("Every PostgreSQL connection is opened with ssl_min_protocol_version TL
 
             THEN("the explicit TLS 1.3 floor is still passed, so it overrides the environment")
             {
-                REQUIRE(parameters.has_value());
+                auto const* const list = parameters.has_value() ? &*parameters : nullptr;
+                REQUIRE(list != nullptr);
                 auto found = false;
-                for (auto const& [keyword, value] : *parameters)
+                for (auto const& [keyword, value] : *list)
                 {
                     found = found || (keyword == "ssl_min_protocol_version" && value == "TLSv1.3");
                 }

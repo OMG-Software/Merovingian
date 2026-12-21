@@ -223,8 +223,10 @@ SCENARIO("A TLS listener refuses a TLS 1.0, 1.1 or 1.2 handshake and completes a
         auto certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto result = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                        certificate.private_key_file);
-        REQUIRE(result.ok());
-        auto& server = *result.context;
+        // Reached through a guarded expression: clang-tidy does not take a REQUIRE as a check.
+        auto* const context = result.context.has_value() ? &*result.context : nullptr;
+        REQUIRE(context != nullptr);
+        auto& server = *context;
         SSL_CTX_set_security_level(&server.native_handle(), 0);
 
         WHEN("its protocol floor is read")
