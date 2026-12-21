@@ -3032,10 +3032,12 @@ ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
 
 Set the TLS minimum separately; the block above does not carry it. Also turn on
-**SSL/TLS → Edge Certificates → Always Use HTTPS**: in Full (strict) mode
-Cloudflare reaches the origin with the visitor's own scheme, so a plain-HTTP
-visitor request otherwise reaches the origin's port 80 in cleartext. The nginx
-`301` on port 80 stays as a fallback. In the
+**SSL/TLS → Edge Certificates → Always Use HTTPS**, which is required with this
+example: in Full (strict) mode Cloudflare reaches the origin with the visitor's
+own scheme, and the origin rules send every request for the host to nginx's TLS
+ports. A plain-HTTP visitor request would otherwise travel to the origin in
+cleartext and never reach the port 80 redirect, so it must be redirected at
+Cloudflare's edge. In the
 dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
 **TLS 1.3**; through the API or Terraform it is the zone setting
 `min_tls_version` with the value `"1.3"`. That covers clients reaching
