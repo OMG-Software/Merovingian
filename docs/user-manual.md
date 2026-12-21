@@ -2453,9 +2453,10 @@ Merovingian is designed to sit behind a reverse proxy. The proxy should:
 
 - Own public TLS, and accept **TLS 1.3 only**: the project's minimum on every connection is TLS 1.3
   ([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md)). The nginx, Apache and HAProxy
-  examples below set it. In Caddy, add `tls { protocols tls1.3 }` to each site; in Traefik, give each
-  router a TLS option with `minVersion: VersionTLS13`; in Cloudflare, set the minimum TLS version to 1.3
-  for the edge and use TLS 1.3 to the origin.
+  examples below set it, and so do the Caddy and Traefik examples: in Caddy, a `tls` block with
+  `protocols tls1.3` in each site, because Caddy's default also allows TLS 1.2; in Traefik, a TLS option
+  with `minVersion: VersionTLS13` on each router. In Cloudflare, set the minimum TLS version to 1.3 for
+  the edge and use TLS 1.3 to the origin.
 - Forward `Origin` and `Authorization` headers unmodified.
 - **Not** add `Access-Control-Allow-*` headers for `/_matrix/` routes.
 - Route `/_matrix/client/` and `/_matrix/media/` to `127.0.0.1:8008`.
@@ -2588,6 +2589,13 @@ server {
     }
 }
 ```
+
+nginx agrees the TLS version before it knows which `server_name` the client
+asked for, so it may use the `ssl_protocols` of the socket's default server. If
+other sites share `:443` or `:8448` with Merovingian, set `ssl_protocols TLSv1.3;`
+on that socket's default server too, or give Merovingian its own socket. Then
+check the result with the TLS test under [Smoke test for every
+proxy](#smoke-test-for-every-proxy).
 
 **Apache** serves the discovery files from static files — create them once
 before reloading:
@@ -2794,9 +2802,13 @@ matrix/server` pointing at `:443`) or a separate `:8448` site.
 ```caddyfile
 # ── Client-server API + delegated federation (port 443) ──────────────────────
 # Caddy automatically obtains and renews a Let's Encrypt certificate for this
-# site — no ssl_certificate directives are needed.  Caddy also adds HSTS,
-# enforces modern TLS, and enables OCSP stapling by default.
+# site — no ssl_certificate directives are needed.  Caddy also adds HSTS and
+# enables OCSP stapling by default.
 matrix.example.org {
+    # Accept TLS 1.3 only (ADR-0880).  Caddy's default also allows TLS 1.2.
+    tls {
+        protocols tls1.3
+    }
 
     # ── Matrix homeserver discovery (served inline, not proxied) ─────────────
     # These two well-known endpoints are required by the Matrix spec and are
@@ -2853,14 +2865,18 @@ matrix.example.org {
 # servers support .well-known discovery, but harmless to keep.  Only federation
 # and key endpoints are forwarded; all other paths return 403.
 matrix.example.org:8448 {
+    tls {
+        protocols tls1.3
+    }
     @federation path /_matrix/federation/* /_matrix/key/*
     reverse_proxy @federation 127.0.0.1:8009
     respond 403
 }
 ```
 
-Caddy ships sane defaults for HSTS, modern TLS, and OCSP stapling, so no
-extra `header` directives are required for those. CORS preflight is still
+Caddy ships sane defaults for HSTS and OCSP stapling, so no extra `header`
+directives are required for those. Its TLS default also allows TLS 1.2, so keep
+the `protocols tls1.3` blocks. CORS preflight is still
 emitted by Merovingian; the `Access-Control-Allow-Origin` lines above are
 only for the discovery JSON, which Caddy serves directly.
 
@@ -2900,7 +2916,7 @@ http:
       rule: "Host(`matrix.example.org`) && (PathPrefix(`/_matrix/client/`) || PathPrefix(`/_matrix/media/`))"
       service: merovingian-client
       entryPoints: [websecure]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
     # ── Federation + key API on port 443 (delegated) ──────────────────────────
     # Routes /_matrix/federation/ and /_matrix/key/ to the federation listener
@@ -2910,7 +2926,7 @@ http:
       rule: "Host(`matrix.example.org`) && (PathPrefix(`/_matrix/federation/`) || PathPrefix(`/_matrix/key/`))"
       service: merovingian-federation
       entryPoints: [websecure]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
     # ── Native federation listener on port 8448 ───────────────────────────────
     # Accepts connections from servers that do not follow .well-known delegation.
@@ -2920,7 +2936,7 @@ http:
       rule: "Host(`matrix.example.org`)"
       service: merovingian-federation
       entryPoints: [federation]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
   services:
     # Client listener (8008): login, registration, sync, messages, media, keys.
@@ -2932,6 +2948,12 @@ http:
     merovingian-federation:
       loadBalancer:
         servers: [{ url: "http://127.0.0.1:8009" }]
+
+# Accept TLS 1.3 only (ADR-0880); every router above uses this option.
+tls:
+  options:
+    tls13:
+      minVersion: VersionTLS13
 ```
 
 `/.well-known/matrix/client` and `/server` are served by Merovingian
@@ -3018,7 +3040,7 @@ the route, and (b) `Origin` request headers are passed through, so
 Merovingian's preflight handling still works.
 
 ```yaml
-# Cloudflare dashboard or Terraform equivalent
+# Illustrative only: set these in the Cloudflare dashboard, its API or Terraform.
 record:
   - name: matrix
     type: A
@@ -3028,14 +3050,31 @@ record:
 origin_rules:
   - name: "Matrix client + delegated federation (port 443)"
     condition: { hostname: "matrix.example.org" }
-    destination: { port: 8008 }   # client traffic; the origin server's nginx then splits by path
+    destination: { port: 443 }    # the origin's nginx, which accepts TLS 1.3 only and splits by path
 
   - name: "Federation native (port 8448)"
     condition: { hostname: "matrix.example.org", port: 8448 }
-    destination: { port: 8009 }
+    destination: { port: 8448 }   # the origin's nginx federation listener
 
-ssl: full
+ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
+
+Set the TLS minimum separately; the block above does not carry it. Also turn on
+**SSL/TLS → Edge Certificates → Always Use HTTPS**, which is required with this
+example: in Full (strict) mode Cloudflare reaches the origin with the visitor's
+own scheme, and the origin rules send every request for the host to nginx's TLS
+ports. A plain-HTTP visitor request would otherwise travel to the origin in
+cleartext and never reach the port 80 redirect, so it must be redirected at
+Cloudflare's edge. In the
+dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
+**TLS 1.3**; through the API or Terraform it is the zone setting
+`min_tls_version` with the value `"1.3"`. That covers clients reaching
+Cloudflare. For HTTPS requests, Cloudflare's own connection to the origin is
+held to TLS 1.3 by the origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
+rules send traffic to nginx's `:443` and `:8448`, never straight to Merovingian's
+cleartext loopback ports. Cloudflare proxies only a fixed list of ports: check
+that list for 8448, and if it is not there, serve federation through
+`.well-known` delegation to port 443 instead.
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above
@@ -3048,7 +3087,28 @@ connections from Cloudflare.
 
 ### Smoke test for every proxy
 
-After deploying, run this from the host that resolves
+After deploying, first check the TLS minimum on each public port. Every line
+it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2 or
+refuses TLS 1.3. `openssl s_client` exits non-zero when the handshake fails:
+
+```sh
+for port in 443 8448; do
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_2 </dev/null >/dev/null 2>&1; then
+        echo "FAIL: port $port accepts TLS 1.2"
+    else
+        echo "ok: port $port refuses TLS 1.2"
+    fi
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_3 </dev/null >/dev/null 2>&1; then
+        echo "ok: port $port accepts TLS 1.3"
+    else
+        echo "FAIL: port $port refuses TLS 1.3"
+    fi
+done
+```
+
+Then run this from the host that resolves
 `matrix.example.org`. The 200 response MUST include the
 `Access-Control-Allow-Origin` line; if it does not, the browser will
 block the preflight and Element will fail to join a room.

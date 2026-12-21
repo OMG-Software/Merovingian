@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -29,12 +31,48 @@ STATUSES = ("Met", "By design", "Not applicable", "Owner", "Gap")
 REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
 GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
+GAP_ROW_START = re.compile(r"^\|\s*(G\d+)\s*\|")
+# The extensions a backticked file at the repository root is recognised by, and
+# the root-level file names with no extension that are recognised by name.
+EVIDENCE_EXTENSIONS = ("build", "options", "py", "yml", "yaml", "md", "txt", "toml", "json")
+ROOT_FILES_WITHOUT_EXTENSION = ("CODEOWNERS", "COPYING", "Dockerfile", "LICENSE", "Makefile", "NOTICE")
 # A backticked repository path: a top-level directory the project keeps, then a
-# path. Globs and placeholders (`*`, `<`) are not checked.
+# path; or a file at the repository root. Globs and placeholders (`*`, `<`) are
+# not checked.
 EVIDENCE_PATH = re.compile(
-    r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|subprojects|\.github|\.agent)"
-    r"/[^`*<>\s]+|meson\.build|meson\.options|build\.py)`"
+    r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|security|subprojects|\.github|\.agent)"
+    r"/[^`*<>\s]+"
+    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r")"
+    r"|" + "|".join(ROOT_FILES_WITHOUT_EXTENSION) + r")`"
 )
+# A backticked `name.ext` with no folder. The document also cites identifiers in
+# this shape (`m.oauth`), so only an extension one edit away from a recognised one
+# is taken for a misspelt file name.
+NAME_DOT_EXTENSION = re.compile(r"`([A-Za-z][A-Za-z0-9_-]*\.([A-Za-z]+))`")
+
+
+def at_most_one_edit_apart(first: str, second: str) -> bool:
+    """Whether one insertion, deletion or substitution turns first into second."""
+    if abs(len(first) - len(second)) > 1:
+        return False
+    if len(first) == len(second):
+        return sum(a != b for a, b in zip(first, second)) <= 1
+    shorter, longer = sorted((first, second), key=len)
+    return any(longer[:i] + longer[i + 1:] == shorter for i in range(len(longer)))
+
+
+def in_repository(root: Path, path: str) -> Path | None:
+    """Return where path resolves, or None unless it exists inside root.
+
+    Resolving follows `..` and symlinks, so evidence that points outside the
+    repository is refused rather than counted.
+    """
+    try:
+        resolved = (root / path).resolve(strict=True)
+        resolved.relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
 
 
 def cells(row: str) -> list[str]:
@@ -53,8 +91,11 @@ def document_problems(text: str, root: Path) -> list[str]:
             in_gaps = line.strip() == GAPS_HEADING
         if in_gaps:
             match = GAP_ROW.match(line)
-            if match:
-                gap_listed.update(part.strip() for part in match.group(1).split(",") if part.strip())
+            named = {part.strip() for part in match.group(1).split(",") if part.strip()} if match else set()
+            if named:
+                gap_listed.update(named)
+            elif start := GAP_ROW_START.match(line):
+                problems.append(f"gap {start.group(1)} does not name its CASA requirements as numbers")
             continue
         match = REQUIREMENT_ROW.match(line)
         if not match:
@@ -79,7 +120,9 @@ def document_problems(text: str, root: Path) -> list[str]:
             problems.append(f"CASA {requirement} is a Gap but is not in the gap list")
         if status != "Gap" and requirement in gap_listed:
             problems.append(f"the gap list names CASA {requirement}, whose status is {status!r}, not Gap")
-        if not EVIDENCE_PATH.search(row[5]):
+        # A directory may give context, but each row must name at least one file that exists.
+        resolved = [in_repository(root, path) for path in EVIDENCE_PATH.findall(row[5])]
+        if not any(found is not None and found.is_file() for found in resolved):
             problems.append(f"CASA {requirement} names no repository file as evidence")
     for requirement in rows:
         if requirement not in CASA_REQUIREMENTS:
@@ -89,8 +132,12 @@ def document_problems(text: str, root: Path) -> list[str]:
             problems.append(f"the gap list names {requirement}, which is not a CASA v2.1.1 requirement")
 
     for path in sorted(set(EVIDENCE_PATH.findall(text))):
-        if not (root / path).exists():
-            problems.append(f"evidence path {path} does not exist")
+        if in_repository(root, path) is None:
+            problems.append(f"evidence path {path} does not exist in the repository")
+    for name, extension in sorted(set(NAME_DOT_EXTENSION.findall(text))):
+        if extension not in EVIDENCE_EXTENSIONS and any(
+                at_most_one_edit_apart(extension.lower(), known) for known in EVIDENCE_EXTENSIONS):
+            problems.append(f"{name} looks like a file name with a misspelt extension")
     return problems
 
 
@@ -209,7 +256,130 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(text, REPO_ROOT)
 
         # THEN the missing evidence is reported.
-        self.assertIn("evidence path src/http/NoSuchFile.cpp does not exist", problems)
+        self.assertIn("evidence path src/http/NoSuchFile.cpp does not exist in the repository", problems)
+
+    def test_a_wrong_root_level_evidence_file_is_reported(self) -> None:
+        # GIVEN a row that names a misspelt root-level file beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `mkdocz.yml` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the misspelt file is reported, though the row still names a file that exists.
+        self.assertIn("evidence path mkdocz.yml does not exist in the repository", problems)
+
+    def test_a_missing_root_level_file_without_an_extension_is_reported(self) -> None:
+        # GIVEN a row that names a missing extensionless root-level file beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `NOTICE` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the missing file is reported, though the row still names a file that exists.
+        self.assertIn("evidence path NOTICE does not exist in the repository", problems)
+
+    def test_an_existing_root_level_file_without_an_extension_counts_as_evidence(self) -> None:
+        # GIVEN a row whose only evidence is the repository's LICENSE file.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `LICENSE` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the row has its evidence file and nothing is reported.
+        self.assertEqual([], problems)
+
+    def test_a_misspelt_root_level_extension_is_reported(self) -> None:
+        # GIVEN a row that names a root-level file with a misspelt extension beside one that exists,
+        # and a Matrix identifier in the same `name.ext` shape.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | `m.oauth` | `meson.build`; `mkdocs.ymll`; `AGENTS.MD` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN both misspelt extensions are reported, and the identifier is not.
+        self.assertIn("mkdocs.ymll looks like a file name with a misspelt extension", problems)
+        self.assertIn("AGENTS.MD looks like a file name with a misspelt extension", problems)
+        self.assertFalse([problem for problem in problems if "m.oauth" in problem])
+
+    def test_a_gap_row_that_names_no_requirement_number_is_reported(self) -> None:
+        # GIVEN a gap-list row whose CASA cell is not a list of requirement numbers.
+        text = sample(full_rows(), ["| G9 | CASA 1.1.x | missing | plan |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the row is reported rather than skipped.
+        self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
+
+    def test_a_gap_row_with_a_blank_or_comma_only_requirement_cell_is_reported(self) -> None:
+        # GIVEN gap-list rows whose CASA cell is blank or holds only commas.
+        text = sample(full_rows(), ["| G8 | | missing | plan |", "| G9 | , | missing | plan |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN both rows are reported, as they name no requirement.
+        self.assertIn("gap G8 does not name its CASA requirements as numbers", problems)
+        self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
+
+    def test_a_missing_security_directory_path_is_reported(self) -> None:
+        # GIVEN a row that names a missing file under security/ beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `security/no-such-rules.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the missing path is reported, though the row still names a file that exists.
+        self.assertIn("evidence path security/no-such-rules.md does not exist in the repository", problems)
+
+    def test_evidence_that_climbs_out_of_the_repository_is_reported(self) -> None:
+        # GIVEN a row whose only evidence climbs out of the repository with `..` to a file that exists.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "proof.md").write_text("not this project's evidence\n", encoding="utf-8")
+        root = outside / "repo"
+        (root / "src").mkdir(parents=True)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
+        rows = [row if not row.startswith("| 3.3.1 |")
+                else "| 3.3.1 | 4.3.1 | summary | Met | how | `src/../../proof.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(sample(rows, []), root)
+
+        # THEN the row names no repository file, and the path is reported.
+        self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+        self.assertIn("evidence path src/../../proof.md does not exist in the repository", problems)
+
+    def test_evidence_that_is_a_symlink_out_of_the_repository_is_reported(self) -> None:
+        # GIVEN a row whose only evidence is a symlink inside the repository to a file outside it.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "proof.md").write_text("not this project's evidence\n", encoding="utf-8")
+        root = outside / "repo"
+        (root / "docs").mkdir(parents=True)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
+        (root / "docs" / "evidence.md").symlink_to(outside / "proof.md")
+        rows = [row if not row.startswith("| 3.3.1 |")
+                else "| 3.3.1 | 4.3.1 | summary | Met | how | `docs/evidence.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(sample(rows, []), root)
+
+        # THEN the symlink is not counted as repository evidence.
+        self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+        self.assertIn("evidence path docs/evidence.md does not exist in the repository", problems)
 
     def test_a_row_without_evidence_is_reported(self) -> None:
         # GIVEN a row whose evidence cell is empty.
@@ -232,6 +402,17 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN that row is reported, because evidence is checked per row.
         self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+
+    def test_a_row_whose_only_evidence_is_a_directory_is_reported(self) -> None:
+        # GIVEN a row whose evidence names only an existing directory.
+        rows = [row if not row.startswith("| 4.1.3 |") else "| 4.1.3 | 6.2.5 | summary | Met | how | `src/crypto/` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the row is reported, because a directory is not a file that proves the requirement.
+        self.assertIn("CASA 4.1.3 names no repository file as evidence", problems)
 
     def test_a_row_with_an_extra_cell_is_reported(self) -> None:
         # GIVEN a row split into seven cells by a stray pipe.

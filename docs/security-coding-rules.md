@@ -1219,6 +1219,21 @@ quickly finding everything a given `AGENTS.md` file contributed.
 - **Every TLS connection, inbound or outbound, requires TLS 1.3 or later** (ADR-0880). That covers
   the listeners, federation, push gateways, identity servers, application services, LiveKit, URL
   previews, SMTP and remote PostgreSQL. No setting may lower the floor for a host or a connection.
+  The rule sets the version of every connection that uses TLS; it neither adds nor removes a
+  cleartext path. The cleartext paths are:
+  - a loopback client or federation listener that declares `reverse_proxy`, so a local proxy owns
+    TLS (`is_safe_cleartext_listener`);
+  - SMTP to a loopback IP literal when `server.email.require_tls` is false (ADR-0220);
+  - application services at a loopback IP literal, or on the hosts in
+    `appservice.allow_cleartext_hosts` (ADR-0515), a switch the CASA document lists as loosening a
+    control;
+  - LiveKit's room service at a loopback IP literal (`server.rtc.livekit.api_url`, ADR-0830);
+  - URL previews of `http` pages, which carry no credential (ADR-0213);
+  - PostgreSQL on a local socket or loopback address, since remote PostgreSQL needs
+    `sslmode=verify-full`.
+
+  The owner decides whether the allowlist stays when G4 is fixed. Until then none of these paths may
+  be widened, and no new one may be added without the owner.
   Why: TLS 1.3 removes the legacy key exchanges, static RSA, renegotiation and CBC suites that every
   TLS 1.2 downgrade and padding attack has relied on, and encrypts the certificate. A per-host
   exception would be exactly the downgrade the rule prevents (CWE-326, CWE-757).

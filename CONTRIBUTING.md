@@ -39,8 +39,8 @@ All work on this project meets or exceeds the App Defense Alliance's CASA specif
 
    If you cannot do the work without one of these, stop and ask the owner before you raise the pull request.
 4. **A failure against CASA blocks the change**, whatever its severity. A newly found gap goes in the CASA document's
-   [gap list](docs/casa-requirements.md#gaps) and is fixed before feature work. Recording a gap the code already has
-   is not itself a failure.
+   [gap list](docs/casa-requirements.md#gaps) and is fixed before feature work. Recording a gap the code already has,
+   or correcting a wrong status to Gap, is not itself a failure or erosion.
 
 ## Making a change
 

@@ -203,8 +203,13 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   status still holds and its named evidence still proves it.
 - Every gap found since the last release is in the CASA document's [gap list](casa-requirements.md#gaps); no gap
   is described as met.
+- No change since the last release made a requirement fail or made a gap worse. An owner's agreement does not
+  allow this ([the CASA minimum](casa-requirements.md#the-casa-minimum), rule 4).
 - No status was lowered, no evidence removed or weakened and no control loosened since the last release, unless the
-  owner agreed before the change was raised ([the CASA minimum](casa-requirements.md#the-casa-minimum), ADR-0879).
+  owner agreed before the change was raised and that agreement and its reason are recorded in the change's pull
+  request and, where it changed a row, in that row. An agreement that is not recorded there does not count. A wrong
+  status corrected to Gap is a found gap, not erosion ([the CASA minimum](casa-requirements.md#the-casa-minimum),
+  ADR-0879).
 - `casa-requirements-tooling` passed: every CASA requirement has one row with a defined status, every Gap row is in
   the gap list, and every file the document names as evidence exists.
 
