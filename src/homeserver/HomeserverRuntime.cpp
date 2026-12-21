@@ -1297,10 +1297,13 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         }
         if (process_left_unhardened_for_tests())
         {
-            // GCC's cleanup of the braced field list is unreachable by any test (ADR-0874).
+            // GCC's cleanup of the braced field list is unreachable by any test (ADR-0874). gcov gives the one field's
+            // line, which builds a std::string temporary, a count of zero as well, so it is marked like a first field.
             log_diagnostic("hardening.test_disable", // GCOVR_EXCL_BR_LINE
                            {
+                               // GCOVR_EXCL_START
                                {"reason", std::string{"runtime hardening left off by the test executable"}, false}
+                               // GCOVR_EXCL_STOP
             },
                            observability::LogEventSeverity::info);
             return platform::HardeningPlanDecision{true, false, "left off by the test executable"};
