@@ -64,8 +64,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   smoke test checks each public port refuses TLS 1.2, fails a port silent for 10 seconds and exits non-zero on failure.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
-* TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
-  the server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
+* TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
+  documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 
 ## Security Fixes
 
@@ -113,6 +113,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   as a fixed one, and its message names no release to move to (ADR-0883).
 * `merovingian-server` ignores `MEROVINGIAN_TEST_DISABLE_HARDENING` and always applies its runtime hardening; only a
   test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0884).
+* Every TLS connection requires TLS 1.3: the listeners, outbound requests and SMTP pin it in code and fail closed,
+  and PostgreSQL connections carry `ssl_min_protocol_version=TLSv1.3` (CASA G4 closed, ADR-0880, ADR-0882).
+* A PostgreSQL connection string that sets `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+  `TLSv1.3`, empty included, is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
+* Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
+  backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 
 ## Bug fixes
 
@@ -244,7 +250,9 @@ with their `membership`. CI now runs a core gate on a pull request and the full 
 merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
 `server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
 86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
-hand no longer needs it.
+hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
+application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
+before upgrading (`docs/user-manual.md`).
 
 # Version 1.1.2
 

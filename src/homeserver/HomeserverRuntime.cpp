@@ -1227,6 +1227,19 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     // The federation worker loads none (ADR-0296): see RuntimeStartOptions::load_appservices.
     if (opts.load_appservices)
     {
+        for (auto const& host : config.appservice().allow_cleartext_hosts)
+        {
+            // ADR-0881: a listed host receives the hs_token and room events in cleartext. The list is for
+            // backends on this machine or a private network the operator controls (CASA 4.1.1), which the
+            // server cannot check without DNS, so every entry is announced on every start.
+            log_diagnostic(
+                "appservice.cleartext_host_allowed",
+                {
+                    {"host",   host,                                                                      false},
+                    {"reason", "appservice.allow_cleartext_hosts lets application services on it use plain http", false}
+            },
+                observability::LogEventSeverity::critical);
+        }
         auto loaded =
             appservice::load_registrations(config.appservice().registration_files, config.server().server_name,
                                            config.appservice().allow_cleartext_hosts);

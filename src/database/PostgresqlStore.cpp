@@ -161,20 +161,43 @@ namespace
     };
     using ConninfoOptions = std::unique_ptr<PQconninfoOption, ConninfoDeleter>;
 
-    [[nodiscard]] auto option_value(PQconninfoOption const* options, std::string_view keyword) -> std::string_view
+    // The value of a keyword the string names, empty included; nullopt when the string does not name it. libpq leaves
+    // val null for a keyword it did not see and sets it to "" for `keyword=`.
+    [[nodiscard]] auto named_option_value(PQconninfoOption const* options, std::string_view keyword)
+        -> std::optional<std::string_view>
     {
         if (options == nullptr)
         {
-            return {};
+            return std::nullopt;
         }
         for (auto const* option = options; option->keyword != nullptr; ++option)
         {
             if (keyword == option->keyword && option->val != nullptr)
             {
-                return option->val;
+                return std::string_view{option->val};
             }
         }
-        return {};
+        return std::nullopt;
+    }
+
+    // As named_option_value, but a keyword the string does not name reads as empty.
+    [[nodiscard]] auto option_value(PQconninfoOption const* options, std::string_view keyword) -> std::string_view
+    {
+        return named_option_value(options, keyword).value_or(std::string_view{});
+    }
+
+    // libpq's name for TLS 1.3, the only floor and ceiling a connection may carry (ADR-0880).
+    constexpr auto postgresql_tls_floor = std::string_view{"TLSv1.3"};
+
+    // libpq compares protocol version names without regard to ASCII case.
+    [[nodiscard]] auto equals_ignoring_ascii_case(std::string_view left, std::string_view right) noexcept -> bool
+    {
+        return std::ranges::equal(left, right, [](char a, char b) noexcept {
+            auto const lower = [](char c) noexcept {
+                return c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            };
+            return lower(a) == lower(b);
+        });
     }
 
     [[nodiscard]] auto parse_conninfo(std::string_view conninfo) -> ConninfoOptions
@@ -1922,6 +1945,19 @@ auto validate_postgresql_conninfo(std::string_view conninfo) -> PostgresqlConnec
     {
         return {false, "PostgreSQL service indirection is not supported; specify connection options directly"};
     }
+    // The project's floor is TLS 1.3 on every connection (ADR-0880). open_postgresql_connection always passes
+    // ssl_min_protocol_version=TLSv1.3, so a string may repeat it but never set another floor or a lower ceiling.
+    // An empty value is a setting too: it is refused, not read as "not given".
+    for (auto const keyword :
+         {std::string_view{"ssl_min_protocol_version"}, std::string_view{"ssl_max_protocol_version"}})
+    {
+        auto const value = named_option_value(options.get(), keyword);
+        if (value.has_value() && !equals_ignoring_ascii_case(*value, postgresql_tls_floor))
+        {
+            return {false, "PostgreSQL connections require TLS 1.3; ssl_min_protocol_version and "
+                           "ssl_max_protocol_version may only be TLSv1.3"};
+        }
+    }
     auto const local =
         local_destination_list(effective("host"), false) && local_destination_list(effective("hostaddr"), true);
     // Carry the remote TLS policy in the connection options themselves: the
@@ -1931,6 +1967,31 @@ auto validate_postgresql_conninfo(std::string_view conninfo) -> PostgresqlConnec
         return {false, "remote PostgreSQL connections require explicit sslmode=verify-full"};
     }
     return {true, {}};
+}
+
+auto postgresql_connection_parameters(std::string_view conninfo)
+    -> std::optional<std::vector<std::pair<std::string, std::string>>>
+{
+    // Force TLS rather than libpq's preferential GSS encryption path when TLS
+    // verification is required. No service expansion, and no dbname expansion.
+    auto const options = parse_conninfo(conninfo);
+    if (!options)
+    {
+        return std::nullopt;
+    }
+    auto parameters = std::vector<std::pair<std::string, std::string>>{};
+    for (auto const* option = options.get(); option->keyword != nullptr; ++option)
+    {
+        auto const keyword = std::string_view{option->keyword};
+        if (option->val != nullptr && keyword != "gssencmode" && keyword != "ssl_min_protocol_version")
+        {
+            parameters.emplace_back(std::string{keyword}, std::string{option->val});
+        }
+    }
+    parameters.emplace_back("gssencmode", "disable");
+    // Explicit, so libpq's PGSSLMINPROTOCOLVERSION and its compiled-in TLSv1.2 default never apply (ADR-0880).
+    parameters.emplace_back("ssl_min_protocol_version", std::string{postgresql_tls_floor});
+    return parameters;
 }
 
 auto redact_postgresql_conninfo(std::string_view /*conninfo*/) -> std::string
@@ -1986,22 +2047,25 @@ auto open_postgresql_connection(std::string_view conninfo) -> PostgresqlConnecti
         return {false, policy.reason, redacted, {}};
     }
 
-    auto conninfo_string = std::string{conninfo};
-    // Force TLS rather than libpq's preferential GSS encryption path when TLS
-    // verification is required. No service expansion, and no dbname expansion.
-    auto options = parse_conninfo(conninfo_string);
+    auto const parameters = postgresql_connection_parameters(conninfo);
+    if (!parameters.has_value())
+    {
+        auto reason = std::string{"invalid PostgreSQL connection options (details redacted)"};
+        log_diagnostic("connection.rejected", {
+                                                  {"conninfo", redacted, false},
+                                                  {"reason",   reason,   false}
+        });
+        return {false, std::move(reason), redacted, {}};
+    }
     auto keywords = std::vector<char const*>{};
     auto values = std::vector<char const*>{};
-    for (auto const* option = options.get(); option->keyword != nullptr; ++option)
+    keywords.reserve(parameters->size() + 1U);
+    values.reserve(parameters->size() + 1U);
+    for (auto const& [keyword, value] : *parameters)
     {
-        if (option->val != nullptr && std::string_view{option->keyword} != "gssencmode")
-        {
-            keywords.push_back(option->keyword);
-            values.push_back(option->val);
-        }
+        keywords.push_back(keyword.c_str());
+        values.push_back(value.c_str());
     }
-    keywords.push_back("gssencmode");
-    values.push_back("disable");
     keywords.push_back(nullptr);
     values.push_back(nullptr);
     auto connection = PostgresqlConnectionPtr{PQconnectdbParams(keywords.data(), values.data(), 0)};

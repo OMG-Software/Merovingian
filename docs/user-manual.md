@@ -1388,6 +1388,15 @@ when the parent has a secure `PGSSLMODE` default. The minimal federation worker
 does not inherit libpq environment defaults. No insecure remote opt-out is
 provided, and service-file indirection is rejected.
 
+Every PostgreSQL connection, local or remote, is opened with
+`ssl_min_protocol_version=TLSv1.3` (ADR-0880, ADR-0882): the server must offer
+TLS 1.3 whenever the connection uses TLS. A connection string that sets
+`ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+`TLSv1.3`, an empty value included, is refused before connecting, and `PGSSLMINPROTOCOLVERSION` is
+ignored. A PostgreSQL server that offers only TLS 1.2 can no longer be reached:
+its OpenSSL must support TLS 1.3 (OpenSSL 1.1.1 or newer), and its
+`ssl_max_protocol_version`, if set, must not be below `TLSv1.3`.
+
 The existing local exemption covers Unix-socket destinations, literal
 `localhost` and IPv4/IPv6 loopback addresses. Every effective `host` and
 `hostaddr` entry must be local to use the exemption; an arbitrary DNS name is
@@ -1816,7 +1825,7 @@ exclusivity) is inert.
 | Key | Default | When to change |
 |---|---|---|
 | `appservice.registration_files` | (empty) | Comma-separated list of paths to appservice registration documents. Each file is first parsed as a bounded block-style YAML subset; if that fails, JSON is tried as a fallback. Comments and plain (unquoted) scalars are supported. Anchors, aliases, tags, block scalars, tabs, document markers, and non-empty flow collections are unsupported. An unknown key refuses the file, except a namespaced extension key such as `de.sorunome.msc2409.push_ephemeral` or `org.matrix.msc3202`, and `push_ephemeral`, which are ignored with a warning (ADR-0273). See a real bridge's documentation for its required `as_token`/`hs_token`/`sender_localpart`/`namespaces` fields, or the example in `docs/matrix-v1.19-spec/application-service-api.md#registration`. **Requires restart** — the registry is parsed once at startup and never re-read on `SIGHUP`. |
-| `appservice.allow_cleartext_hosts` | (empty) | Comma-separated hosts, besides loopback IP literals, to which an appservice registration `url` may use plain `http://`. A registration `url` with scheme `http` is accepted only when its host is an IPv4 address in 127.0.0.0/8, the IPv6 address `::1`, or an exact, ASCII-case-insensitive match for an entry here; the name `localhost` is not a literal and must be listed. `https://` urls need no entry, and a `null` url sends no traffic. A registration that breaks the rule, or whose url has userinfo or a query string, is skipped with a `start.appservice_registration_rejected` warning. Each entry is a bare host name or IP literal: no scheme, port, path, `@`, brackets or wildcard. **Security:** the homeserver sends the registration's `hs_token` as a bearer token in every request, so a listed host receives it in cleartext; list only hosts reached over a network you trust (for example `host.docker.internal`). **Requires restart** (ADR-0515). |
+| `appservice.allow_cleartext_hosts` | (empty) | Comma-separated hosts, besides loopback IP literals, to which an appservice registration `url` may use plain `http://`. A registration `url` with scheme `http` is accepted only when its host is an IPv4 address in 127.0.0.0/8, the IPv6 address `::1`, or an exact, ASCII-case-insensitive match for an entry here; the name `localhost` is not a literal and must be listed. `https://` urls need no entry, and a `null` url sends no traffic. A registration that breaks the rule, or whose url has userinfo or a query string, is skipped with a `start.appservice_registration_rejected` warning. Each entry is a bare host name or IP literal: no scheme, port, path, `@`, brackets or wildcard. **Security:** the homeserver sends the registration's `hs_token` as a bearer token in every request, so a listed host receives it in cleartext. List only a host whose connection never leaves this machine or a private network you control: a container host alias such as `host.docker.internal`, a container on this host's bridge network, or `localhost`. A bridge on another machine, or reached over a shared network, must use `https`. Each listed host is logged at CRITICAL (`appservice.cleartext_host_allowed`) on every start. **Requires restart** (ADR-0515, ADR-0881). |
 | `appservice.max_queued_events` | `100000` | The most events queued for one appservice (the `appservice_outbox` table). A bridge that is down keeps accumulating the events it is interested in; at this cap further events for that appservice are **not queued**, counted in `merovingian_appservice_outbox_dropped_total{appservice_id}`, and the first refusal and every thousandth after it is logged at warning level and written to the audit log as `appservice.outbox.full` naming the appservice. The oldest events are kept, so a bridge that returns still receives them in order, but it misses the events that arrived while the queue was full and must resynchronise another way (ADR-0191). Raise it only for a bridge you expect to be down for a very long time. **Requires restart.** |
 
 A registration file with a duplicate `id` or `as_token` against another
@@ -3711,6 +3720,25 @@ check the permissions and test the new pair with `openssl` before restarting. A
 deployment where a reverse proxy terminates TLS renews the certificate in the
 proxy and needs no Merovingian restart.
 
+### TLS 1.3 on every connection
+
+Every connection that uses TLS requires TLS 1.3 or newer (ADR-0880, ADR-0882):
+the client and federation listeners, federation requests, push gateways,
+identity servers, application services over `https`, LiveKit, URL previews,
+SMTP relays and PostgreSQL. No setting lowers the floor. A peer that offers only
+TLS 1.2 is refused:
+
+- federation with a server, or through its proxy, that offers only TLS 1.2
+  fails, and the log shows a TLS failure for that destination;
+- pushes to a TLS 1.2-only push gateway, lookups at a TLS 1.2-only identity
+  server and transactions to a TLS 1.2-only application service fail;
+- email to a TLS 1.2-only SMTP relay is not sent, and is retried later;
+- a TLS 1.2-only PostgreSQL server is not reached, so the server does not
+  start (see [PostgreSQL TLS admission](#postgresql-tls-admission)).
+
+Check a peer with `openssl s_client -connect host:port -tls1_3`. A connection
+that already uses TLS 1.3 needs no change.
+
 ### Signing-key rotation
 
 The server generates its Ed25519 federation signing key on first start and
@@ -3774,7 +3802,9 @@ Before opening a server to real users:
 - [ ] PostgreSQL is used for production; SQLite is only for evaluation.
 - [ ] Database URI, registration token, and TLS private keys are owner-only and
       outside web roots.
-- [ ] A reverse proxy terminates public TLS; Merovingian binds to loopback only.
+- [ ] A reverse proxy terminates public TLS, accepts TLS 1.3 only, and Merovingian binds to loopback only.
+- [ ] Every SMTP relay, push gateway, identity server, `https` application service and PostgreSQL server
+      this server talks to offers TLS 1.3 (see [TLS 1.3 on every connection](#tls-13-on-every-connection)).
 - [ ] `server.trusted_proxies` is set so per-IP rate limits work correctly.
 - [ ] The proxy overwrites `X-Forwarded-For` with the direct peer IP.
 - [ ] The proxy does **not** emit `Access-Control-Allow-*` headers for

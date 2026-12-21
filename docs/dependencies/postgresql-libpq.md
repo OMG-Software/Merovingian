@@ -28,6 +28,10 @@ management, parameterized execution, and PostgreSQL error reporting.
   malformed quoted input and policy-admitted private missing-socket failures;
   they do not establish general SQL-result error or live authentication/TLS
   confidentiality. See [ADR-0139](../adr/0139-suppress-postgresql-connection-options-in-diagnostics.md).
+- Every connection is opened with `ssl_min_protocol_version=TLSv1.3`, added after the connection string's own
+  options so neither `PGSSLMINPROTOCOLVERSION` nor libpq's TLS 1.2 default applies; a connection string that sets
+  `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but `TLSv1.3` is refused (ADR-0880,
+  ADR-0882). The keyword needs libpq 13 or newer, which every supported platform ships.
 - `PGconn` ownership is RAII-managed with `PQfinish`.
 - `PGresult` ownership is RAII-managed with `PQclear`.
 - Statement execution uses `PQexecParams` so parameter values stay separate from

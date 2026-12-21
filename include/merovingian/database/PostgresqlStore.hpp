@@ -14,6 +14,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace merovingian::database
@@ -34,6 +35,13 @@ inline constexpr std::int64_t postgresql_migration_lock_key = 0x4d65726f'7631300
 
 [[nodiscard]] auto validate_postgresql_conninfo(std::string_view conninfo) -> PostgresqlConnectionPolicyResult;
 [[nodiscard]] auto redact_postgresql_conninfo(std::string_view conninfo) -> std::string;
+
+// Every keyword and value open_postgresql_connection passes to libpq for `conninfo`, in order: the options the string
+// sets, with any `gssencmode` and `ssl_min_protocol_version` replaced by `gssencmode=disable` and
+// `ssl_min_protocol_version=TLSv1.3` (ADR-0880, ADR-0882). The explicit floor also overrides libpq's environment
+// defaults. nullopt when the options do not parse. Exposed so a test can prove the floor without a server.
+[[nodiscard]] auto postgresql_connection_parameters(std::string_view conninfo)
+    -> std::optional<std::vector<std::pair<std::string, std::string>>>;
 
 // Binary (`BLOB`/BYTEA) columns round-trip byte-exactly. A BoundValue marked
 // `binary` is bound in libpq's binary wire format with an explicit length and a

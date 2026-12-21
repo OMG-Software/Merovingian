@@ -1,6 +1,6 @@
 # TLS 1.3 is the minimum on every connection
 
-* Status: accepted
+* Status: accepted; enforced in code by [ADR-0882](0882-the-tls-1-3-floor-is-pinned-in-code-and-tls-1-3-suites-are-the-librarys.md)
 * Date: 2026-12-21
 
 Technical Story: the owner set TLS 1.3 as the minimum, above the TLS 1.2 that CASA v2.1.1 (requirement 4.1.1) and
