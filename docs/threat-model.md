@@ -1651,7 +1651,7 @@ threat it closes; the controls above are the standing defences these reinforce.
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
 
-- **A readable or swapped application-service registration file (CASA 6.7.1, gap G7, ADR-0882).** A
+- **A readable or swapped application-service registration file (CASA 6.7.1, gap G7, ADR-0888).** A
   registration file holds `as_token`, which lets its holder act as any user in the appservice's namespaces, and
   `hs_token`. It was read with `std::ifstream` and no owner, mode or symlink check, so a group- or world-readable
   copy handed both tokens to any local account, and a symlink let whoever controlled the link choose the file.

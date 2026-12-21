@@ -299,7 +299,7 @@ struct BootstrapConfigResult final
     }
 
     // Each appservice.registration_files entry holds that appservice's as_token and hs_token: owner-only like every
-    // other secret (CASA 6.7.1, ADR-0882). A missing file keeps its earlier answer, so start leaves that appservice
+    // other secret (CASA 6.7.1, ADR-0888). A missing file keeps its earlier answer, so start leaves that appservice
     // out with a warning; an insecure one stops here with exit 79.
     for (auto const& registration_file : config.appservice().registration_files)
     {

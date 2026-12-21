@@ -182,7 +182,7 @@ SCENARIO("All text secret loaders use the descriptor-bound locked reader", "[pla
                     CHECK(body.find("read_secure_secret_line(") != std::string::npos);
                     CHECK(body.find("std::ifstream") == std::string::npos);
                 }
-                // CASA 6.7.1, ADR-0882: a registration file holds the as_token and hs_token.
+                // CASA 6.7.1, ADR-0888: a registration file holds the as_token and hs_token.
                 auto const registration = source("src/appservice/Registration.cpp");
                 auto const registration_start = registration.find("auto load_registration_file(");
                 REQUIRE(registration_start != std::string::npos);
@@ -227,7 +227,7 @@ namespace
 }
 } // namespace
 
-// CASA 6.7.1 (ASVS 6.4.1), ADR-0882: every read of a secret file is logged by the configuration key that names it and
+// CASA 6.7.1 (ASVS 6.4.1), ADR-0888: every read of a secret file is logged by the configuration key that names it and
 // its path, never its content: at info the first time and whenever the file changed, at debug when it is unchanged.
 SCENARIO("Secret file reads are logged by name and path, at info when new or changed and debug when unchanged",
          "[platform][secret_files][logging]")

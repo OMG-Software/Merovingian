@@ -41,7 +41,7 @@ inline constexpr std::size_t max_registration_file_bytes = 256U * 1024U;
 
 // Reads and parses the registration file at `path`. The file holds the
 // as_token and hs_token, so it is read as a secret file (CASA 6.7.1,
-// ADR-0882): `platform::read_secure_secret_file` refuses a symbolic link, a
+// ADR-0888): `platform::read_secure_secret_file` refuses a symbolic link, a
 // file that is not regular, not owned by this process's user or not mode
 // 0400, an empty file and one over max_registration_file_bytes, and logs the
 // load. A refusal sets `result.error` (ErrorCode::io_failure) with the path

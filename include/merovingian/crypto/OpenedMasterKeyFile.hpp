@@ -19,7 +19,7 @@ struct OpenedMasterKeyFile final
 {
     core::FileDescriptor file;
     std::string identity{};
-    // The path it was opened from, for the secret-load log line (ADR-0882).
+    // The path it was opened from, for the secret-load log line (ADR-0888).
     std::string path{};
 };
 

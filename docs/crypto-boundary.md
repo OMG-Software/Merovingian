@@ -110,7 +110,7 @@ implementing custom cryptographic primitives.
   the configuration key that names the file. A successful read logs
   `secret_file.loaded` under the `secret_files` module with `name`, `path` and
   `change` (`new` or `changed` at info, `unchanged` at debug), never the
-  content or anything derived from it (CASA 6.7.1, ADR-0882). Application
+  content or anything derived from it (CASA 6.7.1, ADR-0888). Application
   service registration files, which hold `as_token` and `hs_token`, go through
   the same reader since 1.1.3: they were read with `std::ifstream` and no
   owner, mode or symlink check before.

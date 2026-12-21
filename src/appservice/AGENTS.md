@@ -132,7 +132,7 @@ directory network (appservice, protocol) it names without asking the appservice 
   never contains a token) and again by `AppserviceClient` before any lookup (defence in depth; the client takes
   the list from `config::AppserviceConfig`). `AppserviceClient.cpp` holds no `http://`/`https://` literal: it
   rebuilds the request URL from `http::parse_outbound_url` parts.
-- **A registration file is a secret file (CASA 6.7.1, ADR-0882).** `load_registration_file` reads it only through
+- **A registration file is a secret file (CASA 6.7.1, ADR-0888).** `load_registration_file` reads it only through
   `platform::read_secure_secret_file` with the name `appservice.registration_files`: no symbolic link, a regular file
   owned by the server's user, mode `0400`, at most `max_registration_file_bytes`, locked memory, the load logged. The
   bytes go to the parsers as a view (`secret_view`), not first copied into a `std::string`. `main.cpp` also refuses an insecure

@@ -20,7 +20,7 @@ namespace merovingian::platform
 [[nodiscard]] auto open_secure_secret_file(std::string_view path) -> std::optional<core::FileDescriptor>;
 
 // Every read of a secret file goes through one of these three (CASA 6.7.1,
-// ADR-0882). `name` is the configuration key or flag that names the file (for
+// ADR-0888). `name` is the configuration key or flag that names the file (for
 // example `server.email.password_file`) and `path` is the file's path; neither
 // may be secret. A successful read logs `secret_file.loaded` under the
 // `secret_files` module with `name`, `path` and `change`: at info when the file

@@ -96,9 +96,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
 * Application-service registration files, which hold `as_token` and `hs_token`, are read as secret files: owner-only
-  mode `0400`, no symbolic link, locked memory. An insecure one fails `--check-config` and start (CASA G7, ADR-0882).
+  mode `0400`, no symbolic link, locked memory. An insecure one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
-  when new or changed, debug when unchanged (CASA 6.7.1, ADR-0882).
+  when new or changed, debug when unchanged (CASA 6.7.1, ADR-0888).
 
 ## Bug fixes
 

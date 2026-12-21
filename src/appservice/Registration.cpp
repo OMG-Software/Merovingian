@@ -374,7 +374,7 @@ auto parse_registration_json(std::string_view json_text) -> AppserviceRegistrati
 auto load_registration_file(std::string_view path) -> AppserviceRegistrationParseResult
 {
     // A registration file holds the appservice's as_token and hs_token, so it is a secret file like any other (CASA
-    // 6.7.1, ADR-0882): opened without following a symbolic link, a regular file owned by this process's user with
+    // 6.7.1, ADR-0888): opened without following a symbolic link, a regular file owned by this process's user with
     // mode 0400 and at most the YAML parser's bound, read into locked memory, and the load logged.
     auto const contents_buffer =
         platform::read_secure_secret_file("appservice.registration_files", path, max_registration_file_bytes);

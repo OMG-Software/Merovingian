@@ -6,7 +6,7 @@
 // `validate_existing_secret_files` in src/main.cpp inspects every configured
 // secret file for owner-only non-executable regular-file permissions before the
 // server opens it. Application-service registration files hold the as_token and
-// hs_token, so they are secret files too (CASA 6.7.1, ADR-0882). This test
+// hs_token, so they are secret files too (CASA 6.7.1, ADR-0888). This test
 // spawns the real merovingian-server binary with --check-config against temp
 // files with known permissions, so it exercises the real kernel metadata path
 // (TOCTOU-safe `lstat`) rather than a mock.

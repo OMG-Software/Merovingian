@@ -9,7 +9,7 @@
 # it starts the container. This copies them into DEST_DIR, which only its owner
 # (root, in the image) can write, each owned by OWNER (user:group, the server's
 # account) with mode 0400, as the server requires of every secret file (CASA
-# 6.7.1, ADR-0882), and prints their paths as the comma-separated value of
+# 6.7.1, ADR-0888), and prints their paths as the comma-separated value of
 # appservice.registration_files: nothing when there are none.
 #
 # Every entry is checked before anything is written (tests/complement/AGENTS.md,

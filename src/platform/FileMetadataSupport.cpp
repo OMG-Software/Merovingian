@@ -65,7 +65,7 @@ namespace
     }
 
     // What a secret file was the last time it was read: enough to tell a
-    // replaced or edited file from the same one (ADR-0882).
+    // replaced or edited file from the same one (ADR-0888).
     struct SecretFileIdentity final
     {
         std::uintmax_t device{};
@@ -147,7 +147,7 @@ namespace
     }
 
     // CASA 6.7.1: a secret load is logged by the key that names it and its
-    // path, never its content (ADR-0882).
+    // path, never its content (ADR-0888).
     auto log_secret_file_loaded(std::string_view name, std::string_view path, struct stat const& info) -> void
     {
         auto const change = remember_secret_file(path, secret_file_identity(info));

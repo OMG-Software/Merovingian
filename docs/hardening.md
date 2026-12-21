@@ -131,12 +131,12 @@ POSIX metadata:
   and `load_registration_file` reads it through the descriptor-bound secret
   reader (no symbolic link, owner, mode `0400`, 256 KiB bound, locked memory).
   Before then it was read with a plain `std::ifstream` and no check (CASA G7,
-  [ADR-0882](adr/0882-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)).
+  [ADR-0888](adr/0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)).
   A missing registration file is still allowed; that appservice is left out.
 * Every secret-file read is logged as `secret_file.loaded` under the
   `secret_files` module, with the configuration key and path and never the
   content: at info when the file is new or changed, at debug when unchanged
-  (ADR-0882).
+  (ADR-0888).
 * `security.secrets.master_key_file` was added to the startup metadata check in
   0.12.13. Before then the file was opened with a plain `std::ifstream` without
   an ownership, symlink, or file-kind check, so a group/world-readable or

@@ -1715,7 +1715,7 @@ media-fetch-pool task.
   policy.
   Why: a registration file holding `as_token` and `hs_token` was read with `std::ifstream` and no checks, so a
   world-readable or symlinked one was used (CASA 6.7.1, gap G7). One reader means one set of checks and one log line
-  per read, which is the record of secret access CASA asks for (ADR-0882).
+  per read, which is the record of secret access CASA asks for (ADR-0888).
   Source: `src/platform/AGENTS.md`, `src/appservice/AGENTS.md`.
 
 - **The federation worker's Landlock ruleset opt-out (`allow_without_landlock`) covers only

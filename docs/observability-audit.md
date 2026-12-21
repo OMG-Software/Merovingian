@@ -677,7 +677,7 @@ because static credentials are one configured pair shared by every user, and so 
 text. With a shared secret the username can be rebuilt from `user_id`, `ttl_seconds` and the line's timestamp, which is
 accepted: without the password it grants nothing (ADR-0871).
 
-## Secret file loads (CASA 6.7.1, ADR-0882)
+## Secret file loads (CASA 6.7.1, ADR-0888)
 
 Every read of a secret file goes through `platform::read_secure_secret_file` or `read_secure_secret_line`, which log
 `secret_file.loaded` under the `secret_files` module on success, with three fields: `name`, the configuration key or flag

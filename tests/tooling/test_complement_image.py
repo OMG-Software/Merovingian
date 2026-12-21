@@ -614,7 +614,7 @@ class InstallAppservicesTests(unittest.TestCase):
         # WHEN they are installed.
         result = self.install()
         # THEN both are copied unchanged, owned by the server's user and readable
-        # by it alone (mode 0400, as every secret file: CASA 6.7.1, ADR-0882),
+        # by it alone (mode 0400, as every secret file: CASA 6.7.1, ADR-0888),
         # into a directory only its owner can write, and listed for
         # appservice.registration_files.
         self.assertEqual(result.returncode, 0, result.stderr)

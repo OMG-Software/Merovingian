@@ -278,7 +278,7 @@ namespace
 
 } // namespace
 
-// CASA 6.7.1 (ASVS 6.4.1), ADR-0882: a registration file holds the as_token and hs_token, so it is read only as a
+// CASA 6.7.1 (ASVS 6.4.1), ADR-0888: a registration file holds the as_token and hs_token, so it is read only as a
 // secret file is: a regular file, not a symbolic link, owned by the server's user, mode 0400.
 SCENARIO("A registration file that is not owner-read-only is refused", "[appservice][registration][secret_files]")
 {

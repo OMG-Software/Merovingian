@@ -66,7 +66,7 @@ namespace merovingian::tests
     }
     out << R"(], "receive_ephemeral": )" << (appservice.receive_ephemeral ? "true" : "false") << "}";
     out.close();
-    // A registration file holds the as_token and hs_token, so the server reads it only at mode 0400 (ADR-0882).
+    // A registration file holds the as_token and hs_token, so the server reads it only at mode 0400 (ADR-0888).
     make_owner_read_only(path);
     return path;
 }
