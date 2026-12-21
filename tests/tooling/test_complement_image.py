@@ -313,7 +313,7 @@ class RenderedConfigTests(unittest.TestCase):
         hosts = self.config.get("server.push.allowed_gateway_hosts")
         enabled = self.config.get("server.push.enabled")
         # THEN it names dummy.url, where TestChangePasswordPushers registers its pushers, and
-        # nothing else, and delivery stays off (CASA 7.1.2, ADR-0882).
+        # nothing else, and delivery stays off (CASA 7.1.2, ADR-0889).
         self.assertEqual(hosts, "dummy.url")
         self.assertIn(enabled, (None, "false"))
 

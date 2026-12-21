@@ -422,7 +422,7 @@ auto PushGatewayClient::notify(std::string_view gateway_url, PushGatewayNotifica
     {
         return {false, false, 0U, {}, http::OutboundError::invalid_url, "invalid push gateway URL"};
     }
-    // CASA 7.1.2, ADR-0882: only a gateway host the operator vouches for is sent to. POST /pushers/set refuses any
+    // CASA 7.1.2, ADR-0889: only a gateway host the operator vouches for is sent to. POST /pushers/set refuses any
     // other, and this check covers a pusher stored before its host was taken off the list. Nothing is resolved.
     if (!push_gateway_host_is_allowed(gateway_url, config_.allowed_gateway_hosts))
     {

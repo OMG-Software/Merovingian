@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// server.push.allowed_gateway_hosts: the push gateway hosts a pusher may name (CASA 7.1.2, G8, ADR-0882).
+// server.push.allowed_gateway_hosts: the push gateway hosts a pusher may name (CASA 7.1.2, G8, ADR-0889).
 // Project rule, not in the Matrix v1.19 spec: the Push Gateway API defines no check that a gateway wants a server's
 // notifications, so the operator lists the gateways instead.
 

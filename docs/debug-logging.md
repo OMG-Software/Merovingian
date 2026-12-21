@@ -34,7 +34,7 @@ Retries of failed notifications (ADR-0206) log `push.delivery.retry_scheduled` a
 warning with `gateway_host` and `recipient`, logged when a delivery or retry skips a gateway whose
 circuit is open. `push.delivery.gateway_not_allowed` (warning, `gateway_host` and `recipient`) is logged
 when a stored pusher's gateway host is not on `server.push.allowed_gateway_hosts`; nothing is sent and the
-notification is not retried (ADR-0882). `push.delivery.slow_gateway` (warning, `gateway_host` and `elapsed_ms`) is logged
+notification is not retried (ADR-0889). `push.delivery.slow_gateway` (warning, `gateway_host` and `elapsed_ms`) is logged
 when a gateway answered after more than half the total timeout and was counted against its circuit
 (ADR-0409), and `push.delivery.deferred` (warning, `recipient`) when a recipient batch ran past its
 deadline and queued a pusher unattempted. `account.deactivated.pusher_removal_failed` (warning,

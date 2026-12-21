@@ -422,7 +422,7 @@ SCENARIO("PushGatewayClient::notify fails closed on attacker-influenced private 
                                                                         }};
         auto config = merovingian::config::PushConfig{};
         config.enabled = true;
-        // The operator allows the host (ADR-0882), so the address filter is what refuses it.
+        // The operator allows the host (ADR-0889), so the address filter is what refuses it.
         config.allowed_gateway_hosts = {"push.example.org"};
         auto client = merovingian::push::PushGatewayClient{outbound, discovery, config};
 
@@ -615,7 +615,7 @@ SCENARIO("A notification with no unread count omits unread", "[push][push-gatewa
     }
 }
 
-// CASA 7.1.2 (G8), ADR-0882: the Push Gateway API has no handshake by which a gateway shows it wants a server's
+// CASA 7.1.2 (G8), ADR-0889: the Push Gateway API has no handshake by which a gateway shows it wants a server's
 // notifications, so only a host the operator lists is sent to.
 SCENARIO("server.push.allowed_gateway_hosts names matrix.org unless the operator changes it",
          "[push][push-gateway][g8]")

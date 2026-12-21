@@ -1209,7 +1209,7 @@ client-supplied gateway URLs on upgrade.
 | `server.push.total_timeout_seconds` | `30` | Outbound total timeout for a gateway push request. Must be `>=` `connect_timeout_seconds`. |
 | `server.push.allowed_gateway_hosts` | `matrix.org` | The push gateway hosts a pusher may name, comma-separated. Add the gateway of each client your users run; an empty value refuses every `http` pusher. **Requires restart.** See below. |
 
-**Push gateway allowlist (CASA 7.1.2, ADR-0882).** The Push Gateway API gives a gateway
+**Push gateway allowlist (CASA 7.1.2, ADR-0889).** The Push Gateway API gives a gateway
 no way to show that it wants this server's notifications, so the server sends only to
 gateway hosts the operator lists. `POST /pushers/set` refuses a pusher whose `data.url`
 names any other host with `400 M_INVALID_PARAM`, whether or not push is enabled. A pusher

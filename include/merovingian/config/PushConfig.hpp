@@ -31,7 +31,7 @@ struct PushConfig final
     std::uint32_t max_pushers_per_user{20U};
     std::uint32_t gateway_failure_threshold{3U};
     std::uint32_t gateway_cooldown_seconds{300U};
-    // CASA 7.1.2, ADR-0882: the push gateway hosts the operator vouches for. The Push Gateway API has no way for a
+    // CASA 7.1.2, ADR-0889: the push gateway hosts the operator vouches for. The Push Gateway API has no way for a
     // gateway to prove it wants a server's notifications, so a pusher whose URL names any other host is refused at
     // POST /pushers/set and is never sent to. Exact host names, lowercase, compared without the port; an empty list
     // refuses every http pusher. matrix.org is the default because it runs the gateway the common clients use.

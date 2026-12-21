@@ -141,6 +141,6 @@ security.media.remote_fetch_enabled=true
 security.media.remote_fetch_media_policy=allow
 
 # TestChangePasswordPushers registers a pusher at https://dummy.url/_matrix/push/v1/notify.
-# Only the gateway hosts the operator lists may be named (CASA 7.1.2, ADR-0882), and the
+# Only the gateway hosts the operator lists may be named (CASA 7.1.2, ADR-0889), and the
 # default list is matrix.org alone, so that host is listed here. Push delivery stays off.
 server.push.allowed_gateway_hosts=dummy.url

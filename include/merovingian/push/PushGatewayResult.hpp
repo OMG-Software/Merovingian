@@ -34,7 +34,7 @@ struct PushGatewayResult final
     // The request was not sent because too many were already in flight to this gateway host or
     // address (GatewayInFlightLimiter, F-79). Not a failure of the gateway: the caller retries it.
     bool busy{false};
-    // The gateway's host is not on server.push.allowed_gateway_hosts (CASA 7.1.2, ADR-0882): nothing was resolved or
+    // The gateway's host is not on server.push.allowed_gateway_hosts (CASA 7.1.2, ADR-0889): nothing was resolved or
     // sent. `error` is invalid_url, so it is neither retried nor counted against the host's circuit.
     bool gateway_not_allowed{false};
 };

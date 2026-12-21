@@ -1126,7 +1126,7 @@ threat it closes; the controls above are the standing defences these reinforce.
   `merovingian::push::PushGatewayClient::notify()`
   is therefore treated as hostile input from construction and fails closed the
   same way the identity-server and federation outbound paths do: (0) **Operator
-  allowlist (CASA 7.1.2, ADR-0882)** — the Push Gateway API gives a gateway no
+  allowlist (CASA 7.1.2, ADR-0889)** — the Push Gateway API gives a gateway no
   way to show that it wants this server's notifications, so the URL's host must
   be one of `server.push.allowed_gateway_hosts` (default `matrix.org`; exact,
   case-folded host names, no port, no subdomain or parent-domain match).

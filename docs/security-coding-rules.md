@@ -1847,7 +1847,7 @@ media-fetch-pool task.
   never instead of it.
   Why: the Push Gateway API gives a gateway no way to show that it wants this server's notifications,
   so without the list any user could make the server send traffic to any public host (CASA 7.1.2,
-  CWE-918 in its non-private form, ADR-0882). A suffix match would admit hosts below a listed domain
+  CWE-918 in its non-private form, ADR-0889). A suffix match would admit hosts below a listed domain
   that someone else controls.
   Source: `src/push/AGENTS.md`.
 - **Glob matching for push rules is linear and never uses `std::regex`.** A pattern without

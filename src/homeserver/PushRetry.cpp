@@ -142,7 +142,7 @@ auto attempt_push_delivery(HomeserverRuntime& runtime, push::PushGatewayClient& 
         return;
     }
     auto const result = client.notify(delivery.gateway_url, delivery.notification);
-    // CASA 7.1.2, ADR-0882: a pusher stored before its host was taken off server.push.allowed_gateway_hosts. Nothing
+    // CASA 7.1.2, ADR-0889: a pusher stored before its host was taken off server.push.allowed_gateway_hosts. Nothing
     // was sent, and it is not retried or counted against the host: only the operator can make it deliverable again.
     if (result.gateway_not_allowed)
     {

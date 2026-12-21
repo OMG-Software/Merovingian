@@ -48,7 +48,7 @@ using namespace merovingian::tests;
     security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
     merovingian::tests::enable_token_registration(security);
     // The scenarios' gateway is push.example.org; the operator allows it as they must allow any gateway (CASA 7.1.2,
-    // ADR-0882). Without it every http pusher here would be refused before the behaviour under test.
+    // ADR-0889). Without it every http pusher here would be refused before the behaviour under test.
     auto server = merovingian::config::ServerConfig{};
     server.push.allowed_gateway_hosts = {"push.example.org"};
     return {
@@ -343,7 +343,7 @@ SCENARIO("append:false removes another user's pusher sharing the same app_id and
 // URL: ../../docs/matrix-v1.19-spec/client-server-api.md#post_matrixclientv3pusherset
 //
 // The 400 response: "One or more of the pusher values were invalid", with the standard error object (`errcode`
-// required). Which gateways a server sends to is the server's own policy, not the spec's (CASA 7.1.2, ADR-0882): the
+// required). Which gateways a server sends to is the server's own policy, not the spec's (CASA 7.1.2, ADR-0889): the
 // Push Gateway API defines no check that a gateway wants a server's notifications, so this server sends only to the
 // hosts its operator lists, and answers a pusher naming any other with that 400.
 SCENARIO("POST /pushers/set refuses an http pusher whose gateway host the operator has not allowed",
@@ -423,7 +423,7 @@ SCENARIO("POST /pushers/set refuses an http pusher whose gateway host the operat
 // URL: ../../docs/matrix-v1.19-spec/client-server-api.md#post_matrixclientv3pusherset
 //
 // Spec MUST: "If kind is null, the pusher with this app_id and pushkey for this user is deleted." A pusher whose
-// gateway host the operator later takes off the list (ADR-0882) can still be deleted.
+// gateway host the operator later takes off the list (ADR-0889) can still be deleted.
 SCENARIO("POST /pushers/set with kind:null deletes a pusher whose gateway host is no longer allowed",
          "[conformance][client-server][push][g8]")
 {
@@ -465,7 +465,7 @@ SCENARIO("POST /pushers/set with kind:null deletes a pusher whose gateway host i
 // URL: ../../docs/matrix-v1.19-spec/client-server-api.md#post_matrixclientv3pusherset
 //
 // Spec MUST: "If kind is not null, the pusher with this app_id and pushkey for this user is updated, or it is
-// created if it doesn't exist." With no list configured, the default (matrix.org, ADR-0882) lets a client register
+// created if it doesn't exist." With no list configured, the default (matrix.org, ADR-0889) lets a client register
 // the gateway the common clients use, and refuses others.
 SCENARIO("With the default gateway list, a matrix.org pusher is set and another host is refused",
          "[conformance][client-server][push][g8]")

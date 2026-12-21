@@ -12,7 +12,7 @@ Spec authority:
 |---|---|
 | `PushRules.cpp` | `parse_push_ruleset` / `evaluate_push_rules`: pure, in-memory rule evaluation against an event |
 | `UserPushRules.cpp` | `UserPushRules`: one user's rules over the server defaults; the Push Rules API's create, order, delete, enable and re-action edits, and their validation and bounds (R19, ADR-0204) |
-| `PushGatewayClient.cpp` | `PushGatewayClient::notify`: builds and sends `POST /_matrix/push/v1/notify`, parses `rejected_pushkeys`; `push_gateway_host_is_allowed`, the operator's gateway allowlist (ADR-0882) |
+| `PushGatewayClient.cpp` | `PushGatewayClient::notify`: builds and sends `POST /_matrix/push/v1/notify`, parses `rejected_pushkeys`; `push_gateway_host_is_allowed`, the operator's gateway allowlist (ADR-0889) |
 | `GatewayCircuitBreaker.cpp` | `GatewayCircuitBreaker`: per-host consecutive-failure circuit with a cooldown and one probe per window (OUT-3) |
 | `GatewayInFlightLimiter.cpp` | `GatewayInFlightLimiter`: requests in flight per gateway host and per resolved address, capped; `PushGatewayClient::notify` holds a slot for the length of a request (F-79, ADR-0409) |
 | `PushRetryQueue.cpp` | `PushRetryQueue`, `push_retry_backoff`, `push_delivery_should_retry`: the bounded queue of notifications to send again, and when (R14, ADR-0206) |
@@ -40,7 +40,7 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
 5. **The URL must be HTTPS with a path of exactly `/_matrix/push/v1/notify`** —
    `parse_push_gateway_url` enforces this before any request is built.
 5a. **Only a gateway host on `server.push.allowed_gateway_hosts` is accepted or sent to** (CASA 7.1.2,
-   ADR-0882). `push_gateway_host_is_allowed` is the one comparison: exact, case-folded host names, port ignored;
+   ADR-0889). `push_gateway_host_is_allowed` is the one comparison: exact, case-folded host names, port ignored;
    never add a wildcard or suffix match. `POST /pushers/set` refuses any other host (`400 M_INVALID_PARAM`, never
    for `kind: null`), and `notify()` checks again after the `enabled` gate and before the limiter or any lookup,
    returning `gateway_not_allowed` (not retried, not counted against the circuit). The list is in addition to the

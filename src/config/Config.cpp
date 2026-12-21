@@ -469,7 +469,7 @@ namespace
         return true;
     }
 
-    // The most entries server.push.allowed_gateway_hosts holds (ADR-0882): delivery compares every pusher's host
+    // The most entries server.push.allowed_gateway_hosts holds (ADR-0889): delivery compares every pusher's host
     // with each of them.
     constexpr auto max_push_gateway_hosts = std::size_t{64U};
 

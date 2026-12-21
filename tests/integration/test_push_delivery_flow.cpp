@@ -88,7 +88,7 @@ using namespace merovingian::tests;
     merovingian::tests::enable_token_registration(security);
     // push.enabled defaults to false; scenarios that need delivery flip it on
     // explicitly against started.runtime.homeserver.config.
-    // The operator allows every gateway host these scenarios use (CASA 7.1.2, ADR-0882); the
+    // The operator allows every gateway host these scenarios use (CASA 7.1.2, ADR-0889); the
     // "gateway not allowed" scenario takes its host off the list itself.
     auto server = merovingian::config::ServerConfig{};
     server.push.allowed_gateway_hosts = {
@@ -2894,7 +2894,7 @@ SCENARIO("a recipient on an unproven gateway cannot take the share of the delive
     }
 }
 
-// CASA 7.1.2 (G8), ADR-0882: a pusher stored before its gateway host was taken off
+// CASA 7.1.2 (G8), ADR-0889: a pusher stored before its gateway host was taken off
 // server.push.allowed_gateway_hosts is never sent to. Nothing is resolved or connected, and the
 // notification is neither queued for a retry nor counted against the host's circuit.
 SCENARIO("a stored pusher whose gateway host the operator no longer allows is never contacted",

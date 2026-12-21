@@ -20439,7 +20439,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                     "account");
             }
         }
-        // CASA 7.1.2, ADR-0882: the Push Gateway API gives a gateway no way to show that it wants this server's
+        // CASA 7.1.2, ADR-0889: the Push Gateway API gives a gateway no way to show that it wants this server's
         // notifications, so an http pusher may name only a gateway host the operator vouches for
         // (server.push.allowed_gateway_hosts). The spec's 400 is "one or more of the pusher values were invalid";
         // the text names the value and not the list. A deletion (kind null) is never refused.

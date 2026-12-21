@@ -110,7 +110,7 @@ private:
     // A repaired per-user budget must leave room for a different recipient.
     // Deliberately do not prescribe a new configuration member here.
     server.push.max_in_flight_deliveries = 2U;
-    // The operator allows every gateway host the scenario uses (CASA 7.1.2, ADR-0882).
+    // The operator allows every gateway host the scenario uses (CASA 7.1.2, ADR-0889).
     server.push.allowed_gateway_hosts = {"push-healthy.localhost.test"};
     for (auto index = 0; index < 10; ++index)
     {
