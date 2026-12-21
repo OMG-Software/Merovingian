@@ -26,6 +26,13 @@ or a doc change can weaken a control.
 |---|---|
 | | |
 
+<!--
+Only if the change erodes a control with the owner's agreement (rule 3): who agreed, when, which requirements it
+affects and the reason. Record the same in each affected row of docs/casa-requirements.md. Otherwise delete this.
+-->
+
+Owner-agreed exception: none.
+
 ## CI tests
 
 ### Updated
@@ -38,8 +45,10 @@ or a doc change can weaken a control.
 
 ## Author's check
 
-- [ ] Before raising this pull request, I checked the change against `docs/casa-requirements.md`. It erodes nothing:
-  it lowers no requirement's status (a correction of a wrong status to Gap is a found gap, not erosion), removes or
-  weakens no code or test named as evidence, widens no "Not applicable" reason or makes one untrue, adds no switch,
-  build option or environment variable that turns a control off or loosens it, and loosens none of the project's own
-  security rules. Every requirement it affects is updated in `docs/casa-requirements.md` in this pull request.
+- [ ] Before raising this pull request, I checked the change against `docs/casa-requirements.md`. It lowers no
+  requirement's status (a correction of a wrong status to Gap is a found gap, not erosion), removes or weakens no
+  code or test named as evidence, widens no "Not applicable" reason or makes one untrue, adds no switch, build option
+  or environment variable that turns a control off or loosens it, and loosens none of the project's own security
+  rules. If it does any of these, the owner agreed beforehand, and the agreement and its reason are recorded above
+  and in each affected row. Every requirement it affects is updated in `docs/casa-requirements.md` in this pull
+  request.
