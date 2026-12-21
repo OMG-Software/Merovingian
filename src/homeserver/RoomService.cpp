@@ -9380,23 +9380,17 @@ namespace
     };
 
     // push.delivery.gateway_not_allowed for a delivery left out of its batch (CASA 7.1.2, ADR-0889); the same event
-    // attempt_push_delivery logs. Best-effort, like log_push_delivery_drop.
-    auto log_push_gateway_not_allowed(PendingPushDelivery const& delivery) noexcept -> void
+    // attempt_push_delivery logs. Called only inside dispatch_push_deliveries' try block, whose catch turns an
+    // allocation failure here into the "allocation" drop.
+    auto log_push_gateway_not_allowed(PendingPushDelivery const& delivery) -> void
     {
-        try
-        {
-            log_diagnostic(
-                "push.delivery.gateway_not_allowed",
-                {
-                    {"gateway_host", push::push_gateway_host(delivery.pusher.data_url).value_or(std::string{}), false},
-                    {"recipient",    delivery.pusher.user_id,                                                   false}
-            },
-                observability::LogEventSeverity::warning);
-        }
-        catch (...)
-        {
-            // Logging must not stop the other deliveries.
-        }
+        log_diagnostic("push.delivery.gateway_not_allowed",
+                       {
+                           {"gateway_host", push::push_gateway_host(delivery.pusher.data_url).value_or(std::string{}),
+                            false},
+                           {"recipient", delivery.pusher.user_id, false}
+        },
+                       observability::LogEventSeverity::warning);
     }
 
     auto log_push_delivery_drop(std::string_view scope, std::size_t in_flight, std::size_t cap,
