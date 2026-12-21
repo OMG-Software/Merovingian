@@ -10,8 +10,10 @@
 // |  matching, exclusivity, and cross-registration uniqueness validation.  |
 // +-------------------------------------------------------------------------+
 
+#include "../support/ConsoleLogCapture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/appservice/AppserviceRegistration.hpp"
@@ -26,15 +28,19 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/Error.hpp"
+#include "merovingian/core/ErrorCode.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/LocalUser.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <sys/stat.h>
 
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <ios>
 #include <string>
 #include <vector>
 
@@ -223,6 +229,7 @@ SCENARIO("loading a registration file from disk", "[appservice][registration]")
             out.close();
             REQUIRE(out.good());
         }
+        merovingian::tests::make_owner_read_only(path);
 
         WHEN("load_registration_file reads it")
         {
@@ -247,6 +254,143 @@ SCENARIO("loading a registration file from disk", "[appservice][registration]")
             THEN("it fails without throwing")
             {
                 REQUIRE_FALSE(result.value.has_value());
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Writes the IRC bridge registration to a fresh temporary path with `mode`.
+[[nodiscard]] auto write_registration_with_mode(::mode_t mode) -> std::filesystem::path
+{
+    auto const path = merovingian::tests::unique_temporary_path("merovingian-test-appservice-mode", ".json");
+    {
+        auto out = std::ofstream{path, std::ios::binary};
+        out << irc_bridge_registration_json();
+        out.close();
+        REQUIRE(out.good());
+    }
+    REQUIRE(::chmod(path.c_str(), mode) == 0);
+    return path;
+}
+
+} // namespace
+
+// CASA 6.7.1 (ASVS 6.4.1), ADR-0882: a registration file holds the as_token and hs_token, so it is read only as a
+// secret file is: a regular file, not a symbolic link, owned by the server's user, mode 0400.
+SCENARIO("A registration file that is not owner-read-only is refused", "[appservice][registration][secret_files]")
+{
+    GIVEN("the same valid registration written with each mode the server must refuse")
+    {
+        auto const modes = std::vector<::mode_t>{0440, 0404, 0444, 0644, 0600, 0640, 0500, 0000};
+
+        WHEN("load_registration_file reads each one")
+        {
+            THEN("every one is refused with an I/O error that names the path and neither token")
+            {
+                for (auto const mode : modes)
+                {
+                    auto const path = write_registration_with_mode(mode);
+                    auto const result = load_registration_file(path.string());
+                    std::filesystem::remove(path);
+                    INFO("mode " << std::oct << mode);
+                    CHECK_FALSE(result.value.has_value());
+                    CHECK(result.error.code() == merovingian::core::ErrorCode::io_failure);
+                    CHECK(result.error.message().find(path.string()) != std::string::npos);
+                    CHECK(result.error.message().find("0400") != std::string::npos);
+                    CHECK(result.error.message().find("irc-as-token-secret") == std::string::npos);
+                    CHECK(result.error.message().find("irc-hs-token-secret") == std::string::npos);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("A symlinked registration file is refused", "[appservice][registration][secret_files]")
+{
+    GIVEN("a mode-0400 registration file reached through a symbolic link")
+    {
+        auto const target = write_registration_with_mode(0400);
+        auto const link = merovingian::tests::unique_temporary_path("merovingian-test-appservice-link", ".json");
+        std::filesystem::create_symlink(target, link);
+
+        WHEN("load_registration_file reads the link")
+        {
+            auto const through_link = load_registration_file(link.string());
+            auto const direct = load_registration_file(target.string());
+            std::filesystem::remove(link);
+            std::filesystem::remove(target);
+
+            THEN("the link is refused although the file it names is accepted")
+            {
+                CHECK_FALSE(through_link.value.has_value());
+                CHECK(through_link.error.code() == merovingian::core::ErrorCode::io_failure);
+                CHECK(direct.value.has_value());
+            }
+        }
+    }
+}
+
+SCENARIO("load_registrations reports an insecure registration file and keeps a secure one",
+         "[appservice][registration][secret_files]")
+{
+    GIVEN("one world-readable registration and one mode-0400 registration with a different id and as_token")
+    {
+        auto const insecure = write_registration_with_mode(0644);
+        auto const secure = merovingian::tests::unique_temporary_path("merovingian-test-appservice-secure", ".json");
+        {
+            auto out = std::ofstream{secure, std::ios::binary};
+            out << R"({"id": "secure-bridge", "url": null, "as_token": "secure-as-token", "hs_token": "secure-hs-token",
+                "sender_localpart": "_secure_bot", "namespaces": {"users": [], "aliases": [], "rooms": []}})";
+            out.close();
+            REQUIRE(out.good());
+        }
+        merovingian::tests::make_owner_read_only(secure);
+
+        WHEN("both are loaded")
+        {
+            auto const loaded = load_registrations({insecure.string(), secure.string()});
+            std::filesystem::remove(insecure);
+            std::filesystem::remove(secure);
+
+            THEN("the insecure file is a finding naming its path, and only the secure registration is loaded")
+            {
+                REQUIRE(loaded.findings.size() == 1U);
+                CHECK(loaded.findings.front().source == insecure.string());
+                CHECK(loaded.findings.front().message.find("irc-as-token-secret") == std::string::npos);
+                REQUIRE(loaded.registry.size() == 1U);
+                CHECK(loaded.registry.find_by_as_token("secure-as-token") != nullptr);
+                CHECK(loaded.registry.find_by_as_token("irc-as-token-secret") == nullptr);
+            }
+        }
+    }
+}
+
+SCENARIO("Loading a registration file logs the secret load by name and path, never its tokens",
+         "[appservice][registration][secret_files][logging]")
+{
+    GIVEN("a mode-0400 registration file and the console log captured at info")
+    {
+        auto const path = write_registration_with_mode(0400);
+        auto const capture = merovingian::tests::ConsoleLogCapture{};
+
+        WHEN("load_registration_file reads it")
+        {
+            auto const result = load_registration_file(path.string());
+            std::filesystem::remove(path);
+
+            THEN("an info line names the configuration key and the path, and no token appears in the log")
+            {
+                REQUIRE(result.value.has_value());
+                CHECK(capture.has_line("INFO", "event=secret_file.loaded"));
+                auto const text = capture.text();
+                CHECK(text.find("secret_files:") != std::string::npos);
+                CHECK(text.find("name=appservice.registration_files") != std::string::npos);
+                CHECK(text.find("path=" + path.string()) != std::string::npos);
+                CHECK(text.find("irc-as-token-secret") == std::string::npos);
+                CHECK(text.find("irc-hs-token-secret") == std::string::npos);
             }
         }
     }
@@ -553,6 +697,7 @@ SCENARIO("AppserviceRegistry lookup and exclusivity checks", "[appservice][regis
             out.close();
             REQUIRE(out.good());
         }
+        merovingian::tests::make_owner_read_only(path);
         auto const loaded = load_registrations({path.string()});
         REQUIRE(loaded.findings.empty());
         REQUIRE(loaded.registry.size() == 1U);
@@ -1180,6 +1325,7 @@ SCENARIO("A registration in the form Complement writes is loaded", "[appservice]
             out.close();
             REQUIRE(out.good());
         }
+        merovingian::tests::make_owner_read_only(path);
 
         WHEN("it is loaded")
         {
@@ -1229,6 +1375,7 @@ SCENARIO("A registration with an unknown plain key is still refused", "[appservi
             out.close();
             REQUIRE(out.good());
         }
+        merovingian::tests::make_owner_read_only(path);
 
         WHEN("it is loaded")
         {
@@ -1265,6 +1412,7 @@ namespace
         out.close();
         REQUIRE(out.good());
     }
+    merovingian::tests::make_owner_read_only(path);
     auto loaded = load_registrations({path.string()}, "example.org", allowed_hosts);
     std::filesystem::remove(path);
     return loaded;

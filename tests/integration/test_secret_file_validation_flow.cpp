@@ -5,9 +5,11 @@
 //
 // `validate_existing_secret_files` in src/main.cpp inspects every configured
 // secret file for owner-only non-executable regular-file permissions before the
-// server opens it. This test spawns the real merovingian-server binary with
-// --check-config against temp files with known permissions, so it exercises the
-// real kernel metadata path (TOCTOU-safe `lstat`) rather than a mock.
+// server opens it. Application-service registration files hold the as_token and
+// hs_token, so they are secret files too (CASA 6.7.1, ADR-0882). This test
+// spawns the real merovingian-server binary with --check-config against temp
+// files with known permissions, so it exercises the real kernel metadata path
+// (TOCTOU-safe `lstat`) rather than a mock.
 
 #include "../support/TempDirectory.hpp"
 
@@ -113,6 +115,34 @@ auto write_minimal_config(std::filesystem::path const& config_path, std::filesys
       << "security.secrets.master_key_file=" << master_key_path << "\n";
     // The config file itself must pass is_secure_config_file (no group/other write).
     ::chmod(config_path.c_str(), 0644); // NOLINT(google-runtime-int)
+}
+
+auto write_registration_file(std::filesystem::path const& path) -> void
+{
+    auto output = std::ofstream{path, std::ios::binary};
+    output << "id: secret-file-bridge\n"
+              "as_token: as-token-secret-file-bridge\n"
+              "hs_token: hs-token-secret-file-bridge\n"
+              "url: null\n"
+              "sender_localpart: _secret_file_bot\n"
+              "namespaces:\n"
+              "  users: []\n"
+              "  rooms: []\n"
+              "  aliases: []\n";
+}
+
+// A minimal configuration with a secure master key and one appservice registration file.
+auto write_config_with_registration(std::filesystem::path const& directory,
+                                    std::string_view registration_path) -> std::filesystem::path
+{
+    auto const master_key_path = directory / "master.key";
+    write_master_key_file(master_key_path);
+    ::chmod(master_key_path.c_str(), 0400); // NOLINT(google-runtime-int)
+    auto const config_path = directory / "registration.conf";
+    write_minimal_config(config_path, directory / "registration.sqlite3", master_key_path.string());
+    auto output = std::ofstream{config_path, std::ios::app};
+    output << "appservice.registration_files=" << registration_path << "\n";
+    return config_path;
 }
 
 // Spawn the server binary with --check-config and return its exit status, or
@@ -280,6 +310,142 @@ SCENARIO("Owner-only read-only master key file is accepted", "[secret_files][sec
             auto const exit_code = run_check_config(server_binary(), config_path);
 
             THEN("config validation passes")
+            {
+                REQUIRE(exit_code == 0);
+            }
+        }
+    }
+}
+
+SCENARIO("Appservice registration file with group-readable permissions is rejected",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a registration file holding an as_token and hs_token, readable by its group")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "group-readable.yaml";
+        write_registration_file(registration_path);
+        ::chmod(registration_path.c_str(), 0440); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails because the registration file is not owner-only")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("Appservice registration file with world-readable permissions is rejected",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a registration file readable by everyone, as a plain copy leaves it")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "world-readable.yaml";
+        write_registration_file(registration_path);
+        ::chmod(registration_path.c_str(), 0644); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails because the registration file is not owner-only")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("Appservice registration file writable by its owner is rejected",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a registration file with mode 0600")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "owner-writable.yaml";
+        write_registration_file(registration_path);
+        ::chmod(registration_path.c_str(), 0600); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails because the registration file must be read-only")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("Symlinked appservice registration file is rejected", "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a mode-0400 registration file reached through a symlink")
+    {
+        auto const tmp = TempDir{};
+        auto const real_path = tmp.path / "real.yaml";
+        auto const symlink_path = tmp.path / "symlink.yaml";
+        write_registration_file(real_path);
+        ::chmod(real_path.c_str(), 0400); // NOLINT(google-runtime-int)
+        std::filesystem::create_symlink(real_path.filename(), symlink_path);
+        auto const config_path = write_config_with_registration(tmp.path, symlink_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation fails because a registration file must be a regular file")
+            {
+                REQUIRE(exit_code == 79);
+            }
+        }
+    }
+}
+
+SCENARIO("Owner-only read-only appservice registration file is accepted",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a registration file with mode 0400 owned by the server's user")
+    {
+        auto const tmp = TempDir{};
+        auto const registration_path = tmp.path / "secure.yaml";
+        write_registration_file(registration_path);
+        ::chmod(registration_path.c_str(), 0400); // NOLINT(google-runtime-int)
+        auto const config_path = write_config_with_registration(tmp.path, registration_path.string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation passes")
+            {
+                REQUIRE(exit_code == 0);
+            }
+        }
+    }
+}
+
+SCENARIO("A missing appservice registration file does not fail the configuration check",
+         "[secret_files][appservice][security][integration]")
+{
+    GIVEN("a configuration naming a registration file that does not exist")
+    {
+        auto const tmp = TempDir{};
+        auto const config_path = write_config_with_registration(tmp.path, (tmp.path / "absent.yaml").string());
+
+        WHEN("the server checks the configuration")
+        {
+            auto const exit_code = run_check_config(server_binary(), config_path);
+
+            THEN("config validation passes; at start the server drops that appservice with a warning, as before")
             {
                 REQUIRE(exit_code == 0);
             }

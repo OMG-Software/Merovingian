@@ -9,17 +9,18 @@
 // tokens it presents from the id alone. A fresh file is written per call, so
 // parallel scenarios never share on-disk state.
 
-#include "TestAppservice.hpp"
 #include "InMemoryDatabaseConfig.hpp"
 #include "MasterKey.hpp"
+#include "OwnerReadOnlyFile.hpp"
+#include "RegistrationToken.hpp"
+#include "TempDirectory.hpp"
+#include "TestAppservice.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
-#include "RegistrationToken.hpp"
-#include "TempDirectory.hpp"
 
 #include <atomic>
 #include <chrono>
@@ -64,6 +65,9 @@ namespace merovingian::tests
         out << (index == 0U ? "" : ", ") << '"' << appservice.protocols[index] << '"';
     }
     out << R"(], "receive_ephemeral": )" << (appservice.receive_ephemeral ? "true" : "false") << "}";
+    out.close();
+    // A registration file holds the as_token and hs_token, so the server reads it only at mode 0400 (ADR-0882).
+    make_owner_read_only(path);
     return path;
 }
 

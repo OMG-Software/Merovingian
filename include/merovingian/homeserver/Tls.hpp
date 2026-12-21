@@ -18,8 +18,11 @@ namespace merovingian::homeserver
 // WANT_WRITE error asks for. True when the descriptor became ready.
 [[nodiscard]] auto poll_for_tls(int fd, int ssl_error, int timeout_milliseconds) noexcept -> bool;
 
-[[nodiscard]] auto make_tls_server_context(std::string const& certificate_file,
-                                           std::string const& private_key_file) -> TlsServerContextResult;
+// `private_key_name` is the configuration key that names the key file, logged
+// with each load of it (ADR-0882); the listener passes its own key.
+[[nodiscard]] auto make_tls_server_context(std::string const& certificate_file, std::string const& private_key_file,
+                                           std::string_view private_key_name = "tls_private_key_file")
+    -> TlsServerContextResult;
 
 [[nodiscard]] auto accept_tls_connection(TlsServerContext& context, int client_fd,
                                          int timeout_milliseconds) -> TlsConnectionResult;

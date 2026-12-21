@@ -21554,7 +21554,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             // this request into a SecretBuffer that is wiped when it goes out of scope; the secret is never
             // copied into a string, logged or compared (the TURN server, not this one, checks the MAC).
             constexpr auto max_turn_secret_bytes = std::size_t{4096U};
-            auto const secret = platform::read_secure_secret_line(turn.shared_secret_file, max_turn_secret_bytes);
+            auto const secret = platform::read_secure_secret_line("server.turn.shared_secret_file",
+                                                                  turn.shared_secret_file, max_turn_secret_bytes);
             auto const bytes =
                 secret.has_value() ? std::span<std::uint8_t const>{secret->bytes()} : std::span<std::uint8_t const>{};
             auto const now_seconds = static_cast<std::uint64_t>(

@@ -702,8 +702,11 @@ security.media.decode_in_sandbox=true
 # hs_token, sender_localpart and the user/alias/room namespaces it owns. With
 # no registration files the entire Application Service surface is inert.
 # These are high-privilege credentials -- an appservice can act as any user in
-# its own namespaces -- so the files must be owner-only and kept out of this
-# config. Namespace ownership is enforced on every AS-authenticated request,
+# its own namespaces -- so each file is a secret file: owned by the service
+# user, mode 0400, not a symbolic link, and kept out of this config. An
+# insecure file stops --check-config and start (exit 79); a missing one leaves
+# that appservice out with a warning. Each load is logged by path under the
+# secret_files module, never its content. Namespace ownership is enforced on every AS-authenticated request,
 # so an appservice cannot masquerade outside what its registration declares.
 # appservice.registration_files=@SYSCONFDIR@/merovingian/appservices/bridge.yaml
 # A registration url may use plain http only to a loopback IP literal
@@ -955,6 +958,7 @@ appservice.max_queued_events=100000
 # log_modules.rooms=info
 # log_modules.runtime=info
 # log_modules.runtime_hardening=info
+# log_modules.secret_files=info
 # log_modules.server_discovery=info
 # log_modules.session=info
 # log_modules.signing_service=info

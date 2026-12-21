@@ -19,6 +19,8 @@ struct OpenedMasterKeyFile final
 {
     core::FileDescriptor file;
     std::string identity{};
+    // The path it was opened from, for the secret-load log line (ADR-0882).
+    std::string path{};
 };
 
 } // namespace merovingian::crypto

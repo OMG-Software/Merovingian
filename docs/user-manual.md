@@ -1457,13 +1457,13 @@ head -c 32 /dev/urandom > /etc/merovingian/master-key
 ```
 
 **Secret files must be mode `0400` (0.12.5).** Every path the server treats as a
-secret — `security.secrets.master_key_file`, `database.uri_file`,
-`security.registration.token_file`, and each listener's
-`tls_private_key_file` — must be a regular, non-executable, owner-read-only file
-owned by the service account. `0600` was accepted until 0.12.5 despite
-`docs/hardening.md` documenting owner-read-only; the master key file itself
-was not validated at all until 0.12.13. Upgrading servers need a one-time
-`chmod 0400` on each secret file, or startup is rejected with
+secret (see the [access policy](#secret-file-access-policy) below) must be a
+regular, non-executable, owner-read-only file owned by the service account.
+`0600` was accepted until 0.12.5 despite `docs/hardening.md` documenting
+owner-read-only; the master key file itself was not validated at all until
+0.12.13, and application-service registration files not until 1.1.3. Upgrading
+servers need a one-time `chmod 0400` on each secret file, or startup is
+rejected with
 
 ```
 Configuration rejected: <field>: secret file must be a regular owner-only
@@ -1485,6 +1485,51 @@ New access and refresh token issuance also requires a usable master key. Losing
 the file, changing it to an insecure mode/owner, or exhausting locked memory
 returns HTTP 503 rather than minting tokens with an unkeyed digest. Existing
 legacy validation formats are not a fallback for new issuance.
+
+#### Secret file access policy
+
+This is the access policy for every secret the server reads from a file (CASA
+6.7.1, ADR-0882). The same rules hold for each file:
+
+- **Who may read it.** Only the service account (`merovingian` in the packages).
+  The file is owned by that account with mode `0400`: no group or other access,
+  and not writable even by its owner. No group access is offered: an
+  application service keeps its own copy of its registration file, readable by
+  its own account, and gives the server a copy that only the server can read.
+- **How it is stored.** A regular file, never a symbolic link, device or FIFO,
+  under `/etc/merovingian/` in the packages (`/usr/local/etc/merovingian/` on
+  the BSDs). The server opens it with `O_NOFOLLOW`, checks owner, mode and type
+  on the opened descriptor, refuses an empty file or one over the size shown,
+  and reads it into locked memory that is wiped when it is freed. The process
+  umask is `0077`. The federation worker refuses to start if its Landlock
+  rules would let it read one of these files (ADR-0062).
+- **When it is checked.** `--check-config` and start refuse an insecure file
+  with exit 79, before the server listens. A missing optional file is allowed
+  where the table says so.
+- **How its use is logged.** Each read logs `secret_file.loaded` under the
+  `secret_files` logger module, with `name` (the key or flag below), `path` and
+  `change`; the content is never logged. The first read of a file in a process,
+  and any read after the file changed (device, inode, size, or modification or
+  change time), logs at `INFO` with `change=new` or `change=changed`. A read of
+  an unchanged file logs at `DEBUG` with `change=unchanged`, because some files
+  are read per request. A refused read is reported by the feature that needed
+  the file, at `WARNING` or `ERROR`. To watch every read, set
+  `log_modules.secret_files=debug`.
+
+| Secret | Key or flag (`name`) | Size bound | Read |
+|---|---|---|---|
+| Master key | `security.secrets.master_key_file` | 32 to 4096 bytes | At start; when the federation worker starts; when a derived key is needed and the file changed; at each OAuth client registration |
+| TLS private key | `listeners.client.tls_private_key_file`, `listeners.federation.tls_private_key_file` | 64 KiB | When the listener's TLS context is built |
+| Database URI | `database.uri_file` (may be missing) | 4096 bytes, first line | At start |
+| Registration token | `security.registration.token_file` (may be missing unless registration requires a token) | 4096 bytes | At each registration that checks a token |
+| SMTP password | `server.email.password_file` | 4096 bytes | At each email sent |
+| TURN shared secret | `server.turn.shared_secret_file` | 4096 bytes, first line | At each `GET /voip/turnServer` |
+| LiveKit API secret | `server.rtc.livekit.api_secret_file` | 4096 bytes, first line | At each token, room-service call and webhook |
+| Bootstrap administrator password | `--bootstrap-admin-password-file` | 4096 bytes, first line | Once, at start |
+| Application-service registration | `appservice.registration_files` (each entry; may be missing) | 256 KiB | At start |
+
+A missing registration file leaves that application service out, with the
+`start.appservice_registration_rejected` warning; an insecure one stops start.
 
 #### Login tokens: `security.login_token.enabled`
 
@@ -1815,7 +1860,7 @@ exclusivity) is inert.
 
 | Key | Default | When to change |
 |---|---|---|
-| `appservice.registration_files` | (empty) | Comma-separated list of paths to appservice registration documents. Each file is first parsed as a bounded block-style YAML subset; if that fails, JSON is tried as a fallback. Comments and plain (unquoted) scalars are supported. Anchors, aliases, tags, block scalars, tabs, document markers, and non-empty flow collections are unsupported. An unknown key refuses the file, except a namespaced extension key such as `de.sorunome.msc2409.push_ephemeral` or `org.matrix.msc3202`, and `push_ephemeral`, which are ignored with a warning (ADR-0273). See a real bridge's documentation for its required `as_token`/`hs_token`/`sender_localpart`/`namespaces` fields, or the example in `docs/matrix-v1.19-spec/application-service-api.md#registration`. **Requires restart** — the registry is parsed once at startup and never re-read on `SIGHUP`. |
+| `appservice.registration_files` | (empty) | Comma-separated list of paths to appservice registration documents. Each file is first parsed as a bounded block-style YAML subset; if that fails, JSON is tried as a fallback. Comments and plain (unquoted) scalars are supported. Anchors, aliases, tags, block scalars, tabs, document markers, and non-empty flow collections are unsupported. An unknown key refuses the file, except a namespaced extension key such as `de.sorunome.msc2409.push_ephemeral` or `org.matrix.msc3202`, and `push_ephemeral`, which are ignored with a warning (ADR-0273). See a real bridge's documentation for its required `as_token`/`hs_token`/`sender_localpart`/`namespaces` fields, or the example in `docs/matrix-v1.19-spec/application-service-api.md#registration`. **Requires restart** — the registry is parsed once at startup and never re-read on `SIGHUP`. Each file holds the appservice's `as_token` and `hs_token`, so it is a secret file: owned by the service user, mode `0400`, not a symbolic link (see the [secret file access policy](#secret-file-access-policy)). `--check-config` and start refuse an insecure file with exit 79 (since 1.1.3, ADR-0882); a missing file leaves that appservice out with a warning. |
 | `appservice.allow_cleartext_hosts` | (empty) | Comma-separated hosts, besides loopback IP literals, to which an appservice registration `url` may use plain `http://`. A registration `url` with scheme `http` is accepted only when its host is an IPv4 address in 127.0.0.0/8, the IPv6 address `::1`, or an exact, ASCII-case-insensitive match for an entry here; the name `localhost` is not a literal and must be listed. `https://` urls need no entry, and a `null` url sends no traffic. A registration that breaks the rule, or whose url has userinfo or a query string, is skipped with a `start.appservice_registration_rejected` warning. Each entry is a bare host name or IP literal: no scheme, port, path, `@`, brackets or wildcard. **Security:** the homeserver sends the registration's `hs_token` as a bearer token in every request, so a listed host receives it in cleartext; list only hosts reached over a network you trust (for example `host.docker.internal`). **Requires restart** (ADR-0515). |
 | `appservice.max_queued_events` | `100000` | The most events queued for one appservice (the `appservice_outbox` table). A bridge that is down keeps accumulating the events it is interested in; at this cap further events for that appservice are **not queued**, counted in `merovingian_appservice_outbox_dropped_total{appservice_id}`, and the first refusal and every thousandth after it is logged at warning level and written to the audit log as `appservice.outbox.full` naming the appservice. The oldest events are kept, so a bridge that returns still receives them in order, but it misses the events that arrived while the queue was full and must resynchronise another way (ADR-0191). Raise it only for a bridge you expect to be down for a very long time. **Requires restart.** |
 

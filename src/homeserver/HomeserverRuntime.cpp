@@ -204,7 +204,7 @@ namespace
 
     [[nodiscard]] auto read_database_uri_file(std::string const& path) -> std::string
     {
-        auto const secret = platform::read_secure_secret_line(path, 4096U);
+        auto const secret = platform::read_secure_secret_line("database.uri_file", path, 4096U);
         if (!secret)
         {
             return {};

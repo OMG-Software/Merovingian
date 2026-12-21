@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../support/InMemoryDatabaseConfig.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
 
 // Security audit run-4 F-03 (ADR-0581): a room alias is created only while its creator is under
@@ -85,6 +86,7 @@ struct Reply final
     })";
     out.close();
     REQUIRE(out.good());
+    merovingian::tests::make_owner_read_only(path);
     return path.string();
 }
 

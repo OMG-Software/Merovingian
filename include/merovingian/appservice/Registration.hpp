@@ -35,9 +35,17 @@ namespace merovingian::appservice
 // registration file is operator-authored configuration.
 [[nodiscard]] auto parse_registration_yaml(std::string_view contents) -> AppserviceRegistrationParseResult;
 
-// Reads and parses the registration file at `path`. `result.error`
-// (ErrorCode::io_failure) is set if the file cannot be opened/read,
-// otherwise this defers to parse_registration_json.
+// The largest registration file read or parsed: a registration file is
+// operator-authored configuration, so anything larger is a finding.
+inline constexpr std::size_t max_registration_file_bytes = 256U * 1024U;
+
+// Reads and parses the registration file at `path`. The file holds the
+// as_token and hs_token, so it is read as a secret file (CASA 6.7.1,
+// ADR-0882): `platform::read_secure_secret_file` refuses a symbolic link, a
+// file that is not regular, not owned by this process's user or not mode
+// 0400, an empty file and one over max_registration_file_bytes, and logs the
+// load. A refusal sets `result.error` (ErrorCode::io_failure) with the path
+// and never the content; otherwise this parses YAML, then JSON.
 [[nodiscard]] auto load_registration_file(std::string_view path) -> AppserviceRegistrationParseResult;
 
 // The longest identifier a namespace is matched against: the spec's limit for a user ID and a room alias. std::regex

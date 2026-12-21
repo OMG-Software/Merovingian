@@ -27,6 +27,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -115,10 +116,10 @@ namespace
     // memory, and OpenSSL parses it from there. Loading it by path with
     // SSL_CTX_use_PrivateKey_file reopened a name that the startup metadata
     // check had inspected separately, so a swap or symlink in between was loaded.
-    [[nodiscard]] auto read_private_key(std::string const& private_key_file)
-        -> std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>
+    [[nodiscard]] auto read_private_key(std::string const& private_key_file,
+                                        std::string_view private_key_name) -> std::unique_ptr<EVP_PKEY, EvpPkeyDeleter>
     {
-        auto const pem = platform::read_secure_secret_file(private_key_file, max_private_key_bytes);
+        auto const pem = platform::read_secure_secret_file(private_key_name, private_key_file, max_private_key_bytes);
         if (!pem.has_value() || pem->bytes().size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         {
             return {};
@@ -134,8 +135,8 @@ namespace
 
 } // namespace
 
-auto make_tls_server_context(std::string const& certificate_file, std::string const& private_key_file)
-    -> TlsServerContextResult
+auto make_tls_server_context(std::string const& certificate_file, std::string const& private_key_file,
+                             std::string_view private_key_name) -> TlsServerContextResult
 {
     if (OPENSSL_init_ssl(0U, nullptr) != 1)
     {
@@ -178,7 +179,7 @@ auto make_tls_server_context(std::string const& certificate_file, std::string co
         return {{}, openssl_error_string("unable to load TLS certificate chain")};
     }
 
-    auto const private_key = read_private_key(private_key_file);
+    auto const private_key = read_private_key(private_key_file, private_key_name);
     if (!private_key)
     {
         return {{},

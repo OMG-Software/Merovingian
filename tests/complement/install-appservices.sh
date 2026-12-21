@@ -2,14 +2,15 @@
 # SPDX-FileCopyrightText: 2026 James Chapman
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
-# Usage: install-appservices.sh SOURCE_DIR DEST_DIR GROUP
+# Usage: install-appservices.sh SOURCE_DIR DEST_DIR OWNER
 #
 # Complement copies each application service registration a test needs into
 # SOURCE_DIR (its MountAppServicePath, /complement/appservice/<id>.yaml) before
 # it starts the container. This copies them into DEST_DIR, which only its owner
-# (root, in the image) can write, readable by GROUP, and prints their paths as
-# the comma-separated value of appservice.registration_files: nothing when
-# there are none.
+# (root, in the image) can write, each owned by OWNER (user:group, the server's
+# account) with mode 0400, as the server requires of every secret file (CASA
+# 6.7.1, ADR-0882), and prints their paths as the comma-separated value of
+# appservice.registration_files: nothing when there are none.
 #
 # Every entry is checked before anything is written (tests/complement/AGENTS.md,
 # "Check, then write"): only regular files with a plain name ending in .yaml,
@@ -19,12 +20,16 @@
 set -eu
 
 if [ "$#" -ne 3 ]; then
-    echo "usage: install-appservices.sh SOURCE_DIR DEST_DIR GROUP" >&2
+    echo "usage: install-appservices.sh SOURCE_DIR DEST_DIR OWNER" >&2
     exit 2
 fi
 source_dir=$1
 dest_dir=$2
-group=$3
+owner=$3
+case "$owner" in
+    ?*:?*) ;;
+    *) echo "complement: application service registrations: OWNER must be user:group" >&2; exit 2 ;;
+esac
 max_bytes=65536
 
 refuse() {
@@ -77,7 +82,7 @@ find "$dest_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
 
 list=""
 for name in $names; do
-    install -m 0640 -g "$group" "$source_dir/$name" "$dest_dir/$name"
+    install -m 0400 -o "${owner%%:*}" -g "${owner#*:}" "$source_dir/$name" "$dest_dir/$name"
     list="${list:+$list,}$dest_dir/$name"
 done
 printf '%s\n' "$list"

@@ -298,6 +298,19 @@ struct BootstrapConfigResult final
         return federation_tls_validation;
     }
 
+    // Each appservice.registration_files entry holds that appservice's as_token and hs_token: owner-only like every
+    // other secret (CASA 6.7.1, ADR-0882). A missing file keeps its earlier answer, so start leaves that appservice
+    // out with a warning; an insecure one stops here with exit 79.
+    for (auto const& registration_file : config.appservice().registration_files)
+    {
+        auto registration_validation =
+            validate_existing_secret_file_metadata(registration_file, "appservice.registration_files", true);
+        if (!registration_validation.parsed.findings.empty())
+        {
+            return registration_validation;
+        }
+    }
+
     if (!config.security().registration.token_file.empty())
     {
         auto const token_required =
@@ -575,7 +588,7 @@ auto configure_logging(ParsedArgs const& args) -> void
 [[nodiscard]] auto read_bootstrap_admin_password(std::string const& path)
     -> std::optional<merovingian::core::SecretBuffer>
 {
-    return merovingian::platform::read_secure_secret_line(path, 4096U);
+    return merovingian::platform::read_secure_secret_line("--bootstrap-admin-password-file", path, 4096U);
 }
 
 auto print_version() -> void
@@ -793,8 +806,9 @@ struct ListenerBinding final
         auto tls_context = std::optional<merovingian::homeserver::TlsServerContext>{};
         if (plan.tls)
         {
-            auto context_result =
-                merovingian::homeserver::make_tls_server_context(plan.tls_certificate_file, plan.tls_private_key_file);
+            auto context_result = merovingian::homeserver::make_tls_server_context(
+                plan.tls_certificate_file, plan.tls_private_key_file,
+                "listeners." + std::string{merovingian::net::listener_role_name(plan.role)} + ".tls_private_key_file");
             if (!context_result.ok())
             {
                 error = "Listener " + std::string{merovingian::net::listener_role_name(plan.role)} +

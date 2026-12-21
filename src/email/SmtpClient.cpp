@@ -156,7 +156,7 @@ namespace
     // own copy for the handle's lifetime; the handle is destroyed when the send ends.
     [[nodiscard]] auto read_password(std::string const& path) -> std::optional<core::SecretBuffer>
     {
-        auto contents = platform::read_secure_secret_file(path, max_password_file_bytes);
+        auto contents = platform::read_secure_secret_file("server.email.password_file", path, max_password_file_bytes);
         if (!contents.has_value())
         {
             return std::nullopt;

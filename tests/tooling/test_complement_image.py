@@ -91,12 +91,6 @@ COMPLEMENT_REGISTRATION = (
 )
 
 
-def current_group() -> str:
-    import grp
-
-    return grp.getgrgid(os.getgid()).gr_name
-
-
 def run(*args: str, env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         list(args),
@@ -601,7 +595,7 @@ class InstallAppservicesTests(unittest.TestCase):
         shutil.rmtree(self.workdir, ignore_errors=True)
 
     def install(self) -> subprocess.CompletedProcess[str]:
-        return run("sh", str(INSTALL_APPSERVICES), str(self.source), str(self.dest), current_group())
+        return run("sh", str(INSTALL_APPSERVICES), str(self.source), str(self.dest), current_owner())
 
     def test_no_registrations_gives_an_empty_value(self) -> None:
         # GIVEN a container Complement started without application services.
@@ -619,8 +613,9 @@ class InstallAppservicesTests(unittest.TestCase):
                                                    encoding="utf-8")
         # WHEN they are installed.
         result = self.install()
-        # THEN both are copied unchanged, readable by the server's group and not
-        # by others, into a directory only its owner can write, and listed for
+        # THEN both are copied unchanged, owned by the server's user and readable
+        # by it alone (mode 0400, as every secret file: CASA 6.7.1, ADR-0882),
+        # into a directory only its owner can write, and listed for
         # appservice.registration_files.
         self.assertEqual(result.returncode, 0, result.stderr)
         listed = result.stdout.strip().split(",")
@@ -628,7 +623,8 @@ class InstallAppservicesTests(unittest.TestCase):
         for path in listed:
             copied = Path(path)
             self.assertFalse(copied.is_symlink())
-            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o640)
+            self.assertEqual(stat.S_IMODE(copied.stat().st_mode), 0o400)
+            self.assertEqual(copied.stat().st_uid, os.getuid())
         self.assertEqual((self.dest / "bridge_a.yaml").read_text(encoding="utf-8"), COMPLEMENT_REGISTRATION)
         self.assertEqual(stat.S_IMODE(self.dest.stat().st_mode), 0o755)
 
@@ -735,7 +731,7 @@ class ServerAcceptsTheRenderedConfigTests(unittest.TestCase):
         source.mkdir(parents=True)
         (source / "my_as_id.yaml").write_text(COMPLEMENT_REGISTRATION, encoding="utf-8")
         installed = run("sh", str(INSTALL_APPSERVICES), str(source),
-                        str(self.root / "etc" / "merovingian" / "appservice"), current_group())
+                        str(self.root / "etc" / "merovingian" / "appservice"), owner)
         self.assertEqual(installed.returncode, 0, installed.stderr)
         rendered = render("hs1", root=str(self.root))
         self.assertEqual(rendered.returncode, 0, rendered.stderr)

@@ -139,6 +139,7 @@ sources.
 | `media_repository` | Local media repository upload, download and admin quarantine, release and removal |
 | `media_security` | MIME and quarantine rejections, thumbnail decoder rejections, remote fetch rejections |
 | `key_query` | Key query and one-time-key claim, local and remote, accepted or rejected |
+| `secret_files` | Each secret-file load: `secret_file.loaded` with `name`, `path` and `change`, at info when new or changed and debug when unchanged (ADR-0882) |
 | `server_discovery` | Federation server discovery: well-known, SRV and direct, and rejections |
 | `sync_notifier` | Sync stream publish, change wake-up and long-poll timeout |
 | `stream_token_epoch` | The database's sync token epoch: created at first start, replaced by `--after-restore`, or refused |
