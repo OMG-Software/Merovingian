@@ -49,7 +49,7 @@ SCENARIO("Packages create no registration token, and the service keeps a private
         {
             THEN("no script generates a token file, and systemd sets the private mask")
             {
-                // ADR-0881: an administrator mints registration tokens, which expire within 48 hours. A package that
+                // ADR-0886: an administrator mints registration tokens, which expire within 48 hours. A package that
                 // wrote a random token at install made a secret that never expired (CASA 1.1.2).
                 for (auto const* path :
                      std::array{"packaging/deb/postinst", "packaging/freebsd/+MANIFEST", "packaging/openbsd/+INSTALL",

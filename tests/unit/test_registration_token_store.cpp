@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The registration-token store functions (migration 006, ADR-0881): what each refuses, that a write is one transaction
+// The registration-token store functions (migration 006, ADR-0886): what each refuses, that a write is one transaction
 // with bound parameters only and the hash bound as sensitive, that a new token drops the dead ones in the same
 // transaction, the cap, that memory changes only after a commit, and a round trip through a SQLite file with strict
 // hydration that the federation worker's profile skips.

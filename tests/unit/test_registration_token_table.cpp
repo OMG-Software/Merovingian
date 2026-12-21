@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// The registration-token rules and the in-memory table (migration 006, ADR-0881): which rows may be stored, when a
+// The registration-token rules and the in-memory table (migration 006, ADR-0886): which rows may be stored, when a
 // token can register (CASA 1.1.2: it expires, and a use limit ends it too), and that the table's lookups by token ID
 // and by hash follow every write.
 #include "merovingian/auth/Token.hpp"

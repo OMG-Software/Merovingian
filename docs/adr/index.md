@@ -754,4 +754,4 @@
 * [0878 - The documentation takes the outlined-toggle brand's colours and marks](0878-the-documentation-takes-the-outlined-toggle-brand-colours-and-marks.md)
 * [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
 * [0880 - TLS 1.3 is the minimum on every connection](0880-tls-1-3-is-the-minimum-on-every-connection.md)
-* [0881 - Registration tokens are minted by an administrator, expire within 48 hours and live in the database](0881-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md)
+* [0886 - Registration tokens are minted by an administrator, expire within 48 hours and live in the database](0886-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md)

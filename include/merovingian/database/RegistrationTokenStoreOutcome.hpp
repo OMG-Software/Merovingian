@@ -5,7 +5,7 @@
 namespace merovingian::database
 {
 
-// What `store_registration_token` did (ADR-0881).
+// What `store_registration_token` did (ADR-0886).
 enum class RegistrationTokenStoreOutcome
 {
     // The row is in the database and in memory.

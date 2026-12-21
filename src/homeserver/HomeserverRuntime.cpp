@@ -1282,7 +1282,7 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
                        observability::LogEventSeverity::info);
         runtime.appservices = std::move(loaded.registry);
     }
-    // ADR-0881: a test's known registration token. Nothing is seeded unless the test-only
+    // ADR-0886: a test's known registration token. Nothing is seeded unless the test-only
     // `registration.test_seed_token` is set, which no configuration file can do, so the federation worker, which
     // reads its configuration from a file, never seeds one.
     if (!seed_registration_token_for_tests(runtime))

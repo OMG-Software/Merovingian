@@ -212,7 +212,7 @@ namespace
         // federation worker never serves a client and never decides what is sticky.
         "sticky_events",
         "delayed_event_sticky_durations",
-        // ADR-0881: registration tokens (migration 006). Main only: registration and the operator routes that mint
+        // ADR-0886: registration tokens (migration 006). Main only: registration and the operator routes that mint
         // tokens run in main; the worker serves no client API.
         "registration_tokens",
         // Vestigial: declared in src/database/Schema.cpp's DDL but never

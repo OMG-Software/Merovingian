@@ -67,14 +67,14 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
   the server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
-  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0881).
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
 
 ## Security Fixes
 
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
-  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0881).
+  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
 * The packages no longer write a registration token that never expires, and `security.registration.token_file` is
-  refused at startup (ADR-0881).
+  refused at startup (ADR-0886).
 
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).

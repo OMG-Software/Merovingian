@@ -3101,7 +3101,7 @@ namespace
         return "M_UNKNOWN";
     }
 
-    // The smoke flow registers with the token a test seeded (ADR-0881); a server started from a configuration file
+    // The smoke flow registers with the token a test seeded (ADR-0886); a server started from a configuration file
     // has none, so the flow then registers without one and is refused while a token is required.
     [[nodiscard]] auto configured_registration_token(config::Config const& config) -> std::string
     {
@@ -17562,7 +17562,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "registration is disabled");
         }
-        // A token is valid while it is stored, unexpired and has a use left (ADR-0881). Only its keyed hash is
+        // A token is valid while it is stored, unexpired and has a use left (ADR-0886). Only its keyed hash is
         // compared, in constant time, so there is no Argon2id work and no admission slot. Asking spends no use:
         // the use is claimed when the account is created.
         auto const valid = registration_token_is_valid(rt.homeserver, *token);

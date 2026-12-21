@@ -263,7 +263,7 @@ struct HomeserverRuntime final
     // polling interval, the wrong-code window) without sleeping. Always 0 in production.
     std::uint64_t test_device_grant_clock_advance_ms{0U};
     // Test-only: when set, `registration_token_clock_ms` reads this instead of the wall clock, so a test pins the
-    // registration token clock and moves a token to its expiry exactly, without sleeping (ADR-0881). Always empty in
+    // registration token clock and moves a token to its expiry exactly, without sleeping (ADR-0886). Always empty in
     // production.
     std::optional<std::uint64_t> test_registration_token_clock_ms{};
     // What each local account's devices last asked of its presence, and when its presence last changed (ADR-0875,

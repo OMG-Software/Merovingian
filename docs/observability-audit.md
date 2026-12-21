@@ -677,7 +677,7 @@ because static credentials are one configured pair shared by every user, and so 
 text. With a shared secret the username can be rebuilt from `user_id`, `ttl_seconds` and the line's timestamp, which is
 accepted: without the password it grants nothing (ADR-0871).
 
-## Registration token diagnostics and audit (ADR-0881)
+## Registration token diagnostics and audit (ADR-0886)
 
 Registration tokens are minted by an administrator and kept in the database. The token file and its diagnostic
 `registration.token_file_unusable` were removed in 1.1.3. A token that is unknown, expired, used up or revoked makes

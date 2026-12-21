@@ -1329,7 +1329,7 @@ struct ListenerBinding final
         LOG_WARNING("sticky_events.rows_skipped_at_load: " + std::to_string(skipped) +
                     " sticky event rows were not read and stay in the database");
     }
-    // Likewise for registration token rows (ADR-0881): the count only, never a token ID, hash or other column. A row
+    // Likewise for registration token rows (ADR-0886): the count only, never a token ID, hash or other column. A row
     // that is not read registers nothing.
     if (auto const skipped = runtime.homeserver.database.persistent_store.registration_token_rows_skipped_at_load;
         skipped != 0U)

@@ -327,7 +327,7 @@ namespace
         SchemaIndexDefinition{"idx_sticky_events_sender", "sticky_events", "sender"},
     };
 
-    // Migration 006 (ADR-0881): registration tokens an administrator mints (CASA 1.1.2). One row per token, keyed by
+    // Migration 006 (ADR-0886): registration tokens an administrator mints (CASA 1.1.2). One row per token, keyed by
     // its public `token_id`; the token itself is never stored, only its keyed hash. Every number is decimal text like
     // the rest of the schema; `uses_allowed` 0 means no use limit. No index: the store answers every lookup from
     // memory and deletes by the primary key.

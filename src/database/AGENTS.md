@@ -25,7 +25,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `StickyEventTable.cpp` | `StickyEventTable`, the in-memory copy of `sticky_events` (migration 005, ADR-0854): by event ID, by room and by sender (each ordered by expiry, then event ID) and by expiry; every reader takes `now_ms` and never returns an expired row; `rows_examined`; the cap `max_sticky_event_field_bytes` 255 and `sticky_event_is_storable` |
 | `StickyEventStore.cpp` | `record_sticky_event` (one transaction inserts the row and expires the sender's oldest unexpired rows past `max_per_sender`, then the room's fair-share victims past `max_per_room`, ADR-0857; returns a `StickyEventRecordOutcome` naming the other rooms that lost a row, ADR-0862), `delete_sticky_event`, `delete_sticky_events_of_user` (always runs the DELETE) and `prune_expired_sticky_events` (also deletes orphaned `delayed_event_sticky_durations` rows) |
 | `StickyEventView.cpp` | `attach_sticky_remaining` (adds `sticky_duration_remaining_ms` and `msc4354_sticky_duration_ttl_ms` to an unexpired sticky event's `unsigned`, called by `client_event_with_id`) and `sticky_clock_now_ms` (the clock the sticky readers judge against; `PersistentStore::test_sticky_clock_ms` overrides it in tests) |
-| `RegistrationTokenTable.cpp` | `RegistrationTokenTable`, the in-memory copy of `registration_tokens` (migration 006, ADR-0881): rows by token ID, and a digest index by hash whose every candidate is confirmed with `crypto::constant_time_equal`; `registration_token_is_storable`, `registration_token_is_live` and the caps (`max_registration_tokens` 1024) |
+| `RegistrationTokenTable.cpp` | `RegistrationTokenTable`, the in-memory copy of `registration_tokens` (migration 006, ADR-0886): rows by token ID, and a digest index by hash whose every candidate is confirmed with `crypto::constant_time_equal`; `registration_token_is_storable`, `registration_token_is_live` and the caps (`max_registration_tokens` 1024) |
 | `RegistrationTokenStore.cpp` | `store_registration_token` (deletes dead rows and inserts one in one transaction, `full` at the cap, never evicts a live row), `set_registration_token_uses` and `delete_registration_token`; each takes an optional audit row committed in the same transaction |
 | `RegistrationTokenRowText.cpp` | `parse_registration_token_row`, the strict reading both loaders use; a bad row is skipped and counted (`registration_token_rows_skipped_at_load`), never repaired |
 | `StrictDecimal.cpp` | `parse_strict_u64`: one or more decimal digits that fit 64 bits, nothing else. Shared by the row readers of delayed events, LiveKit delegations and registration tokens |
@@ -251,7 +251,7 @@ single-table revokes. The grant's
 (hydration uses `insert`), and ask it by `find`, `find_by_key` and `count_of_user`. The store functions change memory
 only after `commit_persistent_transaction` returns true. The federation worker's load profile never reads the table.
 
-## Registration tokens (migration 006, ADR-0881)
+## Registration tokens (migration 006, ADR-0886)
 
 `PersistentStore::registration_tokens` is a `RegistrationTokenTable`: write it only through `RegistrationTokenStore.hpp`
 (hydration uses `insert`). Look a token up by hash only with `find_by_hash`, which confirms in constant time; never

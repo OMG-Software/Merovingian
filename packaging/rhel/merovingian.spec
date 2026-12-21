@@ -94,7 +94,7 @@ fi
 %systemd_post merovingian.service
 install -d -o merovingian -g merovingian -m 0750 /var/lib/merovingian
 install -d -o merovingian -g merovingian -m 0750 /var/log/merovingian
-# Registration tokens are minted by an operator and expire (ADR-0881): the
+# Registration tokens are minted by an operator and expire (ADR-0886): the
 # package no longer writes one. Tell the operator about a token file left
 # by an older package; the server refuses to start while the config names it.
 if [ -f "%{_sysconfdir}/merovingian/registration-token" ]; then
