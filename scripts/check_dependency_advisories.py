@@ -314,6 +314,9 @@ def osv_post(body: dict) -> dict:
     raise Refused(f"cannot reach the OSV API after {ATTEMPTS} attempts: {last_error}")
 
 
+OSV_EVENT_KEYS = frozenset({"introduced", "fixed", "last_affected", "limit"})
+
+
 def _list_of(value: object, kind: type) -> bool:
     """True when value is absent (None) or a list whose every item is a kind."""
     return value is None or (isinstance(value, list) and all(isinstance(item, kind) for item in value))
@@ -343,6 +346,10 @@ def record_shape_error(vuln: dict) -> str | None:
             if not _list_of(affected_range.get("events"), dict):
                 return "range events that are not a list of objects"
             for event in affected_range.get("events") or []:
+                # OSV's schema allows exactly one of these keys per event; an unknown one would be
+                # ignored, which could read a fixed advisory as unfixed.
+                if len(event) != 1 or not set(event) <= OSV_EVENT_KEYS:
+                    return "a range event that is not exactly one of introduced, fixed, last_affected or limit"
                 if not all(isinstance(value, str) for value in event.values()):
                     return "a range event whose version is not a string"
     return None

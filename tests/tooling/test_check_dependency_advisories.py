@@ -485,14 +485,18 @@ class RefusalTests(unittest.TestCase):
 
     def test_a_record_with_malformed_nested_fields_is_refused(self) -> None:
         # GIVEN records that are JSON objects with an id, but whose aliases, severity, affected
-        # entries, ranges or events are not the lists of strings or objects OSV's schema defines.
+        # entries, ranges or events are not the lists of strings or objects OSV's schema defines, or
+        # whose events do not hold exactly one of its four event keys.
         good = vuln("CVE-2099-0040", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")
         broken = []
         for path, value in ((("aliases",), "CVE-1"), (("aliases",), [7]), (("severity",), ["9.8"]),
                             (("affected",), [None]), (("affected", 0, "package"), "openssl"),
                             (("affected", 0, "ranges"), [None]), (("affected", 0, "ranges", 0, "events"), [None]),
                             (("affected", 0, "ranges", 0, "events"), "fixed"),
-                            (("affected", 0, "ranges", 0, "events"), [{"fixed": 7}]), (("id",), "")):
+                            (("affected", 0, "ranges", 0, "events"), [{"fixed": 7}]),
+                            (("affected", 0, "ranges", 0, "events"), [{"unexpected": "0"}]),
+                            (("affected", 0, "ranges", 0, "events"), [{"introduced": "0", "fixed": "1"}]),
+                            (("affected", 0, "ranges", 0, "events"), [{}]), (("id",), "")):
             record = json.loads(json.dumps(good))
             target = record
             for key in path[:-1]:
