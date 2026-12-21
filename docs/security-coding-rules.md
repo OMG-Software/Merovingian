@@ -465,6 +465,15 @@ quickly finding everything a given `AGENTS.md` file contributed.
   audit run-1).
   Source: `src/auth/AGENTS.md`.
 
+- **Never let `server.turn.ttl_seconds` exceed 86400 (`max_turn_credential_ttl_seconds`), and
+  never raise that cap.** `validate()` refuses a larger value in every TURN mode, and with no
+  TURN server set.
+  Why: a shared-secret TURN credential is a stateless HMAC the server cannot revoke, so its
+  lifetime is the only limit on a leaked one. CASA v2.1.1 requirement 2.2.3 (ASVS 3.3.2)
+  requires such a token to expire within 24 hours of being issued
+  ([CASA requirements](casa-requirements.md)).
+  Source: `src/config/AGENTS.md`.
+
 ## Federation (the highest-risk surface — all input comes from untrusted remote servers)
 
 - **Authenticate every inbound request with X-Matrix auth before touching any body data.**
@@ -2126,7 +2135,7 @@ For finding everything a specific file contributed, without re-reading the whole
 | `src/media/AGENTS.md` | HTTP and network boundary; Media |
 | `src/database/AGENTS.md` | OAuth 2.0 API; Database; Delayed events |
 | `migrations/AGENTS.md` | Database |
-| `src/config/AGENTS.md` | Secrets and logging |
+| `src/config/AGENTS.md` | Secrets and logging; Authentication and authorization |
 | `src/observability/AGENTS.md` | Secrets and logging |
 | `src/platform/AGENTS.md` | Platform hardening |
 | `src/federation_worker/AGENTS.md` | Platform hardening |

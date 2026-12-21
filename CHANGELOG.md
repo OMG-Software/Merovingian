@@ -91,6 +91,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   visibility only (ADR-0862).
 * A sticky event that expires a sender's row in another room refreshes the federation worker's snapshot of that room,
   so the worker stops serving the removed event (ADR-0862).
+* `server.turn.ttl_seconds` above 86400 is refused: a shared-secret TURN credential cannot be revoked, so it now
+  expires within 24 hours as CASA 2.2.3 requires (closes CASA gap G2).
 * A sliding sync `pos` is bound to the user and device it was issued to; any other is `M_UNKNOWN_POS`, so one user can
   no longer continue another's connection (ADR-0866).
 * An account's presence changes at most once every 5 s (a later sync's change is dropped, `PUT /presence` is 429), so a
@@ -233,7 +235,9 @@ carries its whole state once. A SQLite server no longer refuses writes under sus
 `database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
 is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
+`server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
+86400 or less before upgrading.
 
 # Version 1.1.2
 
