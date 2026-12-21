@@ -469,6 +469,81 @@ namespace
         return true;
     }
 
+    // The most entries server.push.allowed_gateway_hosts holds (ADR-0889): delivery compares every pusher's host
+    // with each of them.
+    constexpr auto max_push_gateway_hosts = std::size_t{64U};
+
+    // Whether `host` is a DNS host name written as delivery compares it: lowercase letters, digits and hyphens in
+    // dot-separated labels of 1 to 63 bytes that neither start nor end with a hyphen, at most 253 bytes, with no
+    // trailing dot, port, scheme, wildcard or bracketed address. The last label starts with a letter, as every
+    // top-level domain does (RFC 3696 section 2), so no IPv4 literal in any form a resolver reads ("127.0.0.1",
+    // "127.1", "2130706433", "0x7f.0.0.1") is taken for a host name.
+    [[nodiscard]] auto is_lowercase_host_name(std::string_view host) noexcept -> bool
+    {
+        if (host.empty() || host.size() > 253U)
+        {
+            return false;
+        }
+        auto label_length = std::size_t{0U};
+        auto previous = '.';
+        auto last_label_first = '\0';
+        for (auto const character : host)
+        {
+            if (character == '.')
+            {
+                if (label_length == 0U || previous == '-')
+                {
+                    return false;
+                }
+                label_length = 0U;
+            }
+            else
+            {
+                auto const letter_or_digit =
+                    (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9');
+                if (!letter_or_digit && (character != '-' || label_length == 0U))
+                {
+                    return false;
+                }
+                if (label_length == 0U)
+                {
+                    last_label_first = character;
+                }
+                if (++label_length > 63U)
+                {
+                    return false;
+                }
+            }
+            previous = character;
+        }
+        return label_length != 0U && previous != '-' && last_label_first >= 'a' && last_label_first <= 'z';
+    }
+
+    // Why `hosts` is not an acceptable server.push.allowed_gateway_hosts list, or nullopt. Refused, never repaired,
+    // so the list the operator reads is the list delivery compares with. Fixed text, never the input.
+    [[nodiscard]] auto push_gateway_hosts_error(std::vector<std::string> const& hosts)
+        -> std::optional<std::string_view>
+    {
+        if (hosts.size() > max_push_gateway_hosts)
+        {
+            return "at most 64 push gateway hosts may be listed";
+        }
+        for (auto index = std::size_t{0U}; index < hosts.size(); ++index)
+        {
+            if (!is_lowercase_host_name(hosts[index]))
+            {
+                return "each entry must be a lowercase host name, not an address, with no scheme, port, path, wildcard "
+                       "or trailing dot";
+            }
+            auto const earlier = hosts.begin() + static_cast<std::ptrdiff_t>(index);
+            if (std::ranges::find(hosts.begin(), earlier, hosts[index]) != earlier)
+            {
+                return "a push gateway host is listed twice";
+            }
+        }
+        return std::nullopt;
+    }
+
     // Why `uris` is not an acceptable server.turn.uris list, or nullopt. Fixed text, never the input.
     auto turn_uris_error(std::vector<std::string> const& uris) -> std::optional<std::string_view>
     {
@@ -1365,6 +1440,10 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
     {
         findings.push_back({"server.turn.server", "TURN credentials supplied but no server URI is configured"});
     }
+    // A shared-secret TURN credential is a stateless HMAC that cannot be revoked, so CASA v2.1.1 requirement 2.2.3
+    // caps its lifetime at 24 hours (docs/casa-requirements.md). The cap holds in every TURN mode and with no TURN
+    // server set, so changing the credential mode or adding a server later cannot keep a longer lifetime.
+    validate_count("server.turn.ttl_seconds", turn.ttl_seconds, max_turn_credential_ttl_seconds);
 
     // MatrixRTC transport discovery (ADR-0822): the service URL is sent to every authenticated client and, in the
     // well-known document, to anyone, so it is refused unless it is an absolute https URL with a host. oauth::ParsedUri
@@ -1519,6 +1598,10 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
     if (push.total_timeout_seconds < push.connect_timeout_seconds)
     {
         findings.push_back({"server.push.total_timeout_seconds", "total timeout must be >= connect timeout"});
+    }
+    if (auto const hosts_error = push_gateway_hosts_error(push.allowed_gateway_hosts); hosts_error.has_value())
+    {
+        findings.push_back({"server.push.allowed_gateway_hosts", std::string{*hosts_error}});
     }
 
     // Email pushers. The ranges and the timeout ordering are checked whether or not smtp_url is

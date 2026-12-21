@@ -22,7 +22,9 @@ vendored OpenSSL build.
 - Listener startup fails closed when OpenSSL initialization, certificate loading,
   private-key loading, or key/certificate matching fails.
 - TLS handshakes use the existing bounded connection timeout.
-- The server enforces TLS 1.2 or newer.
+- The listener refuses anything older than TLS 1.3 (`SSL_CTX_set_min_proto_version(TLS1_3_VERSION)`,
+  ADR-0880, ADR-0882); TLS 1.3's suites are OpenSSL's defaults. Every supported platform's OpenSSL or LibreSSL
+  speaks TLS 1.3.
 - OpenSSL headers are resolved as system includes when provided by the host.
 
 ## Maintenance and platform posture

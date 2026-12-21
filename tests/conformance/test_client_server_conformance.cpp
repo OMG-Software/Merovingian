@@ -80,13 +80,12 @@ using merovingian::tests::tls_mock::MockIdentityServer;
     // (0.12.5 audit, finding 1), so every fixture needs a master key.
     security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
     merovingian::tests::enable_token_registration(security);
+    // The pusher scenarios' gateway is push.example.org, which the operator must list (CASA 7.1.2, ADR-0889).
+    auto server = merovingian::config::ServerConfig{};
+    server.push.allowed_gateway_hosts = {"push.example.org"};
     return {
-        merovingian::config::ServerConfig{},
-        merovingian::config::ListenersConfig{},
-        merovingian::tests::in_memory_database_config(),
-        security,
-        merovingian::config::ClientRateLimitsConfig{},
-        merovingian::config::LogModulesConfig{},
+        server,   merovingian::config::ListenersConfig{},        merovingian::tests::in_memory_database_config(),
+        security, merovingian::config::ClientRateLimitsConfig{}, merovingian::config::LogModulesConfig{},
     };
 }
 

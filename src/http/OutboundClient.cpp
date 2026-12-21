@@ -556,6 +556,13 @@ namespace
         {
             return false;
         }
+        // TLS 1.3 at least, on every platform whatever its library's defaults (ADR-0880, beyond CASA 4.1.1's
+        // TLS 1.2). No setting lowers it; a library that cannot pin it sends nothing. TLS 1.3's suites are the
+        // library's defaults, every one AEAD with forward secrecy (ADR-0882).
+        if (curl_easy_setopt(handle, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_3)) != CURLE_OK)
+        {
+            return false;
+        }
         if (curl_easy_setopt(handle, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK)
         {
             return false;

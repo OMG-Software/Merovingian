@@ -817,7 +817,7 @@ missing or expired access token never reaches the handler: it is logged under
 | `server.turn.username` | (empty) | Static username issued to authenticated clients. Required when `server.turn.server` or `server.turn.uris` is set (unless `shared_secret_file` is used). |
 | `server.turn.password` | (empty) | Static password issued alongside the username. Required when `server.turn.server` or `server.turn.uris` is set (unless `shared_secret_file` is used). |
 | `server.turn.shared_secret_file` | (empty) | Path to an owner-read-only file (mode `0400`, as every secret file) holding the TURN server's `static-auth-secret`, for coturn run with `use-auth-secret`. Each client then gets its own credentials: username `<expiry>:<user_id>`, password the base64 HMAC-SHA1 of that username under the secret (the coturn REST API), valid for `ttl_seconds`. Cannot be combined with `username` and `password`: the configuration is refused if both are set. |
-| `server.turn.ttl_seconds` | `86400` | Credential lifetime advertised in the response, and with `shared_secret_file` the time until the username's expiry. |
+| `server.turn.ttl_seconds` | `86400` | Credential lifetime in seconds, 1..86400, advertised in the response, and with `shared_secret_file` the time until the username's expiry. A value above 86400 (24 hours) refuses the configuration, whether or not a TURN server is set: a shared-secret credential cannot be revoked, and CASA 2.2.3 requires it to expire within 24 hours ([CASA requirements](casa-requirements.md)). |
 
 > **Security note.** With `server.turn.username` and `server.turn.password` the
 > configured static credentials go to every authenticated client: only supply
@@ -1207,6 +1207,28 @@ client-supplied gateway URLs on upgrade.
 | `server.push.enabled` | `false` | Set `true` to actually deliver notifications to registered pushers' gateways. |
 | `server.push.connect_timeout_seconds` | `10` | Outbound connect timeout when contacting a pusher's gateway URL (client-supplied, untrusted). |
 | `server.push.total_timeout_seconds` | `30` | Outbound total timeout for a gateway push request. Must be `>=` `connect_timeout_seconds`. |
+| `server.push.allowed_gateway_hosts` | `matrix.org` | The push gateway hosts a pusher may name, comma-separated. Add the gateway of each client your users run; an empty value refuses every `http` pusher. **Requires restart.** See below. |
+
+**Push gateway allowlist (CASA 7.1.2, ADR-0889).** The Push Gateway API gives a gateway
+no way to show that it wants this server's notifications, so the server sends only to
+gateway hosts the operator lists. `POST /pushers/set` refuses a pusher whose `data.url`
+names any other host with `400 M_INVALID_PARAM`, whether or not push is enabled. A pusher
+stored before its host was taken off the list stays (the user can still delete it) but
+is never sent to: each skipped delivery is logged at warning level as
+`push.delivery.gateway_not_allowed` and is not retried.
+
+Each entry is a lowercase host name, not an IP address, with no scheme, port, path,
+wildcard or trailing dot; at most 64 entries, none repeated. The server refuses to start with any other entry.
+A pusher's host matches only an entry that is exactly the same name, in any case and on
+any port: listing `example.org` does not allow `push.example.org`. A listed host is still
+resolved through the SSRF filter, so listing a host never lets the server reach a
+private, loopback or link-local address.
+
+The default, `matrix.org`, is the gateway Element X uses on iOS and on Android with
+Firebase. Element X with UnifiedPush defaults to `matrix.gateway.unifiedpush.org`, and a
+UnifiedPush distributor such as ntfy can name its own server: list those hosts if your
+users need them, for example
+`server.push.allowed_gateway_hosts=matrix.org,matrix.gateway.unifiedpush.org,ntfy.example.org`.
 
 #### Presence — `presence.*`
 
@@ -1387,6 +1409,15 @@ Omitted, empty or weaker supplied modes are rejected before connecting, even
 when the parent has a secure `PGSSLMODE` default. The minimal federation worker
 does not inherit libpq environment defaults. No insecure remote opt-out is
 provided, and service-file indirection is rejected.
+
+Every PostgreSQL connection, local or remote, is opened with
+`ssl_min_protocol_version=TLSv1.3` (ADR-0880, ADR-0882): the server must offer
+TLS 1.3 whenever the connection uses TLS. A connection string that sets
+`ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+`TLSv1.3`, an empty value included, is refused before connecting, and `PGSSLMINPROTOCOLVERSION` is
+ignored. A PostgreSQL server that offers only TLS 1.2 can no longer be reached:
+its OpenSSL must support TLS 1.3 (OpenSSL 1.1.1 or newer), and its
+`ssl_max_protocol_version`, if set, must not be below `TLSv1.3`.
 
 The existing local exemption covers Unix-socket destinations, literal
 `localhost` and IPv4/IPv6 loopback addresses. Every effective `host` and
@@ -1863,7 +1894,7 @@ exclusivity) is inert.
 | Key | Default | When to change |
 |---|---|---|
 | `appservice.registration_files` | (empty) | Comma-separated list of paths to appservice registration documents. Each file is first parsed as a bounded block-style YAML subset; if that fails, JSON is tried as a fallback. Comments and plain (unquoted) scalars are supported. Anchors, aliases, tags, block scalars, tabs, document markers, and non-empty flow collections are unsupported. An unknown key refuses the file, except a namespaced extension key such as `de.sorunome.msc2409.push_ephemeral` or `org.matrix.msc3202`, and `push_ephemeral`, which are ignored with a warning (ADR-0273). See a real bridge's documentation for its required `as_token`/`hs_token`/`sender_localpart`/`namespaces` fields, or the example in `docs/matrix-v1.19-spec/application-service-api.md#registration`. **Requires restart** — the registry is parsed once at startup and never re-read on `SIGHUP`. Each file holds the appservice's `as_token` and `hs_token`, so it is a secret file: owned by the service user, mode `0400`, not a symbolic link (see the [secret file access policy](#secret-file-access-policy)). `--check-config` and start refuse an insecure or empty file, or one over 256 KiB, with exit 79 (since 1.1.3, ADR-0888); a missing file leaves that appservice out with a warning. |
-| `appservice.allow_cleartext_hosts` | (empty) | Comma-separated hosts, besides loopback IP literals, to which an appservice registration `url` may use plain `http://`. A registration `url` with scheme `http` is accepted only when its host is an IPv4 address in 127.0.0.0/8, the IPv6 address `::1`, or an exact, ASCII-case-insensitive match for an entry here; the name `localhost` is not a literal and must be listed. `https://` urls need no entry, and a `null` url sends no traffic. A registration that breaks the rule, or whose url has userinfo or a query string, is skipped with a `start.appservice_registration_rejected` warning. Each entry is a bare host name or IP literal: no scheme, port, path, `@`, brackets or wildcard. **Security:** the homeserver sends the registration's `hs_token` as a bearer token in every request, so a listed host receives it in cleartext; list only hosts reached over a network you trust (for example `host.docker.internal`). **Requires restart** (ADR-0515). |
+| `appservice.allow_cleartext_hosts` | (empty) | Comma-separated hosts, besides loopback IP literals, to which an appservice registration `url` may use plain `http://`. A registration `url` with scheme `http` is accepted only when its host is an IPv4 address in 127.0.0.0/8, the IPv6 address `::1`, or an exact, ASCII-case-insensitive match for an entry here; the name `localhost` is not a literal and must be listed. `https://` urls need no entry, and a `null` url sends no traffic. A registration that breaks the rule, or whose url has userinfo or a query string, is skipped with a `start.appservice_registration_rejected` warning. Each entry is a bare host name or IP literal: no scheme, port, path, `@`, brackets or wildcard. **Security:** the homeserver sends the registration's `hs_token` as a bearer token in every request, so a listed host receives it in cleartext. List only a host whose connection never leaves this machine or a private network you control: a container host alias such as `host.docker.internal`, a container on this host's bridge network, or `localhost`. A bridge on another machine, or reached over a shared network, must use `https`. Each listed host is logged at CRITICAL (`appservice.cleartext_host_allowed`) on every start. **Requires restart** (ADR-0515, ADR-0881). |
 | `appservice.max_queued_events` | `100000` | The most events queued for one appservice (the `appservice_outbox` table). A bridge that is down keeps accumulating the events it is interested in; at this cap further events for that appservice are **not queued**, counted in `merovingian_appservice_outbox_dropped_total{appservice_id}`, and the first refusal and every thousandth after it is logged at warning level and written to the audit log as `appservice.outbox.full` naming the appservice. The oldest events are kept, so a bridge that returns still receives them in order, but it misses the events that arrived while the queue was full and must resynchronise another way (ADR-0191). Raise it only for a bridge you expect to be down for a very long time. **Requires restart.** |
 
 A registration file with a duplicate `id` or `as_token` against another
@@ -2275,6 +2306,11 @@ compile-time macros or runtime probes (ELF inspection, `/proc/self/status`,
 only when its probe cannot run on the current platform (e.g. the Linux-only
 probes on non-Linux, non-BSD platforms), never as a placeholder.
 
+No environment variable, config key or command-line flag turns the runtime
+hardening off. The server ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, which
+older versions honoured; remove it from a unit or container if it is still set
+([ADR-0884](adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)).
+
 | Check | Current signal source |
 |---|---|
 | `compiler hardening` | Compile-time stack-protector + FORTIFY_SOURCE + PIE macros |
@@ -2608,6 +2644,13 @@ server {
     }
 }
 ```
+
+nginx agrees the TLS version before it knows which `server_name` the client
+asked for, so it may use the `ssl_protocols` of the socket's default server. If
+other sites share `:443` or `:8448` with Merovingian, set `ssl_protocols TLSv1.3;`
+on that socket's default server too, or give Merovingian its own socket. Then
+check the result with the TLS test under [Smoke test for every
+proxy](#smoke-test-for-every-proxy).
 
 **Apache** serves the discovery files from static files — create them once
 before reloading:
@@ -3062,21 +3105,31 @@ record:
 origin_rules:
   - name: "Matrix client + delegated federation (port 443)"
     condition: { hostname: "matrix.example.org" }
-    destination: { port: 8008 }   # client traffic; the origin server's nginx then splits by path
+    destination: { port: 443 }    # the origin's nginx, which accepts TLS 1.3 only and splits by path
 
   - name: "Federation native (port 8448)"
     condition: { hostname: "matrix.example.org", port: 8448 }
-    destination: { port: 8009 }
+    destination: { port: 8448 }   # the origin's nginx federation listener
 
 ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
 
-Set the TLS minimum separately; the block above does not carry it. In the
+Set the TLS minimum separately; the block above does not carry it. Also turn on
+**SSL/TLS → Edge Certificates → Always Use HTTPS**, which is required with this
+example: in Full (strict) mode Cloudflare reaches the origin with the visitor's
+own scheme, and the origin rules send every request for the host to nginx's TLS
+ports. A plain-HTTP visitor request would otherwise travel to the origin in
+cleartext and never reach the port 80 redirect, so it must be redirected at
+Cloudflare's edge. In the
 dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
 **TLS 1.3**; through the API or Terraform it is the zone setting
 `min_tls_version` with the value `"1.3"`. That covers clients reaching
-Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
-origin: the nginx example above accepts TLS 1.3 only (ADR-0880).
+Cloudflare. For HTTPS requests, Cloudflare's own connection to the origin is
+held to TLS 1.3 by the origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
+rules send traffic to nginx's `:443` and `:8448`, never straight to Merovingian's
+cleartext loopback ports. Cloudflare proxies only a fixed list of ports: check
+that list for 8448, and if it is not there, serve federation through
+`.well-known` delegation to port 443 instead.
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above
@@ -3089,7 +3142,39 @@ connections from Cloudflare.
 
 ### Smoke test for every proxy
 
-After deploying, run this from the host that resolves
+After deploying, first check the TLS minimum on each public port. Every line
+it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2,
+refuses TLS 1.3 or did not answer within 10 seconds. The snippet's exit status
+is non-zero when any line is a `FAIL`, so a deployment script can gate on it;
+it does not call `exit`, so pasting it into a shell does not close the shell.
+`openssl s_client` exits non-zero when the handshake fails, and `timeout` exits
+124 when it stops a probe that hangs. Where `timeout` is not installed, as on
+some macOS versions, install GNU coreutils and set `TIMEOUT_CMD=gtimeout` first:
+
+```sh
+probe() {
+    "${TIMEOUT_CMD:-timeout}" 10 openssl s_client -connect "matrix.example.org:$1" \
+        -servername matrix.example.org "$2" </dev/null >/dev/null 2>&1
+}
+failed=0
+for port in 443 8448; do
+    probe "$port" -tls1_3
+    case $? in
+        0) echo "ok: port $port accepts TLS 1.3" ;;
+        124) echo "FAIL: port $port did not answer within 10 seconds"; failed=1; continue ;;
+        *) echo "FAIL: port $port refuses TLS 1.3"; failed=1 ;;
+    esac
+    probe "$port" -tls1_2
+    case $? in
+        0) echo "FAIL: port $port accepts TLS 1.2"; failed=1 ;;
+        124) echo "FAIL: port $port did not answer TLS 1.2 within 10 seconds"; failed=1 ;;
+        *) echo "ok: port $port refuses TLS 1.2" ;;
+    esac
+done
+[ "$failed" -eq 0 ]
+```
+
+Then run this from the host that resolves
 `matrix.example.org`. The 200 response MUST include the
 `Access-Control-Allow-Origin` line; if it does not, the browser will
 block the preflight and Element will fail to join a room.
@@ -3704,6 +3789,25 @@ check the permissions and test the new pair with `openssl` before restarting. A
 deployment where a reverse proxy terminates TLS renews the certificate in the
 proxy and needs no Merovingian restart.
 
+### TLS 1.3 on every connection
+
+Every connection that uses TLS requires TLS 1.3 or newer (ADR-0880, ADR-0882):
+the client and federation listeners, federation requests, push gateways,
+identity servers, application services over `https`, LiveKit, URL previews,
+SMTP relays and PostgreSQL. No setting lowers the floor. A peer that offers only
+TLS 1.2 is refused:
+
+- federation with a server, or through its proxy, that offers only TLS 1.2
+  fails, and the log shows a TLS failure for that destination;
+- pushes to a TLS 1.2-only push gateway, lookups at a TLS 1.2-only identity
+  server and transactions to a TLS 1.2-only application service fail;
+- email to a TLS 1.2-only SMTP relay is not sent, and is retried later;
+- a TLS 1.2-only PostgreSQL server is not reached, so the server does not
+  start (see [PostgreSQL TLS admission](#postgresql-tls-admission)).
+
+Check a peer with `openssl s_client -connect host:port -tls1_3`. A connection
+that already uses TLS 1.3 needs no change.
+
 ### Signing-key rotation
 
 The server generates its Ed25519 federation signing key on first start and
@@ -3767,7 +3871,9 @@ Before opening a server to real users:
 - [ ] PostgreSQL is used for production; SQLite is only for evaluation.
 - [ ] Database URI, registration token, and TLS private keys are owner-only and
       outside web roots.
-- [ ] A reverse proxy terminates public TLS; Merovingian binds to loopback only.
+- [ ] A reverse proxy terminates public TLS, accepts TLS 1.3 only, and Merovingian binds to loopback only.
+- [ ] Every SMTP relay, push gateway, identity server, `https` application service and PostgreSQL server
+      this server talks to offers TLS 1.3 (see [TLS 1.3 on every connection](#tls-13-on-every-connection)).
 - [ ] `server.trusted_proxies` is set so per-IP rate limits work correctly.
 - [ ] The proxy overwrites `X-Forwarded-For` with the direct peer IP.
 - [ ] The proxy does **not** emit `Access-Control-Allow-*` headers for

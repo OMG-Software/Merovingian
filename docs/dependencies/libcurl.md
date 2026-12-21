@@ -28,8 +28,11 @@ supported Linux and BSD targets, and ships in mainline distributions.
   call is serialized before any easy-handle initialization on other threads.
 - Every request runs with `CURLOPT_SSL_VERIFYPEER=1`, `CURLOPT_SSL_VERIFYHOST=2`,
   `CURLOPT_FOLLOWLOCATION=0`, `CURLOPT_PROTOCOLS_STR="https"`, and
-  `CURLOPT_NOSIGNAL=1`. Each security option is checked and the request
-  fails closed if libcurl refuses to apply it.
+  `CURLOPT_NOSIGNAL=1`, and `CURLOPT_SSLVERSION=CURL_SSLVERSION_TLSv1_3`
+  (ADR-0880, ADR-0882). Each security option is checked and the request
+  fails closed if libcurl refuses to apply it, so a libcurl or TLS backend
+  that cannot speak TLS 1.3 sends nothing. `CURLOPT_TLS13_CIPHERS` is not set:
+  not every TLS backend has it, and TLS 1.3's default suites are all AEAD.
 - Hostnames are pinned to caller-supplied addresses through
   `CURLOPT_RESOLVE` so the connection cannot drift to a different address
   after the federation security policy validates the destination.
@@ -46,7 +49,7 @@ supported Linux and BSD targets, and ships in mainline distributions.
 destroyed when the send ends, with `CURLOPT_PROTOCOLS_STR` restricted to the
 configured `smtps` or `smtp`, `CURLOPT_USE_SSL=CURLUSESSL_ALL` unless the
 operator chose a cleartext loopback relay, peer and host verification on,
-`CURLOPT_SSLVERSION` at least TLS 1.2, no proxy, and no connection reuse. Startup
+`CURLOPT_SSLVERSION` at least TLS 1.3, no proxy, and no connection reuse. Startup
 refuses a configured relay whose scheme `curl_version_info` does not list, so the
 static build's default protocol set (SMTP included) is now relied on; a
 `--disable-smtp` build would refuse to start with a relay configured rather than

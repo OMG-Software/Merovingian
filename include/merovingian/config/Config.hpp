@@ -42,6 +42,11 @@ inline constexpr std::uint32_t max_sticky_events_per_sender = 1'000U;
 // server.sticky_events.max_per_room range (ADR-0857).
 inline constexpr std::uint32_t max_sticky_events_per_room = 10'000U;
 
+// server.turn.ttl_seconds maximum, and its default: 24 hours. A shared-secret TURN credential is a stateless HMAC that
+// cannot be revoked, and CASA v2.1.1 requirement 2.2.3 requires such a token to expire within 24 hours of being issued
+// (docs/casa-requirements.md). Do not raise it.
+inline constexpr std::uint32_t max_turn_credential_ttl_seconds = 86'400U;
+
 // server.rtc.livekit.token_lifetime range (ADR-0829).
 inline constexpr std::uint32_t min_livekit_token_lifetime_seconds = 60U;
 inline constexpr std::uint32_t max_livekit_token_lifetime_seconds = 3'600U;

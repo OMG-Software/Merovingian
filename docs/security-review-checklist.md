@@ -134,6 +134,16 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
 - A pusher's gateway URL is attacker-influenced (any client can register one
   pointing anywhere) and is independently re-validated as `https://` with a
   path of exactly `/_matrix/push/v1/notify` before resolution is attempted.
+- Only a gateway host on `server.push.allowed_gateway_hosts` (default
+  `matrix.org`) is accepted or sent to (CASA 7.1.2, ADR-0889).
+  `push::push_gateway_host_is_allowed` is the one comparison: exact, case-folded
+  host names, port ignored, never a wildcard or suffix match. `POST /pushers/set`
+  refuses any other host with `400 M_INVALID_PARAM` (never for `kind: null`), and
+  delivery checks again before batch admission, before the circuit breaker and in
+  `notify()` before the in-flight limiter or any lookup, so a stored pusher whose
+  host left the list holds no delivery slot and is not sent to, retried or counted
+  against a circuit. An entry that is an IP address is refused at start-up. The list is checked in addition to the SSRF filter, never instead of
+  it: a test of the SSRF filter lists its host first.
 - The gateway host resolves through `federation::CachedServerDiscovery`'s
   pinned-address/`deny_ip_ranges` path, the same as federation and identity
   outbound calls.
@@ -193,6 +203,8 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   status still holds and its named evidence still proves it.
 - Every gap found since the last release is in the CASA document's [gap list](casa-requirements.md#gaps); no gap
   is described as met.
+- No change since the last release made a requirement fail or made a gap worse. An owner's agreement does not
+  allow this ([the CASA minimum](casa-requirements.md#the-casa-minimum), rule 4).
 - No status was lowered, no evidence removed or weakened and no control loosened since the last release, unless the
   owner agreed before the change was raised and that agreement and its reason are recorded in the change's pull
   request and, where it changed a row, in that row. An agreement that is not recorded there does not count. A wrong
@@ -203,9 +215,14 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
 
 ## Release evidence
 
-- A `v<version>` tag naming the `meson.build` version publishes hardened Linux
-  and FreeBSD tarballs, carrying both workers, plus SHA-256 checksum files
-  through `.github/workflows/release.yml`; any other tag is refused (ADR-0597).
+- A `v<version>` tag naming the `meson.build` version publishes, through
+  `.github/workflows/release.yml`, the package set `latest` ships, built again
+  at the tag, with its `SHA256SUMS`; any other tag is refused (ADR-0597,
+  ADR-0742). The only tarball in it is the static Linux one; its contents are
+  listed in `docs/release-process.md`.
+- Every link in the docs the static tarball and the CI artifacts ship opens a
+  file in the archive or a repository file on GitHub at the commit the archive
+  was built from; `shipped-doc-links-tooling` checks each layout (ADR-0885).
 - CI (`ci.yml`, covering Linux and BSD build/test jobs), sanitizers
   (`sanitizers.yml`), static-analysis (`static-analysis.yml`), fuzz
   (`fuzz.yml`), and reproducible-build (`reproducible-build.yml`) workflows
@@ -231,6 +248,13 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   not a pass. A finding in an analysed path is
   fixed or reviewed in SonarQube, never hidden by widening that list.
 - Dependency vulnerability triage artifacts were reviewed before tagging.
+- `scripts/check_dependency_advisories.py` passed for the release candidate
+  commit: in the `library-advisories` job of
+  `dependency-vulnerability-triage.yml` (the shipped wraps) and in the static
+  Linux job of `packages.yml` (the wraps and the Alpine libraries the tarball
+  links). No exception in `.github/dependency-advisory-exceptions.json` is past
+  its review date, and every one was reviewed (CASA 6.1.1, ADR-0883). No
+  scheduled-scan failure issue is open.
 - The SBOM (`merovingian.spdx.json`, `merovingian.cdx.json`) and package
   checksums are attached, each with its `.asc` signature (ADR-0598).
 - Release artifacts are signed with a detached GPG `.asc` signature by the

@@ -1034,11 +1034,32 @@ Hardening is exercised by automated tests:
   `CapEff`, and `NoNewPrivs: 1`, then requires the worker to answer federation
   requests with Landlock still required.
 
-Because seccomp/pledge/unveil are permanent in-process, the test suite sets
-`MEROVINGIAN_TEST_DISABLE_HARDENING=1` when invoking `meson test`. The build
-scripts export this variable automatically; direct invocations of the test binary
-(such as the PostgreSQL integration workflow) must set it manually. Production
-server binaries never see this variable and always apply the platform profile.
+Because seccomp/pledge/unveil are permanent in-process, a test executable must
+not let `start_runtime()` harden the Catch2 process that runs all its scenarios.
+Each Catch2 test executable that links the homeserver library calls
+`homeserver::test_only_leave_process_unhardened()` once, during static
+initialisation, from `tests/support/UnhardenedTestProcess.cpp`; `start_runtime()`
+then skips the plan and logs `hardening.test_disable` at info. The fuzz targets
+never start the runtime, so they do not list that file; `hardening-opt-out-tooling`
+fails if a fuzz source calls `start_runtime()` or `start_client_server()`. No
+environment variable, config key or argument can do this (CASA 6.2.1,
+[ADR-0884](adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)):
+
+* no production source reads an opt-out, and `merovingian-server` always applies
+  its Linux runtime controls before the early self-check;
+* nothing under `src/` calls the seam, and `merovingian-server` refuses to start,
+  at CRITICAL, if it is ever on;
+* `hardening-opt-out-tooling` (`tests/tooling/test_hardening_opt_out.py`) fails if
+  a production source names the old `MEROVINGIAN_TEST_DISABLE_HARDENING`, if a
+  build script or workflow still sets it, if a production source calls the seam,
+  or if a built `merovingian-server`, `merovingian-fed-worker` or
+  `merovingian-thumbnail-worker` contains the variable's name;
+* `scripts/check-startup-hardening-gate.sh` and the live-binary scenario in
+  `tests/integration/test_server_startup_hardening_flow.cpp` start the server
+  with `MEROVINGIAN_TEST_DISABLE_HARDENING=1` set and require full hardening.
+
+Before version 1.1.3 the server honoured that variable, which turned its
+runtime hardening off for anyone who could set its environment (gap G6).
 
 ## What is intentionally deferred
 

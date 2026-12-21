@@ -1,6 +1,6 @@
 # Appservice cleartext http only to loopback literals or listed hosts
 
-* Status: accepted; the setting of Complement's image is amended by [ADR-0750](0750-complements-image-also-lists-localhost-as-a-cleartext-appservice-host.md)
+* Status: accepted; the setting of Complement's image is amended by [ADR-0750](0750-complements-image-also-lists-localhost-as-a-cleartext-appservice-host.md); refined by [ADR-0881](0881-cleartext-application-service-hosts-stay-for-local-backends-only.md) (local backends only, each listed host logged at CRITICAL)
 * Deciders: James Chapman
 * Date: 2026-11-06
 

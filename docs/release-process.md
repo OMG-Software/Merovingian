@@ -77,7 +77,10 @@ Repository changes are additionally covered by:
 - [secret-scan.yml](../.github/workflows/secret-scan.yml) for Gitleaks-based
   history scanning
 - [dependency-vulnerability-triage.yml](../.github/workflows/dependency-vulnerability-triage.yml)
-  for PR dependency review and SBOM-backed vulnerability triage
+  for PR dependency review, SBOM-backed vulnerability triage that fails on a
+  fixed high advisory, and the OSV check of the shipped wraps
+  (`scripts/check_dependency_advisories.py`), which fails at CVSS 7.0; a failed
+  scheduled run opens an issue (ADR-0883)
 - [pages.yml](../.github/workflows/pages.yml), which builds the documentation
   site with `mkdocs build --strict` on every branch and pull request and
   deploys it to <https://omg-software.github.io/Merovingian/> from `main`, so
@@ -95,6 +98,14 @@ It holds:
 - `docs/user-manual.md`, `docs/release-process.md` and
   `docs/security-review-checklist.md`
 - `README.md` and `LICENSE`
+
+The docs and their list come from `scripts/stage_release_docs.py`, which the
+CI artifacts in `ci.yml` and `scripts/stage-release-tarball.sh` also use, so
+each ships the same docs at the same paths. A link in a shipped doc to a file
+the tarball holds stays relative and works offline. Every other repository
+link opens on GitHub at the commit the tarball was built from, so it shows that
+release's text. A link to nothing fails the build
+([ADR-0885](adr/0885-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)).
 
 It is built with the prefix `/usr`, so the server looks for the federation
 worker at `/usr/libexec/merovingian/merovingian-fed-worker`. Install it there,

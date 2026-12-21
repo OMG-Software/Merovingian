@@ -266,12 +266,12 @@ namespace
         // Only the configured scheme may be spoken: never a redirect to another protocol.
         auto const* const protocols = settings.endpoint.implicit_tls ? "smtps" : "smtp";
         // TLS before anything else is sent (STARTTLS for smtp://), unless the operator chose a
-        // cleartext loopback relay; verified peer and host name; never older than TLS 1.2.
+        // cleartext loopback relay; verified peer and host name; never older than TLS 1.3 (ADR-0880).
         auto const use_ssl = parts.cleartext ? static_cast<long>(CURLUSESSL_NONE) : static_cast<long>(CURLUSESSL_ALL);
         auto ok = curl_easy_setopt(curl, CURLOPT_URL, parts.url.c_str()) == CURLE_OK &&
                   curl_easy_setopt(curl, CURLOPT_PROTOCOLS_STR, protocols) == CURLE_OK &&
                   curl_easy_setopt(curl, CURLOPT_USE_SSL, use_ssl) == CURLE_OK &&
-                  curl_easy_setopt(curl, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2)) == CURLE_OK &&
+                  curl_easy_setopt(curl, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_3)) == CURLE_OK &&
                   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYPEER, 1L) == CURLE_OK &&
                   curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 2L) == CURLE_OK && set_trust(curl, settings);
 

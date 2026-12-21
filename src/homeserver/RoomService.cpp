@@ -9379,6 +9379,20 @@ namespace
         bool active_{true};
     };
 
+    // push.delivery.gateway_not_allowed for a delivery left out of its batch (CASA 7.1.2, ADR-0889); the same event
+    // attempt_push_delivery logs. Called only inside dispatch_push_deliveries' try block, whose catch turns an
+    // allocation failure here into the "allocation" drop.
+    auto log_push_gateway_not_allowed(PendingPushDelivery const& delivery) -> void
+    {
+        log_diagnostic("push.delivery.gateway_not_allowed",
+                       {
+                           {"gateway_host", push::push_gateway_host(delivery.pusher.data_url).value_or(std::string{}),
+                            false},
+                           {"recipient", delivery.pusher.user_id, false}
+        },
+                       observability::LogEventSeverity::warning);
+    }
+
     auto log_push_delivery_drop(std::string_view scope, std::size_t in_flight, std::size_t cap,
                                 std::size_t deliveries) noexcept -> void
     {
@@ -9432,6 +9446,19 @@ namespace
         auto const recipient_cap = max_in_flight > 1U ? std::min(std::size_t{8U}, max_in_flight - 1U) : 1U;
         try
         {
+            // CASA 7.1.2, ADR-0889: a pusher stored before its gateway host was taken off
+            // server.push.allowed_gateway_hosts is left out here, before batching, so it holds no delivery slot and
+            // its host, never proven reachable, takes no part in admission (ADR-0634). attempt_push_delivery and
+            // notify() check the same list again.
+            std::erase_if(deliveries, [&runtime](PendingPushDelivery const& delivery) {
+                if (push::push_gateway_host_is_allowed(delivery.pusher.data_url,
+                                                       runtime.config.server().push.allowed_gateway_hosts))
+                {
+                    return false;
+                }
+                log_push_gateway_not_allowed(delivery);
+                return true;
+            });
             for (auto& delivery : deliveries)
             {
                 auto& batch = batches[delivery.pusher.user_id];
