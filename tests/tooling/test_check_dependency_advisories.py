@@ -114,8 +114,8 @@ class Workspace:
     def run(self, fetch, *extra: str, today: date = TODAY, **paths) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with redirect_stdout(out), redirect_stderr(err):
-            status = advisories.main(["--exceptions", str(self.exceptions), *extra], fetch=fetch, today=today,
-                                     subprojects=self.subprojects, **paths)
+            status = advisories.main(list(extra), fetch=fetch, today=today, subprojects=self.subprojects,
+                                     exceptions_file=self.exceptions, **paths)
         return status, out.getvalue(), err.getvalue()
 
 

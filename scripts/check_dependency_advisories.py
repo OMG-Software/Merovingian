@@ -39,8 +39,9 @@ Refused (exit 2), so that the check cannot pass without having looked: unreadabl
 unmapped inputs, a malformed exception list, a network or API failure, or OSV no
 longer indexing a source (a version known to be affected returns no advisory).
 
-Usage: check_dependency_advisories.py [--apk-package NAME ...] [--exceptions FILE]
-                                      [--summary FILE]
+Usage: check_dependency_advisories.py [--apk-package NAME ...] [--summary FILE]
+
+The exception list is always the repository's own: there is no option to read another.
 """
 
 from __future__ import annotations
@@ -661,6 +662,7 @@ def main(
     subprojects: Path | None = None,
     apk_db: Path = APK_INSTALLED_DB,
     alpine_release: Path = ALPINE_RELEASE,
+    exceptions_file: Path = DEFAULT_EXCEPTIONS,
 ) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument(
@@ -670,13 +672,12 @@ def main(
         metavar="NAME",
         help="an installed Alpine package whose origin a static build links (repeatable)",
     )
-    parser.add_argument("--exceptions", type=Path, default=DEFAULT_EXCEPTIONS)
     parser.add_argument("--summary", type=Path, default=None, help="append a Markdown summary to this file")
     args = parser.parse_args(argv)
     today = today or datetime.now(timezone.utc).date()
 
     try:
-        exceptions = load_exceptions(args.exceptions)
+        exceptions = load_exceptions(exceptions_file)
         targets, canaries = wrap_targets(subprojects)
         system_targets, ecosystem_canaries = apk_targets(args.apk_package, apk_db, alpine_release) if args.apk_package else ([], [])
         report = check(fetch, targets + system_targets, canaries, ecosystem_canaries, exceptions, today)
