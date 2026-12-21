@@ -290,7 +290,7 @@ SCENARIO("A disabled admin listener is not judged", "[config][admin][g3]")
         {
             THEN("nothing is reported for it")
             {
-                REQUIRE(admin_findings(config_with(std::move(listeners))).empty());
+                REQUIRE(admin_findings(config_with(listeners)).empty());
             }
         }
     }

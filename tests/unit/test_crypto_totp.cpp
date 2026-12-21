@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,18 @@ namespace
 [[nodiscard]] auto bytes_of(std::string_view text) -> std::vector<std::uint8_t>
 {
     return {text.begin(), text.end()};
+}
+
+// The value of an optional the scenario has already required, read through a check clang-tidy can follow: a missing
+// value throws, so the scenario fails instead of reading an empty optional.
+template <typename T>
+[[nodiscard]] auto value_of(std::optional<T> const& value) -> T const&
+{
+    if (!value.has_value())
+    {
+        throw std::logic_error{"the optional value is missing"};
+    }
+    return *value;
 }
 
 } // namespace
@@ -67,7 +80,7 @@ SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA256 test vectors", "[crypto][tot
                     auto const step = merovingian::crypto::totp_step_at(vector.unix_seconds);
                     auto const code = merovingian::crypto::totp_code(seed, step, 8U);
                     REQUIRE(code.has_value());
-                    REQUIRE(*code == vector.code);
+                    REQUIRE(value_of(code) == vector.code);
                 }
             }
         }
@@ -79,7 +92,7 @@ SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA256 test vectors", "[crypto][tot
             THEN("it is the last six digits of the RFC's 8-digit value, zero padded")
             {
                 REQUIRE(code.has_value());
-                REQUIRE(*code == "119246");
+                REQUIRE(value_of(code) == "119246");
             }
         }
     }
@@ -212,26 +225,26 @@ SCENARIO("An administrator TOTP secret is random and sealed under the master key
 
         WHEN("the first is sealed and opened again")
         {
-            auto const sealed = merovingian::crypto::seal_admin_totp_secret(first->bytes(), key_file);
+            auto const sealed = merovingian::crypto::seal_admin_totp_secret(value_of(first).bytes(), key_file);
             REQUIRE(sealed.has_value());
-            auto const opened = merovingian::crypto::open_admin_totp_secret(*sealed, key_file);
+            auto const opened = merovingian::crypto::open_admin_totp_secret(value_of(sealed), key_file);
 
             THEN("each secret has 32 bytes and the two differ")
             {
-                REQUIRE(first->bytes().size() == merovingian::crypto::totp_secret_bytes);
-                REQUIRE(second->bytes().size() == merovingian::crypto::totp_secret_bytes);
-                REQUIRE_FALSE(std::ranges::equal(first->bytes(), second->bytes()));
+                REQUIRE(value_of(first).bytes().size() == merovingian::crypto::totp_secret_bytes);
+                REQUIRE(value_of(second).bytes().size() == merovingian::crypto::totp_secret_bytes);
+                REQUIRE_FALSE(std::ranges::equal(value_of(first).bytes(), value_of(second).bytes()));
             }
             THEN("the stored text carries the prefix and never the secret's encodings")
             {
-                REQUIRE(sealed->starts_with(merovingian::crypto::admin_totp_storage_prefix));
-                REQUIRE(sealed->find(merovingian::crypto::base32_encode_unpadded(first->bytes())) ==
+                REQUIRE(value_of(sealed).starts_with(merovingian::crypto::admin_totp_storage_prefix));
+                REQUIRE(value_of(sealed).find(merovingian::crypto::base32_encode_unpadded(value_of(first).bytes())) ==
                         std::string::npos);
             }
             THEN("the opened secret is the original")
             {
                 REQUIRE(opened.has_value());
-                REQUIRE(std::ranges::equal(opened->bytes(), first->bytes()));
+                REQUIRE(std::ranges::equal(value_of(opened).bytes(), value_of(first).bytes()));
             }
         }
     }
@@ -246,22 +259,23 @@ SCENARIO("A sealed administrator TOTP secret does not open with another key or w
         auto const other_key_file = merovingian::tests::master_key_file();
         auto const secret = merovingian::crypto::generate_admin_totp_secret();
         REQUIRE(secret.has_value());
-        auto const sealed = merovingian::crypto::seal_admin_totp_secret(secret->bytes(), key_file);
+        auto const sealed = merovingian::crypto::seal_admin_totp_secret(value_of(secret).bytes(), key_file);
         REQUIRE(sealed.has_value());
 
         WHEN("it is opened with another key, altered, unprefixed, or with no key file")
         {
-            auto altered = *sealed;
+            auto altered = value_of(sealed);
             altered.back() = altered.back() == 'A' ? 'B' : 'A';
-            auto const unprefixed = sealed->substr(merovingian::crypto::admin_totp_storage_prefix.size());
+            auto const unprefixed = value_of(sealed).substr(merovingian::crypto::admin_totp_storage_prefix.size());
 
             THEN("nothing opens, and nothing is sealed without a key file")
             {
-                REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(*sealed, other_key_file).has_value());
+                REQUIRE_FALSE(
+                    merovingian::crypto::open_admin_totp_secret(value_of(sealed), other_key_file).has_value());
                 REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(altered, key_file).has_value());
                 REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(unprefixed, key_file).has_value());
-                REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(*sealed, "").has_value());
-                REQUIRE_FALSE(merovingian::crypto::seal_admin_totp_secret(secret->bytes(), "").has_value());
+                REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(value_of(sealed), "").has_value());
+                REQUIRE_FALSE(merovingian::crypto::seal_admin_totp_secret(value_of(secret).bytes(), "").has_value());
             }
         }
     }

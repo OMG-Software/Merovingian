@@ -495,10 +495,11 @@ private:
     REQUIRE(login.status == 200U);
     auto const token = json_string(login.body, "access_token");
     REQUIRE(token.has_value());
-    REQUIRE_FALSE(token->empty());
+    auto const access_token = token.value_or(std::string{});
+    REQUIRE_FALSE(access_token.empty());
     // Administrator authority needs the second factor too (ADR-0887).
-    merovingian::tests::step_up_admin_token(runtime, *token);
-    return *token;
+    merovingian::tests::step_up_admin_token(runtime, access_token);
+    return access_token;
 }
 
 [[nodiscard]] auto upload(std::uint16_t port, std::string const& token, std::string const& image) -> std::string

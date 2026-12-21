@@ -102,13 +102,13 @@ namespace
         {
             return false;
         }
-        auto v6 = in6_addr{};
-        if (::inet_pton(AF_INET6, bind.c_str(), &v6) != 1)
+        auto bytes = std::array<unsigned char, 16U>{};
+        if (::inet_pton(AF_INET6, bind.c_str(), bytes.data()) != 1)
         {
             return false;
         }
-        auto const* bytes = static_cast<unsigned char const*>(static_cast<void const*>(&v6));
-        auto const loopback = std::all_of(bytes, bytes + 15, [](unsigned char b) { return b == 0U; }) && bytes[15] == 1U;
+        auto const loopback =
+            std::all_of(bytes.begin(), bytes.end() - 1, [](unsigned char b) { return b == 0U; }) && bytes[15] == 1U;
         return loopback || (bytes[0] & 0xFEU) == 0xFCU;
     }
 

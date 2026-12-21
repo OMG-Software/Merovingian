@@ -52,7 +52,7 @@ namespace
     constexpr auto min_scrape_token_bytes = std::size_t{32U};
     constexpr auto max_scrape_token_bytes = std::size_t{256U};
 
-    auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
+    auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> const& fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
         observability::log_diagnostic("admin_mfa", event, fields, severity);
@@ -196,7 +196,7 @@ auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,
     auto sealed = secret.has_value() && !master_key_file.empty()
                       ? crypto::seal_admin_totp_secret(secret->bytes(), master_key_file)
                       : std::nullopt;
-    if (!sealed.has_value())
+    if (!secret.has_value() || !sealed.has_value())
     {
         log_diagnostic("admin.totp.enrolment_failed",
                        {
@@ -370,6 +370,8 @@ auto load_admin_scrape_token(HomeserverRuntime& runtime) -> bool
         return false;
     }
     auto const bytes = line->bytes();
+    // A view of the locked buffer, never a copy: the token must not be left in unwiped heap memory.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto const token = std::string_view{reinterpret_cast<char const*>(bytes.data()), bytes.size()};
     auto const printable = std::ranges::all_of(token, [](char const c) { return c > ' ' && c < '\x7f'; });
     if (token.size() < min_scrape_token_bytes || token.size() > max_scrape_token_bytes || !printable)

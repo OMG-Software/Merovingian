@@ -12,6 +12,8 @@
 
 #include <sodium.h>
 
+#include <algorithm>
+#include <array>
 #include <new>
 #include <string>
 #include <utility>
@@ -24,6 +26,12 @@ namespace
 
     // Its own label: the key that seals a TOTP secret is never the key of any other purpose.
     constexpr auto k_context = std::string_view{"merovingian:admin-totp-secretbox:1"};
+    // The label as the bytes libsodium takes, built at compile time.
+    constexpr auto k_context_bytes = [] {
+        auto bytes = std::array<unsigned char, k_context.size()>{};
+        std::ranges::copy(k_context, bytes.begin());
+        return bytes;
+    }();
 
     [[nodiscard]] auto sodium_is_ready() noexcept -> bool
     {
@@ -51,7 +59,7 @@ namespace
         auto key = SecretBoxKey{};
         auto const bytes = material->bytes();
         if (crypto_generichash(key.bytes.data(), key.bytes.size(), bytes.data(), bytes.size(),
-                               reinterpret_cast<unsigned char const*>(k_context.data()), k_context.size()) != 0)
+                               k_context_bytes.data(), k_context_bytes.size()) != 0)
         {
             return std::nullopt;
         }
@@ -94,8 +102,8 @@ try
     {
         return std::nullopt;
     }
-    auto const encoded = base64_urlsafe_encode(
-        std::string_view{reinterpret_cast<char const*>(sealed->bytes.data()), sealed->bytes.size()});
+    // The sealed bytes are ciphertext, so a plain copy is safe.
+    auto const encoded = base64_urlsafe_encode(std::string{sealed->bytes.begin(), sealed->bytes.end()});
     if (!encoded.has_value())
     {
         return std::nullopt;

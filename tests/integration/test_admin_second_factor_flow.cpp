@@ -185,19 +185,14 @@ struct World final
     merovingian::homeserver::ClientServerStartResult started;
     std::string admin;
     std::string alice;
-
-    [[nodiscard]] auto runtime() -> ClientServerRuntime&
-    {
-        return started.runtime;
-    }
 };
 
 [[nodiscard]] auto make_world(merovingian::config::Config const& config) -> World
 {
     auto world = World{merovingian::homeserver::start_client_server(config), {}, {}};
     REQUIRE(world.started.started);
-    world.admin = admin_login(world.runtime(), "admin", "ADMIN_DEV");
-    world.alice = register_and_login(world.runtime(), "alice");
+    world.admin = admin_login(world.started.runtime, "admin", "ADMIN_DEV");
+    world.alice = register_and_login(world.started.runtime, "alice");
     return world;
 }
 
@@ -208,14 +203,14 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
     GIVEN("an administrator who has stepped up")
     {
         auto world = make_world(make_config());
-        merovingian::tests::step_up_admin_token(world.runtime(), world.admin);
+        merovingian::tests::step_up_admin_token(world.started.runtime, world.admin);
 
         WHEN("the administrator asks for an operator route on the client listener")
         {
             auto const target = GENERATE(audit_path, metrics_path, step_up_path,
                                          std::string_view{"/_merovingian/admin/accounts/%40alice%3Aexample.org"});
             auto const method = target == step_up_path ? std::string{"POST"} : std::string{"GET"};
-            auto const response = send(world.runtime(), method, std::string{target}, world.admin, "{}");
+            auto const response = send(world.started.runtime, method, std::string{target}, world.admin, "{}");
 
             THEN("the client listener answers that no such route exists")
             {
@@ -228,7 +223,7 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
         {
             auto const target = GENERATE(std::string_view{"/_matrix/client/v3/account/whoami"}, lock_alice_path,
                                          std::string_view{"/_matrix/client/versions"});
-            auto const response = admin_send(world.runtime(), "GET", target, world.admin);
+            auto const response = admin_send(world.started.runtime, "GET", target, world.admin);
 
             THEN("the admin listener answers that no such route exists")
             {
@@ -239,7 +234,7 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
 
         WHEN("the administrator asks for an operator route on the admin listener")
         {
-            auto const response = admin_send(world.runtime(), "GET", audit_path, world.admin);
+            auto const response = admin_send(world.started.runtime, "GET", audit_path, world.admin);
 
             THEN("it is served")
             {
@@ -250,7 +245,7 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
         WHEN("an OPTIONS request names a declared or an undeclared operator path on the admin listener")
         {
             auto const target = GENERATE(audit_path, std::string_view{"/_merovingian/admin/not-a-route"});
-            auto const response = admin_send(world.runtime(), "OPTIONS", target);
+            auto const response = admin_send(world.started.runtime, "OPTIONS", target);
 
             THEN("it is the plain 404 of an undeclared route, with no CORS header: the table has no OPTIONS row")
             {
@@ -270,15 +265,16 @@ SCENARIO("An administrator's token alone holds no administrator authority", "[g3
     GIVEN("an enrolled administrator who has not stepped up")
     {
         auto world = make_world(make_config());
-        std::ignore = merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
+        std::ignore =
+            merovingian::tests::admin_second_factor_secret(world.started.runtime.homeserver, "@admin:example.org");
 
         WHEN("the administrator calls an operator route and a Matrix administrator route")
         {
-            auto const audit = admin_send(world.runtime(), "GET", audit_path, world.admin);
-            auto const lock = send(world.runtime(), "PUT", std::string{lock_alice_path}, world.admin,
+            auto const audit = admin_send(world.started.runtime, "GET", audit_path, world.admin);
+            auto const lock = send(world.started.runtime, "PUT", std::string{lock_alice_path}, world.admin,
                                    R"({"locked":true})");
-            auto const whois =
-                send(world.runtime(), "GET", "/_matrix/client/v3/admin/whois/%40alice%3Aexample.org", world.admin);
+            auto const whois = send(world.started.runtime, "GET",
+                                    "/_matrix/client/v3/admin/whois/%40alice%3Aexample.org", world.admin);
 
             THEN("each is refused as needing the second factor, and nothing changed")
             {
@@ -287,7 +283,7 @@ SCENARIO("An administrator's token alone holds no administrator authority", "[g3
                 REQUIRE(lock.status == 403U);
                 REQUIRE(lock.body.find("M_FORBIDDEN") != std::string::npos);
                 REQUIRE(whois.status == 403U);
-                REQUIRE(send(world.runtime(), "GET", "/_matrix/client/v3/account/whoami", world.alice).status ==
+                REQUIRE(send(world.started.runtime, "GET", "/_matrix/client/v3/account/whoami", world.alice).status ==
                         200U);
             }
         }
@@ -296,7 +292,7 @@ SCENARIO("An administrator's token alone holds no administrator authority", "[g3
         {
             THEN("account moderation is not advertised")
             {
-                REQUIRE_FALSE(advertises_account_moderation(world.runtime(), world.admin));
+                REQUIRE_FALSE(advertises_account_moderation(world.started.runtime, world.admin));
             }
         }
     }
@@ -307,8 +303,8 @@ SCENARIO("An administrator's token alone holds no administrator authority", "[g3
 
         WHEN("the administrator tries to step up and to call an operator route")
         {
-            auto const stepped = step_up(world.runtime(), world.admin, "123456");
-            auto const audit = admin_send(world.runtime(), "GET", audit_path, world.admin);
+            auto const stepped = step_up(world.started.runtime, world.admin, "123456");
+            auto const audit = admin_send(world.started.runtime, "GET", audit_path, world.admin);
 
             THEN("both are refused")
             {
@@ -326,87 +322,87 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
     {
         auto world = make_world(make_config());
         auto const code =
-            merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver, "@admin:example.org");
+            merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, "@admin:example.org");
 
         WHEN("the administrator posts the current code")
         {
-            auto const stepped = step_up(world.runtime(), world.admin, code);
+            auto const stepped = step_up(world.started.runtime, world.admin, code);
 
             THEN("the session holds administrator authority on both surfaces")
             {
                 REQUIRE(stepped.status == 200U);
                 REQUIRE(stepped.body.find(R"("expires_in_ms":900000)") != std::string::npos);
-                REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 200U);
-                REQUIRE(send(world.runtime(), "PUT", std::string{lock_alice_path}, world.admin,
+                REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 200U);
+                REQUIRE(send(world.started.runtime, "PUT", std::string{lock_alice_path}, world.admin,
                              R"({"locked":true})")
                             .status == 200U);
-                REQUIRE(advertises_account_moderation(world.runtime(), world.admin));
-                REQUIRE(audit_rows_of(world.runtime(), "admin.mfa_verified") == 1U);
+                REQUIRE(advertises_account_moderation(world.started.runtime, world.admin));
+                REQUIRE(audit_rows_of(world.started.runtime, "admin.mfa_verified") == 1U);
             }
 
             AND_WHEN("the same code is posted again")
             {
-                auto const replayed = step_up(world.runtime(), world.admin, code);
+                auto const replayed = step_up(world.started.runtime, world.admin, code);
 
                 THEN("it is refused: a code is used once")
                 {
                     REQUIRE(replayed.status == 403U);
-                    REQUIRE(audit_rows_of(world.runtime(), "admin.mfa_failed") == 1U);
+                    REQUIRE(audit_rows_of(world.started.runtime, "admin.mfa_failed") == 1U);
                 }
             }
 
             AND_WHEN("the same administrator signs in on another device")
             {
-                auto const other = login(world.runtime(), "admin", "ADMIN_OTHER");
+                auto const other = login(world.started.runtime, "admin", "ADMIN_OTHER");
 
                 THEN("that session has not stepped up")
                 {
-                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, other).status == 403U);
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, other).status == 403U);
                 }
             }
 
             AND_WHEN("the administrator signs in again with the same device ID")
             {
-                auto const again = login(world.runtime(), "admin", "ADMIN_DEV");
+                auto const again = login(world.started.runtime, "admin", "ADMIN_DEV");
 
                 THEN("the new token has not stepped up")
                 {
-                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, again).status == 403U);
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, again).status == 403U);
                 }
             }
 
             AND_WHEN("fifteen minutes pass")
             {
-                world.runtime().homeserver.test_admin_second_factor_clock_advance_ms += 15 * 60 * 1000 + 1000;
+                world.started.runtime.homeserver.test_admin_second_factor_clock_advance_ms += 15 * 60 * 1000 + 1000;
 
                 THEN("the step-up has expired")
                 {
-                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
-                    REQUIRE_FALSE(advertises_account_moderation(world.runtime(), world.admin));
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                    REQUIRE_FALSE(advertises_account_moderation(world.started.runtime, world.admin));
                 }
             }
 
             AND_WHEN("the administrator's account is locked")
             {
                 // One administrator may not lock another through the routes, so the operator's write is used.
-                REQUIRE(merovingian::homeserver::set_local_user_moderation(world.runtime().homeserver,
+                REQUIRE(merovingian::homeserver::set_local_user_moderation(world.started.runtime.homeserver,
                                                                            "@ops:example.org", "@admin:example.org",
                                                                            false, true, "account.locked", "locked")
                             .ok);
 
                 THEN("the step-up does not keep the locked administrator's authority")
                 {
-                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
-                    auto const guard = std::lock_guard{world.runtime().homeserver.mutex};
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                    auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
                     REQUIRE_FALSE(
-                        merovingian::homeserver::authenticated_admin_user(world.runtime().homeserver, world.admin)
+                        merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
                 }
             }
 
             AND_WHEN("the administrator's account is suspended")
             {
-                REQUIRE(merovingian::homeserver::set_local_user_moderation(world.runtime().homeserver,
+                REQUIRE(merovingian::homeserver::set_local_user_moderation(world.started.runtime.homeserver,
                                                                            "@ops:example.org", "@admin:example.org",
                                                                            true, false, "account.suspended",
                                                                            "suspended")
@@ -414,10 +410,10 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
 
                 THEN("the step-up does not keep the suspended administrator's authority either")
                 {
-                    REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
-                    auto const guard = std::lock_guard{world.runtime().homeserver.mutex};
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                    auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
                     REQUIRE_FALSE(
-                        merovingian::homeserver::authenticated_admin_user(world.runtime().homeserver, world.admin)
+                        merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
                 }
             }
@@ -431,20 +427,20 @@ SCENARIO("The step-up refuses wrong codes and throttles guessing", "[g3][admin-m
     {
         auto world = make_world(make_config());
         auto const user_id = std::string{"@admin:example.org"};
-        auto const bad = wrong_code(world.runtime(), user_id);
+        auto const bad = wrong_code(world.started.runtime, user_id);
 
         WHEN("a malformed body or code is posted")
         {
             auto const body = GENERATE(std::string{""}, std::string{"{}"}, std::string{R"({"code":123456})"},
                                        std::string{R"({"code":"12345"})"}, std::string{R"({"code":"1234567"})"},
                                        std::string{R"({"code":" 123456"})"}, std::string{"not json"});
-            auto const response = admin_send(world.runtime(), "POST", step_up_path, world.admin, body);
+            auto const response = admin_send(world.started.runtime, "POST", step_up_path, world.admin, body);
 
             THEN("it is refused before any code is judged")
             {
                 INFO(body);
                 REQUIRE(response.status == 400U);
-                REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
+                REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
             }
         }
 
@@ -452,23 +448,24 @@ SCENARIO("The step-up refuses wrong codes and throttles guessing", "[g3][admin-m
         {
             for (auto attempt = 0; attempt < 5; ++attempt)
             {
-                REQUIRE(step_up(world.runtime(), world.admin, bad).status == 403U);
+                REQUIRE(step_up(world.started.runtime, world.admin, bad).status == 403U);
             }
-            auto const right = merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver, user_id);
-            auto const throttled = step_up(world.runtime(), world.admin, right);
+            auto const right =
+                merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, user_id);
+            auto const throttled = step_up(world.started.runtime, world.admin, right);
 
             THEN("even the right code is refused for a while, and each failure is audited")
             {
                 REQUIRE(throttled.status == 429U);
-                REQUIRE(admin_send(world.runtime(), "GET", audit_path, world.admin).status == 403U);
-                REQUIRE(audit_rows_of(world.runtime(), "admin.mfa_failed") == 5U);
+                REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                REQUIRE(audit_rows_of(world.started.runtime, "admin.mfa_failed") == 5U);
             }
         }
 
         WHEN("there is no token, or the token is not an administrator's")
         {
-            auto const missing = step_up(world.runtime(), {}, "123456");
-            auto const not_admin = step_up(world.runtime(), world.alice, "123456");
+            auto const missing = step_up(world.started.runtime, {}, "123456");
+            auto const not_admin = step_up(world.started.runtime, world.alice, "123456");
 
             THEN("the step-up answers 401 and 403")
             {
@@ -487,7 +484,7 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
 
         WHEN("the operator enrols the administrator")
         {
-            auto const enrolled = enrol(world.runtime(), "admin");
+            auto const enrolled = enrol(world.started.runtime, "admin");
 
             THEN("the URI names the issuer, the account and the SHA-256 parameters, and nothing stores it plain")
             {
@@ -502,77 +499,77 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
                 REQUIRE(secret_at != std::string::npos);
                 auto const secret = uri.substr(secret_at + 7U, 52U);
                 REQUIRE(secret.size() == 52U);
-                auto const& rows = world.runtime().homeserver.database.persistent_store.admin_totp_secrets;
+                auto const& rows = world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets;
                 auto const row = rows.find("@admin:example.org");
                 REQUIRE(row != rows.end());
                 REQUIRE(row->second.sealed_secret.find(secret) == std::string::npos);
-                REQUIRE(audit_rows_of(world.runtime(), "admin.totp_enrolled") == 1U);
+                REQUIRE(audit_rows_of(world.started.runtime, "admin.totp_enrolled") == 1U);
             }
 
             AND_WHEN("the administrator is enrolled again")
             {
-                auto const old_code = merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver,
-                                                                                        "@admin:example.org");
-                auto const again = enrol(world.runtime(), "admin");
+                auto const old_code = merovingian::tests::next_admin_second_factor_code(
+                    world.started.runtime.homeserver, "@admin:example.org");
+                auto const again = enrol(world.started.runtime, "admin");
 
                 THEN("the new secret replaces the old one")
                 {
                     REQUIRE(again.result.ok);
                     REQUIRE(again.uri != enrolled.uri);
-                    REQUIRE(step_up(world.runtime(), world.admin, old_code).status == 403U);
-                    merovingian::tests::step_up_admin_token(world.runtime(), world.admin);
+                    REQUIRE(step_up(world.started.runtime, world.admin, old_code).status == 403U);
+                    merovingian::tests::step_up_admin_token(world.started.runtime, world.admin);
                 }
             }
 
             AND_WHEN("the administrator is enrolled again and the new URI cannot be delivered")
             {
-                auto const& rows = world.runtime().homeserver.database.persistent_store.admin_totp_secrets;
+                auto const& rows = world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets;
                 auto const sealed_before = rows.at("@admin:example.org").sealed_secret;
-                auto const old_code = merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver,
-                                                                                        "@admin:example.org");
-                auto const failed = enrol(world.runtime(), "admin", false);
+                auto const old_code = merovingian::tests::next_admin_second_factor_code(
+                    world.started.runtime.homeserver, "@admin:example.org");
+                auto const failed = enrol(world.started.runtime, "admin", false);
 
                 THEN("enrolment fails, nothing is committed, and the old secret still steps up")
                 {
                     REQUIRE_FALSE(failed.result.ok);
                     REQUIRE(failed.result.status == 500U);
                     REQUIRE(rows.at("@admin:example.org").sealed_secret == sealed_before);
-                    REQUIRE(audit_rows_of(world.runtime(), "admin.totp_enrolled") == 1U);
-                    REQUIRE(step_up(world.runtime(), world.admin, old_code).status == 200U);
+                    REQUIRE(audit_rows_of(world.started.runtime, "admin.totp_enrolled") == 1U);
+                    REQUIRE(step_up(world.started.runtime, world.admin, old_code).status == 200U);
                 }
             }
         }
 
         WHEN("the operator enrols an ordinary user, an unknown user and a malformed name")
         {
-            auto const ordinary = enrol(world.runtime(), "alice");
-            auto const unknown = enrol(world.runtime(), "nobody");
-            auto const malformed = enrol(world.runtime(), "Bad Name");
+            auto const ordinary = enrol(world.started.runtime, "alice");
+            auto const unknown = enrol(world.started.runtime, "nobody");
+            auto const malformed = enrol(world.started.runtime, "Bad Name");
 
             THEN("each is refused and no secret is stored")
             {
                 REQUIRE_FALSE(ordinary.result.ok);
                 REQUIRE_FALSE(unknown.result.ok);
                 REQUIRE_FALSE(malformed.result.ok);
-                REQUIRE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.empty());
+                REQUIRE(world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets.empty());
             }
         }
 
         WHEN("an enrolled administrator's account is deactivated")
         {
             std::ignore =
-                merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
+                merovingian::tests::admin_second_factor_secret(world.started.runtime.homeserver, "@admin:example.org");
             // One administrator may not deactivate another through the routes, so the shared write is used.
-            auto const guard = merovingian::homeserver::RuntimeLock{world.runtime().homeserver.mutex};
+            auto const guard = merovingian::homeserver::RuntimeLock{world.started.runtime.homeserver.mutex};
             auto const deactivated = merovingian::homeserver::deactivate_user_account(
-                world.runtime().homeserver, "@admin:example.org",
+                world.started.runtime.homeserver, "@admin:example.org",
                 {"@admin:example.org", "@admin:example.org", "test"});
 
             THEN("the deactivated account's secret is deleted")
             {
                 INFO(deactivated.reason);
                 REQUIRE(deactivated.ok);
-                REQUIRE_FALSE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.contains(
+                REQUIRE_FALSE(world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets.contains(
                     "@admin:example.org"));
             }
         }
@@ -582,16 +579,16 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
     {
         auto config = make_config();
         auto world = make_world(config);
-        world.runtime().homeserver.config.security().secrets.master_key_file.clear();
+        world.started.runtime.homeserver.config.security().secrets.master_key_file.clear();
 
         WHEN("the operator enrols the administrator")
         {
-            auto const enrolled = enrol(world.runtime(), "admin");
+            auto const enrolled = enrol(world.started.runtime, "admin");
 
             THEN("enrolment fails closed")
             {
                 REQUIRE_FALSE(enrolled.result.ok);
-                REQUIRE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.empty());
+                REQUIRE(world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets.empty());
             }
         }
     }
@@ -611,9 +608,9 @@ SCENARIO("The secret and the last used step survive a restart, and step-ups do n
         {
             auto world = make_world(config);
             admin = world.admin;
-            used_code =
-                merovingian::tests::next_admin_second_factor_code(world.runtime().homeserver, "@admin:example.org");
-            REQUIRE(step_up(world.runtime(), admin, used_code).status == 200U);
+            used_code = merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver,
+                                                                          "@admin:example.org");
+            REQUIRE(step_up(world.started.runtime, admin, used_code).status == 200U);
         }
 
         WHEN("the server restarts over the same store")
@@ -647,21 +644,21 @@ SCENARIO("Deactivation deletes the administrator's secret in its own transaction
         {
             auto world = make_world(config);
             std::ignore =
-                merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
+                merovingian::tests::admin_second_factor_secret(world.started.runtime.homeserver, "@admin:example.org");
             auto fault = merovingian::tests::SqliteInsertFault{path, "admin_totp_secrets", "fail_admin_totp_delete",
                                                                 {}, "DELETE"};
 
             WHEN("the administrator's account is deactivated")
             {
-                auto const guard = merovingian::homeserver::RuntimeLock{world.runtime().homeserver.mutex};
+                auto const guard = merovingian::homeserver::RuntimeLock{world.started.runtime.homeserver.mutex};
                 auto const deactivated = merovingian::homeserver::deactivate_user_account(
-                    world.runtime().homeserver, "@admin:example.org",
+                    world.started.runtime.homeserver, "@admin:example.org",
                     {"@admin:example.org", "@admin:example.org", "test"});
 
                 THEN("the deactivation fails whole: the account stays active and its secret stays")
                 {
                     REQUIRE_FALSE(deactivated.ok);
-                    auto const& store = world.runtime().homeserver.database.persistent_store;
+                    auto const& store = world.started.runtime.homeserver.database.persistent_store;
                     REQUIRE(store.admin_totp_secrets.contains("@admin:example.org"));
                     auto const user = std::ranges::find_if(store.users, [](auto const& row) {
                         return row.user_id == "@admin:example.org";
@@ -674,15 +671,16 @@ SCENARIO("Deactivation deletes the administrator's secret in its own transaction
                 {
                     fault.clear();
                     auto const retried = merovingian::homeserver::deactivate_user_account(
-                        world.runtime().homeserver, "@admin:example.org",
+                        world.started.runtime.homeserver, "@admin:example.org",
                         {"@admin:example.org", "@admin:example.org", "test"});
 
                     THEN("the account is deactivated and its secret is gone")
                     {
                         INFO(retried.reason);
                         REQUIRE(retried.ok);
-                        REQUIRE_FALSE(world.runtime().homeserver.database.persistent_store.admin_totp_secrets.contains(
-                            "@admin:example.org"));
+                        REQUIRE_FALSE(
+                            world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets.contains(
+                                "@admin:example.org"));
                     }
                 }
             }
@@ -705,7 +703,7 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
         {
             auto const target = GENERATE(metrics_path, std::string_view{"/_merovingian/admin/media/metrics"},
                                          std::string_view{"/_merovingian/admin/health"});
-            auto const response = admin_send(world.runtime(), "GET", target, std::string{scrape_token});
+            auto const response = admin_send(world.started.runtime, "GET", target, std::string{scrape_token});
 
             THEN("each is served")
             {
@@ -716,14 +714,15 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
 
         WHEN("the scrape token asks for anything else")
         {
-            auto const audit = admin_send(world.runtime(), "GET", audit_path, std::string{scrape_token});
-            auto const account = admin_send(world.runtime(), "POST",
+            auto const audit = admin_send(world.started.runtime, "GET", audit_path, std::string{scrape_token});
+            auto const account = admin_send(world.started.runtime, "POST",
                                             "/_merovingian/admin/accounts/%40alice%3Aexample.org",
                                             std::string{scrape_token}, R"({"action":"lock"})");
-            auto const stepped = step_up(world.runtime(), std::string{scrape_token}, "123456");
-            auto const on_client = send(world.runtime(), "GET", std::string{metrics_path}, std::string{scrape_token});
+            auto const stepped = step_up(world.started.runtime, std::string{scrape_token}, "123456");
+            auto const on_client =
+                send(world.started.runtime, "GET", std::string{metrics_path}, std::string{scrape_token});
             auto const whoami =
-                send(world.runtime(), "GET", "/_matrix/client/v3/account/whoami", std::string{scrape_token});
+                send(world.started.runtime, "GET", "/_matrix/client/v3/account/whoami", std::string{scrape_token});
 
             THEN("it is no user and holds no other authority")
             {
@@ -739,7 +738,7 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
         {
             auto altered = std::string{scrape_token};
             altered.back() = 'e';
-            auto const response = admin_send(world.runtime(), "GET", metrics_path, altered);
+            auto const response = admin_send(world.started.runtime, "GET", metrics_path, altered);
 
             THEN("it is refused")
             {
@@ -755,8 +754,8 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
         WHEN("an administrator's token that has not stepped up reads the metrics")
         {
             std::ignore =
-                merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
-            auto const response = admin_send(world.runtime(), "GET", metrics_path, world.admin);
+                merovingian::tests::admin_second_factor_secret(world.started.runtime.homeserver, "@admin:example.org");
+            auto const response = admin_send(world.started.runtime, "GET", metrics_path, world.admin);
 
             THEN("the second factor is needed")
             {
@@ -789,16 +788,17 @@ SCENARIO("An administrator's power to redact another user's event needs the step
     GIVEN("a room alice created, which the enrolled administrator joined without power")
     {
         auto world = make_world(make_config());
-        std::ignore = merovingian::tests::admin_second_factor_secret(world.runtime().homeserver, "@admin:example.org");
-        auto const created =
-            send(world.runtime(), "POST", "/_matrix/client/v3/createRoom", world.alice, R"({"preset":"public_chat"})");
+        std::ignore =
+            merovingian::tests::admin_second_factor_secret(world.started.runtime.homeserver, "@admin:example.org");
+        auto const created = send(world.started.runtime, "POST", "/_matrix/client/v3/createRoom", world.alice,
+                                  R"({"preset":"public_chat"})");
         REQUIRE(created.status == 200U);
         auto const room = merovingian::tests::parse_object(created.body);
         auto const* room_id = merovingian::tests::string_member(room, "room_id");
         REQUIRE(room_id != nullptr);
-        REQUIRE(send(world.runtime(), "POST", "/_matrix/client/v3/join/" + *room_id, world.admin, "{}").status ==
+        REQUIRE(send(world.started.runtime, "POST", "/_matrix/client/v3/join/" + *room_id, world.admin, "{}").status ==
                 200U);
-        auto const sent = send(world.runtime(), "PUT",
+        auto const sent = send(world.started.runtime, "PUT",
                                "/_matrix/client/v3/rooms/" + *room_id + "/send/m.room.message/txn1", world.alice,
                                R"({"msgtype":"m.text","body":"hello"})");
         REQUIRE(sent.status == 200U);
@@ -809,7 +809,7 @@ SCENARIO("An administrator's power to redact another user's event needs the step
 
         WHEN("the administrator redacts alice's event without stepping up")
         {
-            auto const redacted = send(world.runtime(), "PUT", redact_path + "/r1", world.admin, "{}");
+            auto const redacted = send(world.started.runtime, "PUT", redact_path + "/r1", world.admin, "{}");
 
             THEN("the redaction is refused")
             {
@@ -819,8 +819,8 @@ SCENARIO("An administrator's power to redact another user's event needs the step
 
         WHEN("the administrator steps up and redacts alice's event")
         {
-            merovingian::tests::step_up_admin_token(world.runtime(), world.admin);
-            auto const redacted = send(world.runtime(), "PUT", redact_path + "/r2", world.admin, "{}");
+            merovingian::tests::step_up_admin_token(world.started.runtime, world.admin);
+            auto const redacted = send(world.started.runtime, "PUT", redact_path + "/r2", world.admin, "{}");
 
             THEN("the redaction is accepted")
             {

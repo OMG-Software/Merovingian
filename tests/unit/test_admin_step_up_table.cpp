@@ -16,7 +16,7 @@ namespace
 using merovingian::homeserver::AdminStepUpTable;
 using namespace std::chrono_literals;
 
-auto const start = AdminStepUpTable::Clock::time_point{} + 1h;
+constexpr auto start = AdminStepUpTable::Clock::time_point{} + 1h;
 
 } // namespace
 
