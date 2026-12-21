@@ -382,6 +382,7 @@ shell = find_program('sh')
       'unit/test_config_sso.cpp',
       'unit/test_config_identity_server.cpp',
       'unit/test_config_turn_uris.cpp',
+      'unit/test_config_turn_ttl.cpp',
       'unit/test_config_rtc.cpp',
       'unit/test_config_delayed_events.cpp',
       'unit/test_config_sticky_events.cpp',

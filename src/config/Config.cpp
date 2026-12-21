@@ -1365,6 +1365,10 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
     {
         findings.push_back({"server.turn.server", "TURN credentials supplied but no server URI is configured"});
     }
+    // A shared-secret TURN credential is a stateless HMAC that cannot be revoked, so CASA v2.1.1 requirement 2.2.3
+    // caps its lifetime at 24 hours (docs/casa-requirements.md). The cap holds in every TURN mode and with no TURN
+    // server set, so changing the credential mode or adding a server later cannot keep a longer lifetime.
+    validate_count("server.turn.ttl_seconds", turn.ttl_seconds, max_turn_credential_ttl_seconds);
 
     // MatrixRTC transport discovery (ADR-0822): the service URL is sent to every authenticated client and, in the
     // well-known document, to anyone, so it is refused unless it is an absolute https URL with a host. oauth::ParsedUri

@@ -145,6 +145,8 @@ server.http.ipv6_client_prefix_length=64
 # server.turn.username=merovingian
 # server.turn.password=set-in-owner-only-secret-file
 # server.turn.shared_secret_file=@SYSCONFDIR@/merovingian/turn-secret
+# Credential lifetime in seconds, 1..86400. A larger value is refused: a shared-secret credential cannot be revoked,
+# so it must expire within 24 hours (CASA 2.2.3).
 # server.turn.ttl_seconds=86400
 
 # MatrixRTC group calls (optional). Choose one of the two ways below; setting both is refused.

@@ -817,7 +817,7 @@ missing or expired access token never reaches the handler: it is logged under
 | `server.turn.username` | (empty) | Static username issued to authenticated clients. Required when `server.turn.server` or `server.turn.uris` is set (unless `shared_secret_file` is used). |
 | `server.turn.password` | (empty) | Static password issued alongside the username. Required when `server.turn.server` or `server.turn.uris` is set (unless `shared_secret_file` is used). |
 | `server.turn.shared_secret_file` | (empty) | Path to an owner-read-only file (mode `0400`, as every secret file) holding the TURN server's `static-auth-secret`, for coturn run with `use-auth-secret`. Each client then gets its own credentials: username `<expiry>:<user_id>`, password the base64 HMAC-SHA1 of that username under the secret (the coturn REST API), valid for `ttl_seconds`. Cannot be combined with `username` and `password`: the configuration is refused if both are set. |
-| `server.turn.ttl_seconds` | `86400` | Credential lifetime advertised in the response, and with `shared_secret_file` the time until the username's expiry. |
+| `server.turn.ttl_seconds` | `86400` | Credential lifetime in seconds, 1..86400, advertised in the response, and with `shared_secret_file` the time until the username's expiry. A value above 86400 (24 hours) refuses the configuration, whether or not a TURN server is set: a shared-secret credential cannot be revoked, and CASA 2.2.3 requires it to expire within 24 hours ([CASA requirements](casa-requirements.md)). |
 
 > **Security note.** With `server.turn.username` and `server.turn.password` the
 > configured static credentials go to every authenticated client: only supply
