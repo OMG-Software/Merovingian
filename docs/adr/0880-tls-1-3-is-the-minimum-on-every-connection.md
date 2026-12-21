@@ -36,7 +36,11 @@ Chosen option: 1, because the owner chose it, and because it exceeds the minimum
 exception to erode.
 
 * The rule covers the client and federation listeners, the shared outbound client, SMTP and remote PostgreSQL.
-  Loopback and Unix-socket connections that carry no TLS are unchanged; the rules on cleartext are separate.
+  It sets the version of every connection that uses TLS, and neither adds nor removes a cleartext path. The
+  cleartext paths are separate rules and stay as they are: Unix sockets, SMTP to a loopback IP literal when
+  `server.email.require_tls` is false (ADR-0220), and application services on the hosts in
+  `appservice.allow_cleartext_hosts` (ADR-0515). The last is a switch that loosens a control; the owner decides
+  whether it stays when G4 is fixed, and until then none of these may be widened.
 * The reverse-proxy examples in the user manual accept TLS 1.3 only, since the proxy terminates public TLS.
 * The code does not enforce this yet: the listener and SMTP accept TLS 1.2, and the outbound client and remote
   PostgreSQL set no floor. That is CASA gap G4 in `docs/casa-requirements.md`, and it is fixed before feature work.
@@ -58,3 +62,4 @@ exception to erode.
 
 * Refines [ADR-0879](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
 * Related: [ADR-0220](0220-smtp-goes-through-libcurl-with-tls-required-except-to-a-loopback-literal.md) for SMTP's TLS requirement
+* Related: [ADR-0515](0515-appservice-cleartext-http-only-to-loopback-literals-or-listed-hosts.md) for the application-service cleartext hosts
