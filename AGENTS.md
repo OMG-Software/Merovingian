@@ -52,8 +52,8 @@ section is the binding text; this is the short form. See
    before raising the PR.
 4. **A failure against CASA blocks the change**, whatever its severity. Record
    a newly found gap in the CASA document's [gap list](docs/casa-requirements.md#gaps);
-   it is fixed before feature work. Recording a gap the code already has is not
-   itself a failure.
+   it is fixed before feature work. Recording a gap the code already has, or
+   correcting a wrong status to Gap, is not itself a failure or erosion.
 
 ## General Workflow
 
