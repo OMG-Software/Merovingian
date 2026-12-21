@@ -714,7 +714,7 @@ recording them. Like every use of administrator authority, it needs the caller's
 
 ## Administrator second factor
 
-CASA 3.3.1 (G3, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). An account with the `admin` flag holds server-administrator authority
+CASA 3.3.1 (G3, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). An account with the `admin` flag holds server-administrator authority
 only while its access token holds a live step-up. `require_admin` and `authenticated_admin_user`
 (`src/homeserver/AuthService.cpp`) are the only two gates and both refuse a token with no step-up (403 `admin second
 factor required`, `AdminAuthResult::Denial::second_factor_required`). `require_admin_identity` is the identity-only

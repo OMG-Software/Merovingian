@@ -11,7 +11,7 @@
 namespace merovingian::homeserver
 {
 
-// G3 (ADR-0881): the administrator sessions that passed the TOTP step-up, each until a fixed expiry. An entry is bound
+// G3 (ADR-0887): the administrator sessions that passed the TOTP step-up, each until a fixed expiry. An entry is bound
 // to the stored hash of the session's access token, never to the user or device: a new login with the same device ID
 // has a new token and has not stepped up. The token itself is never kept. In memory only, so a restart ends every
 // step-up. Bounded: at `capacity` a grant drops expired entries, then the entry nearest its expiry. Not thread-safe:

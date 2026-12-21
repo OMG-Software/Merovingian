@@ -13,7 +13,7 @@ namespace merovingian::homeserver
 
 struct HomeserverRuntime;
 
-// G3 (CASA 3.3.1, ASVS 4.3.1, ADR-0881): the administrator second factor. Every use of server-administrator authority
+// G3 (CASA 3.3.1, ASVS 4.3.1, ADR-0887): the administrator second factor. Every use of server-administrator authority
 // needs the session to have stepped up with a TOTP code in the last `admin_step_up_lifetime`; `require_admin` and
 // `authenticated_admin_user` (AuthService.cpp) ask `admin_session_is_stepped_up`.
 

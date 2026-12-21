@@ -601,7 +601,7 @@ namespace
         return response(status, body, observability_headers(correlation, "text/plain; charset=utf-8"));
     }
 
-    // G3 (ADR-0881): the read-only scrape routes (health, metrics, media metrics) also take the configured scrape
+    // G3 (ADR-0887): the read-only scrape routes (health, metrics, media metrics) also take the configured scrape
     // token, which is no user and holds no other authority. Checked before `require_admin`, so a scrape is not
     // audited as a rejected access token.
     [[nodiscard]] auto scrape_auth_denied(HomeserverRuntime& runtime, std::string_view access_token,
@@ -6368,7 +6368,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
         return response(200U, admin_metrics_summary(runtime),
                         observability_headers(correlation, "text/plain; version=0.0.4; charset=utf-8"));
     }
-    // POST /_merovingian/admin/mfa (G3, ADR-0881): the TOTP step-up. It judges the token itself
+    // POST /_merovingian/admin/mfa (G3, ADR-0887): the TOTP step-up. It judges the token itself
     // (`require_admin_identity`), since its purpose is to give a token the step-up `require_admin` asks for.
     if (is_admin_operation(observability::AdminOperation::mfa_step_up))
     {

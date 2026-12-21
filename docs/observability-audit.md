@@ -350,7 +350,7 @@ and sync HTTP pools before they start dequeuing work.
 
 The operator routes are served only on the admin listener (`listeners.admin.bind`, `127.0.0.1:8010` by default), and
 need an administrator's access token whose session stepped up with a TOTP code through `POST /_merovingian/admin/mfa`
-(ADR-0881; see the user manual's "Admin API").
+(ADR-0887; see the user manual's "Admin API").
 
 ```sh
 # All rate-limit hits in the last 24h, by category
@@ -659,7 +659,7 @@ template, no ID and no query) and `type` (the exception's mangled type name, `un
 The exception's message is never logged: it can quote request data. A `std::overflow_error` from the sync stream
 counter keeps its own answer and is not logged this way.
 
-## Administrator second factor diagnostics (G3, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+## Administrator second factor diagnostics (G3, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
 
 The step-up route, the enrolment command and the scrape token log under the `admin_mfa` module, with `user_id` only:
 `admin.totp.enrolled`, `admin.totp.enrolment_failed`, `admin.mfa.verified`, `admin.mfa.failed` and

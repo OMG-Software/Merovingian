@@ -2241,7 +2241,7 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
     {
         return std::nullopt;
     }
-    // G3 (ADR-0881): administrator authority needs a live step-up of this session.
+    // G3 (ADR-0887): administrator authority needs a live step-up of this session.
     if (!admin_session_is_stepped_up(runtime, access_token, user->user_id))
     {
         return std::nullopt;
@@ -2252,7 +2252,7 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
 auto require_admin(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult
 {
     auto admin = require_admin_identity(runtime, access_token);
-    // G3 (ADR-0881): the token alone is not enough; the session must have stepped up with the second factor.
+    // G3 (ADR-0887): the token alone is not enough; the session must have stepped up with the second factor.
     if (admin.user_id.has_value() && !admin_session_is_stepped_up(runtime, access_token, *admin.user_id))
     {
         return {std::nullopt, AdminAuthResult::Denial::second_factor_required};
@@ -2637,7 +2637,7 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
         },
                        observability::LogEventSeverity::warning);
     }
-    // An administrator's TOTP secret goes too (G3, ADR-0881): a deactivated account holds no authority, and a later
+    // An administrator's TOTP secret goes too (G3, ADR-0887): a deactivated account holds no authority, and a later
     // account of the same name must enrol its own. A failure is logged and deactivation goes on: the deactivated
     // account cannot authenticate, so the secret alone grants nothing.
     if (!database::delete_admin_totp_secret(runtime.database.persistent_store, user_id))

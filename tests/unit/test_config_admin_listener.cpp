@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G3 (ADR-0881): the operator routes' own listener, `listeners.admin.*`. Config validation enforces
+// G3 (ADR-0887): the operator routes' own listener, `listeners.admin.*`. Config validation enforces
 // `observability::admin_surface_is_safe`: loopback in cleartext, or a private address with TLS, and never a bind the
 // client or federation listener uses.
 #include "merovingian/config/AdminListenerConfig.hpp"

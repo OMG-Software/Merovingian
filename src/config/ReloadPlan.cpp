@@ -179,7 +179,7 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
         add_change(plan, "listeners.federation.tls_private_key_file");
     }
 
-    // The admin listener (G3, ADR-0881).
+    // The admin listener (G3, ADR-0887).
     auto const& current_admin = current.listeners().admin;
     auto const& next_admin = next.listeners().admin;
     if (current_admin.enabled != next_admin.enabled)

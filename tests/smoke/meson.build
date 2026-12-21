@@ -42,7 +42,7 @@ test(
   ],
 )
 
-# G3 (ADR-0881): the administrator TOTP enrolment is listed, and its two flags are refused apart and with --dry-run.
+# G3 (ADR-0887): the administrator TOTP enrolment is listed, and its two flags are refused apart and with --dry-run.
 test(
   'server-admin-totp-enrolment-help-smoke-test',
   smoke_test,

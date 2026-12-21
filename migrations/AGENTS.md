@@ -75,7 +75,7 @@ service runs in main), not in the allowlist.
 the file equal to the step. The side table exists because the framework has no add-column step and `delayed_events` is
 released. Both tables are classified in the worker's never-reads set, not in the allowlist.
 
-## Migration 006: administrator TOTP secrets (ADR-0881)
+## Migration 006: administrator TOTP secrets (ADR-0887)
 
 `006_admin_totp_secrets.sql` creates `admin_totp_secrets` (four `TEXT` columns, `user_id` the primary key: the sealed
 secret, the last step used and the enrolment time). It has no index and no foreign key. It follows migration 005's

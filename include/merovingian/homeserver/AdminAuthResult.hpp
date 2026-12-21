@@ -23,7 +23,7 @@ struct AdminAuthResult
         none,
         missing_token,
         not_admin,
-        // G3 (ADR-0881): an administrator's own token whose session has not stepped up with a TOTP code, or whose
+        // G3 (ADR-0887): an administrator's own token whose session has not stepped up with a TOTP code, or whose
         // step-up has expired (403 "admin second factor required").
         second_factor_required,
     };

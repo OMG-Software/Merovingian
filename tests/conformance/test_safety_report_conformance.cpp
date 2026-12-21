@@ -87,7 +87,7 @@ using namespace merovingian::tests;
     auto const* token = string_member(body, "access_token");
     REQUIRE(token != nullptr);
     REQUIRE(!token->empty());
-    // The administrator steps up with the second factor (ADR-0881) before acting.
+    // The administrator steps up with the second factor (ADR-0887) before acting.
     merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }

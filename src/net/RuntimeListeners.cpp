@@ -48,7 +48,7 @@ auto make_runtime_listeners(config::Config const& config) -> RuntimeListeners
                          config.listeners().federation.tls_private_key_file});
     }
 
-    // G3 (ADR-0881): the operator routes are served here and nowhere else. A local reverse proxy is never assumed.
+    // G3 (ADR-0887): the operator routes are served here and nowhere else. A local reverse proxy is never assumed.
     if (auto const& admin = config.listeners().admin; admin.enabled)
     {
         plans.push_back({ListenerRole::admin, admin.bind, admin.tls, false, admin.tls_certificate_file,

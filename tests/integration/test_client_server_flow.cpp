@@ -1777,7 +1777,7 @@ SCENARIO("a failed login that claims a malformed user id or device id is audited
     }
 }
 
-// WS3, G3 (ADR-0881): /_merovingian/admin/* routes are served by the production
+// WS3, G3 (ADR-0887): /_merovingian/admin/* routes are served by the production
 // dispatch on the admin listener only; the public client port answers 404. This
 // scenario exercises the full handle_client_server_request path in admin-listener
 // mode: the allow() rate-limit gate runs first, then the admin branch dispatches

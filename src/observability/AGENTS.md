@@ -13,7 +13,7 @@ Structured logging and audit trail for the server.
 | `SingleLog.hpp` (header-only) | Structured logger with level filtering; sinks to stdout/file; writer threads only after `start_writers()` |
 | `LogFileSink.hpp` (header-only) | The `--log-file` descriptor: opened `O_NOFOLLOW\|O_CLOEXEC`, only as a regular file this process owns, made 0600 (ISO-6, ADR-0146). Never open the log file any other way |
 
-## The operator surface (G3, ADR-0881)
+## The operator surface (G3, ADR-0887)
 
 - `admin_surface_is_safe` is enforced at config validation (`validate_admin_listener`, `src/config/Config.cpp`): it is no
   longer only a description. `AdminSurface::private_https` is safe only with TLS and a loopback or private IP address

@@ -12,7 +12,7 @@
 namespace merovingian::crypto
 {
 
-// G3 (ADR-0881): time-based one-time passwords (RFC 6238) for the administrator second factor, with HMAC-SHA256
+// G3 (ADR-0887): time-based one-time passwords (RFC 6238) for the administrator second factor, with HMAC-SHA256
 // (never SHA-1: ADR-0480 keeps SHA-1 for the TURN password only).
 constexpr auto totp_step_seconds = std::uint64_t{30U};
 constexpr auto totp_secret_bytes = std::size_t{32U};

@@ -1035,7 +1035,7 @@ as absent. A cookie that names no live session is deleted (`Max-Age=0`).
 
 `/_merovingian/admin/*` (health, metrics, audit, accounts, review, media moderation, and the step-up
 `POST /_merovingian/admin/mfa`) is served only on the admin listener (`listeners.admin`, default
-`127.0.0.1:8010`; [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). That listener dispatches in `HttpDispatchMode::admin`
+`127.0.0.1:8010`; [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). That listener dispatches in `HttpDispatchMode::admin`
 (`ClientServerDispatchOptions::admin_listener`): the client listener answers these paths `404 route not found`, and
 the admin listener answers every other path `404`. The bind is a loopback address (cleartext allowed) or a private
 address with TLS, validated at config start (`observability::admin_surface_is_safe`), and the keys need a restart.

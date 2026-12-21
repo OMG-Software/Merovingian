@@ -229,7 +229,7 @@ class DispatchedListener final
 {
 public:
     // `mode` is the client listener by default; operator routes are served only by a listener in admin mode
-    // (ADR-0881).
+    // (ADR-0887).
     explicit DispatchedListener(
         merovingian::homeserver::ClientServerRuntime& runtime,
         merovingian::homeserver::HttpDispatchMode mode = merovingian::homeserver::HttpDispatchMode::client_server)
@@ -496,7 +496,7 @@ private:
     auto const token = json_string(login.body, "access_token");
     REQUIRE(token.has_value());
     REQUIRE_FALSE(token->empty());
-    // Administrator authority needs the second factor too (ADR-0881).
+    // Administrator authority needs the second factor too (ADR-0887).
     merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }

@@ -332,7 +332,7 @@ private:
     REQUIRE(login.response.status == 200U);
     auto const token = med7_json_string(login.response.body, "access_token");
     REQUIRE(!token.empty());
-    // Administrator authority needs the second factor too (ADR-0881).
+    // Administrator authority needs the second factor too (ADR-0887).
     merovingian::tests::step_up_admin_token(runtime, token);
     REQUIRE(merovingian::homeserver::authenticated_admin_user(runtime.homeserver, token).has_value());
     return token;

@@ -388,7 +388,7 @@ lists have no server maximum (ADR-0332).
 | `GET` | `/.well-known/matrix/support` | `getWellknownSupport` | none | - | 200, 404 |
 
 These endpoints stay on the client listener, but they need the administrator's access token to have stepped up with a
-TOTP code on the admin listener (`POST /_merovingian/admin/mfa`, 15 minutes; [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). Without the step-up the answer is
+TOTP code on the admin listener (`POST /_merovingian/admin/mfa`, 15 minutes; [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). Without the step-up the answer is
 `403 M_FORBIDDEN`. `m.account_moderation` appears in `GET /capabilities` only while the caller's token is stepped up.
 
 ## Session management

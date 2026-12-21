@@ -1480,7 +1480,7 @@ namespace
             }
         }
 
-        // Migration 006 (ADR-0881): administrators' sealed TOTP secrets, main only. A row that is not read exactly is
+        // Migration 006 (ADR-0887): administrators' sealed TOTP secrets, main only. A row that is not read exactly is
         // skipped and counted, never repaired.
         if (table_load_profile_includes("admin_totp_secrets", profile))
         {

@@ -349,7 +349,7 @@ quickly finding everything a given `AGENTS.md` file contributed.
   and is the current best-practice choice for password storage.
   Source: `src/auth/AGENTS.md`.
 
-- **The administrator TOTP uses HMAC-SHA256, never SHA-1, and its secret is sealed under a derived key** (ADR-0881,
+- **The administrator TOTP uses HMAC-SHA256, never SHA-1, and its secret is sealed under a derived key** (ADR-0887,
   ADR-0480). `totp_code` and `verify_totp_code` (`Totp.cpp`) use libsodium's HMAC-SHA256, 6 digits, a 30-second step
   and a window of one step either side; a step is accepted only after the last used one; codes are compared in
   constant time. The secret is a 32-byte random value in a `SecretBuffer`, stored sealed (`totp-secretbox:v1:`) under
@@ -474,7 +474,7 @@ quickly finding everything a given `AGENTS.md` file contributed.
   audit run-1).
   Source: `src/auth/AGENTS.md`.
 
-- **Every use of server-administrator authority needs a live TOTP step-up** (G3, CASA 3.3.1, ADR-0881).
+- **Every use of server-administrator authority needs a live TOTP step-up** (G3, CASA 3.3.1, ADR-0887).
   Every use of `LocalUser::admin` goes through `authenticated_admin_user` or `require_admin`, and both refuse
   (`Denial::second_factor_required`, 403) a token that has not stepped up in the last 15 minutes. Only
   `require_admin_identity`, called by `POST /_merovingian/admin/mfa` alone, skips the step-up. The redaction override

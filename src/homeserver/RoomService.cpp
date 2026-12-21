@@ -9679,7 +9679,7 @@ namespace
     // send_event once the sender is known. The profile propagation job (ADR-0353) calls it directly: it holds no token.
     // `sender_holds_admin_authority` is set only when the request's own token holds server-administrator authority
     // (`authenticated_admin_user`: an administrator's own session with a live second-factor step-up, never an
-    // application service's assertion; ADR-0628, ADR-0881). Only then is the administrator override of a redaction
+    // application service's assertion; ADR-0628, ADR-0887). Only then is the administrator override of a redaction
     // applied. A path with no request token (profile propagation, delayed events) never sets it.
     [[nodiscard]] auto send_event_as_user(HomeserverRuntime& runtime, std::string const& user_id,
                                           std::string_view room_id, std::string_view event_json,
@@ -9893,7 +9893,7 @@ namespace
         return make_operation_result(false, {}, "unauthenticated", 401U);
     }
 
-    // The authority is judged on this request's token, so the step-up (G3, ADR-0881) and the masquerade refusal
+    // The authority is judged on this request's token, so the step-up (G3, ADR-0887) and the masquerade refusal
     // (ADR-0628) both hold: `authenticated_admin_user` is the one test.
     auto const admin_user = authenticated_admin_user(runtime, access_token);
     auto const holds_admin_authority = admin_user.has_value() && *admin_user == *user_id;
@@ -9906,7 +9906,7 @@ auto send_event_as_resolved_user(HomeserverRuntime& runtime, std::string const& 
     -> OperationResult
 {
     // A delayed event is sent with no request token, so no step-up can stand behind it: it never takes the
-    // administrator override of a redaction (ADR-0881).
+    // administrator override of a redaction (ADR-0887).
     return send_event_as_user(runtime, user_id, room_id, event_json, std::nullopt, false, sticky);
 }
 

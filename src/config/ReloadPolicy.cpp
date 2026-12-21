@@ -24,7 +24,7 @@ auto reload_policy_for_key(std::string_view key) noexcept -> ReloadPolicy
         return ReloadPolicy::restart_required;
     }
 
-    // G3 (ADR-0881): the admin listener is bound, and its scrape token read, once at start-up.
+    // G3 (ADR-0887): the admin listener is bound, and its scrape token read, once at start-up.
     if (starts_with(key, "listeners.admin."))
     {
         return ReloadPolicy::restart_required;

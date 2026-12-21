@@ -25,9 +25,9 @@ Use this checklist for every release candidate.
   4096 bytes of body.
 - The operator routes are served only on the admin listener (`ClientServerDispatchOptions::admin_listener`), and the
   admin listener serves nothing else; a new operator route needs no listener check of its own, but never serve one on
-  the client or federation listener (ADR-0881).
+  the client or federation listener (ADR-0887).
 - Every use of administrator authority goes through `require_admin` or `authenticated_admin_user`, which need a live
-  TOTP step-up of the session (ADR-0881). A new check of `LocalUser::admin` anywhere else is a defect. A path with no
+  TOTP step-up of the session (ADR-0887). A new check of `LocalUser::admin` anywhere else is a defect. A path with no
   request token (a job, a delayed event) never holds administrator authority.
 - The step-up route judges the throttle before the code, commits the used step before it grants, and logs no code.
   The TOTP secret is opened only under `runtime.mutex` and wiped after use; the otpauth URI is never logged.

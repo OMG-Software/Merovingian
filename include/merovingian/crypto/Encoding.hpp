@@ -31,7 +31,7 @@ namespace merovingian::crypto
 [[nodiscard]] auto base64_original_decode(std::string_view input) -> std::optional<std::string>;
 
 // Encode bytes with the RFC 4648 base32 alphabet (A-Z, 2-7), without padding, as authenticator apps read a TOTP
-// secret in an otpauth URI (G3, ADR-0881). Empty input gives an empty string.
+// secret in an otpauth URI (G3, ADR-0887). Empty input gives an empty string.
 [[nodiscard]] auto base32_encode_unpadded(std::span<std::uint8_t const> bytes) -> std::string;
 
 } // namespace merovingian::crypto

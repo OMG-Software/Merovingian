@@ -13,7 +13,7 @@ subdir('platform')
 # net before email: email's relay check uses net::is_loopback_ip_literal (shared with appservice).
 subdir('net')
 subdir('email')
-# observability before config: config validation asks `admin_surface_is_safe` (G3, ADR-0881).
+# observability before config: config validation asks `admin_surface_is_safe` (G3, ADR-0887).
 subdir('observability')
 subdir('config')
 subdir('database')

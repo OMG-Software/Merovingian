@@ -827,7 +827,7 @@ namespace
                          });
     }
 
-    // Migration 006 (ADR-0881): administrators' sealed TOTP secrets. A row that is not read exactly is skipped and
+    // Migration 006 (ADR-0887): administrators' sealed TOTP secrets. A row that is not read exactly is skipped and
     // counted, never repaired. Skipped for a profile that does not include the table, as PostgreSQL does.
     [[nodiscard]] auto load_admin_totp_rows(sqlite3& connection, PersistentStore& store, TableLoadProfile profile)
         -> bool
@@ -944,7 +944,7 @@ namespace
         {
             return false;
         }
-        // Migration 006 (ADR-0881): administrators' TOTP secrets; the table depends on no other table.
+        // Migration 006 (ADR-0887): administrators' TOTP secrets; the table depends on no other table.
         if (!load_admin_totp_rows(connection, store, profile))
         {
             return false;

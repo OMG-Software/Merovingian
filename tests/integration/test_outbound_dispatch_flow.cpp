@@ -1349,7 +1349,7 @@ SCENARIO("send_event still succeeds when the dispatch worker refuses a destinati
                 auto const admin_login = merovingian::homeserver::handle_local_http_request(
                     homeserver, {"POST", "/_matrix/client/v3/login", {}, admin.value + "|AdminPass99!|ADMINDEV"});
                 REQUIRE(admin_login.status == 200U);
-                // Administrator authority needs the second factor too (ADR-0881).
+                // Administrator authority needs the second factor too (ADR-0887).
                 merovingian::tests::step_up_admin_token_on_runtime(homeserver, admin_login.body);
                 auto const metrics = merovingian::homeserver::handle_local_http_request(
                     homeserver, {"GET", "/_merovingian/admin/metrics", admin_login.body, {}});

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G3 (ADR-0881): the table of administrator sessions that passed the TOTP step-up.
+// G3 (ADR-0887): the table of administrator sessions that passed the TOTP step-up.
 #include "merovingian/homeserver/AdminStepUpTable.hpp"
 
 #include <catch2/catch_test_macros.hpp>

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// G3 (ADR-0881): the administrator second factor, for the scenarios that act as an administrator. Operator routes are
+// G3 (ADR-0887): the administrator second factor, for the scenarios that act as an administrator. Operator routes are
 // served only on the admin listener, and every use of administrator authority needs a live step-up, so a test that
 // acts as an administrator dispatches on that listener and steps its token up through the real route.
 

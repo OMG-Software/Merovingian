@@ -71,7 +71,7 @@ constexpr auto get_token_path = "/_matrix/client/v1/login/get_token";
 [[nodiscard]] auto send(hs::ClientServerRuntime& runtime, std::string method, std::string target, std::string token,
                         std::string body = {}) -> hs::LocalHttpResponse
 {
-    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
     auto const operator_route = target.starts_with("/_merovingian/admin/");
     return hs::handle_client_server_request(runtime,
                                             {std::move(method), std::move(target), std::move(token), std::move(body)},
@@ -105,7 +105,7 @@ constexpr auto get_token_path = "/_matrix/client/v1/login/get_token";
     REQUIRE(login.status == 200U);
     auto const body = parse_object(login.body);
     auto token = *string_member(body, "access_token");
-    // Administrator authority needs the second factor too (ADR-0881).
+    // Administrator authority needs the second factor too (ADR-0887).
     merovingian::tests::step_up_admin_token(runtime, token);
     return token;
 }

@@ -83,7 +83,7 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
     auto const operator_route = req.target.starts_with("/_merovingian/admin/");
     return merovingian::homeserver::handle_client_server_request(
                runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
@@ -122,7 +122,7 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
         merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, std::string{localpart}, std::string{password})
             .ok);
     auto token = login(runtime, localpart, std::string{localpart} + "_DEV");
-    // Administrator authority needs the second factor too (ADR-0881).
+    // Administrator authority needs the second factor too (ADR-0887).
     merovingian::tests::step_up_admin_token(runtime, token);
     return token;
 }
@@ -974,7 +974,7 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
         for (auto const& route : merovingian::observability::admin_routes())
         {
             // The step-up route has no identifier, and both administrators of the world step up through it while it
-            // is built (ADR-0881), so one request a minute would refuse the second.
+            // is built (ADR-0887), so one request a minute would refuse the second.
             if (route.path_template != merovingian::homeserver::admin_step_up_path)
             {
                 per_ip.emplace(route.path_template, merovingian::http::RateLimitPolicy{1U, 60U});

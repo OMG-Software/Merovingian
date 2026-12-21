@@ -148,7 +148,7 @@ namespace merovingian::homeserver
     -> std::optional<LocalSession>;
 [[nodiscard]] auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view access_token)
     -> std::optional<std::string>;
-// G3 (ADR-0881): both admin gates hold only for a session that stepped up with the second factor
+// G3 (ADR-0887): both admin gates hold only for a session that stepped up with the second factor
 // (`admin_session_is_stepped_up`); `require_admin` then answers `Denial::second_factor_required`.
 [[nodiscard]] auto require_admin(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult;
 // `require_admin` without the step-up: the administrator's own, unlocked, unsuspended token. Only the step-up route

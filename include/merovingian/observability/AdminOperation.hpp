@@ -21,7 +21,7 @@ enum class AdminOperation
     media_quarantine,
     media_release,
     media_remove,
-    // G3 (ADR-0881): POST /_merovingian/admin/mfa, the TOTP step-up.
+    // G3 (ADR-0887): POST /_merovingian/admin/mfa, the TOTP step-up.
     mfa_step_up,
 };
 

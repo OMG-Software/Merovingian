@@ -327,7 +327,7 @@ namespace
         SchemaIndexDefinition{"idx_sticky_events_sender", "sticky_events", "sender"},
     };
 
-    // Migration 006 (ADR-0881): one row per administrator who enrolled a TOTP second factor. `sealed_secret` is the
+    // Migration 006 (ADR-0887): one row per administrator who enrolled a TOTP second factor. `sealed_secret` is the
     // secret sealed under a key derived from the master key (`totp-secretbox:v1:`), never the secret itself;
     // `last_used_step` is the last RFC 6238 step accepted (decimal text), so a code is never accepted twice, also
     // across a restart. Every lookup is by user ID, the primary key, so the table has no other index.

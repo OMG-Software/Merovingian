@@ -18,7 +18,7 @@ This is the largest and most complex module — read this file carefully before 
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |
 | `RuntimeLockRelease.cpp` | `RuntimeLockRelease`: releases the runtime lock around blocking calls (see below) |
 | `AuthService.cpp` | Login, session grant, token issuance and revocation, admin bootstrap (delegates primitives to `src/auth/`) |
-| `AdminSecondFactor.cpp` | The administrator second factor (G3, ADR-0881): `step_up_admin_session` (`POST /_merovingian/admin/mfa`), `admin_session_is_stepped_up`, `enrol_admin_totp` (the `--enrol-admin-totp` command), and the scrape token (`load_admin_scrape_token`, `admin_scrape_token_matches`). Constants (lifetime 15 minutes, 5 failures per 15 minutes) are in `AdminSecondFactor.hpp` and have no config key. A used step is committed to the database before authority is granted |
+| `AdminSecondFactor.cpp` | The administrator second factor (G3, ADR-0887): `step_up_admin_session` (`POST /_merovingian/admin/mfa`), `admin_session_is_stepped_up`, `enrol_admin_totp` (the `--enrol-admin-totp` command), and the scrape token (`load_admin_scrape_token`, `admin_scrape_token_matches`). Constants (lifetime 15 minutes, 5 failures per 15 minutes) are in `AdminSecondFactor.hpp` and have no config key. A used step is committed to the database before authority is granted |
 | `AdminStepUpTable.cpp` | `AdminStepUpTable`: the step-ups that are live, in memory only, at most 256, keyed by the session's `access_token_hash`. Lookup scans every entry in constant time. Lost at restart, so the administrator steps up again |
 | `ClamdMediaScan.cpp` | `clamd_media_cleared` (G15, ADR-0565): the one place media is sent to clamd. Returns nullopt when no scan applies, else true only for a clean verdict; releases `runtime.mutex` for the scan, logs and audits `media.scan_infected` / `media.scan_failed`. Callers hold no runtime state across it |
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
@@ -348,7 +348,7 @@ The table `observability::admin_routes()` is the only list of operator routes. A
    path or method the table does not declare. The `[g5]` walk in `tests/integration/test_operator_admin_flow.cpp` calls
    every declared route as an administrator and fails if one is answered as a route that does not exist.
 
-Operator routes are served only on the admin listener (`listeners.admin`, `HttpDispatchMode::admin`, ADR-0881).
+Operator routes are served only on the admin listener (`listeners.admin`, `HttpDispatchMode::admin`, ADR-0887).
 `handle_client_server_request` answers 404 `route not found` to `/_merovingian/admin/*` unless
 `ClientServerDispatchOptions::admin_listener` is set, and answers 404 to every other path when it is set. Operator
 responses carry no CORS header. A scrape token (`scrape_auth_denied` in `LocalHttpRouter.cpp`) is accepted only for
@@ -1151,9 +1151,9 @@ with `runtime.mutex` released (`pending_pdu_under_room_version`); never replay a
 - An asserted identity (a masquerade token) never holds server-administrator authority: not on the operator routes
   (ADR-0611), and not for the administrator's right to redact another local user's event. `send_event` computes the flag
   `sender_holds_admin_authority` with `authenticated_admin_user` and passes it to `send_event_as_user`, which never reads
-  `LocalUser::admin` itself (ADR-0628, ADR-0881). `send_event_as_resolved_user` (delayed events) has no
+  `LocalUser::admin` itself (ADR-0628, ADR-0887). `send_event_as_resolved_user` (delayed events) has no
   `via_appservice` parameter and never holds administrator authority. Every use of `LocalUser::admin` goes through
-  `authenticated_admin_user` or `require_admin`, and both need a live TOTP step-up (ADR-0881); only `require_admin_identity`
+  `authenticated_admin_user` or `require_admin`, and both need a live TOTP step-up (ADR-0887); only `require_admin_identity`
   skips it, for the step-up route alone.
 - `upgrade_room_options` copies `m.federate: false` and no other custom create property (ADR-0627).
 - `commit_policy_rule_with_audit` / `commit_policy_rule_removal_with_audit` write a policy rule change, its `admin_actions` row and

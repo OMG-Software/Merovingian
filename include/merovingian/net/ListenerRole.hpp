@@ -11,7 +11,7 @@ enum class ListenerRole : std::uint8_t
 {
     client,
     federation,
-    // The operator routes' own listener (G3, ADR-0881): loopback or private, nothing else served.
+    // The operator routes' own listener (G3, ADR-0887): loopback or private, nothing else served.
     admin,
 };
 

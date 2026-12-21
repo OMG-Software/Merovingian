@@ -306,7 +306,7 @@ sign is covered by `tests/unit/test_crypto.cpp` and
 and that main refuses a `sign_request` without signing or taking the runtime lock
 by `tests/integration/test_federation_worker_flow.cpp` (same tag).
 
-## Administrator TOTP ([ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+## Administrator TOTP ([ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
 
 `crypto/Totp.cpp` implements RFC 6238 with HMAC-SHA256 (libsodium `crypto_auth_hmacsha256`), 6 digits and a 30-second
 step. HMAC-SHA1, the RFC default, is not used (ADR-0480). `verify_totp_code` accepts the step before, at and after the

@@ -8,7 +8,7 @@ No Matrix-specific logic lives here.
 | File | Responsibility |
 |---|---|
 | `TcpAcceptor.cpp` | Opens and binds listening sockets with `SOCK_CLOEXEC` and `SO_REUSEADDR`; accepts inbound TCP connections and hands them to the HTTP layer |
-| `RuntimeListeners.cpp` | Builds `ListenerPlan` / `RuntimeListeners` from config (client, federation and, when `listeners.admin.enabled`, admin bind addresses and TLS settings); makes no socket calls. `ListenerRole::admin` is the operator listener (ADR-0881): it dispatches in `HttpDispatchMode::admin` and the bind rule is enforced in config validation, never here |
+| `RuntimeListeners.cpp` | Builds `ListenerPlan` / `RuntimeListeners` from config (client, federation and, when `listeners.admin.enabled`, admin bind addresses and TLS settings); makes no socket calls. `ListenerRole::admin` is the operator listener (ADR-0887): it dispatches in `HttpDispatchMode::admin` and the bind rule is enforced in config validation, never here |
 | `ThreadPool.cpp` | Fixed-size thread pool; tasks submitted via `submit()`; `worker_count()` sizes the dispatcher's caps |
 | `ConnectionParker.cpp` | `ConnectionParker`: one `poll(2)` thread holding connections that wait for input; hands a connection out only once readable, under a global and a per-client cap with an RAII `ActiveShare` (ADR-0077) |
 | `LoopbackLiteral.cpp` | `is_loopback_ip_literal`: a 127.0.0.0/8 dotted quad or `::1` (bracketed or bare), never a name; shared by SMTP and the appservice cleartext rule |

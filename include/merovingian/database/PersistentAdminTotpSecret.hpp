@@ -8,7 +8,7 @@
 namespace merovingian::database
 {
 
-// One `admin_totp_secrets` row (migration 006, ADR-0881): an administrator's TOTP secret, sealed under a key derived
+// One `admin_totp_secrets` row (migration 006, ADR-0887): an administrator's TOTP secret, sealed under a key derived
 // from the master key (`crypto::seal_admin_totp_secret`), and the last RFC 6238 step a code was accepted for. The
 // sealed text is safe to hold in ordinary memory; the secret is opened only to check a code and dropped with it.
 struct PersistentAdminTotpSecret final

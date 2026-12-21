@@ -10,7 +10,7 @@ enum class HttpDispatchMode
     client_server,
     local_router,
     federation,
-    // The admin listener (G3, ADR-0881): `handle_client_server_request` with `admin_listener`, so only the
+    // The admin listener (G3, ADR-0887): `handle_client_server_request` with `admin_listener`, so only the
     // operator routes are served, and no CORS header is added.
     admin,
 };

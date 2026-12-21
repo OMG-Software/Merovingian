@@ -21,7 +21,7 @@ Parses and validates the server configuration and plans (but does not yet apply)
 - **Validate at parse time, not at use time.** If a value is out of range or missing, reject it
   in `ConfigParser.cpp` and return an error — do not let bad config reach the runtime.
 - **The admin listener bind is judged by `observability::admin_surface_is_safe`** (`validate_admin_listener` in
-  `Config.cpp`, G3, ADR-0881). With `listeners.admin.tls=false` the bind is `127.0.0.1` or `[::1]`
+  `Config.cpp`, G3, ADR-0887). With `listeners.admin.tls=false` the bind is `127.0.0.1` or `[::1]`
   (`AdminSurface::loopback_http`). With `tls=true` it is a loopback or private (RFC 1918, IPv6 ULA) address literal
   (`AdminSurface::private_https`). Never a wildcard, a public address or a host name, and it never shares a bind with
   the client or federation listener. Do not add a key, option or environment variable that allows another bind:

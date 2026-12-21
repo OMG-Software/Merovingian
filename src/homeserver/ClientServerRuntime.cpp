@@ -16827,7 +16827,7 @@ auto start_client_server(config::Config const& config, ClientServerStartOptions 
     }
     auto rt = ClientServerRuntime{};
     rt.homeserver = std::move(started.runtime);
-    // G3 (ADR-0881): a configured scrape token that cannot be read is a start-up failure, never a scrape route
+    // G3 (ADR-0887): a configured scrape token that cannot be read is a start-up failure, never a scrape route
     // left open or silently closed.
     if (!load_admin_scrape_token(rt.homeserver))
     {
@@ -17315,7 +17315,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     }
     // /_merovingian/admin/* — operational admin surface (health, metrics,
     // audit, media moderation). Reached only from the admin listener (G3,
-    // ADR-0881: `handle_client_server_request` answers 404 elsewhere, and the
+    // ADR-0887: `handle_client_server_request` answers 404 elsewhere, and the
     // local router asks for the administrator's second-factor step-up).
     // Dispatched to the local router BEFORE the
     // general user-token gate so require_admin() owns the 401/403 split
@@ -17338,7 +17338,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             erase_login_tokens_of_deactivated_target(rt, request_path);
         }
-        // No CORS header: the admin listener serves no browser origin (ADR-0881).
+        // No CORS header: the admin listener serves no browser origin (ADR-0887).
         return DispatchResult{DispatchResult::Status::complete, std::move(local), {}};
     }
     // Spec: GET /_matrix/client/v3/publicRooms
@@ -25332,7 +25332,7 @@ auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest cons
         apply_cors_headers(req, result.response, rt.cors);
         return result;
     }
-    // G3 (ADR-0881): the operator routes are served on the admin listener and nowhere else, and the admin listener
+    // G3 (ADR-0887): the operator routes are served on the admin listener and nowhere else, and the admin listener
     // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
     // authentication, so neither listener tells a caller what the other serves.
     if (path.starts_with("/_merovingian/admin/") != options.admin_listener)

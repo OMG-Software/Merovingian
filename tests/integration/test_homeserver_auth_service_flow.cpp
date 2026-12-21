@@ -259,7 +259,7 @@ SCENARIO("bootstrap_admin_user grants admin privilege detectable by authenticate
         {
             auto const admin_user = merovingian::homeserver::authenticated_admin_user(runtime, login.value);
 
-            THEN("admin status is not confirmed, because authority needs a TOTP step-up (ADR-0881)")
+            THEN("admin status is not confirmed, because authority needs a TOTP step-up (ADR-0887)")
             {
                 REQUIRE_FALSE(admin_user.has_value());
             }

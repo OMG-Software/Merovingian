@@ -176,7 +176,7 @@ struct FailureObservation final
     auto const login = merovingian::homeserver::handle_local_http_request(
         runtime, {"POST", "/_matrix/client/v3/login", {}, "@media_admin:example.org|CorrectHorse7!|MEDIA_ADMIN"});
     REQUIRE(login.status == 200U);
-    // Administrator authority needs the second factor too (ADR-0881).
+    // Administrator authority needs the second factor too (ADR-0887).
     merovingian::tests::step_up_admin_token_on_runtime(runtime, login.body);
     return login.body;
 }

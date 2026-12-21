@@ -274,7 +274,7 @@ struct HomeserverRuntime final
     // password change, a password reset and a deactivation (`AuthService.cpp`) end them. Guarded by `mutex`.
     AccountSessionStore account_sessions{};
     CrossSigningResetApprovals cross_signing_reset_approvals{};
-    // G3 (ADR-0881): the administrator sessions that stepped up with a TOTP code, and the wrong codes counted per
+    // G3 (ADR-0887): the administrator sessions that stepped up with a TOTP code, and the wrong codes counted per
     // administrator account. In memory only, bounded. Guarded by `mutex`. Here, not on `ClientServerRuntime`, because
     // the admin gates in `AuthService.cpp` read them.
     AdminStepUpTable admin_step_ups{};

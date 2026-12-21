@@ -51,7 +51,7 @@ Key design choices that affect operators:
 - **A separate admin listener.** The operator routes (`/_merovingian/admin/*`)
   are served only on `listeners.admin.bind` (default `127.0.0.1:8010`), never on
   the client or federation listener, and every use of administrator authority
-  needs a TOTP second factor (see [Admin API](#admin-api), ADR-0881).
+  needs a TOTP second factor (see [Admin API](#admin-api), ADR-0887).
 - **Fail-closed configuration.** Startup rejects unsafe or ambiguous settings
   before binding listeners, scaffolding the database, or launching federation
   workers.
@@ -1337,7 +1337,7 @@ opaque provider id (may itself contain dots, e.g.
 | `listeners.federation.reverse_proxy` | `true` | Set `false` for a direct public TLS listener; must be `true` for loopback cleartext. |
 | `listeners.federation.tls_certificate_file` | (empty) | Required when federation TLS is enabled. |
 | `listeners.federation.tls_private_key_file` | (empty) | Required when federation TLS is enabled. |
-| `listeners.admin.enabled` | `true` | The operator routes' own listener (ADR-0881). Set `false` to serve no operator route at all. |
+| `listeners.admin.enabled` | `true` | The operator routes' own listener (ADR-0887). Set `false` to serve no operator route at all. |
 | `listeners.admin.bind` | `127.0.0.1:8010` | The only place `/_merovingian/admin/*` is served. Cleartext only on `127.0.0.1` or `[::1]`; any other loopback or private address (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`) needs `listeners.admin.tls=true`. A public, wildcard, link-local or host name bind, or the bind of another listener, is refused at start-up. Write an IPv6 address in brackets. |
 | `listeners.admin.tls` | `false` | Set `true` to bind a private address, for example to scrape metrics over a private network. |
 | `listeners.admin.tls_certificate_file` | (empty) | Required when `listeners.admin.tls=true`. |
@@ -2400,7 +2400,7 @@ merovingian-server --version
 | `--after-restore` | Give the database a fresh sync token epoch and exit, without serving. Run it once after restoring a backup, before the server first starts on the restored database (see [Restore and recovery validation](#restore-and-recovery-validation), ADR-0592). Refuses the `memory` backend; cannot be combined with `--dry-run` or `--bootstrap-admin`. |
 | `--bootstrap-admin <localpart>` | Create an admin account during startup, then continue serving. Requires `--bootstrap-admin-password-file`. |
 | `--bootstrap-admin-password-file <path>` | Nonempty, service-owned mode-0400 regular password file, at most 4096 bytes; symlinks are rejected and the first line is read into locked memory. |
-| `--enrol-admin-totp <localpart>` | Give the administrator `@<localpart>:<server.name>` a new TOTP secret, replacing any earlier one, and exit without serving (ADR-0881). Requires `--admin-totp-uri-file`; cannot be combined with `--dry-run`, `--after-restore` or `--bootstrap-admin`. Needs `security.secrets.master_key_file`. See [Admin API](#admin-api). |
+| `--enrol-admin-totp <localpart>` | Give the administrator `@<localpart>:<server.name>` a new TOTP secret, replacing any earlier one, and exit without serving (ADR-0887). Requires `--admin-totp-uri-file`; cannot be combined with `--dry-run`, `--after-restore` or `--bootstrap-admin`. Needs `security.secrets.master_key_file`. See [Admin API](#admin-api). |
 | `--admin-totp-uri-file <path>` | Where to write the new secret's `otpauth://` URI: a new file (it must not exist; a symbolic link is refused), created mode `0400`. The file is created before the secret changes, so a path that is refused leaves the earlier secret in place. The URI holds the secret. Load it into an authenticator, then delete the file. |
 | `--plan-config-reload <current> <next>` | Compare two configs and report reloadability. |
 | `--debug` | Enable debug-level console diagnostics. |
@@ -3396,7 +3396,7 @@ recorded as at most 255 bytes. See [`docs/observability-audit.md`](observability
 The operator routes (`/_merovingian/admin/*`) are served only on the admin
 listener (`listeners.admin.bind`, default `127.0.0.1:8010`). The client and
 federation listeners answer them `404`, and the admin listener answers every
-other path `404` (ADR-0881).
+other path `404` (ADR-0887).
 
 Every route needs a normal client access token (`Authorization: Bearer <token>`)
 of a user whose account has the `admin` flag set, and that token's session must
@@ -3499,7 +3499,7 @@ same host, or bind the admin listener to a private address with
 
 An administrator's token works only while its session holds a second-factor
 step-up (15 minutes), so an unattended scraper uses the **scrape token** instead
-(ADR-0881). Create it as an owner-only file and name it in the configuration:
+(ADR-0887). Create it as an owner-only file and name it in the configuration:
 
 ```sh
 umask 077

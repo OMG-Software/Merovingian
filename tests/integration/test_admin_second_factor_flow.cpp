@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G3 (CASA 3.3.1, ASVS 4.3.1, ADR-0881): administrator authority needs a TOTP step-up, and the operator routes are
+// G3 (CASA 3.3.1, ASVS 4.3.1, ADR-0887): administrator authority needs a TOTP step-up, and the operator routes are
 // served only on the admin listener. These are choices of this server, not Matrix spec, so they are integration tests.
 #include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"

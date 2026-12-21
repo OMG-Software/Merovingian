@@ -38,7 +38,7 @@ SCENARIO("Runtime listener planning includes client, federation and admin listen
                 REQUIRE(listeners.plans()[1].bind == "127.0.0.1:8009");
                 REQUIRE_FALSE(listeners.plans()[1].tls);
                 REQUIRE(listeners.plans()[1].reverse_proxy);
-                // G3 (ADR-0881): the operator routes' own listener, on loopback, never behind a reverse proxy.
+                // G3 (ADR-0887): the operator routes' own listener, on loopback, never behind a reverse proxy.
                 REQUIRE(listeners.plans()[2].role == merovingian::net::ListenerRole::admin);
                 REQUIRE(listeners.plans()[2].bind == "127.0.0.1:8010");
                 REQUIRE_FALSE(listeners.plans()[2].tls);

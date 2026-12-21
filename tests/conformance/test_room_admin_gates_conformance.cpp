@@ -95,7 +95,7 @@ struct Reply final
     return "@" + localpart + ":example.org";
 }
 
-// Sets the admin flag and steps `token` up with the second factor (ADR-0881): administrator authority needs both.
+// Sets the admin flag and steps `token` up with the second factor (ADR-0887): administrator authority needs both.
 auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart, std::string const& token) -> void
 {
     for (auto& account : rt.homeserver.database.persistent_store.users)

@@ -84,7 +84,7 @@ namespace
         }
     }
 
-    // G3 (ADR-0881): the admin listener must be a surface `observability::admin_surface_is_safe` accepts, an IP
+    // G3 (ADR-0887): the admin listener must be a surface `observability::admin_surface_is_safe` accepts, an IP
     // literal with a port, and never a bind another listener uses. A disabled one is not judged.
     auto validate_admin_listener(std::vector<ConfigValidationFinding>& findings,
                                  ListenersConfig const& listeners) -> void

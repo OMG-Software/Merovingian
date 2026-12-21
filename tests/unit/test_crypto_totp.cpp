@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G3 (ADR-0881): the administrator second factor's TOTP (RFC 6238 with HMAC-SHA256), its base32 enrolment encoding
+// G3 (ADR-0887): the administrator second factor's TOTP (RFC 6238 with HMAC-SHA256), its base32 enrolment encoding
 // (RFC 4648) and the sealing of its secret under the master key.
 #include "../support/MasterKey.hpp"
 #include "merovingian/core/SecretBuffer.hpp"

@@ -53,7 +53,7 @@ value. Test fixtures that do not exercise persistence select it through
   `002_oauth_tables.sql` of version 2, `003_delayed_events.sql` of version 3, `004_livekit_delegations.sql` of
   version 4, `005_sticky_events.sql` of version 5 and `006_admin_totp_secrets.sql` of version 6; a unit test requires each file to
   match the build's step statement for statement.
-- Version `6` (`admin_totp_secrets`, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+- Version `6` (`admin_totp_secrets`, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
   adds one table and changes no existing one: `admin_totp_secrets` (`user_id TEXT PRIMARY KEY`, `sealed_secret`,
   `last_used_step`, `enrolled_at_ms`; all `TEXT`). `sealed_secret` is the administrator's TOTP secret in a secret box
   (`totp-secretbox:v1:` prefix) under a key derived from the master key; the secret is never stored in clear.
@@ -1351,7 +1351,7 @@ migration's table cannot go unclassified:
   002; every OAuth 2.0 endpoint runs in main), `delayed_events` (migration 003; the federation worker sends no events
   and holds no signing key, so it never reads a scheduled event), `livekit_delegations` (migration 004; the token
   service runs in main and the worker keeps no delayed event alive), `sticky_events` and `delayed_event_sticky_durations`
-  (migration 005; the worker never serves a client or decides what is sticky) and `admin_totp_secrets` (migration 006; the worker must never hold a second-factor secret, ADR-0881), plus six tables `Schema.cpp`
+  (migration 005; the worker never serves a client or decides what is sticky) and `admin_totp_secrets` (migration 006; the worker must never hold a second-factor secret, ADR-0887), plus six tables `Schema.cpp`
   declares but that no runtime code path (main's or the worker's) ever
   populates or queries — `event_json`, `key_backups`, `push_rules`,
   `rate_limits`, `room_versions`, `state_group_edges` — vestigial from

@@ -212,7 +212,7 @@ namespace
         // federation worker never serves a client and never decides what is sticky.
         "sticky_events",
         "delayed_event_sticky_durations",
-        // ADR-0881: administrators' sealed TOTP secrets (migration 006). Main only: the second factor is checked on
+        // ADR-0887: administrators' sealed TOTP secrets (migration 006). Main only: the second factor is checked on
         // the admin and client listeners, which the worker never serves.
         "admin_totp_secrets",
         // Vestigial: declared in src/database/Schema.cpp's DDL but never

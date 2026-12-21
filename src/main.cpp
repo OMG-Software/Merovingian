@@ -300,7 +300,7 @@ struct BootstrapConfigResult final
         return federation_tls_validation;
     }
 
-    // G3 (ADR-0881): the admin listener's TLS files, and its scrape token, which is a secret like the master key.
+    // G3 (ADR-0887): the admin listener's TLS files, and its scrape token, which is a secret like the master key.
     if (auto const& admin = config.listeners().admin; admin.enabled)
     {
         auto admin_tls_validation = validate_existing_listener_tls_files(
@@ -419,7 +419,7 @@ struct ParsedArgs final
     std::optional<std::string> log_file{};
     std::optional<std::string> bootstrap_admin_localpart{};
     std::optional<std::string> bootstrap_admin_password_file{};
-    // G3 (ADR-0881): enrol an administrator's TOTP secret, write its otpauth URI to a new owner-only file, and exit.
+    // G3 (ADR-0887): enrol an administrator's TOTP secret, write its otpauth URI to a new owner-only file, and exit.
     std::optional<std::string> enrol_admin_totp_localpart{};
     std::optional<std::string> admin_totp_uri_file{};
     std::optional<std::string> error{};
@@ -527,7 +527,7 @@ struct ParsedArgs final
     {
         parsed.error = "--enrol-admin-totp and --admin-totp-uri-file must be used together";
     }
-    // G3 (ADR-0881): enrolment runs alone and exits, so nothing it could be combined with would run.
+    // G3 (ADR-0887): enrolment runs alone and exits, so nothing it could be combined with would run.
     if (parsed.enrol_admin_totp_localpart.has_value() &&
         (parsed.dry_run || parsed.after_restore || parsed.bootstrap_admin_localpart.has_value()))
     {
@@ -633,7 +633,7 @@ auto configure_logging(ParsedArgs const& args) -> void
     }
 }
 
-// G3 (ADR-0881): creates a new file at `path`, mode 0400, refusing a path that exists or is a symbolic link. The
+// G3 (ADR-0887): creates a new file at `path`, mode 0400, refusing a path that exists or is a symbolic link. The
 // enrolment creates it before it changes anything, so a path that cannot be used leaves the old secret in place.
 [[nodiscard]] auto create_new_owner_only_file(std::string const& path) -> merovingian::core::FileDescriptor
 {
@@ -1404,7 +1404,7 @@ struct ListenerBinding final
         LOG_INFO("Bootstrap admin user created: " + admin.value);
     }
 
-    // G3 (ADR-0881): enrolment is an offline operator step. The URI holds the secret, so it goes only to the new
+    // G3 (ADR-0887): enrolment is an offline operator step. The URI holds the secret, so it goes only to the new
     // owner-only file, never to the log; the server exits without binding a listener.
     if (args.enrol_admin_totp_localpart.has_value() && args.admin_totp_uri_file.has_value())
     {
@@ -1479,7 +1479,7 @@ struct ListenerBinding final
         LOG_WARNING("sticky_events.rows_skipped_at_load: " + std::to_string(skipped) +
                     " sticky event rows were not read and stay in the database");
     }
-    // G3 (ADR-0881): an administrator whose TOTP row was not read cannot step up until enrolled again.
+    // G3 (ADR-0887): an administrator whose TOTP row was not read cannot step up until enrolled again.
     if (auto const skipped = runtime.homeserver.database.persistent_store.admin_totp_rows_skipped_at_load;
         skipped != 0U)
     {

@@ -977,7 +977,7 @@ SCENARIO("A server administrator may redact an event sent by a user on their ser
                 account.admin = true;
             }
         }
-        // Administrator authority also needs the second factor (ADR-0881).
+        // Administrator authority also needs the second factor (ADR-0887).
         merovingian::tests::step_up_admin_token(rt, bob);
 
         WHEN("the administrator redacts alice's message")

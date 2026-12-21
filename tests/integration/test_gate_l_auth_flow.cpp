@@ -35,7 +35,7 @@ constexpr auto password = std::string_view{"CorrectHorse7!"};
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
     auto const operator_route = req.target.starts_with("/_merovingian/admin/");
     return merovingian::homeserver::handle_client_server_request(
                runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})

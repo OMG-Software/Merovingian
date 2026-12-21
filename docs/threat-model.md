@@ -26,7 +26,7 @@
 - Token handling
 - The OAuth 2.0 API (1.1.0): the server's own HTML pages, unauthenticated client registration, the authorization,
   token, revocation and device endpoints, and the account pages (see "OAuth 2.0 API" below)
-- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505); it is served only on its own loopback or private listener, and every use of administrator authority needs a TOTP step-up of the session (ADR-0881)
+- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505); it is served only on its own loopback or private listener, and every use of administrator authority needs a TOTP step-up of the session (ADR-0887)
 - Server signing-key persistence
 - Media handling
 - Image decoding (thumbnail generation; isolated in a sandboxed worker)
@@ -88,7 +88,7 @@ flowchart TB
 | Malicious federated server | Federation worker IPC channel | Frames are valid UTF-8 by construction and request bytes cross losslessly (ADR-0321); a frame whose payload does not parse fails one request, not the channel (ADR-0322); identifiers are grammar-checked before they are looked up or relayed; the supervisor replaces a worker whose main-side channel died (ADR-0323) (F-35, F-09, F-08) |
 | DB exfiltration attacker | Persistence | Prepared statements only, runtime/migration role separation, audit redaction; at-rest encryption for the server signing secret when a master key is configured; Argon2id hashing for registration tokens |
 | Supply-chain attacker | Dependencies, release | Vendored/pinned subprojects, secret scanning, SBOM; signing/provenance tracked in production milestone |
-| Compromised administrator | Admin surface | Audited admin actions; a stolen administrator token or password alone holds no administrator authority, which needs a TOTP step-up of that session (ADR-0881); the operator routes are reachable only on the admin listener; richer admin authZ tracked as a gap |
+| Compromised administrator | Admin surface | Audited admin actions; a stolen administrator token or password alone holds no administrator authority, which needs a TOTP step-up of that session (ADR-0887); the operator routes are reachable only on the admin listener; richer admin authZ tracked as a gap |
 
 ## Mitigations applied
 
@@ -3516,7 +3516,7 @@ operator installs and updates; a compromised SFU holds the API secret, so it can
 webhooks (which only prompt checks, above); the unit has been checked only against itself, not run against a real
 `livekit-server` in CI.
 
-### Administrator second factor and the admin listener (1.1.3, ADR-0881, CASA 3.3.1)
+### Administrator second factor and the admin listener (1.1.3, ADR-0887, CASA 3.3.1)
 
 Before this change an administrator's ordinary access token, on the public client listener, held every
 administrator power. A token leaked from a client, a log or a proxy, or a guessed password, was enough.

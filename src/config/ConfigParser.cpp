@@ -1451,7 +1451,7 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected boolean value");
             }
         }
-        // Admin listener (G3, ADR-0881): the only listener that serves the operator routes.
+        // Admin listener (G3, ADR-0887): the only listener that serves the operator routes.
         else if (key == "listeners.admin.enabled")
         {
             if (!parse_bool_value(value, listeners.admin.enabled))

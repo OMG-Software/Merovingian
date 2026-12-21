@@ -34,7 +34,7 @@ constexpr auto as_admin = std::string_view{"?user_id=@admin:example.org"};
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
     auto const operator_route = req.target.starts_with("/_merovingian/admin/");
     return merovingian::homeserver::handle_client_server_request(
                runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
@@ -51,7 +51,7 @@ constexpr auto as_admin = std::string_view{"?user_id=@admin:example.org"};
     auto const body = merovingian::tests::parse_object(response.body);
     auto const* token = merovingian::tests::string_member(body, "access_token");
     REQUIRE(token != nullptr);
-    // The administrator's own session steps up with the second factor (ADR-0881).
+    // The administrator's own session steps up with the second factor (ADR-0887).
     merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }

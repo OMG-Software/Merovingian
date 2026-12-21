@@ -579,7 +579,7 @@ SCENARIO("Admin routes split missing-token 401 from non-admin 403", "[homeserver
 
         WHEN("admin, non-admin, and missing-token callers hit the admin health route")
         {
-            // Before the second factor (ADR-0881) the administrator is refused too.
+            // Before the second factor (ADR-0887) the administrator is refused too.
             auto const before_step_up = merovingian::homeserver::handle_local_http_request(
                 runtime, {"GET", "/_merovingian/admin/health", admin_login.value, {}});
             merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.value);

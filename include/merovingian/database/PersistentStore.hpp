@@ -609,7 +609,7 @@ struct PersistentStore final
     // expired, and a duration whose delayed event is missing or finalised, are not counted: they are dropped, not
     // malformed. The rows stay in the database. The homeserver warns once at start-up when this is not zero.
     std::size_t sticky_event_rows_skipped_at_load{0U};
-    // Migration 006 (ADR-0881): `admin_totp_secrets`, the administrators' sealed TOTP secrets, by user ID. Write only
+    // Migration 006 (ADR-0887): `admin_totp_secrets`, the administrators' sealed TOTP secrets, by user ID. Write only
     // through `commit_admin_totp_enrolment_with_audit`, `commit_admin_totp_step_with_audit` and
     // `delete_admin_totp_secret` (hydration inserts). No lock of its own: in main `runtime.mutex` serialises it. The
     // federation worker never holds it.
@@ -808,7 +808,7 @@ auto set_write_connection_limit(PersistentStore& store, std::uint32_t limit) -> 
 [[nodiscard]] auto commit_user_account_state_with_audit(PersistentStore& store, std::string_view user_id,
                                                         bool suspended, bool locked, PersistentAuditEvent audit)
     -> bool;
-// G3 (ADR-0881): stores `row` as the one TOTP secret of its user, with the enrolment's audit row, in one transaction
+// G3 (ADR-0887): stores `row` as the one TOTP secret of its user, with the enrolment's audit row, in one transaction
 // (any earlier row of the user is deleted). Memory changes only after the commit. False, writing nothing, when a field
 // is empty or over `max_admin_totp_field_bytes`, or the commit fails.
 [[nodiscard]] auto commit_admin_totp_enrolment_with_audit(PersistentStore& store, PersistentAdminTotpSecret row,

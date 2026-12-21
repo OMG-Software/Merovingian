@@ -13,7 +13,7 @@
 namespace merovingian::crypto
 {
 
-// G3 (ADR-0881): an administrator's TOTP secret at rest. It is sealed with XSalsa20-Poly1305 under a key derived from
+// G3 (ADR-0887): an administrator's TOTP secret at rest. It is sealed with XSalsa20-Poly1305 under a key derived from
 // the master key with its own label, derived for each call and never cached (like the OAuth client ID key,
 // ADR-0779: every cached key is a locked page from a small per-process budget).
 constexpr auto admin_totp_storage_prefix = std::string_view{"totp-secretbox:v1:"};
