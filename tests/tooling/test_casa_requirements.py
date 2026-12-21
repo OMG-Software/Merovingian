@@ -318,10 +318,11 @@ class CasaShapeCheckTests(unittest.TestCase):
         self.assertFalse([problem for problem in problems if "m.oauth" in problem])
 
     def test_an_existing_root_level_file_with_an_uppercase_extension_counts_as_evidence(self) -> None:
-        # GIVEN a repository whose root holds a file with an uppercase extension, and a row
-        # that names only that file.
+        # GIVEN a repository whose root holds the other rows' evidence and a file with an
+        # uppercase extension, and a row that names only that file.
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
         (root / "README.MD").write_text("evidence\n", encoding="utf-8")
         rows = [row if not row.startswith("| 3.3.1 |")
                 else "| 3.3.1 | 4.3.1 | summary | Met | how | `README.MD` |"
@@ -330,9 +331,9 @@ class CasaShapeCheckTests(unittest.TestCase):
         # WHEN its shape is checked against that repository.
         problems = document_problems(sample(rows, []), root)
 
-        # THEN the file counts as the row's evidence and is not taken for a misspelling.
-        self.assertNotIn("CASA 3.3.1 names no repository file as evidence", problems)
-        self.assertFalse([problem for problem in problems if "README.MD" in problem])
+        # THEN the file counts as the row's evidence, is not taken for a misspelling, and
+        # nothing is reported.
+        self.assertEqual([], problems)
 
     def test_a_gap_row_that_names_no_requirement_number_is_reported(self) -> None:
         # GIVEN a gap-list row whose CASA cell is not a list of requirement numbers.
