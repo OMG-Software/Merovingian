@@ -51,9 +51,11 @@ keeps the secure default and needs no change at the test call sites.
 * The seam's flag is a constant-initialised atomic, so the support file can set it before `main()` with no
   initialisation-order risk. Every Catch2 test executable in `tests/meson.build` that links `homeserver_lib` lists
   the support file. The fuzz targets also link it but never start the runtime, so they do not list it.
-* As defence in depth, `run_server()` refuses to start, at CRITICAL, if the flag is ever on. The check and its log line
-  are `server_start_refused_for_unhardened_process()`, in the seam's own file, so the unit test binary (whose flag is
-  on) proves the refusal; `main.cpp` holds only the call and the exit.
+* As defence in depth, `run_server()` refuses to start, at CRITICAL, if the flag is ever on. Its first step is
+  `homeserver::harden_server_process()` (`ServerProcessHardening.cpp`): it refuses through
+  `server_start_refused_for_unhardened_process()` before it installs anything, else installs the seccomp filter and the
+  Linux runtime controls. Both are in the library, not `main.cpp`, which coverage does not measure, so the unit test
+  binary (whose flag is on) proves the refusal and that nothing is hardened first; `main.cpp` holds the call and the exit.
 * `hardening-opt-out-tooling` (`tests/tooling/test_hardening_opt_out.py`) fails if a source under `src/` or
   `include/` names the variable, if a build script or workflow still sets it, if anything but the seam's own files
   under `src/` names the seam, if a Catch2 test executable that links the homeserver library lacks the support file,

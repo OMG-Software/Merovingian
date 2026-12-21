@@ -37,8 +37,8 @@
 #include "merovingian/homeserver/PushRetryJob.hpp"
 #include "merovingian/homeserver/RetentionSweep.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/ServerProcessHardening.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
-#include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/media/ClamdScanner.hpp"
@@ -56,7 +56,6 @@
 #include "merovingian/platform/HardeningSelfCheck.hpp"
 #include "merovingian/platform/HardeningStatus.hpp"
 #include "merovingian/platform/RuntimeHardening.hpp"
-#include "merovingian/platform/SeccompHardening.hpp"
 #include "merovingian/platform/SignalHardening.hpp"
 
 #include <poll.h>
@@ -1223,28 +1222,13 @@ struct ListenerBinding final
 
 [[nodiscard]] auto run_server(BootstrapConfigResult const& result, ParsedArgs const& args) -> int
 {
-    // Only a test executable may leave its process unhardened (ADR-0884); no
-    // code in this binary turns the switch on. Refuse rather than serve if it
-    // is ever on, so a future caller cannot slip it into the server.
-    if (merovingian::homeserver::server_start_refused_for_unhardened_process())
+    // Install the seccomp filter and the Linux runtime controls before listeners
+    // bind, or refuse to start if the test-only hardening switch is on: only a
+    // test executable may leave its process unhardened (ADR-0884).
+    if (!merovingian::homeserver::harden_server_process())
     {
         return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
     }
-
-    // Apply the seccomp-bpf syscall allowlist before listeners bind. On non-Linux
-    // or kernels without CONFIG_SECCOMP_FILTER this is a no-op; the self-check
-    // probe below will then report `unknown` rather than `enabled`.
-    std::ignore = merovingian::platform::apply_seccomp_filter();
-
-#ifdef __linux__
-    // Apply Linux runtime controls (core-dump policy, no_new_privs, capability
-    // bounding) before the gate self-check so their probes report `enabled`.
-    // Always applied: nothing read from the environment can skip them
-    // (ADR-0884). start_client_server() also calls
-    // apply_runtime_hardening_controls(); the double call is idempotent.
-    std::ignore = merovingian::platform::apply_runtime_hardening_controls(
-        merovingian::platform::default_linux_hardening_profile());
-#endif
 
     // ADR-0082: the logger has started no thread so far (it writes synchronously
     // until told otherwise). Start its writers only now that the seccomp filter
