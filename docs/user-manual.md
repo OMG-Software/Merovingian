@@ -3060,23 +3060,30 @@ connections from Cloudflare.
 ### Smoke test for every proxy
 
 After deploying, first check the TLS minimum on each public port. Every line
-it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2 or
-refuses TLS 1.3. `openssl s_client` exits non-zero when the handshake fails:
+it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2,
+refuses TLS 1.3 or did not answer within 10 seconds. `openssl s_client` exits
+non-zero when the handshake fails, and `timeout` exits 124 when it stops a probe
+that hangs. Where `timeout` is not installed, as on some macOS versions, install
+GNU coreutils and use `gtimeout`:
 
 ```sh
+probe() {
+    timeout 10 openssl s_client -connect "matrix.example.org:$1" \
+        -servername matrix.example.org "$2" </dev/null >/dev/null 2>&1
+}
 for port in 443 8448; do
-    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
-        -tls1_2 </dev/null >/dev/null 2>&1; then
-        echo "FAIL: port $port accepts TLS 1.2"
-    else
-        echo "ok: port $port refuses TLS 1.2"
-    fi
-    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
-        -tls1_3 </dev/null >/dev/null 2>&1; then
-        echo "ok: port $port accepts TLS 1.3"
-    else
-        echo "FAIL: port $port refuses TLS 1.3"
-    fi
+    probe "$port" -tls1_3
+    case $? in
+        0) echo "ok: port $port accepts TLS 1.3" ;;
+        124) echo "FAIL: port $port did not answer within 10 seconds"; continue ;;
+        *) echo "FAIL: port $port refuses TLS 1.3" ;;
+    esac
+    probe "$port" -tls1_2
+    case $? in
+        0) echo "FAIL: port $port accepts TLS 1.2" ;;
+        124) echo "FAIL: port $port did not answer TLS 1.2 within 10 seconds" ;;
+        *) echo "ok: port $port refuses TLS 1.2" ;;
+    esac
 done
 ```
 
