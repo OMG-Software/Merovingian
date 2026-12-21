@@ -145,6 +145,8 @@ server.http.ipv6_client_prefix_length=64
 # server.turn.username=merovingian
 # server.turn.password=set-in-owner-only-secret-file
 # server.turn.shared_secret_file=@SYSCONFDIR@/merovingian/turn-secret
+# Credential lifetime in seconds, 1..86400. A larger value is refused: a shared-secret credential cannot be revoked,
+# so it must expire within 24 hours (CASA 2.2.3).
 # server.turn.ttl_seconds=86400
 
 # MatrixRTC group calls (optional). Choose one of the two ways below; setting both is refused.
@@ -620,6 +622,15 @@ security.media.decode_in_sandbox=true
 # server.push.enabled=true
 # server.push.connect_timeout_seconds=10
 # server.push.total_timeout_seconds=30
+# The push gateway hosts a pusher may name (comma-separated, lowercase host names,
+# not IP addresses, no port). The Push Gateway API gives a gateway no way to show it wants this
+# server's notifications, so POST /pushers/set refuses any other host and nothing
+# is sent to one. matrix.org is the default gateway of Element X on iOS and on
+# Android with Firebase. Element X with UnifiedPush defaults to
+# matrix.gateway.unifiedpush.org, and a UnifiedPush distributor such as ntfy may
+# name its own server: add the gateway of each client your users run. An empty
+# value refuses every http pusher.
+# server.push.allowed_gateway_hosts=matrix.org
 
 # Presence (CS API "Presence", SS API m.presence)
 # On by default: a user's online/unavailable/offline state and status message are
@@ -712,9 +723,12 @@ security.media.decode_in_sandbox=true
 # A registration url may use plain http only to a loopback IP literal
 # (127.0.0.0/8 or ::1; the name "localhost" does not count) or to a host named
 # here. The homeserver sends its hs_token to the appservice in every request, so
-# a listed host receives that token in cleartext: list only hosts on a network
-# you trust. Comma-separated bare host names or IP literals, matched exactly and
-# ignoring ASCII case. https urls need no entry. Restart required.
+# a listed host receives that token in cleartext: list only a host whose
+# connection never leaves this machine or a private network you control (a
+# container host alias, a container on this host's bridge network). A bridge on
+# another machine must use https. Each listed host is logged at CRITICAL on
+# every start. Comma-separated bare host names or IP literals, matched exactly
+# and ignoring ASCII case. https urls need no entry. Restart required.
 # appservice.allow_cleartext_hosts=host.docker.internal
 
 # Logging redaction

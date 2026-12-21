@@ -39,7 +39,14 @@ def load_site_hooks():
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
-    spec.loader.exec_module(module)
+    # As MkDocs does, put the hooks' directory on sys.path while they import,
+    # so they find scripts/markdown_links.py.
+    saved_path = sys.path.copy()
+    sys.path.insert(0, str(SITE_HOOKS.parent))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = saved_path
     return module
 
 

@@ -176,6 +176,7 @@
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
+#include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushRuleEditOutcome.hpp"
 #include "merovingian/push/PushRulePlacement.hpp"
 #include "merovingian/push/UserPushRules.hpp"
@@ -20416,6 +20417,17 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                     "an email pusher's pushkey must be an email address already added to this "
                                     "account");
             }
+        }
+        // CASA 7.1.2, ADR-0889: the Push Gateway API gives a gateway no way to show that it wants this server's
+        // notifications, so an http pusher may name only a gateway host the operator vouches for
+        // (server.push.allowed_gateway_hosts). The spec's 400 is "one or more of the pusher values were invalid";
+        // the text names the value and not the list. A deletion (kind null) is never refused.
+        if (body->kind.has_value() && *body->kind == "http" &&
+            !push::push_gateway_host_is_allowed(body->data_url,
+                                                rt.homeserver.config.server().push.allowed_gateway_hosts))
+        {
+            return dispatch_err(req, rt, 400U, "M_INVALID_PARAM",
+                                "data.url names a push gateway this homeserver does not send notifications to");
         }
         // F-17: app_id m.email belongs to kind email (spec: "If the kind is "email", this is "m.email""). Any
         // other kind with that app_id would be a way to reach the email pushers of other users, whose pushkey is

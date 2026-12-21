@@ -626,7 +626,10 @@ SCENARIO("Deactivation by an administrator closes the account completely", "[g5]
 {
     GIVEN("a user with a token, a refresh path, an email-style pusher and a second device")
     {
-        auto world = make_world(make_config());
+        auto config = make_config();
+        // The pusher's gateway is push.example.org, which the operator must list (ADR-0889).
+        config.server().push.allowed_gateway_hosts = {"push.example.org"};
+        auto world = make_world(config);
         std::ignore = login(world.runtime(), "alice", "SECOND");
         REQUIRE(
             send(

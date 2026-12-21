@@ -693,6 +693,11 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
     {
         add_change(plan, "server.push.total_timeout_seconds");
     }
+    // CASA 7.1.2, ADR-0889.
+    if (current.server().push.allowed_gateway_hosts != next.server().push.allowed_gateway_hosts)
+    {
+        add_change(plan, "server.push.allowed_gateway_hosts");
+    }
 
     // Outbound email for email pushers: the SMTP client is configured at startup; every field restarts.
     if (current.server().email.smtp_url != next.server().email.smtp_url)

@@ -98,6 +98,15 @@ This module is security-critical. Changes here affect the server's attack surfac
    without it. The decoder has no `newfstatat` or `statx` (ADR-0643): a filter cannot read
    a path, so only `fstat` is safe.
 
+11. **Nothing read at run time turns the runtime hardening plan off (CASA 6.2.1,
+    [ADR-0884](../../docs/adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)).** No environment
+    variable, config key or argument may skip `apply_runtime_hardening_controls` or the seccomp filter in
+    `merovingian-server` or a worker. The only way to leave a process unhardened is
+    `homeserver::test_only_leave_process_unhardened()`, which only `tests/support/UnhardenedTestProcess.cpp` calls and
+    which `main.cpp` refuses to run with. `hardening-opt-out-tooling` fails if a production source names the old
+    `MEROVINGIAN_TEST_DISABLE_HARDENING` or calls the seam. A test that needs a hardened process spawns the real binary
+    (`tests/integration/test_server_startup_hardening_flow.cpp`) or forks a child.
+
 ## Platform support
 
 Seccomp is Linux-only. On other platforms (`__linux__` not defined), the seccomp functions

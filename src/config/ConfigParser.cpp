@@ -703,6 +703,12 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected unsigned integer");
             }
         }
+        // CASA 7.1.2, ADR-0889: the push gateway hosts pushers may name. validate() judges each entry; an empty value
+        // is an empty list, which refuses every http pusher.
+        else if (key == "server.push.allowed_gateway_hosts")
+        {
+            server.push.allowed_gateway_hosts = parse_string_list(value);
+        }
         // Request body size limits are size strings (e.g. 1MiB), parsed by the size helper.
         else if (key == "server.client_api.max_body_size")
         {

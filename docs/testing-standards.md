@@ -314,13 +314,28 @@ body can appear only if main believed the hook (`[f-43]` in
 
 ### Test-only environment variables
 
-* `MEROVINGIAN_TEST_DISABLE_HARDENING` — when set to any value,
-  `start_runtime()` skips applying seccomp/pledge/unveil sandbox controls.
-  The build scripts (`build-linux.sh`, `build-bsd.sh`, `build-wsl.sh`) export
-  this variable automatically when they run `meson test`, because the sandbox
-  restrictions are permanent in-process and would break the Catch2 runner that
-  executes many scenarios in one process. Direct invocations of a test binary
-  (for example a focused PostgreSQL integration run) must set it manually.
+* None turns hardening off. `MEROVINGIAN_TEST_DISABLE_HARDENING` no longer exists
+  (CASA 6.2.1, [ADR-0884](adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)), and the
+  build scripts, `build.py vm --exec` and the workflows do not set it.
+
+### Test executables leave their own process unhardened (ADR-0884)
+
+The runtime hardening plan (seccomp, pledge and unveil, `no_new_privs`, capability bounding, rlimits) is permanent
+for a process, and a test executable runs many scenarios in one Catch2 process. So every Catch2 test executable that
+links `homeserver_lib` lists `tests/support/UnhardenedTestProcess.cpp` in its Meson sources. That file calls
+`homeserver::test_only_leave_process_unhardened()` during static initialisation, and `start_runtime()` then skips the
+plan. A direct run of a test binary needs nothing set. Rules:
+
+* A new Catch2 test executable that links `homeserver_lib` lists the support file; `hardening-opt-out-tooling` fails if
+  one does not.
+* The fuzz targets link `homeserver_lib` but never start the runtime, so they do not list it. `hardening-opt-out-tooling`
+  fails if any source under `tests/fuzz/` calls `start_runtime()` or `start_client_server()`; a fuzz target that needs
+  the runtime lists the support file and changes that check in the same change.
+* Never call the seam from `src/`, and never add an environment variable, config key or argument that skips the
+  plan: a production binary must not be able to turn its hardening off.
+* A scenario that needs a hardened process spawns the real binary, as
+  `tests/integration/test_server_startup_hardening_flow.cpp` does (it sets the old variable in the child's
+  environment and requires the server to ignore it), or forks a child.
 
 ### The federation worker path (compile-time macro)
 

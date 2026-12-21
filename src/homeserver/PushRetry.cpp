@@ -129,6 +129,19 @@ auto attempt_push_delivery(HomeserverRuntime& runtime, push::PushGatewayClient& 
     // OUT-3, ADR-0151: a host that keeps failing is skipped for a cooldown, so its stalled requests
     // stop holding delivery capacity. The skipped notification is retried like a failed one.
     auto const host = push::push_gateway_host(delivery.gateway_url);
+    // CASA 7.1.2, ADR-0889: a pusher stored before its host was taken off server.push.allowed_gateway_hosts. Judged
+    // before the circuit, so an open circuit never queues it. Nothing is sent, retried or counted against the host:
+    // only the operator can make it deliverable again. notify() checks the same list.
+    if (!push::push_gateway_host_is_allowed(delivery.gateway_url, push_config.allowed_gateway_hosts))
+    {
+        log_push("push.delivery.gateway_not_allowed",
+                 {
+                     {"gateway_host", host.value_or(std::string{}), false},
+                     {"recipient",    delivery.user_id,             false}
+        },
+                 observability::LogEventSeverity::warning);
+        return;
+    }
     if (host.has_value() && runtime.push_gateway_breaker_ != nullptr &&
         !runtime.push_gateway_breaker_->allow(*host, std::chrono::steady_clock::now(), breaker_policy))
     {

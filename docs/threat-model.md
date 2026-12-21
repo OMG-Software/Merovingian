@@ -35,7 +35,7 @@
 - Application Service API (outbound transaction delivery, deliberately not
   SSRF-filtered; namespace matching; masquerading)
 - Identity Service client (outbound `store-invite`/`bind`/`unbind`/`requestToken`)
-- Push gateway delivery (outbound, client-supplied URL, no operator allowlist)
+- Push gateway delivery (outbound, client-supplied URL, limited to an operator allowlist of gateway hosts)
 - The built-in LiveKit token service (1.1.3): the LiveKit API secret, tokens handed to clients, the `CreateRoom` and
   `GetParticipant` calls to the operator's LiveKit, the federation `rtc/livekit/get_token` route in both directions, the
   delegated delayed leave and the LiveKit webhook (see below)
@@ -307,6 +307,13 @@ threat it closes; the controls above are the standing defences these reinforce.
   server now clamps `RLIMIT_CORE` to zero, sets `PR_SET_NO_NEW_PRIVS`, and drops
   the capability bounding set before serving traffic; the self-check reports the
   resulting status instead of a placeholder.
+
+- **Runtime hardening could be turned off from the environment (CASA 6.2.1, gap G6):**
+  `merovingian-server` and `start_runtime()` skipped the whole runtime hardening plan
+  when `MEROVINGIAN_TEST_DISABLE_HARDENING` was set, so anyone who could set the
+  service's environment could run it unsandboxed. Fixed by ADR-0884: no production
+  source reads an opt-out, only a test executable can leave its own process
+  unhardened, and the packaged-binary gate boots the server with the variable set.
 
 - **Signing secret material in ordinary process memory (#10):** the Ed25519 server
   signing secret was kept in a plain `std::vector` while loaded for signing and
@@ -1107,8 +1114,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   reach libcurl or a header. (3) **disclosure** — an email carries only the
   unread count and the server name, never room, sender or message content.
   (4) **cleartext interception and STARTTLS stripping** — `smtp://` requires
-  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum in code
-  (the project minimum is TLS 1.3, ADR-0880; CASA gap G4); cleartext
+  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.3 minimum in code
+  (`CURL_SSLVERSION_TLSv1_3`, ADR-0880, ADR-0882); cleartext
   is allowed only to a loopback IP literal by explicit `require_tls=false`, and
   never with credentials. (5) **credential exposure** — the SMTP password is in
   an owner-only secret file read for each send; it never enters the config
@@ -1122,11 +1129,29 @@ threat it closes; the controls above are the standing defences these reinforce.
 
 - **Outbound Push Gateway `notify` SSRF surface (v0.11.11, routed):** a
   pusher's gateway URL (`data.url` on `POST /_matrix/client/v3/pushers/set`)
-  is supplied entirely by the registering client — unlike the identity-server
-  URL above, there is no operator allowlist for push gateways; any Matrix
-  client can point a pusher at any host. `merovingian::push::PushGatewayClient::notify()`
+  is supplied entirely by the registering client.
+  `merovingian::push::PushGatewayClient::notify()`
   is therefore treated as hostile input from construction and fails closed the
-  same way the identity-server and federation outbound paths do: (1) **SSRF**
+  same way the identity-server and federation outbound paths do: (0) **Operator
+  allowlist (CASA 7.1.2, ADR-0889)** — the Push Gateway API gives a gateway no
+  way to show that it wants this server's notifications, so the URL's host must
+  be one of `server.push.allowed_gateway_hosts` (default `matrix.org`; exact,
+  case-folded host names, no port, no subdomain or parent-domain match).
+  `POST /pushers/set` refuses any other host with `400 M_INVALID_PARAM`, and
+  delivery checks again before batch admission, before the circuit breaker and
+  in `notify()` before the in-flight limiter or any lookup, so a pusher stored
+  before its host left the list never holds a delivery slot and is never
+  resolved, sent to, retried or counted against a circuit
+  (`push.delivery.gateway_not_allowed`). An entry may not be an IP address.
+  The list comes before the SSRF filter and never replaces it. Residual: the
+  control trusts the operator's list, not the gateway. A user still chooses the
+  pushkey, and a listed gateway such as matrix.org's routes it to whatever
+  device holds it. A user who registers someone else's pushkey sends that
+  device their own notifications (spam, and their own notification content
+  reaching that device); this is how Matrix push works and is not something the
+  homeserver can check. A notification carries the sender's room and event IDs,
+  and the event content unless the pusher asks for `event_id_only`, to a host
+  the operator chose. (1) **SSRF**
   — the gateway host is resolved through `federation::CachedServerDiscovery`
   (`ServerDiscoveryNetwork::lookup_addresses`), which applies the operator's
   `deny_ip_ranges` (private/loopback ranges rejected) before returning pinned
@@ -1645,8 +1670,12 @@ threat it closes; the controls above are the standing defences these reinforce.
   (ADR-0515): `http://` is accepted only to a loopback IP literal
   (127.0.0.0/8, `::1`) or an exact host named in
   `appservice.allow_cleartext_hosts`, checked at registration load and again
-  before each call; a URL with userinfo or a query is refused. A bridge on
-  another machine therefore needs `https://` or a deliberate opt-in. If this trust boundary is ever
+  before each call; a URL with userinfo or a query is refused. A listed host
+  must be a local backend, on the same machine or a private container network
+  the operator controls, and each listed host is logged at CRITICAL on every
+  start (ADR-0881); the server cannot verify that limit from a host name, so
+  the log line is the control. A bridge on another machine needs `https://`,
+  which takes the TLS 1.3 floor. If this trust boundary is ever
   weakened — e.g. registration files become editable by a lower-privilege
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
@@ -2508,6 +2537,19 @@ choose guessable passwords. Mitigations: the defaults are the rule enforced befo
 classes); an empty password never passes and validation refuses a zero minimum; a weaker policy is logged at
 CRITICAL on every start and needs a restart, so a reload cannot loosen it unannounced; the failed-login throttle
 (AUTH-2) still bounds guessing. Residual risk: a deliberately weakened policy is the operator's choice.
+
+### Every TLS connection takes the TLS 1.3 floor (CASA G4, ADR-0880 to ADR-0882)
+
+Threat: the shared outbound client (federation, push, identity, application services, LiveKit, URL previews) set no
+TLS version, so it took whatever libcurl and OpenSSL allowed; the listener and SMTP accepted TLS 1.2; PostgreSQL took
+libpq's TLS 1.2 default, or a lower floor from the connection string or `PGSSLMINPROTOCOLVERSION`. A peer or a path
+attacker could then hold a connection to an older protocol. Mitigations: the listener, the outbound client and SMTP
+pin TLS 1.3 in code and stop the connection if the pin fails; every PostgreSQL connection is opened with
+`ssl_min_protocol_version=TLSv1.3`, and a connection string that sets another floor or ceiling is refused; tests
+prove each floor against a TLS 1.2-only peer. No setting lowers it. Residual risk: a peer, relay, gateway or database
+that offers only TLS 1.2 can no longer be reached, by design; TLS 1.3's suites follow the TLS library's defaults; and
+the application-service cleartext hosts stay for local backends, limited by documentation and a CRITICAL log line,
+not a check (ADR-0881).
 
 ### A registration token that never expired (1.1.3, CASA 1.1.2 and G1, ADR-0886)
 
