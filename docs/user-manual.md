@@ -2423,7 +2423,11 @@ Expect a JSON response listing supported Matrix client-server versions.
 
 Merovingian is designed to sit behind a reverse proxy. The proxy should:
 
-- Own public TLS.
+- Own public TLS, and accept **TLS 1.3 only**: the project's minimum on every connection is TLS 1.3
+  ([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md)). The nginx, Apache and HAProxy
+  examples below set it. In Caddy, add `tls { protocols tls1.3 }` to each site; in Traefik, give each
+  router a TLS option with `minVersion: VersionTLS13`; in Cloudflare, set the minimum TLS version to 1.3
+  for the edge and use TLS 1.3 to the origin.
 - Forward `Origin` and `Authorization` headers unmodified.
 - **Not** add `Access-Control-Allow-*` headers for `/_matrix/` routes.
 - Route `/_matrix/client/` and `/_matrix/media/` to `127.0.0.1:8008`.
@@ -2463,7 +2467,7 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/matrix.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/matrix.example.org/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_protocols       TLSv1.3;
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options "nosniff" always;
@@ -2535,7 +2539,7 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/matrix.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/matrix.example.org/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_protocols       TLSv1.3;
 
     location /_matrix/federation/ {
         proxy_pass http://127.0.0.1:8009;
@@ -2605,7 +2609,7 @@ Listen 8448
     SSLCertificateKeyFile /etc/letsencrypt/live/matrix.example.org/privkey.pem
     # Disable TLS 1.0 and 1.1 — both have known practical attacks.
     # Matrix spec requires TLS; older versions are non-compliant.
-    SSLProtocol           -all +TLSv1.2 +TLSv1.3
+    SSLProtocol           -all +TLSv1.3
 
     # ── Security response headers ──────────────────────────────────────────────
     # HSTS: instructs browsers to enforce HTTPS for one year and opts the domain
@@ -2718,7 +2722,7 @@ Listen 8448
     SSLEngine on
     SSLCertificateFile    /etc/letsencrypt/live/matrix.example.org/fullchain.pem
     SSLCertificateKeyFile /etc/letsencrypt/live/matrix.example.org/privkey.pem
-    SSLProtocol           -all +TLSv1.2 +TLSv1.3
+    SSLProtocol           -all +TLSv1.3
 
     # HSTS on the federation port prevents protocol-downgrade during server
     # discovery even when the remote server connects directly to port 8448.
@@ -2919,7 +2923,7 @@ and federation traffic land on the correct backend.
 # Terminates TLS and routes to backends by path-prefix ACL.  ACLs are evaluated
 # in order; the first matching use_backend rule wins.
 frontend ft_https
-    bind *:443 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1
+    bind *:443 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1 ssl-min-ver TLSv1.3
     # Redirect any plain-HTTP request to HTTPS so no Matrix credentials are
     # sent in the clear (applies when the client connects on port 80 to the
     # same listener, e.g. if bind *:80 is also present).
@@ -2968,7 +2972,7 @@ backend bk_merovingian_federation
 # router returns 403 for any path that is not /_matrix/federation/ or
 # /_matrix/key/.
 frontend ft_federation_native
-    bind *:8448 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1
+    bind *:8448 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1 ssl-min-ver TLSv1.3
     default_backend bk_merovingian_federation
 ```
 

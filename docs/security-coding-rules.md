@@ -1179,6 +1179,17 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## HTTP and network boundary
 
+- **Every TLS connection, inbound or outbound, requires TLS 1.3 or later** (ADR-0880). That covers
+  the listeners, federation, push gateways, identity servers, application services, LiveKit, URL
+  previews, SMTP and remote PostgreSQL. No setting may lower the floor for a host or a connection.
+  Why: TLS 1.3 removes the legacy key exchanges, static RSA, renegotiation and CBC suites that every
+  TLS 1.2 downgrade and padding attack has relied on, and encrypts the certificate. A per-host
+  exception would be exactly the downgrade the rule prevents (CWE-326, CWE-757).
+  Status: the code still accepts TLS 1.2 inbound and on SMTP and sets no floor on the shared outbound
+  client; that is [CASA gap G4](casa-requirements.md#gaps), and until it closes no change may lower a
+  floor or add a connection without one.
+  Source: ADR-0880, `src/http/AGENTS.md`, `src/email/AGENTS.md`.
+
 - **Rate limiting is applied before any auth check.** Do not move it after auth.
   Why: if rate limiting runs after authentication, an unauthenticated attacker can send
   unlimited requests that all fail auth cheaply but still consume server resources —
@@ -1864,8 +1875,9 @@ media-fetch-pool task.
   before it reaches libcurl or a header.** Why: a CR, LF, NUL or `>` in an address is SMTP command
   or header injection, and a repaired address may belong to someone else (CWE-93, CWE-147).
   Source: `src/email/AGENTS.md`.
-- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.2 minimum) except to a loopback IP
-  literal with `require_tls=false`, and credentials are never sent without it.** Why:
+- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.3 minimum by ADR-0880; the code
+  still pins TLS 1.2 until CASA gap G4 closes) except to a loopback IP literal with
+  `require_tls=false`, and credentials are never sent without it.** Why:
   opportunistic STARTTLS can be stripped by anyone on the path, exposing the recipient and the
   password (CWE-319, ADR-0220).
   Source: `src/email/AGENTS.md`.

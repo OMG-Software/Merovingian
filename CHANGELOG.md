@@ -60,6 +60,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   evidence and gaps, and `casa-requirements-tooling` checks its rows, gap list and evidence paths (ADR-0879).
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* TLS 1.3 is the minimum on every connection; the reverse-proxy examples now accept TLS 1.3 only, and raising the
+  server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
 
 ## Security Fixes
 

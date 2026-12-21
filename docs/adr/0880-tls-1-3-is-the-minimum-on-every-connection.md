@@ -1,0 +1,60 @@
+# TLS 1.3 is the minimum on every connection
+
+* Status: accepted
+* Date: 2026-12-21
+
+Technical Story: the owner set TLS 1.3 as the minimum, above the TLS 1.2 that CASA v2.1.1 (requirement 4.1.1) and
+NIST SP 800-52r2 still allow. See [ADR-0879](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md):
+a project rule that goes beyond CASA is binding and may not be loosened without the owner.
+
+## Context and Problem Statement
+
+The listener requires TLS 1.2 with forward-secret AEAD ciphers. SMTP pins TLS 1.2. The shared outbound client (used
+for federation, push gateways, identity servers, application services, LiveKit and URL previews) sets no floor, so
+it takes whatever libcurl and OpenSSL allow. Remote PostgreSQL requires `verify-full` but sets no protocol floor.
+Which TLS version should the project require, and where?
+
+## Decision Drivers
+
+* TLS 1.3 removes static RSA and finite-field key exchange, renegotiation, compression, CBC and the other legacy
+  suites behind TLS 1.2's downgrade and padding attacks. It also encrypts the certificate, and its suite list is
+  short enough that a configuration mistake cannot let a weak suite in.
+* One rule for every connection is simple to review. A per-connection or per-host exception would be exactly the
+  downgrade the rule prevents.
+* Interoperability: a peer that offers only TLS 1.2 is refused.
+
+## Considered Options
+
+1. TLS 1.3 on every connection, inbound and outbound, with no setting that lowers it.
+2. Keep TLS 1.2 with AEAD suites only (meets CASA 4.1.1).
+3. TLS 1.3 inbound only, and TLS 1.2 outbound for interoperability.
+4. TLS 1.3 by default, with an operator setting that allows TLS 1.2 for named hosts.
+
+## Decision Outcome
+
+Chosen option: 1, because the owner chose it, and because it exceeds the minimum with a single rule that has no
+exception to erode.
+
+* The rule covers the client and federation listeners, the shared outbound client, SMTP and remote PostgreSQL.
+  Loopback and Unix-socket connections that carry no TLS are unchanged; the rules on cleartext are separate.
+* The reverse-proxy examples in the user manual accept TLS 1.3 only, since the proxy terminates public TLS.
+* The code does not enforce this yet: the listener and SMTP accept TLS 1.2, and the outbound client and remote
+  PostgreSQL set no floor. That is CASA gap G4 in `docs/casa-requirements.md`, and it is fixed before feature work.
+  Until it closes, no change may lower any connection's floor or add a TLS connection without one.
+* Option 2 was rejected: TLS 1.2 with this cipher list is not broken, but it keeps a larger surface and a
+  configuration that can drift. Option 3 leaves the connections that carry signed federation traffic and
+  credentials (`hs_token`, the SMTP password) on the older protocol. Option 4 is a loosening switch, which the CASA
+  minimum forbids adding.
+
+### Negative Consequences
+
+* Federation with a server, or through a proxy, that offers only TLS 1.2 fails, and so does push to a TLS 1.2-only
+  gateway. The same goes for an identity server, application service, SMTP relay or PostgreSQL server that offers
+  only TLS 1.2. Operators must be told before upgrading, in the release notes of the version that enforces it.
+* Clients without TLS 1.3 support (for example Android before version 10) cannot connect through a proxy configured
+  as the examples show.
+
+## Links
+
+* Refines [ADR-0879](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
+* Related: [ADR-0220](0220-smtp-goes-through-libcurl-with-tls-required-except-to-a-loopback-literal.md) for SMTP's TLS requirement
