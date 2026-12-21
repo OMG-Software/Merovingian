@@ -45,13 +45,16 @@ inline constexpr auto operator_account_body_limit = std::size_t{4096U};
 // The largest body the registration-token mint reads: `{"lifetime_ms":...,"uses_allowed":...}`.
 inline constexpr auto operator_registration_token_body_limit = std::size_t{1024U};
 
-// GET and POST /_merovingian/admin/registration_tokens (ADR-0886). GET lists every stored token's public fields
-// (never a token or its hash). POST mints one: an optional JSON object with `lifetime_ms` (default 24 hours, 1 minute
-// to 48 hours) and `uses_allowed` (default 0, no limit; at most 100000); the answer is the only place the token
-// appears. `admin_id` is the authenticated administrator. Call under runtime.mutex; no blocking network call is made.
-[[nodiscard]] auto operator_registration_tokens_request(HomeserverRuntime& runtime, std::string_view admin_id,
-                                                        std::string_view method,
-                                                        std::string_view body) -> OperatorReply;
+// GET /_merovingian/admin/registration_tokens (ADR-0886): every stored token's public fields, never a token or its
+// hash. Call under runtime.mutex; no blocking network call is made.
+[[nodiscard]] auto operator_registration_token_list(HomeserverRuntime& runtime) -> OperatorReply;
+
+// POST /_merovingian/admin/registration_tokens (ADR-0886): mints one token. `body` is an optional JSON object with
+// `lifetime_ms` (default 24 hours, 1 minute to 48 hours) and `uses_allowed` (default 0, no limit; at most 100000); the
+// answer is the only place the token appears. `admin_id` is the authenticated administrator. Call under
+// runtime.mutex; no blocking network call is made.
+[[nodiscard]] auto operator_registration_token_mint(HomeserverRuntime& runtime, std::string_view admin_id,
+                                                    std::string_view body) -> OperatorReply;
 
 // DELETE /_merovingian/admin/registration_tokens/{tokenId}: revokes the token. 404 for an unknown ID. Call under
 // runtime.mutex.

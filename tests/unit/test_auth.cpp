@@ -491,13 +491,14 @@ SCENARIO("Auth registration token hashing is keyed, labelled and deterministic",
             THEN("the hash is prefixed, repeatable, depends on the key and differs from the access-token digest")
             {
                 REQUIRE(first.has_value());
-                REQUIRE(first->starts_with(merovingian::auth::registration_token_hash_prefix));
+                auto const first_hash = first.value_or(std::string{});
+                REQUIRE(first_hash.starts_with(merovingian::auth::registration_token_hash_prefix));
                 REQUIRE(second == first);
                 REQUIRE(other.has_value());
-                REQUIRE(*other != *first);
+                REQUIRE(other.value_or(std::string{}) != first_hash);
                 REQUIRE(as_access_token.has_value());
-                auto const digest = first->substr(merovingian::auth::registration_token_hash_prefix.size());
-                REQUIRE(as_access_token->find(digest) == std::string::npos);
+                auto const digest = first_hash.substr(merovingian::auth::registration_token_hash_prefix.size());
+                REQUIRE(as_access_token.value_or(std::string{}).find(digest) == std::string::npos);
             }
         }
 

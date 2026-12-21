@@ -40,10 +40,10 @@ namespace
     constexpr auto minted_audit_event = std::string_view{"admin.registration_token.minted"};
     constexpr auto revoked_audit_event = std::string_view{"admin.registration_token.revoked"};
 
-    auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
+    auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> const& fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
-        observability::log_diagnostic("auth", event, std::move(fields), severity);
+        observability::log_diagnostic("auth", event, fields, severity);
     }
 
     // The keyed hash of `token` under the v4 token key, or nullopt without a master key or for an empty token.
@@ -52,11 +52,16 @@ namespace
     {
         auto const keys = crypto::cached_token_hmac_keys(
             runtime.config.security().secrets.master_key_file); // SHARED_PTR: reviewed — locked keys shared by readers
-        if (keys == nullptr || !keys->v4.has_value())
+        if (keys == nullptr)
         {
             return std::nullopt;
         }
-        return auth::hash_registration_token(token, *keys->v4);
+        auto const& v4 = keys->v4;
+        if (!v4.has_value())
+        {
+            return std::nullopt;
+        }
+        return auth::hash_registration_token(token, *v4);
     }
 
     // The stored row of `token` if it can register now, else nullptr.
@@ -138,8 +143,10 @@ auto mint_registration_token(HomeserverRuntime& runtime, std::string_view create
     {
         return {};
     }
-    auto token =
-        crypto::base64_urlsafe_encode(std::string_view{reinterpret_cast<char const*>(random->data()), random->size()});
+    // The encoder reads bytes as a string_view; a view of the random bytes avoids another copy of the secret.
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    auto const random_view = std::string_view{reinterpret_cast<char const*>(random->data()), random->size()};
+    auto token = crypto::base64_urlsafe_encode(random_view);
     if (!token.has_value())
     {
         return {};

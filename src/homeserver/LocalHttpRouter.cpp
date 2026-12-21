@@ -6425,16 +6425,30 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
         is_admin_operation(observability::AdminOperation::registration_token_mint) ||
         is_admin_operation(observability::AdminOperation::registration_token_revoke))
     {
-        auto const admin = require_admin(runtime, request.access_token);
-        if (!admin.user_id.has_value())
+        auto const admin_id = require_admin(runtime, request.access_token).user_id;
+        if (!admin_id.has_value())
         {
-            return *admin_auth_denied(runtime, request.access_token, correlation);
+            if (auto const denied = admin_auth_denied(runtime, request.access_token, correlation); denied.has_value())
+            {
+                return *denied;
+            }
+            // Not reached: admin_auth_denied judges the same token as require_admin. Refuse all the same.
+            return response(403U, "admin privileges required",
+                            observability_headers(correlation, "text/plain; charset=utf-8"));
         }
         auto constexpr tokens_prefix = std::string_view{"/_merovingian/admin/registration_tokens/"};
-        auto const reply =
-            is_admin_operation(observability::AdminOperation::registration_token_revoke)
-                ? operator_registration_token_revoke(runtime, *admin.user_id, request_path.substr(tokens_prefix.size()))
-                : operator_registration_tokens_request(runtime, *admin.user_id, request.method, request.body);
+        auto const reply = [&]() {
+            if (is_admin_operation(observability::AdminOperation::registration_token_revoke))
+            {
+                return operator_registration_token_revoke(runtime, *admin_id,
+                                                          request_path.substr(tokens_prefix.size()));
+            }
+            if (is_admin_operation(observability::AdminOperation::registration_token_mint))
+            {
+                return operator_registration_token_mint(runtime, *admin_id, request.body);
+            }
+            return operator_registration_token_list(runtime);
+        }();
         // The mint answer is the only place a token appears: no cache may keep it, or any other answer here.
         auto headers =
             observability_headers(correlation, reply.json ? "application/json" : "text/plain; charset=utf-8");

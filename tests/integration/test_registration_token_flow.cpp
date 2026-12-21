@@ -46,7 +46,7 @@ using merovingian::homeserver::LocalHttpRequest;
 
 constexpr auto password = std::string_view{"CorrectHorse7!"};
 constexpr auto tokens_path = std::string_view{"/_merovingian/admin/registration_tokens"};
-constexpr auto hour_ms = std::uint64_t{60U * 60U * 1000U};
+constexpr auto hour_ms = std::uint64_t{60U} * 60U * 1000U;
 
 [[nodiscard]] auto make_config(merovingian::config::DatabaseConfig database =
                                    merovingian::tests::in_memory_database_config()) -> merovingian::config::Config

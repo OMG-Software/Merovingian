@@ -436,21 +436,22 @@ auto operator_review_request(HomeserverRuntime& runtime, std::string_view admin_
     return text_reply(outcome.status, outcome.message);
 }
 
-auto operator_registration_tokens_request(HomeserverRuntime& runtime, std::string_view admin_id,
-                                          std::string_view method, std::string_view body) -> OperatorReply
+auto operator_registration_token_list(HomeserverRuntime& runtime) -> OperatorReply
 {
     auto const now = registration_token_clock_ms(runtime);
-    if (method == "GET")
+    auto listed = canonicaljson::Array{};
+    for (auto const& row : runtime.database.persistent_store.registration_tokens.rows())
     {
-        auto listed = canonicaljson::Array{};
-        for (auto const& row : runtime.database.persistent_store.registration_tokens.rows())
-        {
-            listed.push_back(canonicaljson::Value{token_members(row, now)});
-        }
-        auto members = canonicaljson::Object{};
-        members.push_back(canonicaljson::make_member("registration_tokens", canonicaljson::Value{std::move(listed)}));
-        return json_reply(std::move(members));
+        listed.push_back(canonicaljson::Value{token_members(row, now)});
     }
+    auto members = canonicaljson::Object{};
+    members.push_back(canonicaljson::make_member("registration_tokens", canonicaljson::Value{std::move(listed)}));
+    return json_reply(std::move(members));
+}
+
+auto operator_registration_token_mint(HomeserverRuntime& runtime, std::string_view admin_id, std::string_view body)
+    -> OperatorReply
+{
     if (body.size() > operator_registration_token_body_limit)
     {
         return text_reply(413U, "request body too large");
@@ -480,7 +481,7 @@ auto operator_registration_tokens_request(HomeserverRuntime& runtime, std::strin
     case database::RegistrationTokenStoreOutcome::failed:
         return text_reply(500U, "the registration token could not be stored");
     }
-    auto members = token_members(minted.row, now);
+    auto members = token_members(minted.row, registration_token_clock_ms(runtime));
     // The token itself is in this one answer and nowhere else: the server keeps only its keyed hash.
     members.push_back(canonicaljson::make_member("token", canonicaljson::Value{std::move(minted.token)}));
     return json_reply(std::move(members));
