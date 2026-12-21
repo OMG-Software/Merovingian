@@ -618,7 +618,7 @@ security.media.decode_in_sandbox=true
 # server.push.connect_timeout_seconds=10
 # server.push.total_timeout_seconds=30
 # The push gateway hosts a pusher may name (comma-separated, lowercase host names,
-# no port). The Push Gateway API gives a gateway no way to show it wants this
+# not IP addresses, no port). The Push Gateway API gives a gateway no way to show it wants this
 # server's notifications, so POST /pushers/set refuses any other host and nothing
 # is sent to one. matrix.org is the default gateway of Element X on iOS and on
 # Android with Firebase. Element X with UnifiedPush defaults to

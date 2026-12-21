@@ -475,7 +475,9 @@ namespace
 
     // Whether `host` is a DNS host name written as delivery compares it: lowercase letters, digits and hyphens in
     // dot-separated labels of 1 to 63 bytes that neither start nor end with a hyphen, at most 253 bytes, with no
-    // trailing dot, port, scheme, wildcard or bracketed address.
+    // trailing dot, port, scheme, wildcard or bracketed address. The last label starts with a letter, as every
+    // top-level domain does (RFC 3696 section 2), so no IPv4 literal in any form a resolver reads ("127.0.0.1",
+    // "127.1", "2130706433", "0x7f.0.0.1") is taken for a host name.
     [[nodiscard]] auto is_lowercase_host_name(std::string_view host) noexcept -> bool
     {
         if (host.empty() || host.size() > 253U)
@@ -484,6 +486,7 @@ namespace
         }
         auto label_length = std::size_t{0U};
         auto previous = '.';
+        auto last_label_first = '\0';
         for (auto const character : host)
         {
             if (character == '.')
@@ -502,6 +505,10 @@ namespace
                 {
                     return false;
                 }
+                if (label_length == 0U)
+                {
+                    last_label_first = character;
+                }
                 if (++label_length > 63U)
                 {
                     return false;
@@ -509,7 +516,7 @@ namespace
             }
             previous = character;
         }
-        return label_length != 0U && previous != '-';
+        return label_length != 0U && previous != '-' && last_label_first >= 'a' && last_label_first <= 'z';
     }
 
     // Why `hosts` is not an acceptable server.push.allowed_gateway_hosts list, or nullopt. Refused, never repaired,
@@ -525,7 +532,8 @@ namespace
         {
             if (!is_lowercase_host_name(hosts[index]))
             {
-                return "each entry must be a lowercase host name, with no scheme, port, path, wildcard or trailing dot";
+                return "each entry must be a lowercase host name, not an address, with no scheme, port, path, wildcard "
+                       "or trailing dot";
             }
             auto const earlier = hosts.begin() + static_cast<std::ptrdiff_t>(index);
             if (std::ranges::find(hosts.begin(), earlier, hosts[index]) != earlier)

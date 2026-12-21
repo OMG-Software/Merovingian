@@ -1843,7 +1843,8 @@ media-fetch-pool task.
 - **A pusher may name only a gateway host the operator lists.** `server.push.allowed_gateway_hosts`
   (default `matrix.org`) is compared by `push::push_gateway_host_is_allowed` alone: exact, case-folded
   host names, port ignored, never a wildcard or suffix. `POST /pushers/set` refuses any other host and
-  `PushGatewayClient::notify` checks again before any lookup. The list is in addition to the SSRF gate,
+  delivery checks again before batch admission, before the circuit breaker and in
+  `PushGatewayClient::notify` before any lookup. An entry is a host name, never an address. The list is in addition to the SSRF gate,
   never instead of it.
   Why: the Push Gateway API gives a gateway no way to show that it wants this server's notifications,
   so without the list any user could make the server send traffic to any public host (CASA 7.1.2,

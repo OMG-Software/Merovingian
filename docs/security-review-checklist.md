@@ -139,9 +139,10 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   `push::push_gateway_host_is_allowed` is the one comparison: exact, case-folded
   host names, port ignored, never a wildcard or suffix match. `POST /pushers/set`
   refuses any other host with `400 M_INVALID_PARAM` (never for `kind: null`), and
-  `notify()` checks again before the in-flight limiter or any lookup, so a stored
-  pusher whose host left the list is not sent to, retried or counted against a
-  circuit. The list is checked in addition to the SSRF filter, never instead of
+  delivery checks again before batch admission, before the circuit breaker and in
+  `notify()` before the in-flight limiter or any lookup, so a stored pusher whose
+  host left the list holds no delivery slot and is not sent to, retried or counted
+  against a circuit. An entry that is an IP address is refused at start-up. The list is checked in addition to the SSRF filter, never instead of
   it: a test of the SSRF filter lists its host first.
 - The gateway host resolves through `federation::CachedServerDiscovery`'s
   pinned-address/`deny_ip_ranges` path, the same as federation and identity

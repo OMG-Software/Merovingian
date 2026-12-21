@@ -1217,8 +1217,8 @@ stored before its host was taken off the list stays (the user can still delete i
 is never sent to: each skipped delivery is logged at warning level as
 `push.delivery.gateway_not_allowed` and is not retried.
 
-Each entry is a lowercase host name, with no scheme, port, path, wildcard or trailing
-dot; at most 64 entries, none repeated. The server refuses to start with any other entry.
+Each entry is a lowercase host name, not an IP address, with no scheme, port, path,
+wildcard or trailing dot; at most 64 entries, none repeated. The server refuses to start with any other entry.
 A pusher's host matches only an entry that is exactly the same name, in any case and on
 any port: listing `example.org` does not allow `push.example.org`. A listed host is still
 resolved through the SSRF filter, so listing a host never lets the server reach a

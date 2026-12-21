@@ -9,6 +9,7 @@
 #include "merovingian/config/ConfigParseResult.hpp"
 #include "merovingian/config/ConfigParser.hpp"
 #include "merovingian/config/ConfigValidationFinding.hpp"
+#include "merovingian/config/ReloadPlan.hpp"
 #include "merovingian/config/ReloadPolicy.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 
@@ -147,21 +148,14 @@ SCENARIO("server.push.allowed_gateway_hosts refuses anything but distinct lowerc
 
     GIVEN("entries that are not, each of which delivery could never match or would match too widely")
     {
-        auto const bad = std::vector<std::string>{"Matrix.org",
-                                                  "matrix.org.",
-                                                  "*.matrix.org",
-                                                  "https://matrix.org",
-                                                  "matrix.org:443",
-                                                  "matrix.org/_matrix/push/v1/notify",
-                                                  "[2001:db8::1]",
-                                                  "-matrix.org",
-                                                  "matrix-.org",
-                                                  "matrix..org",
-                                                  ".matrix.org",
-                                                  "user@matrix.org",
-                                                  "matrix_org",
-                                                  std::string(64U, 'a') + ".example",
-                                                  std::string(250U, 'a') + ".org"};
+        auto const bad =
+            std::vector<std::string>{"Matrix.org", "matrix.org.", "*.matrix.org", "https://matrix.org",
+                                     "matrix.org:443", "matrix.org/_matrix/push/v1/notify", "[2001:db8::1]",
+                                     "-matrix.org", "matrix-.org", "matrix..org", ".matrix.org", "user@matrix.org",
+                                     "matrix_org", std::string(64U, 'a') + ".example", std::string(250U, 'a') + ".org",
+                                     // Address literals in every form an IPv4 parser accepts: an
+                                     // entry names a host, never an address (ADR-0889).
+                                     "203.0.113.10", "127.0.0.1", "127.1", "2130706433", "0x7f.0.0.1"};
 
         WHEN("each is parsed and validated on its own")
         {
@@ -209,6 +203,49 @@ SCENARIO("server.push.allowed_gateway_hosts refuses anything but distinct lowerc
             {
                 CHECK(merovingian::config::is_valid(at_cap.config));
                 CHECK(has_finding(merovingian::config::validate(over_cap.config), "server.push.allowed_gateway_hosts"));
+            }
+        }
+    }
+}
+
+SCENARIO("a change to server.push.allowed_gateway_hosts appears in the reload plan as needing a restart",
+         "[config][push][reload][g8]")
+{
+    GIVEN("two configs that differ only in the gateway list")
+    {
+        auto const current = merovingian::config::parse_key_value_config("server.push.enabled=true\n").config;
+        auto const next =
+            merovingian::config::parse_key_value_config(
+                "server.push.enabled=true\nserver.push.allowed_gateway_hosts=matrix.org,push.example.org\n")
+                .config;
+
+        WHEN("the reload plan is built")
+        {
+            auto const plan = merovingian::config::build_reload_plan(current, next);
+
+            THEN("it names the key once, as a restart-required change")
+            {
+                REQUIRE(plan.changes().size() == 1U);
+                CHECK(plan.changes()[0].key == "server.push.allowed_gateway_hosts");
+                CHECK(plan.changes()[0].policy == merovingian::config::ReloadPolicy::restart_required);
+                CHECK(plan.has_restart_required_changes());
+            }
+        }
+    }
+
+    GIVEN("two configs with the same list")
+    {
+        auto const text = std::string{"server.push.allowed_gateway_hosts=push.example.org\n"};
+        auto const current = merovingian::config::parse_key_value_config(text).config;
+        auto const next = merovingian::config::parse_key_value_config(text).config;
+
+        WHEN("the reload plan is built")
+        {
+            auto const plan = merovingian::config::build_reload_plan(current, next);
+
+            THEN("it has no change")
+            {
+                CHECK_FALSE(plan.has_changes());
             }
         }
     }

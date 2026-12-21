@@ -1131,9 +1131,11 @@ threat it closes; the controls above are the standing defences these reinforce.
   be one of `server.push.allowed_gateway_hosts` (default `matrix.org`; exact,
   case-folded host names, no port, no subdomain or parent-domain match).
   `POST /pushers/set` refuses any other host with `400 M_INVALID_PARAM`, and
-  `notify()` checks again before the in-flight limiter or any lookup, so a
-  pusher stored before its host left the list is never resolved, sent to,
-  retried or counted against a circuit (`push.delivery.gateway_not_allowed`).
+  delivery checks again before batch admission, before the circuit breaker and
+  in `notify()` before the in-flight limiter or any lookup, so a pusher stored
+  before its host left the list never holds a delivery slot and is never
+  resolved, sent to, retried or counted against a circuit
+  (`push.delivery.gateway_not_allowed`). An entry may not be an IP address.
   The list comes before the SSRF filter and never replaces it. Residual: the
   control trusts the operator's list, not the gateway. A user still chooses the
   pushkey, and a listed gateway such as matrix.org's routes it to whatever

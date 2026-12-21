@@ -42,8 +42,10 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
 5a. **Only a gateway host on `server.push.allowed_gateway_hosts` is accepted or sent to** (CASA 7.1.2,
    ADR-0889). `push_gateway_host_is_allowed` is the one comparison: exact, case-folded host names, port ignored;
    never add a wildcard or suffix match. `POST /pushers/set` refuses any other host (`400 M_INVALID_PARAM`, never
-   for `kind: null`), and `notify()` checks again after the `enabled` gate and before the limiter or any lookup,
-   returning `gateway_not_allowed` (not retried, not counted against the circuit). The list is in addition to the
+   for `kind: null`). Delivery checks again: `dispatch_push_deliveries` drops the pusher before batch admission,
+   `attempt_push_delivery` before the circuit breaker, and `notify()` after the `enabled` gate and before the limiter
+   or any lookup, returning `gateway_not_allowed` (not retried, not counted against the circuit). A new delivery path
+   checks before it takes any slot. The list is in addition to the
    SSRF gate of rule 4, never instead of it: a test that proves rule 4 lists its host first.
 6. **`notify()` fails closed when `server.push.enabled` is false** (the default): no DNS, no
    connection, no bytes leave the process.
