@@ -76,7 +76,8 @@ namespace
         std::intmax_t changed_seconds{};
         std::intmax_t changed_nanoseconds{};
 
-        [[nodiscard]] auto operator==(SecretFileIdentity const&) const noexcept -> bool = default;
+        [[nodiscard]] friend auto operator==(SecretFileIdentity const&,
+                                             SecretFileIdentity const&) noexcept -> bool = default;
     };
 
     struct SeenSecretFile final

@@ -11,6 +11,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/observability/LogLevel.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
@@ -25,6 +26,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -116,8 +118,12 @@ SCENARIO("Secret reads remain bound to the validated descriptor after path repla
         write_fixture(file, std::string(32, 'b'));
         WHEN("the validated descriptor is read")
         {
+            // The GIVEN has already required the descriptor; the guard is for clang-tidy, which does not see REQUIRE
+            // as one. An empty result still fails the THEN.
             auto const loaded =
-                merovingian::platform::read_secure_secret_file(*descriptor, "test.secret_file", file.string(), 32);
+                descriptor.has_value()
+                    ? merovingian::platform::read_secure_secret_file(*descriptor, "test.secret_file", file.string(), 32)
+                    : std::optional<merovingian::core::SecretBuffer>{};
             THEN("the original object is read rather than the replaceable pathname")
             {
                 REQUIRE(loaded.has_value());
