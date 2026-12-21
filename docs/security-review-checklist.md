@@ -134,6 +134,16 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
 - A pusher's gateway URL is attacker-influenced (any client can register one
   pointing anywhere) and is independently re-validated as `https://` with a
   path of exactly `/_matrix/push/v1/notify` before resolution is attempted.
+- Only a gateway host on `server.push.allowed_gateway_hosts` (default
+  `matrix.org`) is accepted or sent to (CASA 7.1.2, ADR-0889).
+  `push::push_gateway_host_is_allowed` is the one comparison: exact, case-folded
+  host names, port ignored, never a wildcard or suffix match. `POST /pushers/set`
+  refuses any other host with `400 M_INVALID_PARAM` (never for `kind: null`), and
+  delivery checks again before batch admission, before the circuit breaker and in
+  `notify()` before the in-flight limiter or any lookup, so a stored pusher whose
+  host left the list holds no delivery slot and is not sent to, retried or counted
+  against a circuit. An entry that is an IP address is refused at start-up. The list is checked in addition to the SSRF filter, never instead of
+  it: a test of the SSRF filter lists its host first.
 - The gateway host resolves through `federation::CachedServerDiscovery`'s
   pinned-address/`deny_ip_ranges` path, the same as federation and identity
   outbound calls.

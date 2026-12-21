@@ -1207,6 +1207,28 @@ client-supplied gateway URLs on upgrade.
 | `server.push.enabled` | `false` | Set `true` to actually deliver notifications to registered pushers' gateways. |
 | `server.push.connect_timeout_seconds` | `10` | Outbound connect timeout when contacting a pusher's gateway URL (client-supplied, untrusted). |
 | `server.push.total_timeout_seconds` | `30` | Outbound total timeout for a gateway push request. Must be `>=` `connect_timeout_seconds`. |
+| `server.push.allowed_gateway_hosts` | `matrix.org` | The push gateway hosts a pusher may name, comma-separated. Add the gateway of each client your users run; an empty value refuses every `http` pusher. **Requires restart.** See below. |
+
+**Push gateway allowlist (CASA 7.1.2, ADR-0889).** The Push Gateway API gives a gateway
+no way to show that it wants this server's notifications, so the server sends only to
+gateway hosts the operator lists. `POST /pushers/set` refuses a pusher whose `data.url`
+names any other host with `400 M_INVALID_PARAM`, whether or not push is enabled. A pusher
+stored before its host was taken off the list stays (the user can still delete it) but
+is never sent to: each skipped delivery is logged at warning level as
+`push.delivery.gateway_not_allowed` and is not retried.
+
+Each entry is a lowercase host name, not an IP address, with no scheme, port, path,
+wildcard or trailing dot; at most 64 entries, none repeated. The server refuses to start with any other entry.
+A pusher's host matches only an entry that is exactly the same name, in any case and on
+any port: listing `example.org` does not allow `push.example.org`. A listed host is still
+resolved through the SSRF filter, so listing a host never lets the server reach a
+private, loopback or link-local address.
+
+The default, `matrix.org`, is the gateway Element X uses on iOS and on Android with
+Firebase. Element X with UnifiedPush defaults to `matrix.gateway.unifiedpush.org`, and a
+UnifiedPush distributor such as ntfy can name its own server: list those hosts if your
+users need them, for example
+`server.push.allowed_gateway_hosts=matrix.org,matrix.gateway.unifiedpush.org,ntfy.example.org`.
 
 #### Presence — `presence.*`
 

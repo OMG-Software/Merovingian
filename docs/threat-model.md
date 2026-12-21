@@ -35,7 +35,7 @@
 - Application Service API (outbound transaction delivery, deliberately not
   SSRF-filtered; namespace matching; masquerading)
 - Identity Service client (outbound `store-invite`/`bind`/`unbind`/`requestToken`)
-- Push gateway delivery (outbound, client-supplied URL, no operator allowlist)
+- Push gateway delivery (outbound, client-supplied URL, limited to an operator allowlist of gateway hosts)
 - The built-in LiveKit token service (1.1.3): the LiveKit API secret, tokens handed to clients, the `CreateRoom` and
   `GetParticipant` calls to the operator's LiveKit, the federation `rtc/livekit/get_token` route in both directions, the
   delegated delayed leave and the LiveKit webhook (see below)
@@ -1129,11 +1129,29 @@ threat it closes; the controls above are the standing defences these reinforce.
 
 - **Outbound Push Gateway `notify` SSRF surface (v0.11.11, routed):** a
   pusher's gateway URL (`data.url` on `POST /_matrix/client/v3/pushers/set`)
-  is supplied entirely by the registering client — unlike the identity-server
-  URL above, there is no operator allowlist for push gateways; any Matrix
-  client can point a pusher at any host. `merovingian::push::PushGatewayClient::notify()`
+  is supplied entirely by the registering client.
+  `merovingian::push::PushGatewayClient::notify()`
   is therefore treated as hostile input from construction and fails closed the
-  same way the identity-server and federation outbound paths do: (1) **SSRF**
+  same way the identity-server and federation outbound paths do: (0) **Operator
+  allowlist (CASA 7.1.2, ADR-0889)** — the Push Gateway API gives a gateway no
+  way to show that it wants this server's notifications, so the URL's host must
+  be one of `server.push.allowed_gateway_hosts` (default `matrix.org`; exact,
+  case-folded host names, no port, no subdomain or parent-domain match).
+  `POST /pushers/set` refuses any other host with `400 M_INVALID_PARAM`, and
+  delivery checks again before batch admission, before the circuit breaker and
+  in `notify()` before the in-flight limiter or any lookup, so a pusher stored
+  before its host left the list never holds a delivery slot and is never
+  resolved, sent to, retried or counted against a circuit
+  (`push.delivery.gateway_not_allowed`). An entry may not be an IP address.
+  The list comes before the SSRF filter and never replaces it. Residual: the
+  control trusts the operator's list, not the gateway. A user still chooses the
+  pushkey, and a listed gateway such as matrix.org's routes it to whatever
+  device holds it. A user who registers someone else's pushkey sends that
+  device their own notifications (spam, and their own notification content
+  reaching that device); this is how Matrix push works and is not something the
+  homeserver can check. A notification carries the sender's room and event IDs,
+  and the event content unless the pusher asks for `event_id_only`, to a host
+  the operator chose. (1) **SSRF**
   — the gateway host is resolved through `federation::CachedServerDiscovery`
   (`ServerDiscoveryNetwork::lookup_addresses`), which applies the operator's
   `deny_ip_ranges` (private/loopback ranges rejected) before returning pinned

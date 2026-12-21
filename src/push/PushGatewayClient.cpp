@@ -192,6 +192,20 @@ namespace
         return out;
     }
 
+    // The URL's host, case-folded and without one trailing dot, so every spelling of one host name compares equal.
+    [[nodiscard]] auto folded_host_name(PushGatewayUrl const& url) -> std::string
+    {
+        auto host = url.host;
+        std::ranges::transform(host, host.begin(), [](unsigned char character) {
+            return static_cast<char>(std::tolower(character));
+        });
+        if (host.size() > 1U && host.back() == '.')
+        {
+            host.pop_back();
+        }
+        return host;
+    }
+
 } // namespace
 
 auto build_notify_request_body(PushGatewayNotification const& notification) -> std::string
@@ -323,15 +337,17 @@ auto push_gateway_host(std::string_view gateway_url) -> std::optional<std::strin
     {
         return std::nullopt;
     }
-    auto host = parsed->host;
-    std::ranges::transform(host, host.begin(), [](unsigned char character) {
-        return static_cast<char>(std::tolower(character));
-    });
-    if (host.size() > 1U && host.back() == '.')
+    return folded_host_name(*parsed) + ':' + std::to_string(parsed->port);
+}
+
+auto push_gateway_host_is_allowed(std::string_view gateway_url, std::span<std::string const> allowed_hosts) -> bool
+{
+    auto const parsed = parse_push_gateway_url(gateway_url);
+    if (!parsed.has_value())
     {
-        host.pop_back();
+        return false;
     }
-    return host + ':' + std::to_string(parsed->port);
+    return std::ranges::find(allowed_hosts, folded_host_name(*parsed)) != allowed_hosts.end();
 }
 
 auto gateway_circuit_outcome(PushGatewayResult const& result) noexcept -> GatewayCircuitOutcome
@@ -405,6 +421,16 @@ auto PushGatewayClient::notify(std::string_view gateway_url, PushGatewayNotifica
     if (!parsed.has_value())
     {
         return {false, false, 0U, {}, http::OutboundError::invalid_url, "invalid push gateway URL"};
+    }
+    // CASA 7.1.2, ADR-0889: only a gateway host the operator vouches for is sent to. POST /pushers/set refuses any
+    // other, and this check covers a pusher stored before its host was taken off the list. Nothing is resolved.
+    if (!push_gateway_host_is_allowed(gateway_url, config_.allowed_gateway_hosts))
+    {
+        auto refused = PushGatewayResult{};
+        refused.error = http::OutboundError::invalid_url;
+        refused.error_detail = "push gateway host is not in server.push.allowed_gateway_hosts";
+        refused.gateway_not_allowed = true;
+        return refused;
     }
 
     // F-79, ADR-0409: no more than a fixed share of the delivery budget waits on one gateway host,

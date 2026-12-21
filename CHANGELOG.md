@@ -119,6 +119,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `TLSv1.3`, empty included, is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
 * Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
   backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
+* Pushers may name only gateway hosts on `server.push.allowed_gateway_hosts` (default `matrix.org`): others are refused
+  with `400 M_INVALID_PARAM` and never sent to, closing CASA gap G8 (7.1.2, ADR-0889).
 
 ## Bug fixes
 
@@ -252,7 +254,8 @@ merge queue on in the "Protect main" ruleset, or pull requests merge after the c
 86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
 hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
 application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
-before upgrading (`docs/user-manual.md`).
+before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
+`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to.
 
 # Version 1.1.2
 
