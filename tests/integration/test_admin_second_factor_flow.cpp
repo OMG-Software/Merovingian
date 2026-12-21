@@ -35,6 +35,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -440,16 +441,23 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
 
 SCENARIO("A code chosen before a 30-second boundary is still accepted after it", "[g3][admin-mfa]")
 {
-    GIVEN("an enrolled administrator and the code the test helper chooses now")
+    GIVEN("an enrolled administrator, a clock one second into a step, and the code the test helper chooses then")
     {
         auto world = make_world(make_config());
-        auto const code =
-            merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, "@admin:example.org");
+        auto& runtime = world.started.runtime.homeserver;
+        std::ignore = merovingian::tests::admin_second_factor_secret(runtime, "@admin:example.org");
+        // The second-factor clock is the system clock plus an offset, so real time keeps passing. Starting one second
+        // into a step leaves 29 seconds of real time before the move below could become two steps.
+        constexpr auto step_ms = static_cast<std::int64_t>(merovingian::crypto::totp_step_seconds) * 1000;
+        auto const now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                merovingian::homeserver::admin_second_factor_now(runtime).time_since_epoch())
+                                .count();
+        runtime.test_admin_second_factor_clock_advance_ms += step_ms - (now_ms % step_ms) + 1000;
+        auto const code = merovingian::tests::next_admin_second_factor_code(runtime, "@admin:example.org");
 
-        WHEN("the clock moves on one whole step before the code is posted, as a slow run can")
+        WHEN("the clock moves on exactly one step before the code is posted, as a slow run can")
         {
-            world.started.runtime.homeserver.test_admin_second_factor_clock_advance_ms +=
-                static_cast<std::int64_t>(merovingian::crypto::totp_step_seconds) * 1000;
+            runtime.test_admin_second_factor_clock_advance_ms += step_ms;
             auto const stepped = step_up(world.started.runtime, world.admin, code);
 
             THEN("the code is still in the window of one step either side, and the session steps up")
