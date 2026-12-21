@@ -202,7 +202,7 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertIn("output-format: sarif", workflow)
 
     def test_dependency_triage_checks_the_shipped_wraps_on_every_event(self) -> None:
-        # GIVEN the dependency-triage workflow (CASA 6.1.1, ADR-0880).
+        # GIVEN the dependency-triage workflow (CASA 6.1.1, ADR-0883).
         workflow = DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8")
         job = job_block(workflow, "library-advisories")
 

@@ -43,7 +43,7 @@ or tooling boundary so upstream APIs do not leak across the homeserver.
 ## Known vulnerabilities
 
 No shipped library may sit at a version with a known vulnerability of CVSS 7.0
-or above (CASA 6.1.1, [ADR-0880](../adr/0880-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)).
+or above (CASA 6.1.1, [ADR-0883](../adr/0883-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)).
 `scripts/check_dependency_advisories.py` enforces it against the
 [OSV](https://osv.dev) API:
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """scripts/check_dependency_advisories.py fails at CVSS 7.0 against a shipped library and refuses
-to pass when it cannot look (CASA 6.1.1, ADR-0880).
+to pass when it cannot look (CASA 6.1.1, ADR-0883).
 
 Every test answers the OSV queries from a fake, so none needs the network."""
 from __future__ import annotations

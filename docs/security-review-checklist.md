@@ -194,7 +194,10 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
 - Every gap found since the last release is in the CASA document's [gap list](casa-requirements.md#gaps); no gap
   is described as met.
 - No status was lowered, no evidence removed or weakened and no control loosened since the last release, unless the
-  owner agreed before the change was raised ([the CASA minimum](casa-requirements.md#the-casa-minimum), ADR-0879).
+  owner agreed before the change was raised and that agreement and its reason are recorded in the change's pull
+  request and, where it changed a row, in that row. An agreement that is not recorded there does not count. A wrong
+  status corrected to Gap is a found gap, not erosion ([the CASA minimum](casa-requirements.md#the-casa-minimum),
+  ADR-0879).
 - `casa-requirements-tooling` passed: every CASA requirement has one row with a defined status, every Gap row is in
   the gap list, and every file the document names as evidence exists.
 
@@ -233,7 +236,7 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   `dependency-vulnerability-triage.yml` (the shipped wraps) and in the static
   Linux job of `packages.yml` (the wraps and the Alpine libraries the tarball
   links). No exception in `.github/dependency-advisory-exceptions.json` is past
-  its review date, and every one was reviewed (CASA 6.1.1, ADR-0880). No
+  its review date, and every one was reviewed (CASA 6.1.1, ADR-0883). No
   scheduled-scan failure issue is open.
 - The SBOM (`merovingian.spdx.json`, `merovingian.cdx.json`) and package
   checksums are attached, each with its `.asc` signature (ADR-0598).

@@ -2423,7 +2423,12 @@ Expect a JSON response listing supported Matrix client-server versions.
 
 Merovingian is designed to sit behind a reverse proxy. The proxy should:
 
-- Own public TLS.
+- Own public TLS, and accept **TLS 1.3 only**: the project's minimum on every connection is TLS 1.3
+  ([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md)). The nginx, Apache and HAProxy
+  examples below set it, and so do the Caddy and Traefik examples: in Caddy, a `tls` block with
+  `protocols tls1.3` in each site, because Caddy's default also allows TLS 1.2; in Traefik, a TLS option
+  with `minVersion: VersionTLS13` on each router. In Cloudflare, set the minimum TLS version to 1.3 for
+  the edge and use TLS 1.3 to the origin.
 - Forward `Origin` and `Authorization` headers unmodified.
 - **Not** add `Access-Control-Allow-*` headers for `/_matrix/` routes.
 - Route `/_matrix/client/` and `/_matrix/media/` to `127.0.0.1:8008`.
@@ -2463,7 +2468,7 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/matrix.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/matrix.example.org/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_protocols       TLSv1.3;
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains; preload" always;
     add_header X-Content-Type-Options "nosniff" always;
@@ -2535,7 +2540,7 @@ server {
 
     ssl_certificate     /etc/letsencrypt/live/matrix.example.org/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/matrix.example.org/privkey.pem;
-    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_protocols       TLSv1.3;
 
     location /_matrix/federation/ {
         proxy_pass http://127.0.0.1:8009;
@@ -2605,7 +2610,7 @@ Listen 8448
     SSLCertificateKeyFile /etc/letsencrypt/live/matrix.example.org/privkey.pem
     # Disable TLS 1.0 and 1.1 — both have known practical attacks.
     # Matrix spec requires TLS; older versions are non-compliant.
-    SSLProtocol           -all +TLSv1.2 +TLSv1.3
+    SSLProtocol           -all +TLSv1.3
 
     # ── Security response headers ──────────────────────────────────────────────
     # HSTS: instructs browsers to enforce HTTPS for one year and opts the domain
@@ -2718,7 +2723,7 @@ Listen 8448
     SSLEngine on
     SSLCertificateFile    /etc/letsencrypt/live/matrix.example.org/fullchain.pem
     SSLCertificateKeyFile /etc/letsencrypt/live/matrix.example.org/privkey.pem
-    SSLProtocol           -all +TLSv1.2 +TLSv1.3
+    SSLProtocol           -all +TLSv1.3
 
     # HSTS on the federation port prevents protocol-downgrade during server
     # discovery even when the remote server connects directly to port 8448.
@@ -2762,9 +2767,13 @@ matrix/server` pointing at `:443`) or a separate `:8448` site.
 ```caddyfile
 # ── Client-server API + delegated federation (port 443) ──────────────────────
 # Caddy automatically obtains and renews a Let's Encrypt certificate for this
-# site — no ssl_certificate directives are needed.  Caddy also adds HSTS,
-# enforces modern TLS, and enables OCSP stapling by default.
+# site — no ssl_certificate directives are needed.  Caddy also adds HSTS and
+# enables OCSP stapling by default.
 matrix.example.org {
+    # Accept TLS 1.3 only (ADR-0880).  Caddy's default also allows TLS 1.2.
+    tls {
+        protocols tls1.3
+    }
 
     # ── Matrix homeserver discovery (served inline, not proxied) ─────────────
     # These two well-known endpoints are required by the Matrix spec and are
@@ -2821,14 +2830,18 @@ matrix.example.org {
 # servers support .well-known discovery, but harmless to keep.  Only federation
 # and key endpoints are forwarded; all other paths return 403.
 matrix.example.org:8448 {
+    tls {
+        protocols tls1.3
+    }
     @federation path /_matrix/federation/* /_matrix/key/*
     reverse_proxy @federation 127.0.0.1:8009
     respond 403
 }
 ```
 
-Caddy ships sane defaults for HSTS, modern TLS, and OCSP stapling, so no
-extra `header` directives are required for those. CORS preflight is still
+Caddy ships sane defaults for HSTS and OCSP stapling, so no extra `header`
+directives are required for those. Its TLS default also allows TLS 1.2, so keep
+the `protocols tls1.3` blocks. CORS preflight is still
 emitted by Merovingian; the `Access-Control-Allow-Origin` lines above are
 only for the discovery JSON, which Caddy serves directly.
 
@@ -2868,7 +2881,7 @@ http:
       rule: "Host(`matrix.example.org`) && (PathPrefix(`/_matrix/client/`) || PathPrefix(`/_matrix/media/`))"
       service: merovingian-client
       entryPoints: [websecure]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
     # ── Federation + key API on port 443 (delegated) ──────────────────────────
     # Routes /_matrix/federation/ and /_matrix/key/ to the federation listener
@@ -2878,7 +2891,7 @@ http:
       rule: "Host(`matrix.example.org`) && (PathPrefix(`/_matrix/federation/`) || PathPrefix(`/_matrix/key/`))"
       service: merovingian-federation
       entryPoints: [websecure]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
     # ── Native federation listener on port 8448 ───────────────────────────────
     # Accepts connections from servers that do not follow .well-known delegation.
@@ -2888,7 +2901,7 @@ http:
       rule: "Host(`matrix.example.org`)"
       service: merovingian-federation
       entryPoints: [federation]
-      tls: { certResolver: letsencrypt }
+      tls: { certResolver: letsencrypt, options: tls13 }
 
   services:
     # Client listener (8008): login, registration, sync, messages, media, keys.
@@ -2900,6 +2913,12 @@ http:
     merovingian-federation:
       loadBalancer:
         servers: [{ url: "http://127.0.0.1:8009" }]
+
+# Accept TLS 1.3 only (ADR-0880); every router above uses this option.
+tls:
+  options:
+    tls13:
+      minVersion: VersionTLS13
 ```
 
 `/.well-known/matrix/client` and `/server` are served by Merovingian
@@ -2919,7 +2938,7 @@ and federation traffic land on the correct backend.
 # Terminates TLS and routes to backends by path-prefix ACL.  ACLs are evaluated
 # in order; the first matching use_backend rule wins.
 frontend ft_https
-    bind *:443 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1
+    bind *:443 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1 ssl-min-ver TLSv1.3
     # Redirect any plain-HTTP request to HTTPS so no Matrix credentials are
     # sent in the clear (applies when the client connects on port 80 to the
     # same listener, e.g. if bind *:80 is also present).
@@ -2968,7 +2987,7 @@ backend bk_merovingian_federation
 # router returns 403 for any path that is not /_matrix/federation/ or
 # /_matrix/key/.
 frontend ft_federation_native
-    bind *:8448 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1
+    bind *:8448 ssl crt /etc/haproxy/certs/matrix.example.org.pem alpn h2,http/1.1 ssl-min-ver TLSv1.3
     default_backend bk_merovingian_federation
 ```
 
@@ -2986,7 +3005,7 @@ the route, and (b) `Origin` request headers are passed through, so
 Merovingian's preflight handling still works.
 
 ```yaml
-# Cloudflare dashboard or Terraform equivalent
+# Illustrative only: set these in the Cloudflare dashboard, its API or Terraform.
 record:
   - name: matrix
     type: A
@@ -3002,8 +3021,15 @@ origin_rules:
     condition: { hostname: "matrix.example.org", port: 8448 }
     destination: { port: 8009 }
 
-ssl: full
+ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
+
+Set the TLS minimum separately; the block above does not carry it. In the
+dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
+**TLS 1.3**; through the API or Terraform it is the zone setting
+`min_tls_version` with the value `"1.3"`. That covers clients reaching
+Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
+origin: the nginx example above accepts TLS 1.3 only (ADR-0880).
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above

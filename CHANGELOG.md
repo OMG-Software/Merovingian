@@ -57,9 +57,11 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The documentation site uses OMG Software's outlined-toggle brand: switch orange and charcoal, the G knob,
   and Merovingian's project icon, copied from the brand package with only line endings changed (ADR-0878).
 * CASA v2.1.1 (OWASP ASVS 4.0.3) is the security minimum: `docs/casa-requirements.md` gives each requirement's status,
-  evidence and gaps, and `casa-requirements-tooling` checks its rows, gap list and evidence paths (ADR-0879).
+  evidence and gaps; `casa-requirements-tooling` needs a repository file as evidence in each row (ADR-0879).
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
+  the server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
 
 ## Security Fixes
 
@@ -92,11 +94,11 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
 * The shipped wraps (curl, SQLite, yyjson) and the static tarball's Alpine libraries are checked against OSV and fail at
-  CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0880).
+  CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0883).
 * The weekly dependency scan now fails: Grype fails on a fixed high advisory, and a failed scheduled run opens an issue
-  (ADR-0880).
+  (ADR-0883).
 * An advisory exception past its review date fails the check even when its advisory is gone, never excepts a finding,
-  and a recorded date after the day of the run is refused (ADR-0880).
+  and a recorded date after the day of the run is refused (ADR-0883).
 
 ## Bug fixes
 

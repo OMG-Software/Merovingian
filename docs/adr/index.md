@@ -753,4 +753,5 @@
 * [0877 - CI failure reports print each failed test's section of the Meson log, not a tail of the whole log](0877-ci-failure-reports-print-each-failed-test-not-a-tail-of-the-log.md)
 * [0878 - The documentation takes the outlined-toggle brand's colours and marks](0878-the-documentation-takes-the-outlined-toggle-brand-colours-and-marks.md)
 * [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
-* [0880 - The dependency advisory check uses OSV and fails at CVSS 7.0, unscored advisories included](0880-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)
+* [0880 - TLS 1.3 is the minimum on every connection](0880-tls-1-3-is-the-minimum-on-every-connection.md)
+* [0883 - The dependency advisory check uses OSV and fails at CVSS 7.0, unscored advisories included](0883-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)

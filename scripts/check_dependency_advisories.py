@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Fail when a shipped third-party library has a known vulnerability of CVSS 7.0 or above.
 
-CASA 6.1.1 (ASVS 4.0.3 14.2.1); the source, threshold and exception rules are ADR-0880.
+CASA 6.1.1 (ASVS 4.0.3 14.2.1); the source, threshold and exception rules are ADR-0883.
 
 What is checked:
 
@@ -638,7 +638,7 @@ def markdown(report: Report) -> str:
     out = [
         f"## Dependency advisory check {'passed' if report.passed else 'FAILED'}",
         "",
-        "An advisory at CVSS 7.0 or above fails the check (ADR-0880).",
+        "An advisory at CVSS 7.0 or above fails the check (ADR-0883).",
         "",
         "| Component | Version | Source |",
         "|---|---|---|",
@@ -700,7 +700,7 @@ def main(
         return 0
     print(
         f"{len(report.failures)} advisories at CVSS {THRESHOLD} or above and {len(report.expired)} expired "
-        "exceptions: move the component to a fixed release, or record a dated exception (ADR-0880)",
+        "exceptions: move the component to a fixed release, or record a dated exception (ADR-0883)",
         file=sys.stderr,
     )
     return 1

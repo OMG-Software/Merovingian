@@ -510,7 +510,11 @@ TLS startup fails closed when OpenSSL cannot initialise, load the certificate
 chain, load the private key, or verify that the private key matches the
 certificate. Handshakes use a bounded timeout aligned with the current
 per-connection read deadline. The server currently enforces TLS 1.2 or newer and
-keeps TLS connections alive across requests (see keep-alive above).
+keeps TLS connections alive across requests (see keep-alive above). The project's
+minimum is TLS 1.3 on every connection, inbound and outbound
+([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md)); raising the
+floor in code is [CASA gap G4](casa-requirements.md#gaps), and until it closes no
+change may lower any connection's floor or add one without a floor.
 
 **The client socket stays non-blocking for the life of the connection**, not
 just for the handshake (fixed in 0.12.7 — previously `accept_tls_connection`
