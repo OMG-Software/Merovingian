@@ -315,10 +315,10 @@ body can appear only if main believed the hook (`[f-43]` in
 ### Test-only environment variables
 
 * None turns hardening off. `MEROVINGIAN_TEST_DISABLE_HARDENING` no longer exists
-  (CASA 6.2.1, [ADR-0881](adr/0881-only-a-test-executable-can-leave-its-process-unhardened.md)), and the
+  (CASA 6.2.1, [ADR-0884](adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)), and the
   build scripts, `build.py vm --exec` and the workflows do not set it.
 
-### Test executables leave their own process unhardened (ADR-0881)
+### Test executables leave their own process unhardened (ADR-0884)
 
 The runtime hardening plan (seccomp, pledge and unveil, `no_new_privs`, capability bounding, rlimits) is permanent
 for a process, and a test executable runs many scenarios in one Catch2 process. So every Catch2 test executable that

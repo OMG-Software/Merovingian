@@ -208,7 +208,7 @@ shell = find_program('sh')
   )
 
   # No shipped executable may name the old hardening opt-out, and only the test
-  # executables may leave their process unhardened (CASA 6.2.1, ADR-0881).
+  # executables may leave their process unhardened (CASA 6.2.1, ADR-0884).
   hardening_opt_out_targets = [server_exe, federation_worker_exe]
   hardening_opt_out_targets += thumbnail_worker_exe
   hardening_opt_out_args = [meson.project_source_root() / 'tests' / 'tooling' / 'test_hardening_opt_out.py']

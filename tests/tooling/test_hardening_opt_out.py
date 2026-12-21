@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""No shipped binary can be told to skip its runtime hardening (CASA 6.2.1, ADR-0881).
+"""No shipped binary can be told to skip its runtime hardening (CASA 6.2.1, ADR-0884).
 
 `MEROVINGIAN_TEST_DISABLE_HARDENING` once made `start_runtime()` and
 `merovingian-server` skip the runtime hardening plan, and the production binary

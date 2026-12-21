@@ -26,7 +26,7 @@
 #
 # The server is started with MEROVINGIAN_TEST_DISABLE_HARDENING=1 in its
 # environment. That variable once turned off the runtime hardening plan; a pass
-# proves the packaged server ignores it (ADR-0881).
+# proves the packaged server ignores it (ADR-0884).
 set -eu
 
 timeout=60
@@ -167,7 +167,7 @@ chmod 0644 "$config"
 # then read it, and a redirect creates the file before it writes the number.
 # The server is given MEROVINGIAN_TEST_DISABLE_HARDENING=1, the old test-only
 # opt-out: a shipped server must ignore it and still pass every check below
-# (CASA 6.2.1, ADR-0881).
+# (CASA 6.2.1, ADR-0884).
 (
     MEROVINGIAN_TEST_DISABLE_HARDENING=1 "$server" --config "$config" >"$log" 2>&1 &
     echo "$!" >"$pid_file"

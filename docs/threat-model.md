@@ -311,7 +311,7 @@ threat it closes; the controls above are the standing defences these reinforce.
 - **Runtime hardening could be turned off from the environment (CASA 6.2.1, gap G6):**
   `merovingian-server` and `start_runtime()` skipped the whole runtime hardening plan
   when `MEROVINGIAN_TEST_DISABLE_HARDENING` was set, so anyone who could set the
-  service's environment could run it unsandboxed. Fixed by ADR-0881: no production
+  service's environment could run it unsandboxed. Fixed by ADR-0884: no production
   source reads an opt-out, only a test executable can leave its own process
   unhardened, and the packaged-binary gate boots the server with the variable set.
 

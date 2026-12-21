@@ -94,7 +94,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
 * `merovingian-server` ignores `MEROVINGIAN_TEST_DISABLE_HARDENING` and always applies its runtime hardening; only a
-  test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0881).
+  test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0884).
 
 ## Bug fixes
 

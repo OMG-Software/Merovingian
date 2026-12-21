@@ -45,7 +45,7 @@ Register the target in `tests/fuzz/meson.build`.
 A fuzz target never calls `start_runtime()` or `start_client_server()`: the runtime hardening plan is permanent
 for a process, and the fuzz targets do not list `tests/support/UnhardenedTestProcess.cpp`. A target that needs the
 runtime lists that file and changes the fuzz check in `tests/tooling/test_hardening_opt_out.py` in the same change
-(ADR-0881).
+(ADR-0884).
 
 ## Seed corpus
 

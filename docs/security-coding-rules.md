@@ -1651,7 +1651,7 @@ media-fetch-pool task.
   nothing under `src/` calls it, and `merovingian-server` refuses to start if it is on.
   Why: the server used to honour `MEROVINGIAN_TEST_DISABLE_HARDENING`, a test-only environment variable,
   so anyone who could set the service's environment could run it unsandboxed (CASA 6.2.1, gap G6,
-  ADR-0881).
+  ADR-0884).
   Source: `src/platform/AGENTS.md`.
 
 - **Hardening is applied at startup, before any network socket is opened.**

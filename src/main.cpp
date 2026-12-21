@@ -1223,7 +1223,7 @@ struct ListenerBinding final
 
 [[nodiscard]] auto run_server(BootstrapConfigResult const& result, ParsedArgs const& args) -> int
 {
-    // Only a test executable may leave its process unhardened (ADR-0881); no
+    // Only a test executable may leave its process unhardened (ADR-0884); no
     // code in this binary turns the switch on. Refuse rather than serve if it
     // is ever on, so a future caller cannot slip it into the server.
     if (merovingian::homeserver::process_left_unhardened_for_tests())
@@ -1241,7 +1241,7 @@ struct ListenerBinding final
     // Apply Linux runtime controls (core-dump policy, no_new_privs, capability
     // bounding) before the gate self-check so their probes report `enabled`.
     // Always applied: nothing read from the environment can skip them
-    // (ADR-0881). start_client_server() also calls
+    // (ADR-0884). start_client_server() also calls
     // apply_runtime_hardening_controls(); the double call is idempotent.
     std::ignore = merovingian::platform::apply_runtime_hardening_controls(
         merovingian::platform::default_linux_hardening_profile());

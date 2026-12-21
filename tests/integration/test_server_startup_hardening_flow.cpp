@@ -193,7 +193,7 @@ auto write_minimal_config(std::filesystem::path const& config_path, std::filesys
 }
 
 // The old test-only opt-out. The server once skipped its runtime hardening
-// plan when this was set (CASA 6.2.1, gap G6); it must now ignore it (ADR-0881).
+// plan when this was set (CASA 6.2.1, gap G6); it must now ignore it (ADR-0884).
 constexpr auto old_hardening_opt_out = std::string_view{"MEROVINGIAN_TEST_DISABLE_HARDENING"};
 
 // The diagnostic start_runtime() logs when it leaves the hardening plan off.
@@ -563,7 +563,7 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
         write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port);
 
         // Set the old opt-out in the child environment: the server must still
-        // apply full seccomp + capability drop + no-new-privs (ADR-0881).
+        // apply full seccomp + capability drop + no-new-privs (ADR-0884).
         auto const child_env = build_child_env();
 
         WHEN("the server binary is started with a minimal SQLite config and MEROVINGIAN_TEST_DISABLE_HARDENING=1")

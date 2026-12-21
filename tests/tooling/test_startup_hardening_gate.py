@@ -167,7 +167,7 @@ class StartupHardeningGateTests(unittest.TestCase):
         result = self.run_gate("ready")
 
         # THEN the server sees MEROVINGIAN_TEST_DISABLE_HARDENING=1, so a pass
-        # proves a shipped server ignores it (CASA 6.2.1, ADR-0881).
+        # proves a shipped server ignores it (CASA 6.2.1, ADR-0884).
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual((self.out / "opt_out").read_text(encoding="utf-8").strip(), "1")
 

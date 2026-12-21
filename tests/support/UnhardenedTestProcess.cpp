@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// Leaves this test executable's process unhardened (ADR-0881).
+// Leaves this test executable's process unhardened (ADR-0884).
 //
 // The scenarios start the runtime many times in one Catch2 process. The runtime
 // hardening plan is permanent for a process, so start_runtime() must not apply

@@ -6,7 +6,7 @@ namespace merovingian::homeserver
 {
 
 // Test-only: the process-wide switch that keeps start_runtime() from applying
-// the runtime hardening plan (CASA 6.2.1, ADR-0881).
+// the runtime hardening plan (CASA 6.2.1, ADR-0884).
 //
 // The test executables run start_runtime() many times inside one long-lived
 // Catch2 process. The hardening plan (rlimits, no_new_privs, capability

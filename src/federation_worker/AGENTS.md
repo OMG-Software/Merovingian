@@ -177,7 +177,7 @@ runs after `apply_worker_hardening()` must therefore not set an rlimit. In parti
 `WorkerEventLoop::run()` passes `RuntimeStartOptions::process_hardening_applied_by_caller` (from
 `federation.worker.apply_hardening`) so `start_runtime()` does not re-apply the main-process
 hardening profile, whose `setrlimit(RLIMIT_CORE)` would kill the worker with `SIGSYS`. The test
-executables leave their own process unhardened (`homeserver::test_only_leave_process_unhardened()`, ADR-0881), which
+executables leave their own process unhardened (`homeserver::test_only_leave_process_unhardened()`, ADR-0884), which
 hides such a call from most in-process tests. The worker binary never calls that seam and reads no environment
 variable that skips its hardening;
 `[federation-worker][seccomp]` in `tests/integration/test_federation_worker_flow.cpp` starts a real

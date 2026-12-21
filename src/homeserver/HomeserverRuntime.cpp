@@ -1285,7 +1285,7 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     // Tests run in a long-lived Catch2 process. Applying seccomp/pledge/unveil
     // there would permanently restrict that process and break every subsequent
     // test, so each test executable leaves its process unhardened through the
-    // test-only seam (ADR-0881). No production executable calls it, and nothing
+    // test-only seam (ADR-0884). No production executable calls it, and nothing
     // read from the environment, a file or an argument can turn the plan off.
     auto const hardening_controls = [&]() {
         if (opts.process_hardening_applied_by_caller)

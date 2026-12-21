@@ -75,7 +75,7 @@ Sources: `tests/unit/AGENTS.md#Unit vs. other test directories`, `tests/integrat
   previous log and the previous binaries in place.
 - Prove a scenario ran with a tag filter:
   `python build.py vm --exec ./build-vm/tests/merovingian-unit-tests "[push]"`. A test binary leaves its own process
-  unhardened (`tests/support/UnhardenedTestProcess.cpp`, ADR-0881), so a direct run needs no environment variable. Expect
+  unhardened (`tests/support/UnhardenedTestProcess.cpp`, ADR-0884), so a direct run needs no environment variable. Expect
   `All tests passed (N assertions in M test cases)` with M at least 1. Empty output for a new tag means the binary
   is stale. A zero-byte binary exits 0.
 - Binaries and meson timeouts: `merovingian-unit-tests` (600 s), `merovingian-conformance-tests` (900 s),

@@ -240,7 +240,7 @@ Retained as the record of what was verified and when.
   process refuses to start rather than run unsandboxed, and the server exits
   when its first spawn fails, instead of ever accepting unsandboxed traffic. The former
   `MEROVINGIAN_TEST_DISABLE_HARDENING` escape hatch was unrelated to this function; it no longer exists, and only a
-  test executable can leave its own process unhardened (CASA G6, ADR-0881).
+  test executable can leave its own process unhardened (CASA G6, ADR-0884).
 
 - ~~Add signed release artifacts, reproducible builds, dependency pinning policy,
   license review, provenance, and artifact signatures.~~ Implemented in 0.10.38:
