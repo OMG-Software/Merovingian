@@ -262,6 +262,12 @@ defects on executed paths; a clean run does not prove that all paths are safe.
   [ADR-0266](adr/0266-pin-third-party-github-actions-to-a-full-commit-sha.md).
 - Do not bypass a failed check or weaken an assertion to get a passing result.
   Correct the defect or resolve an incorrect requirement with evidence.
+- Meet or exceed the CASA security minimum with every change, of every kind.
+  Check the change against [CASA requirements](casa-requirements.md) before
+  raising the pull request, and name in it the requirements the change touches.
+  A change must not erode a requirement; [the CASA minimum](casa-requirements.md#the-casa-minimum)
+  lists what counts as erosion. See
+  [ADR-0879](adr/0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md).
 
 ## What automated checks cover
 
@@ -286,6 +292,7 @@ defects on executed paths; a clean run does not prove that all paths are safe.
 | `security-workflow-tooling` | The security workflows (secret scan, dependency review and triage, sanitizers, CodeQL) and their configuration files keep the settings the release gate relies on, and both publishing workflows attach the SBOM before signing |
 | `generate-sbom-tooling` | `scripts/generate_sbom.py` names every shipped licence row with its licence and wrap pin, is deterministic, and refuses an unmapped row, wrap or section (ADR-0598) |
 | `release-workflow-tooling`, `stage-release-tarball-tooling` | A release tag must name the `meson.build` version, 0.x releases are prereleases, and release tarballs carry every executable `meson install` installs, both workers included (ADR-0597) |
+| `casa-requirements-tooling` | `docs/casa-requirements.md` has one row per CASA v2.1.1 requirement with a defined status and evidence, every Gap is in its gap list, and every file it names as evidence exists (ADR-0879). It does not judge whether the evidence still proves the requirement |
 | `docs-site-tooling` | The documentation site builds strictly on every branch, only `main` deploys it, its dependencies are hash-locked, and every published document has a `mkdocs.yml` nav entry |
 | `page-text-member-initialiser-tooling` | No data member of type `HtmlText`, `HtmlLiteral`, `HtmlName` or `PagePath` has a default member initialiser other than `{}`: clang 18 runs their compile-time check at run time there (ADR-0800) |
 | `catch-report-capture-tooling` | A test binary writing its CI skip report still lets a test capture `std::cout` (ADR-0546) |

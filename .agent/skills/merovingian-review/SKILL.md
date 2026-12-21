@@ -11,8 +11,9 @@ you can name the inputs or state that produce the wrong outcome.
 
 This skill is a checklist and a method. **It does not hold the rules.** The binding text is in
 [docs/coding-rules.md](../../../docs/coding-rules.md),
-[docs/security-coding-rules.md](../../../docs/security-coding-rules.md), the directory `AGENTS.md` files and the
-spec under `docs/matrix-v1.19-spec/`. The reference files below point into those documents. If a reference here
+[docs/security-coding-rules.md](../../../docs/security-coding-rules.md),
+[docs/casa-requirements.md](../../../docs/casa-requirements.md) (the security minimum), the directory `AGENTS.md`
+files and the spec under `docs/matrix-v1.19-spec/`. The reference files below point into those documents. If a reference here
 disagrees with the document it cites, the document wins, and the disagreement goes in the report as a finding
 against this skill.
 
@@ -66,6 +67,11 @@ the evidence, or listed in the report as unsupported.
    only when the spec is silent or genuinely ambiguous, and you have read the conflicting passages.
 5. Find the ADRs the change touches or contradicts. Search `docs/adr/index.md` for the subsystem's terms. A diff
    that undoes an ADR's decision without superseding that ADR is a finding.
+6. Find the CASA requirements the change touches: look up each changed area in the "Code areas and the
+   requirements they touch" table of `docs/casa-requirements.md`, and add any requirement whose evidence the diff
+   changes. Compare your list with the PR's **CASA requirements this touches** section. The author owns this check
+   (`docs/casa-requirements.md#the-casa-minimum`); yours is the second line of defence. A requirement the author
+   missed is a finding, and a PR with no such section is sent back.
 
 ## Step 3: Understand before critiquing
 
@@ -101,6 +107,7 @@ clean. A row whose Method is "looked at it" is the same thing.
 | R1 | Rules | changed `.cpp`/`.hpp` | rule-checks greps; judgement checks | clean |
 | T1 | Tests | new scenarios | fails if fix reverted? placement; tags; gates | gap, D4 |
 | O1 | Obligations | CHANGELOG, docs, ADR, version, PR text | obligations.md commands | D5 |
+| CA1 | CASA minimum | requirements from Step 2 item 6 | each still holds; no erosion; rows updated | clean |
 | H1 | Recurring defects | whole diff | each class in recurring-defects.md that applies | clean |
 
 Work through:
@@ -133,6 +140,11 @@ Work through:
   `parse_size_limit`, `QueryParams`, `request_header`, `FoldedSubstringMatcher`, `merge_visible_key_signatures`,
   `OutboundClient`. A helper used by a second file moves to its own file. It is never copied.
 - **Tests**: see [tests.md](references/tests.md) and Step 5.
+- **CASA minimum**: for each requirement from Step 2 item 6, does it still hold after the change? Check each
+  erosion the CASA document forbids: a lowered status, removed or weakened evidence, a widened or falsified "Not
+  applicable" reason, a new switch, build option or environment variable that turns a control off or loosens it,
+  and a loosened project security rule. Check that the affected rows of `docs/casa-requirements.md` were updated,
+  and that a gap the change exposes is in its gap list.
 - **Obligations**: see [obligations.md](references/obligations.md).
 - **Recurring defects**: go through [recurring-defects.md](references/recurring-defects.md) and ask each
   applicable question of the diff.
@@ -195,6 +207,10 @@ under Verification as not reviewed.
 | **[Major]** | Real defect on a plausible path; incomplete fix; behaviour without a test that fails if reverted; missing CHANGELOG, docs or ADR the project rules require, or a version change the owner did not ask for | Yes, unless the author shows it is wrong |
 | **[Minor]** | Correct but fragile, unclear or wasteful; a missing negative-path test on non-security code; doc drift | No |
 | **[Nit]** | Wording, naming, or style no tool owns | Never; collapse them |
+
+A failure against CASA (a requirement that no longer holds, or any erosion that
+[the CASA minimum](../../../docs/casa-requirements.md#the-casa-minimum) forbids) is a **[Blocker]**, whatever
+severity the defect would otherwise have. A PR that does not name its CASA requirements gets **request changes**.
 
 Calibration from this project's history:
 
@@ -264,7 +280,8 @@ One or two sentences: what the change does, and whether the diff supports what i
 | Docs per docs/AGENTS.md table | | |
 | ADR (needed? numbered above all branches? index line?) | | |
 | Version unchanged from the base unless the owner asked (ADR-0835), and all places agree | | |
-| PR description headings | | |
+| PR description headings, including **CASA requirements this touches** | | |
+| CASA: every touched requirement named, still holds, no erosion, rows updated | | |
 
 ## Evidence log
 | ID | Dimension | Examined | Method | Result |

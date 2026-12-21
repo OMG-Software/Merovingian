@@ -18,8 +18,41 @@ directory `AGENTS.md` files.
 
 Keep project-wide coding rules in `docs/coding-rules.md`, not in this file.
 Before reporting code work complete, check the change against those rules and
-report any unresolved conflict or unmet requirement. See
+against [docs/casa-requirements.md](docs/casa-requirements.md), and report any
+unresolved conflict or unmet requirement. See
 [ADR-0465](docs/adr/0465-root-agent-guidance-requires-the-coding-rules-without-copying-them.md).
+
+## Security Minimum: CASA
+
+All work on this project meets or exceeds the App Defense Alliance's CASA
+specification (v2.1.1, on OWASP ASVS 4.0.3). [docs/casa-requirements.md](docs/casa-requirements.md)
+lists every CASA requirement, how the project meets it, the code or test that
+proves it, and every open gap. Its [CASA minimum](docs/casa-requirements.md#the-casa-minimum)
+section is the binding text; this is the short form. See
+[ADR-0879](docs/adr/0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md).
+
+1. **All work.** These rules apply to every agent and contributor and to every
+   kind of change, not only changes labelled "security". A feature, a refactor,
+   a dependency bump, a build or CI change or a doc change can weaken a control.
+2. **The author is responsible.** Whoever raises the PR owns this check. That
+   includes an agent that prepares a PR for its human. Before opening the PR,
+   check the change against the CASA document. The PR names each requirement
+   the change touches and how it still holds, or says why it touches none. A
+   reviewer's check is a second line of defence, not a substitute. A PR that
+   does not name its requirements is sent back.
+3. **No erosion.** A change may not:
+   - lower any requirement's status (for example Met or By design to Gap);
+   - remove or weaken the code or test named as a requirement's evidence;
+   - widen a "Not applicable" reason, or add a surface that makes it untrue;
+   - add a switch, build option or environment variable that turns a control
+     off or loosens it;
+   - loosen any of the project's own security rules that go beyond CASA.
+
+   If the work cannot be done without one of these, stop and ask the owner
+   before raising the PR.
+4. **A failure against CASA blocks the change**, whatever its severity. Record
+   a newly found gap in the CASA document's [gap list](docs/casa-requirements.md#gaps);
+   it is fixed before feature work.
 
 ## General Workflow
 
@@ -137,7 +170,7 @@ the same name in `include/`: `src/appservice/RegistrationYaml.cpp`, `src/databas
 - `include/merovingian/homeserver/ClientServerRuntime.hpp` — Client-Server API dispatch
 
 ### Key docs
-`architecture.md` · `adr/index.md` · `coding-rules.md` · `security-coding-rules.md` · `testing-standards.md` · `versioning.md` · `threat-model.md` · `security-review-checklist.md` · `crypto-boundary.md` · `database-persistence.md` · `user-manual.md` · `auth-identity.md` · `event-engine.md` · `http-transport.md` · `media-repository.md` · `dev-environment.md` · `platform-support.md` · `build-warning-policy.md` · `hardening.md` · `release-process.md` · `canonical-json.md` · `trust-safety.md` · `observability-audit.md` · `debug-logging.md` · `log-filtering.md` · `dependencies/index.md` · `matrix-v1.19-client-server-api.md` · `todos/production-milestone.md` · `todos/capability-gaps.md`
+`architecture.md` · `adr/index.md` · `coding-rules.md` · `casa-requirements.md` · `security-coding-rules.md` · `testing-standards.md` · `versioning.md` · `threat-model.md` · `security-review-checklist.md` · `crypto-boundary.md` · `database-persistence.md` · `user-manual.md` · `auth-identity.md` · `event-engine.md` · `http-transport.md` · `media-repository.md` · `dev-environment.md` · `platform-support.md` · `build-warning-policy.md` · `hardening.md` · `release-process.md` · `canonical-json.md` · `trust-safety.md` · `observability-audit.md` · `debug-logging.md` · `log-filtering.md` · `dependencies/index.md` · `matrix-v1.19-client-server-api.md` · `todos/production-milestone.md` · `todos/capability-gaps.md`
 
 ## Subdirectory AGENTS.md Files
 
@@ -261,4 +294,9 @@ Pull request descriptions should have the following headings:
 Summary: A short change summary.
 What changed: Bullet point list of what changed.
 Why it changed: Describe why the change was needed.
+CASA requirements this touches: Each CASA requirement in `docs/casa-requirements.md` that the change touches, by
+its CASA number, and how it still holds; or why the change touches none. A PR without this section is sent back.
 CI tests: Bullet point list of all modified tests, and a bullet point list of all new tests.
+
+`.github/pull_request_template.md` carries these headings and the author's CASA check. Tick that check only when it
+is true. See [CONTRIBUTING.md](CONTRIBUTING.md).

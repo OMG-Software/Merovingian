@@ -187,6 +187,17 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   (`security.media.remote_fetch_media_policy`).
 - Any decoder runs in a sandboxed worker with no network.
 
+## CASA minimum
+
+- Every row of [CASA requirements](casa-requirements.md) was checked against the release candidate commit: its
+  status still holds and its named evidence still proves it.
+- Every gap found since the last release is in the CASA document's [gap list](casa-requirements.md#gaps); no gap
+  is described as met.
+- No status was lowered, no evidence removed or weakened and no control loosened since the last release, unless the
+  owner agreed before the change was raised ([the CASA minimum](casa-requirements.md#the-casa-minimum), ADR-0879).
+- `casa-requirements-tooling` passed: every CASA requirement has one row with a defined status, every Gap row is in
+  the gap list, and every file the document names as evidence exists.
+
 ## Release evidence
 
 - A `v<version>` tag naming the `meson.build` version publishes hardened Linux

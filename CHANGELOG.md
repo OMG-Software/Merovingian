@@ -56,6 +56,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   file; the security coding rules state the TURN logging rule and why the username is withheld.
 * The documentation site uses OMG Software's outlined-toggle brand: switch orange and charcoal, the G knob,
   and Merovingian's project icon, copied from the brand package with only line endings changed (ADR-0878).
+* CASA v2.1.1 (OWASP ASVS 4.0.3) is the security minimum: `docs/casa-requirements.md` gives each requirement's status,
+  evidence and gaps, and `casa-requirements-tooling` checks its rows, gap list and evidence paths (ADR-0879).
+* A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
+  one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
 
 ## Security Fixes
 

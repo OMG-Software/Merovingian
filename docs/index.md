@@ -53,7 +53,7 @@ Merovingian is a Matrix homeserver written in modern C++26. Its design treats co
 
 For operators, begin with the [User guide](user-manual.md). It covers installation, configuration, reverse proxies, database backends, first-run setup, upgrades, troubleshooting, and the security checklist.
 
-For contributors, begin with the [Development environment](dev-environment.md), then review the [testing standards](testing-standards.md) and [security coding rules](security-coding-rules.md).
+For contributors, begin with the [contributing guide](../CONTRIBUTING.md) and the [Development environment](dev-environment.md), then review the [CASA requirements](casa-requirements.md) every change must keep, the [testing standards](testing-standards.md) and the [security coding rules](security-coding-rules.md).
 
 For design and security review, see the [architecture](architecture.md), [threat model](threat-model.md), [runtime hardening](hardening.md), [cryptographic boundary](crypto-boundary.md), and the [architecture decision records](adr/index.md) that explain why the code is shaped the way it is.
 
