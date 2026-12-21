@@ -388,7 +388,8 @@ def fix_state(vuln: dict, target: Target) -> str:
     """What the advisory's ranges say about a fix for the target's package: "fixed" when a range has a
     fixed event; "bounded" when ranges end only in last_affected, which OSV's schema defines as the
     affected ceiling at publication when no fixed version is known, so it does not show that an
-    unaffected release exists; "none" otherwise.
+    unaffected release exists, or in a finite limit, an upper bound that names no fixed release
+    either; "none" otherwise (a limit of "*" is OSV's infinity, no bound).
 
     A system package with a "bounded" advisory fails as a "fixed" one does: the check cannot tell
     whether a later package exists, so it fails closed (ADR-0883). A system package fails only when
@@ -408,7 +409,9 @@ def fix_state(vuln: dict, target: Target) -> str:
                       f"{target.ecosystem}, so it cannot say whether a fix exists")
     if any("fixed" in event for event in events):
         return "fixed"
-    if any("last_affected" in event for event in events):
+    # A finite limit bounds the range without naming a fixed release, as last_affected does; a limit
+    # holding "*" is OSV's infinity, the same as no bound.
+    if any("last_affected" in event or "*" not in event.get("limit", "*") for event in events):
         return "bounded"
     return "none"
 

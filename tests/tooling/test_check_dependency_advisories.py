@@ -607,6 +607,27 @@ class AlpineCheckTests(unittest.TestCase):
         self.assertIn("1 advisories at CVSS 7.0 or above have no fixed release yet", err)
         self.assertNotIn("have a fixed release", err)
 
+    def test_a_finite_limit_bound_fails_like_last_affected_and_an_infinite_one_does_not(self) -> None:
+        # GIVEN CVSS 7.5 OpenSSL advisories whose range ends in a limit event and names no fixed release:
+        # one at a version (an upper bound, like last_affected), one at OSV's infinity "*" (no bound).
+        high = "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H"
+        for limit, expected in (("3.6.0-r0", 1), ("*", 0)):
+            record = vuln("ALPINE-CVE-2099-5", cvss3=high, fixed=False, ecosystem="Alpine:v3.23", package="openssl")
+            record["affected"][0]["ranges"][0]["events"].append({"limit": limit})
+            self.answers[("Alpine:v3.23", "openssl", "3.5.4-r0")] = [record]
+
+            # WHEN the check runs.
+            status, out, err, _ = self.run_alpine("openssl-libs-static")
+
+            # THEN the finite bound fails closed with no fixed release named, and the infinite one is
+            # reported as having no fix, as an advisory with no bound is (ADR-0883 rule 5).
+            self.assertEqual(status, expected, (limit, out + err))
+            if expected:
+                self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-5", out)
+                self.assertNotIn("have a fixed release", err)
+            else:
+                self.assertIn("noted: no fix released yet | openssl (Alpine:v3.23)", out)
+
     def test_a_record_that_cannot_say_whether_alpine_has_a_fix_is_refused(self) -> None:
         # GIVEN CVSS 9.8 OpenSSL records with no affected entry, with an affected entry for another
         # package, or with an affected entry for openssl that has no ranges: none says whether Alpine

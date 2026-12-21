@@ -64,7 +64,9 @@ The rules:
    affected ceiling "at the time of publication in the absence of a fixed version", so it records an affected range
    with no fixed release; it does not show that an unaffected release exists. A later package may or may not exist,
    and the check cannot tell, so it fails closed. This is stricter than the rule for an advisory with no bound, and
-   the difference is intended. The failure message does not name a fixed release to move to; a dated exception
+   the difference is intended. A finite `limit` event, an upper bound that also names no fixed release (OSV
+   meant for git ranges), is read the same way; a `limit` holding `*` is OSV's infinity, no bound at all. The
+   failure message does not name a fixed release to move to; a dated exception
    covers the time until a fixed package is on the mirror. The owner decided this on 2026-12-21. A distribution
    record that gives no range events for the queried package cannot say whether a fix exists, so it is refused
    rather than read as unfixed, which would pass it. A wrap's record with no ranges is read as unfixed, because a

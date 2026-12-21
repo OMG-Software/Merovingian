@@ -60,9 +60,9 @@ or above (CASA 6.1.1, [ADR-0883](../adr/0883-the-dependency-advisory-check-uses-
   as 7.0 or above. Records of one flaw that share an ID or alias (curl's own
   record and NVD's copy) are one advisory, at the highest score any carries.
   A wrap fails whether or not upstream has a fix. An Alpine library fails when
-  Alpine has a fix, and when the advisory's only bound is `last_affected` (no
-  fixed release is known, so the check fails closed); an advisory with no
-  bound at all is reported, not failed.
+  Alpine has a fix, and when the advisory's only bound is `last_affected` or a
+  finite `limit` (no fixed release is known, so the check fails closed); an
+  advisory with no bound at all is reported, not failed.
 - The check refuses (exit 2) when OSV cannot be reached, answers something it
   cannot read, or returns nothing for a release known to be affected.
 - Grype, on the Syft inventory, fails on a fixed high advisory in the manifest
