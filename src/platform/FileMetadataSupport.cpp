@@ -123,6 +123,21 @@ namespace
         unchanged,
     };
 
+    // The `change` field's value.
+    [[nodiscard]] auto secret_file_change_text(SecretFileChange change) noexcept -> std::string_view
+    {
+        switch (change)
+        {
+        case SecretFileChange::added:
+            return "new";
+        case SecretFileChange::changed:
+            return "changed";
+        case SecretFileChange::unchanged:
+            break;
+        }
+        return "unchanged";
+    }
+
     // Records the identity read for `path` under `name` and says how it compares
     // with the last read under that name and path. One lock covers the lookup
     // and the update, so concurrent first reads of one file give exactly one
@@ -156,14 +171,11 @@ namespace
     auto log_secret_file_loaded(std::string_view name, std::string_view path, struct stat const& info) -> void
     {
         auto const change = remember_secret_file(name, path, secret_file_identity(info));
-        auto const change_text = change == SecretFileChange::added     ? std::string{"new"}
-                                 : change == SecretFileChange::changed ? std::string{"changed"}
-                                                                       : std::string{"unchanged"};
         observability::log_diagnostic("secret_files", "secret_file.loaded",
                                       {
-                                          {"name",   std::string{name}, false},
-                                          {"path",   std::string{path}, false},
-                                          {"change", change_text,       false},
+                                          {"name",   std::string{name},                            false},
+                                          {"path",   std::string{path},                            false},
+                                          {"change", std::string{secret_file_change_text(change)}, false},
         },
                                       change == SecretFileChange::unchanged ? observability::LogEventSeverity::debug
                                                                             : observability::LogEventSeverity::info);
@@ -347,7 +359,7 @@ auto read_posix_file_metadata(std::string const& path) -> FileMetadataResult
         if (errno == ENOENT)
         {
             return {
-                FileMetadata{FileKind::missing, {}},
+                FileMetadata{FileKind::missing, {}, 0U},
                 {}
             };
         }
@@ -356,7 +368,8 @@ auto read_posix_file_metadata(std::string const& path) -> FileMetadataResult
     }
 
     return {
-        FileMetadata{to_file_kind(stat_buffer.st_mode), to_file_mode(stat_buffer.st_mode)},
+        FileMetadata{to_file_kind(stat_buffer.st_mode), to_file_mode(stat_buffer.st_mode),
+                     static_cast<std::uintmax_t>(stat_buffer.st_size)},
         {}
     };
 }

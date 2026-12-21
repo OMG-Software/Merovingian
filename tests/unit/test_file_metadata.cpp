@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/TempDirectory.hpp"
 #include "merovingian/platform/FileKind.hpp"
 #include "merovingian/platform/FileMetadata.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+
+#include <filesystem>
+#include <fstream>
+#include <ios>
+#include <string>
 
 SCENARIO("Config file permission policy accepts regular non-executable files", "[platform][file-metadata]")
 {
@@ -149,6 +155,40 @@ SCENARIO("A secret file must be owner-read-only, not merely owner-only", "[platf
             THEN("it is still accepted: the stricter rule applies to secrets, not to config")
             {
                 REQUIRE(valid);
+            }
+        }
+    }
+}
+
+SCENARIO("read_posix_file_metadata reports a file's size", "[platform][file-metadata]")
+{
+    GIVEN("a regular file of 37 bytes and a path that names no file")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-test-file-metadata-size", ".txt");
+        {
+            auto out = std::ofstream{path, std::ios::binary};
+            out << std::string(37U, 'x');
+            out.close();
+            REQUIRE(out.good());
+        }
+        auto const missing = merovingian::tests::unique_temporary_path("merovingian-test-file-metadata-gone", ".txt");
+
+        WHEN("the metadata of each is read")
+        {
+            auto const present = merovingian::platform::read_posix_file_metadata(path.string());
+            auto const absent = merovingian::platform::read_posix_file_metadata(missing.string());
+            std::filesystem::remove(path);
+
+            THEN("the file's size is its byte count, and a missing file reports size 0")
+            {
+                REQUIRE(present.metadata.has_value());
+                REQUIRE(absent.metadata.has_value());
+                auto const present_metadata = present.metadata.value_or(merovingian::platform::FileMetadata{});
+                auto const absent_metadata = absent.metadata.value_or(merovingian::platform::FileMetadata{});
+                CHECK(present_metadata.kind == merovingian::platform::FileKind::regular);
+                CHECK(present_metadata.size == 37U);
+                CHECK(absent_metadata.kind == merovingian::platform::FileKind::missing);
+                CHECK(absent_metadata.size == 0U);
             }
         }
     }

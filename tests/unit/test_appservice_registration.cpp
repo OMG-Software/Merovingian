@@ -38,6 +38,7 @@
 #include <sys/stat.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -328,6 +329,150 @@ SCENARIO("A symlinked registration file is refused", "[appservice][registration]
                 CHECK_FALSE(through_link.value.has_value());
                 CHECK(through_link.error.code() == merovingian::core::ErrorCode::io_failure);
                 CHECK(direct.value.has_value());
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Writes `size` bytes of filler to a fresh temporary path with mode 0400: a file the secure reader accepts apart from
+// its size.
+[[nodiscard]] auto write_owner_read_only_file_of_size(std::size_t size) -> std::filesystem::path
+{
+    auto const path = merovingian::tests::unique_temporary_path("merovingian-test-appservice-size", ".yaml");
+    {
+        auto out = std::ofstream{path, std::ios::binary};
+        out << std::string(size, '#');
+        out.close();
+        REQUIRE(out.good());
+    }
+    merovingian::tests::make_owner_read_only(path);
+    return path;
+}
+
+} // namespace
+
+// The start-up check main.cpp runs on every appservice.registration_files entry (CASA 6.7.1, ADR-0888). A missing
+// file is allowed, because start then leaves that appservice out with a warning; anything the secure reader would
+// refuse is refused here, so --check-config and start stop with exit 79 rather than carry on without it.
+SCENARIO("check_registration_file accepts only a file the secure reader would read",
+         "[appservice][registration][secret_files]")
+{
+    GIVEN("a path that names no file")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-test-appservice-missing", ".yaml");
+
+        WHEN("the registration file is checked")
+        {
+            auto const check = merovingian::appservice::check_registration_file(path.string());
+
+            THEN("it is allowed, so start can leave the appservice out")
+            {
+                CHECK(check.code() == merovingian::core::ErrorCode::none);
+            }
+        }
+    }
+
+    GIVEN("a valid mode-0400 registration file")
+    {
+        auto const path = write_registration_with_mode(0400);
+
+        WHEN("the registration file is checked")
+        {
+            auto const check = merovingian::appservice::check_registration_file(path.string());
+            std::filesystem::remove(path);
+
+            THEN("it is accepted")
+            {
+                CHECK(check.code() == merovingian::core::ErrorCode::none);
+            }
+        }
+    }
+
+    GIVEN("a valid registration file with each mode the server must refuse")
+    {
+        auto const modes = std::vector<::mode_t>{0440, 0444, 0644, 0600, 0500};
+
+        WHEN("each registration file is checked")
+        {
+            THEN("every one is refused as invalid, with no token in the message")
+            {
+                for (auto const mode : modes)
+                {
+                    auto const path = write_registration_with_mode(mode);
+                    auto const check = merovingian::appservice::check_registration_file(path.string());
+                    std::filesystem::remove(path);
+                    INFO("mode " << std::oct << mode);
+                                        CHECK(check.code() == merovingian::core::ErrorCode::invalid_argument);
+                    CHECK(check.message().find("owner-only") != std::string::npos);
+                    CHECK(check.message().find("irc-as-token-secret") == std::string::npos);
+                }
+            }
+        }
+    }
+
+    GIVEN("a symbolic link to a valid mode-0400 registration file")
+    {
+        auto const target = write_registration_with_mode(0400);
+        auto const link = merovingian::tests::unique_temporary_path("merovingian-test-appservice-link", ".yaml");
+        std::filesystem::create_symlink(target, link);
+
+        WHEN("the link is checked")
+        {
+            auto const check = merovingian::appservice::check_registration_file(link.string());
+            std::filesystem::remove(link);
+            std::filesystem::remove(target);
+
+            THEN("it is refused as invalid")
+            {
+                                CHECK(check.code() == merovingian::core::ErrorCode::invalid_argument);
+            }
+        }
+    }
+
+    GIVEN("mode-0400 files that are empty, exactly 256 KiB and one byte over 256 KiB")
+    {
+        auto const max = merovingian::appservice::max_registration_file_bytes;
+        auto const empty = write_owner_read_only_file_of_size(0U);
+        auto const at_limit = write_owner_read_only_file_of_size(max);
+        auto const over_limit = write_owner_read_only_file_of_size(max + 1U);
+
+        WHEN("each file is checked")
+        {
+            auto const empty_check = merovingian::appservice::check_registration_file(empty.string());
+            auto const at_limit_check = merovingian::appservice::check_registration_file(at_limit.string());
+            auto const over_limit_check = merovingian::appservice::check_registration_file(over_limit.string());
+            std::filesystem::remove(empty);
+            std::filesystem::remove(at_limit);
+            std::filesystem::remove(over_limit);
+
+            THEN("the empty and the oversized files are refused with their path, and the one at the limit is not")
+            {
+                                CHECK(empty_check.code() == merovingian::core::ErrorCode::invalid_argument);
+                CHECK(empty_check.message().find(empty.string()) != std::string::npos);
+                                CHECK(over_limit_check.code() == merovingian::core::ErrorCode::invalid_argument);
+                CHECK(over_limit_check.message().find("256 KiB") != std::string::npos);
+                CHECK(at_limit_check.code() == merovingian::core::ErrorCode::none);
+            }
+        }
+    }
+
+    GIVEN("a path whose parent is a regular file, so its metadata cannot be read")
+    {
+        auto const parent = write_registration_with_mode(0400);
+        auto const path = parent / "registration.yaml";
+
+        WHEN("the registration file is checked")
+        {
+            auto const check = merovingian::appservice::check_registration_file(path.string());
+            std::filesystem::remove(parent);
+
+            THEN("it is refused as an I/O failure, not allowed as missing")
+            {
+                                CHECK(check.code() == merovingian::core::ErrorCode::io_failure);
+                CHECK(check.message().find("unable to inspect secret file metadata") != std::string::npos);
             }
         }
     }

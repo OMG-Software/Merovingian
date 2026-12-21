@@ -10,6 +10,8 @@
 #include "merovingian/config/ListenerConfig.hpp"
 #include "merovingian/config/ReloadPlan.hpp"
 #include "merovingian/config/ReloadPolicy.hpp"
+#include "merovingian/core/Error.hpp"
+#include "merovingian/core/ErrorCode.hpp"
 #include "merovingian/core/LibraryVersion.hpp"
 #include "merovingian/database/RuntimeDatabaseConfig.hpp"
 #include "merovingian/email/SmtpClient.hpp"
@@ -185,31 +187,6 @@ struct BootstrapConfigResult final
     return {};
 }
 
-// The secret reader refuses an empty registration file or one over max_registration_file_bytes, and start would then
-// leave that appservice out and carry on. Refusing the size here as well makes such a file stop --check-config and
-// start with exit 79, like an insecure mode. A file that is missing (or vanished since the metadata check) keeps the
-// allowed-missing answer; load_registration_file checks the size again on the opened descriptor.
-[[nodiscard]] auto validate_registration_file_size(std::string const& path) -> BootstrapConfigResult
-{
-    struct stat info{};
-    if (::lstat(path.c_str(), &info) != 0)
-    {
-        if (errno == ENOENT)
-        {
-            return {};
-        }
-        return reject_config(merovingian::bootstrap::ExitCode::config_io_error, "appservice.registration_files",
-                             "unable to inspect secret file metadata: " + path);
-    }
-    if (info.st_size <= 0 ||
-        static_cast<std::uintmax_t>(info.st_size) > merovingian::appservice::max_registration_file_bytes)
-    {
-        return reject_config(merovingian::bootstrap::ExitCode::config_validation_error, "appservice.registration_files",
-                             "registration file must be non-empty and at most 256 KiB: " + path);
-    }
-    return {};
-}
-
 [[nodiscard]] auto validate_existing_certificate_file_metadata(std::string const& path, std::string const& field)
     -> BootstrapConfigResult
 {
@@ -329,16 +306,13 @@ struct BootstrapConfigResult final
     // out with a warning; an insecure, empty or oversized one stops here with exit 79.
     for (auto const& registration_file : config.appservice().registration_files)
     {
-        auto registration_validation =
-            validate_existing_secret_file_metadata(registration_file, "appservice.registration_files", true);
-        if (!registration_validation.parsed.findings.empty())
+        auto const check = merovingian::appservice::check_registration_file(registration_file);
+        if (check.code() != merovingian::core::ErrorCode::none)
         {
-            return registration_validation;
-        }
-        auto size_validation = validate_registration_file_size(registration_file);
-        if (!size_validation.parsed.findings.empty())
-        {
-            return size_validation;
+            return reject_config(check.code() == merovingian::core::ErrorCode::io_failure
+                                     ? merovingian::bootstrap::ExitCode::config_io_error
+                                     : merovingian::bootstrap::ExitCode::config_validation_error,
+                                 "appservice.registration_files", check.message());
         }
     }
 
