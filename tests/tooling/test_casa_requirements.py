@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import re
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -37,6 +39,20 @@ EVIDENCE_PATH = re.compile(
     r"/[^`*<>\s]+"
     r"|[A-Za-z][A-Za-z0-9_-]*\.(?:build|options|py|yml|yaml|md|txt|toml|json))`"
 )
+
+
+def in_repository(root: Path, path: str) -> Path | None:
+    """Return where path resolves, or None unless it exists inside root.
+
+    Resolving follows `..` and symlinks, so evidence that points outside the
+    repository is refused rather than counted.
+    """
+    try:
+        resolved = (root / path).resolve(strict=True)
+        resolved.relative_to(root.resolve())
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return resolved
 
 
 def cells(row: str) -> list[str]:
@@ -82,7 +98,8 @@ def document_problems(text: str, root: Path) -> list[str]:
         if status != "Gap" and requirement in gap_listed:
             problems.append(f"the gap list names CASA {requirement}, whose status is {status!r}, not Gap")
         # A directory may give context, but each row must name at least one file that exists.
-        if not any((root / path).is_file() for path in EVIDENCE_PATH.findall(row[5])):
+        resolved = [in_repository(root, path) for path in EVIDENCE_PATH.findall(row[5])]
+        if not any(found is not None and found.is_file() for found in resolved):
             problems.append(f"CASA {requirement} names no repository file as evidence")
     for requirement in rows:
         if requirement not in CASA_REQUIREMENTS:
@@ -92,8 +109,8 @@ def document_problems(text: str, root: Path) -> list[str]:
             problems.append(f"the gap list names {requirement}, which is not a CASA v2.1.1 requirement")
 
     for path in sorted(set(EVIDENCE_PATH.findall(text))):
-        if not (root / path).exists():
-            problems.append(f"evidence path {path} does not exist")
+        if in_repository(root, path) is None:
+            problems.append(f"evidence path {path} does not exist in the repository")
     return problems
 
 
@@ -212,7 +229,7 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(text, REPO_ROOT)
 
         # THEN the missing evidence is reported.
-        self.assertIn("evidence path src/http/NoSuchFile.cpp does not exist", problems)
+        self.assertIn("evidence path src/http/NoSuchFile.cpp does not exist in the repository", problems)
 
     def test_a_wrong_root_level_evidence_file_is_reported(self) -> None:
         # GIVEN a row that names a misspelt root-level file beside one that exists.
@@ -224,7 +241,46 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(sample(rows, []), REPO_ROOT)
 
         # THEN the misspelt file is reported, though the row still names a file that exists.
-        self.assertIn("evidence path mkdocz.yml does not exist", problems)
+        self.assertIn("evidence path mkdocz.yml does not exist in the repository", problems)
+
+    def test_evidence_that_climbs_out_of_the_repository_is_reported(self) -> None:
+        # GIVEN a row whose only evidence climbs out of the repository with `..` to a file that exists.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "proof.md").write_text("not this project's evidence\n", encoding="utf-8")
+        root = outside / "repo"
+        (root / "src").mkdir(parents=True)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
+        rows = [row if not row.startswith("| 3.3.1 |")
+                else "| 3.3.1 | 4.3.1 | summary | Met | how | `src/../../proof.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(sample(rows, []), root)
+
+        # THEN the row names no repository file, and the path is reported.
+        self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+        self.assertIn("evidence path src/../../proof.md does not exist in the repository", problems)
+
+    def test_evidence_that_is_a_symlink_out_of_the_repository_is_reported(self) -> None:
+        # GIVEN a row whose only evidence is a symlink inside the repository to a file outside it.
+        outside = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, outside)
+        (outside / "proof.md").write_text("not this project's evidence\n", encoding="utf-8")
+        root = outside / "repo"
+        (root / "docs").mkdir(parents=True)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
+        (root / "docs" / "evidence.md").symlink_to(outside / "proof.md")
+        rows = [row if not row.startswith("| 3.3.1 |")
+                else "| 3.3.1 | 4.3.1 | summary | Met | how | `docs/evidence.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(sample(rows, []), root)
+
+        # THEN the symlink is not counted as repository evidence.
+        self.assertIn("CASA 3.3.1 names no repository file as evidence", problems)
+        self.assertIn("evidence path docs/evidence.md does not exist in the repository", problems)
 
     def test_a_row_without_evidence_is_reported(self) -> None:
         # GIVEN a row whose evidence cell is empty.

@@ -3005,7 +3005,7 @@ the route, and (b) `Origin` request headers are passed through, so
 Merovingian's preflight handling still works.
 
 ```yaml
-# Cloudflare dashboard or Terraform equivalent
+# Illustrative only: set these in the Cloudflare dashboard, its API or Terraform.
 record:
   - name: matrix
     type: A
@@ -3021,9 +3021,15 @@ origin_rules:
     condition: { hostname: "matrix.example.org", port: 8448 }
     destination: { port: 8009 }
 
-ssl: full
-min_tls_version: "1.3"   # edge minimum: accept TLS 1.3 only (ADR-0880)
+ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
+
+Set the TLS minimum separately; the block above does not carry it. In the
+dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
+**TLS 1.3**; through the API or Terraform it is the zone setting
+`min_tls_version` with the value `"1.3"`. That covers clients reaching
+Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
+origin: the nginx example above accepts TLS 1.3 only (ADR-0880).
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above
