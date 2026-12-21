@@ -73,9 +73,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
 * The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
   `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
-* A locked or suspended administrator holds no authority while a step-up is live, enrolment stores a secret only once
-  its URI is written, deactivation deletes the secret in its own transaction, and the admin listener's bind is compared
-  with the other listeners as an address (ADR-0887).
+* A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
+  written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only
