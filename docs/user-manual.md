@@ -2571,6 +2571,13 @@ server {
 }
 ```
 
+nginx agrees the TLS version before it knows which `server_name` the client
+asked for, so it may use the `ssl_protocols` of the socket's default server. If
+other sites share `:443` or `:8448` with Merovingian, set `ssl_protocols TLSv1.3;`
+on that socket's default server too, or give Merovingian its own socket. Then
+check the result with the TLS test under [Smoke test for every
+proxy](#smoke-test-for-every-proxy).
+
 **Apache** serves the discovery files from static files — create them once
 before reloading:
 
@@ -3024,21 +3031,31 @@ record:
 origin_rules:
   - name: "Matrix client + delegated federation (port 443)"
     condition: { hostname: "matrix.example.org" }
-    destination: { port: 8008 }   # client traffic; the origin server's nginx then splits by path
+    destination: { port: 443 }    # the origin's nginx, which accepts TLS 1.3 only and splits by path
 
   - name: "Federation native (port 8448)"
     condition: { hostname: "matrix.example.org", port: 8448 }
-    destination: { port: 8009 }
+    destination: { port: 8448 }   # the origin's nginx federation listener
 
 ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
 
-Set the TLS minimum separately; the block above does not carry it. In the
+Set the TLS minimum separately; the block above does not carry it. Also turn on
+**SSL/TLS → Edge Certificates → Always Use HTTPS**, which is required with this
+example: in Full (strict) mode Cloudflare reaches the origin with the visitor's
+own scheme, and the origin rules send every request for the host to nginx's TLS
+ports. A plain-HTTP visitor request would otherwise travel to the origin in
+cleartext and never reach the port 80 redirect, so it must be redirected at
+Cloudflare's edge. In the
 dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
 **TLS 1.3**; through the API or Terraform it is the zone setting
 `min_tls_version` with the value `"1.3"`. That covers clients reaching
-Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
-origin: the nginx example above accepts TLS 1.3 only (ADR-0880).
+Cloudflare. For HTTPS requests, Cloudflare's own connection to the origin is
+held to TLS 1.3 by the origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
+rules send traffic to nginx's `:443` and `:8448`, never straight to Merovingian's
+cleartext loopback ports. Cloudflare proxies only a fixed list of ports: check
+that list for 8448, and if it is not there, serve federation through
+`.well-known` delegation to port 443 instead.
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above
@@ -3051,7 +3068,28 @@ connections from Cloudflare.
 
 ### Smoke test for every proxy
 
-After deploying, run this from the host that resolves
+After deploying, first check the TLS minimum on each public port. Every line
+it prints MUST start with `ok`; a `FAIL` line means that port accepts TLS 1.2 or
+refuses TLS 1.3. `openssl s_client` exits non-zero when the handshake fails:
+
+```sh
+for port in 443 8448; do
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_2 </dev/null >/dev/null 2>&1; then
+        echo "FAIL: port $port accepts TLS 1.2"
+    else
+        echo "ok: port $port refuses TLS 1.2"
+    fi
+    if openssl s_client -connect matrix.example.org:$port -servername matrix.example.org \
+        -tls1_3 </dev/null >/dev/null 2>&1; then
+        echo "ok: port $port accepts TLS 1.3"
+    else
+        echo "FAIL: port $port refuses TLS 1.3"
+    fi
+done
+```
+
+Then run this from the host that resolves
 `matrix.example.org`. The 200 response MUST include the
 `Access-Control-Allow-Origin` line; if it does not, the browser will
 block the preflight and Element will fail to join a room.
