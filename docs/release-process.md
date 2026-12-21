@@ -77,7 +77,10 @@ Repository changes are additionally covered by:
 - [secret-scan.yml](../.github/workflows/secret-scan.yml) for Gitleaks-based
   history scanning
 - [dependency-vulnerability-triage.yml](../.github/workflows/dependency-vulnerability-triage.yml)
-  for PR dependency review and SBOM-backed vulnerability triage
+  for PR dependency review, SBOM-backed vulnerability triage that fails on a
+  fixed high advisory, and the OSV check of the shipped wraps
+  (`scripts/check_dependency_advisories.py`), which fails at CVSS 7.0; a failed
+  scheduled run opens an issue (ADR-0883)
 - [pages.yml](../.github/workflows/pages.yml), which builds the documentation
   site with `mkdocs build --strict` on every branch and pull request and
   deploys it to <https://omg-software.github.io/Merovingian/> from `main`, so

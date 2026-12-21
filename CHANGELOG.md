@@ -97,6 +97,18 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
+* The shipped wraps (curl, SQLite, yyjson) and the static tarball's Alpine libraries are checked against OSV and fail at
+  CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0883).
+* The weekly dependency scan now fails: Grype fails on a fixed high advisory, and a failed scheduled run opens an issue
+  (ADR-0883).
+* An advisory exception past its review date fails the check even when its advisory is gone, never excepts a finding,
+  and a recorded date after the day of the run is refused (ADR-0883).
+* A failed scheduled scan reads every page of open issues before it opens one, and the advisory check's message names
+  the fix for each kind of failure: a fixed release, an exception for an unfixed wrap, or a review (ADR-0883).
+* The advisory check refuses a malformed OSV answer or record, and an Alpine record with no range for the queried
+  package, rather than skipping it, reading it as unfixed or crashing (ADR-0883).
+* An Alpine advisory bounded only by `last_affected` or a finite `limit` fails closed as one with no known fix, not
+  as a fixed one, and its message names no release to move to (ADR-0883).
 
 ## Bug fixes
 
