@@ -96,6 +96,7 @@ This is the largest and most complex module — read this file carefully before 
 | `WorkerSnapshotService.cpp` | Main's answers to a federation worker's store requests (room list, room snapshot pages, public server keys; ADR-0733). A room is read only under a permit main issued on that channel, consumed once (ADR-0735); no lock and never `runtime.mutex` across a read. It reads through `database::SnapshotReaderPool`, whose readers `WorkerPool` opens before `cap_enter` (ADR-0739) |
 | `WorkerSupervisor.cpp` | Spawns and monitors the federation worker child; restarts it with exponential back-off, whether it exited or its main-side channel failed while it ran (it kills a live worker whose channel is unhealthy, ADR-0323) |
 | `MinimalWorkerEnv.cpp` | Minimal environment allowlist for the worker child (ADR-0042) |
+| `TestOnlyProcessHardening.cpp` | `test_only_leave_process_unhardened` / `process_left_unhardened_for_tests`, and `server_start_refused_for_unhardened_process` (the server's refusal, logged at CRITICAL): the process-wide switch that makes `start_runtime()` skip the runtime hardening plan (CASA 6.2.1, ADR-0884). Only `tests/support/UnhardenedTestProcess.cpp` sets it; never call it from `src/`, never read the environment for it, and keep `run_server`'s call to the refusal first in `main.cpp` |
 | `Tls.cpp` | TLS connection setup, certificate loading, non-blocking read/write retry loop (ADR-0054) |
 | `LocalSmokeFlow.cpp` | In-process register → login → room → message flow exercised by the vertical-slice integration test |
 

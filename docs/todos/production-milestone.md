@@ -238,8 +238,9 @@ Retained as the record of what was verified and when.
   (`worker_hardening_unavailable_decision()`) naming the unavailable controls
   and the `federation.worker.apply_hardening=false` escape hatch; the worker
   process refuses to start rather than run unsandboxed, and the server exits
-  when its first spawn fails, instead of ever accepting unsandboxed traffic. `MEROVINGIAN_TEST_DISABLE_HARDENING`
-  is unaffected (a separate escape hatch, unrelated to this function).
+  when its first spawn fails, instead of ever accepting unsandboxed traffic. The former
+  `MEROVINGIAN_TEST_DISABLE_HARDENING` escape hatch was unrelated to this function; it no longer exists, and only a
+  test executable can leave its own process unhardened (CASA G6, ADR-0884).
 
 - ~~Add signed release artifacts, reproducible builds, dependency pinning policy,
   license review, provenance, and artifact signatures.~~ Implemented in 0.10.38:

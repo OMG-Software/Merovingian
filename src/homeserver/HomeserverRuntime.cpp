@@ -36,6 +36,7 @@
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
+#include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
 #include "merovingian/media/LocalMediaBlob.hpp"
 #include "merovingian/media/LocalMediaRecord.hpp"
@@ -1238,6 +1239,19 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     // The federation worker loads none (ADR-0296): see RuntimeStartOptions::load_appservices.
     if (opts.load_appservices)
     {
+        for (auto const& host : config.appservice().allow_cleartext_hosts)
+        {
+            // ADR-0881: a listed host receives the hs_token and room events in cleartext. The list is for
+            // backends on this machine or a private network the operator controls (CASA 4.1.1), which the
+            // server cannot check without DNS, so every entry is announced on every start.
+            log_diagnostic(
+                "appservice.cleartext_host_allowed",
+                {
+                    {"host",   host,                                                                      false},
+                    {"reason", "appservice.allow_cleartext_hosts lets application services on it use plain http", false}
+            },
+                observability::LogEventSeverity::critical);
+        }
         auto loaded =
             appservice::load_registrations(config.appservice().registration_files, config.server().server_name,
                                            config.appservice().allow_cleartext_hosts);
@@ -1295,8 +1309,9 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     }
     // Tests run in a long-lived Catch2 process. Applying seccomp/pledge/unveil
     // there would permanently restrict that process and break every subsequent
-    // test. The build scripts set MEROVINGIAN_TEST_DISABLE_HARDENING=1 when they
-    // invoke the test suite; production binaries never see it.
+    // test, so each test executable leaves its process unhardened through the
+    // test-only seam (ADR-0884). No production executable calls it, and nothing
+    // read from the environment, a file or an argument can turn the plan off.
     auto const hardening_controls = [&]() {
         if (opts.process_hardening_applied_by_caller)
         {
@@ -1305,17 +1320,18 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
             // would call (ISO-2, ADR-0112).
             return platform::HardeningPlanDecision{true, false, "applied by the caller before start_runtime"};
         }
-        if (std::getenv("MEROVINGIAN_TEST_DISABLE_HARDENING") != nullptr)
+        if (process_left_unhardened_for_tests())
         {
-            log_diagnostic(
-                "hardening.test_disable",
-                {
-                    {
-                     "reason", std::string{"runtime hardening controls disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"},
-                     false, }
+            // GCC's cleanup of the braced field list is unreachable by any test (ADR-0874). gcov gives the one field's
+            // line, which builds a std::string temporary, a count of zero as well, so it is marked like a first field.
+            log_diagnostic("hardening.test_disable", // GCOVR_EXCL_BR_LINE
+                           {
+                               // GCOVR_EXCL_START
+                               {"reason", std::string{"runtime hardening left off by the test executable"}, false}
+                               // GCOVR_EXCL_STOP
             },
-                observability::LogEventSeverity::info);
-            return platform::HardeningPlanDecision{true, false, "disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"};
+                           observability::LogEventSeverity::info);
+            return platform::HardeningPlanDecision{true, false, "left off by the test executable"};
         }
 #if defined(__linux__)
         return platform::apply_runtime_hardening_controls(platform::default_linux_hardening_profile());

@@ -32,8 +32,9 @@ REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
 GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
 GAP_ROW_START = re.compile(r"^\|\s*(G\d+)\s*\|")
-# The extensions a backticked file at the repository root is recognised by, and
-# the root-level file names with no extension that are recognised by name.
+# The extensions a backticked file at the repository root is recognised by, in
+# any case, and the root-level file names with no extension that are recognised
+# by name.
 EVIDENCE_EXTENSIONS = ("build", "options", "py", "yml", "yaml", "md", "txt", "toml", "json")
 ROOT_FILES_WITHOUT_EXTENSION = ("CODEOWNERS", "COPYING", "Dockerfile", "LICENSE", "Makefile", "NOTICE")
 # A backticked repository path: a top-level directory the project keeps, then a
@@ -42,7 +43,7 @@ ROOT_FILES_WITHOUT_EXTENSION = ("CODEOWNERS", "COPYING", "Dockerfile", "LICENSE"
 EVIDENCE_PATH = re.compile(
     r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|security|subprojects|\.github|\.agent)"
     r"/[^`*<>\s]+"
-    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r")"
+    r"|[A-Za-z][A-Za-z0-9_-]*\.(?i:" + "|".join(EVIDENCE_EXTENSIONS) + r")"
     r"|" + "|".join(ROOT_FILES_WITHOUT_EXTENSION) + r")`"
 )
 # A backticked `name.ext` with no folder. The document also cites identifiers in
@@ -65,8 +66,12 @@ def in_repository(root: Path, path: str) -> Path | None:
     """Return where path resolves, or None unless it exists inside root.
 
     Resolving follows `..` and symlinks, so evidence that points outside the
-    repository is refused rather than counted.
+    repository is refused rather than counted. A root-level name must match a
+    file's name exactly, so `AGENTS.MD` does not count as `AGENTS.md` on a file
+    system that ignores case.
     """
+    if "/" not in path and path not in {entry.name for entry in root.iterdir()}:
+        return None
     try:
         resolved = (root / path).resolve(strict=True)
         resolved.relative_to(root.resolve())
@@ -135,7 +140,7 @@ def document_problems(text: str, root: Path) -> list[str]:
         if in_repository(root, path) is None:
             problems.append(f"evidence path {path} does not exist in the repository")
     for name, extension in sorted(set(NAME_DOT_EXTENSION.findall(text))):
-        if extension not in EVIDENCE_EXTENSIONS and any(
+        if extension.lower() not in EVIDENCE_EXTENSIONS and any(
                 at_most_one_edit_apart(extension.lower(), known) for known in EVIDENCE_EXTENSIONS):
             problems.append(f"{name} looks like a file name with a misspelt extension")
     return problems
@@ -296,7 +301,8 @@ class CasaShapeCheckTests(unittest.TestCase):
 
     def test_a_misspelt_root_level_extension_is_reported(self) -> None:
         # GIVEN a row that names a root-level file with a misspelt extension beside one that exists,
-        # and a Matrix identifier in the same `name.ext` shape.
+        # a file whose name differs from a real one only in case, and a Matrix identifier in the
+        # same `name.ext` shape.
         rows = [row if not row.startswith("| 6.4.1 |")
                 else "| 6.4.1 | 10.3.3 | summary | Owner | `m.oauth` | `meson.build`; `mkdocs.ymll`; `AGENTS.MD` |"
                 for row in full_rows()]
@@ -304,10 +310,30 @@ class CasaShapeCheckTests(unittest.TestCase):
         # WHEN its shape is checked.
         problems = document_problems(sample(rows, []), REPO_ROOT)
 
-        # THEN both misspelt extensions are reported, and the identifier is not.
+        # THEN the misspelt extension is reported, the wrong-case name is a missing file rather
+        # than a misspelling, and the identifier is not reported.
         self.assertIn("mkdocs.ymll looks like a file name with a misspelt extension", problems)
-        self.assertIn("AGENTS.MD looks like a file name with a misspelt extension", problems)
+        self.assertIn("evidence path AGENTS.MD does not exist in the repository", problems)
+        self.assertFalse([problem for problem in problems if "AGENTS.MD looks like" in problem])
         self.assertFalse([problem for problem in problems if "m.oauth" in problem])
+
+    def test_an_existing_root_level_file_with_an_uppercase_extension_counts_as_evidence(self) -> None:
+        # GIVEN a repository whose root holds the other rows' evidence and a file with an
+        # uppercase extension, and a row that names only that file.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        (root / "meson.build").write_text("project('x')\n", encoding="utf-8")
+        (root / "README.MD").write_text("evidence\n", encoding="utf-8")
+        rows = [row if not row.startswith("| 3.3.1 |")
+                else "| 3.3.1 | 4.3.1 | summary | Met | how | `README.MD` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(sample(rows, []), root)
+
+        # THEN the file counts as the row's evidence, is not taken for a misspelling, and
+        # nothing is reported.
+        self.assertEqual([], problems)
 
     def test_a_gap_row_that_names_no_requirement_number_is_reported(self) -> None:
         # GIVEN a gap-list row whose CASA cell is not a list of requirement numbers.

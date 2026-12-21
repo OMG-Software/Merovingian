@@ -1224,7 +1224,11 @@ The boundary provides these guarantees:
   with the value `verify-full`. An omitted or empty mode cannot inherit its way
   through admission via `PGSSLMODE`; the minimal worker environment deliberately
   excludes that default. Service indirection and insecure remote opt-outs remain
-  unsupported. The opener disables preferential GSS encryption and database-name
+  unsupported. Every connection, local or remote, carries
+  `ssl_min_protocol_version=TLSv1.3` (`postgresql_connection_parameters`), and a
+  connection string that sets that keyword or `ssl_max_protocol_version` to
+  anything but `TLSv1.3` is refused (ADR-0880, ADR-0882). The opener disables
+  preferential GSS encryption and database-name
   expansion; private credential readers, role handling, binary bindings and
   transaction semantics are unchanged. Certificate trust and sandbox accessibility
   must be provisioned for each process. A deterministic unit regression covers the admission rule. Live
