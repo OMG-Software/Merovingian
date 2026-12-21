@@ -38,7 +38,7 @@ EVIDENCE_EXTENSIONS = ("build", "options", "py", "yml", "yaml", "md", "txt", "to
 # path; or a file at the repository root. Globs and placeholders (`*`, `<`) are
 # not checked.
 EVIDENCE_PATH = re.compile(
-    r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|subprojects|\.github|\.agent)"
+    r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|security|subprojects|\.github|\.agent)"
     r"/[^`*<>\s]+"
     r"|[A-Za-z][A-Za-z0-9_-]*\.(?:" + "|".join(EVIDENCE_EXTENSIONS) + r"))`"
 )
@@ -88,8 +88,9 @@ def document_problems(text: str, root: Path) -> list[str]:
             in_gaps = line.strip() == GAPS_HEADING
         if in_gaps:
             match = GAP_ROW.match(line)
-            if match:
-                gap_listed.update(part.strip() for part in match.group(1).split(",") if part.strip())
+            named = {part.strip() for part in match.group(1).split(",") if part.strip()} if match else set()
+            if named:
+                gap_listed.update(named)
             elif start := GAP_ROW_START.match(line):
                 problems.append(f"gap {start.group(1)} does not name its CASA requirements as numbers")
             continue
@@ -290,6 +291,29 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN the row is reported rather than skipped.
         self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
+
+    def test_a_gap_row_with_a_blank_or_comma_only_requirement_cell_is_reported(self) -> None:
+        # GIVEN gap-list rows whose CASA cell is blank or holds only commas.
+        text = sample(full_rows(), ["| G8 | | missing | plan |", "| G9 | , | missing | plan |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN both rows are reported, as they name no requirement.
+        self.assertIn("gap G8 does not name its CASA requirements as numbers", problems)
+        self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
+
+    def test_a_missing_security_directory_path_is_reported(self) -> None:
+        # GIVEN a row that names a missing file under security/ beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `security/no-such-rules.md` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the missing path is reported, though the row still names a file that exists.
+        self.assertIn("evidence path security/no-such-rules.md does not exist in the repository", problems)
 
     def test_evidence_that_climbs_out_of_the_repository_is_reported(self) -> None:
         # GIVEN a row whose only evidence climbs out of the repository with `..` to a file that exists.

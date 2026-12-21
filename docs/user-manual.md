@@ -3015,11 +3015,11 @@ record:
 origin_rules:
   - name: "Matrix client + delegated federation (port 443)"
     condition: { hostname: "matrix.example.org" }
-    destination: { port: 8008 }   # client traffic; the origin server's nginx then splits by path
+    destination: { port: 443 }    # the origin's nginx, which accepts TLS 1.3 only and splits by path
 
   - name: "Federation native (port 8448)"
     condition: { hostname: "matrix.example.org", port: 8448 }
-    destination: { port: 8009 }
+    destination: { port: 8448 }   # the origin's nginx federation listener
 
 ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
@@ -3029,7 +3029,11 @@ dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
 **TLS 1.3**; through the API or Terraform it is the zone setting
 `min_tls_version` with the value `"1.3"`. That covers clients reaching
 Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
-origin: the nginx example above accepts TLS 1.3 only (ADR-0880).
+origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
+rules send traffic to nginx's `:443` and `:8448`, never straight to Merovingian's
+cleartext loopback ports. Cloudflare proxies only a fixed list of ports: check
+that list for 8448, and if it is not there, serve federation through
+`.well-known` delegation to port 443 instead.
 
 For a Cloudflare-fronted deployment the cleanest split is to put nginx
 in front of Merovingian on the origin box (the nginx example above
