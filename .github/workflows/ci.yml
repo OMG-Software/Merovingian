@@ -311,8 +311,6 @@ jobs:
         run: sudo setcap cap_setpcap+ep build-hardened/src/merovingian-server
 
       - name: Prove the real server binary serves a live request and stops on SIGTERM
-        env:
-          MEROVINGIAN_TEST_DISABLE_HARDENING: '1'
         run: |
           ./build-hardened/tests/merovingian-integration-tests \
             "[startup][binary]" --success

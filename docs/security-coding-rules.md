@@ -1662,6 +1662,16 @@ media-fetch-pool task.
   (PR #510 OpenBSD CI, ADR-0162).
   Source: `src/platform/AGENTS.md`.
 
+- **Nothing read at run time turns the runtime hardening plan off; only a test executable can
+  leave its own process unhardened.** No environment variable, config key or argument skips the
+  hardening plan or the seccomp filter in a shipped executable. The test executables call
+  `homeserver::test_only_leave_process_unhardened()` from `tests/support/UnhardenedTestProcess.cpp`;
+  nothing under `src/` calls it, and `merovingian-server` refuses to start if it is on.
+  Why: the server used to honour `MEROVINGIAN_TEST_DISABLE_HARDENING`, a test-only environment variable,
+  so anyone who could set the service's environment could run it unsandboxed (CASA 6.2.1, gap G6,
+  ADR-0884).
+  Source: `src/platform/AGENTS.md`.
+
 - **Hardening is applied at startup, before any network socket is opened.**
   Why: this ordering closes the window during which the server would otherwise be reachable
   without seccomp/ASLR/other OS-level protections active — hardening that gets applied after

@@ -219,6 +219,21 @@ shell = find_program('sh')
     timeout: 90,
   )
 
+  # No shipped executable may name the old hardening opt-out, and only the test
+  # executables may leave their process unhardened (CASA 6.2.1, ADR-0884).
+  hardening_opt_out_targets = [server_exe, federation_worker_exe]
+  hardening_opt_out_targets += thumbnail_worker_exe
+  hardening_opt_out_args = [meson.project_source_root() / 'tests' / 'tooling' / 'test_hardening_opt_out.py']
+  foreach shipped : hardening_opt_out_targets
+    hardening_opt_out_args += shipped.full_path()
+  endforeach
+  test(
+    'hardening-opt-out-tooling',
+    python,
+    args: hardening_opt_out_args,
+    depends: hardening_opt_out_targets,
+  )
+
   test(
     'check-elf-hardening-tooling',
     python,
@@ -338,6 +353,7 @@ shell = find_program('sh')
     'merovingian-unit-tests',
     sources: files(
       'unit/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'unit/test_password_hash_cost.cpp',
@@ -579,6 +595,7 @@ shell = find_program('sh')
       'unit/test_runtime_database.cpp',
       'unit/test_runtime_federation.cpp',
       'unit/test_runtime_hardening.cpp',
+      'unit/test_test_only_process_hardening.cpp',
       'unit/test_runtime_listeners.cpp',
       'unit/test_runtime_signing_key_store.cpp',
       'unit/test_runtime_media.cpp',
@@ -732,6 +749,7 @@ shell = find_program('sh')
     'merovingian-conformance-tests',
     sources: files(
       'conformance/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'conformance/test_account_data_conformance.cpp',
@@ -886,6 +904,7 @@ shell = find_program('sh')
     'merovingian-integration-tests',
     sources: files(
       'integration/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'integration/test_appservice_delivery_flow.cpp',
@@ -1187,6 +1206,7 @@ shell = find_program('sh')
       'merovingian-live-integration-tests',
       sources: files(
         'integration/test_main.cpp',
+        'support/UnhardenedTestProcess.cpp',
         'integration/test_live_synapse_federation.cpp',
       ),
       include_directories: inc,
@@ -1202,6 +1222,7 @@ shell = find_program('sh')
       'merovingian-load-tests',
       sources: files(
         'integration/test_main.cpp',
+        'support/UnhardenedTestProcess.cpp',
         'integration/test_runtime_lock_soak_flow.cpp',
       ),
       include_directories: inc,

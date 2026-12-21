@@ -111,6 +111,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   package, rather than skipping it, reading it as unfixed or crashing (ADR-0883).
 * An Alpine advisory bounded only by `last_affected` or a finite `limit` fails closed as one with no known fix, not
   as a fixed one, and its message names no release to move to (ADR-0883).
+* `merovingian-server` ignores `MEROVINGIAN_TEST_DISABLE_HARDENING` and always applies its runtime hardening; only a
+  test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0884).
 
 ## Bug fixes
 
@@ -241,7 +243,8 @@ is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, b
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
 merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
 `server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
-86400 or less before upgrading.
+86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
+hand no longer needs it.
 
 # Version 1.1.2
 
