@@ -2562,6 +2562,13 @@ server {
 }
 ```
 
+nginx agrees the TLS version before it knows which `server_name` the client
+asked for, so it may use the `ssl_protocols` of the socket's default server. If
+other sites share `:443` or `:8448` with Merovingian, set `ssl_protocols TLSv1.3;`
+on that socket's default server too, or give Merovingian its own socket. Then
+check the result with the TLS test under [Smoke test for every
+proxy](#smoke-test-for-every-proxy).
+
 **Apache** serves the discovery files from static files — create them once
 before reloading:
 
@@ -3024,12 +3031,16 @@ origin_rules:
 ssl: strict   # "Full (strict)": Cloudflare verifies the origin's certificate
 ```
 
-Set the TLS minimum separately; the block above does not carry it. In the
+Set the TLS minimum separately; the block above does not carry it. Also turn on
+**SSL/TLS → Edge Certificates → Always Use HTTPS**: in Full (strict) mode
+Cloudflare reaches the origin with the visitor's own scheme, so a plain-HTTP
+visitor request otherwise reaches the origin's port 80 in cleartext. The nginx
+`301` on port 80 stays as a fallback. In the
 dashboard, set **SSL/TLS → Edge Certificates → Minimum TLS Version** to
 **TLS 1.3**; through the API or Terraform it is the zone setting
 `min_tls_version` with the value `"1.3"`. That covers clients reaching
-Cloudflare. Cloudflare's own connection to the origin is held to TLS 1.3 by the
-origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
+Cloudflare. For HTTPS requests, Cloudflare's own connection to the origin is
+held to TLS 1.3 by the origin: the nginx example above accepts TLS 1.3 only (ADR-0880). So the origin
 rules send traffic to nginx's `:443` and `:8448`, never straight to Merovingian's
 cleartext loopback ports. Cloudflare proxies only a fixed list of ports: check
 that list for 8448, and if it is not there, serve federation through
@@ -3046,7 +3057,17 @@ connections from Cloudflare.
 
 ### Smoke test for every proxy
 
-After deploying, run this from the host that resolves
+After deploying, first check the TLS minimum on each public port. The TLS 1.2 attempt MUST fail
+and the TLS 1.3 attempt MUST succeed:
+
+```sh
+for port in 443 8448; do
+    openssl s_client -connect matrix.example.org:$port -servername matrix.example.org -tls1_2 </dev/null
+    openssl s_client -connect matrix.example.org:$port -servername matrix.example.org -tls1_3 </dev/null
+done
+```
+
+Then run this from the host that resolves
 `matrix.example.org`. The 200 response MUST include the
 `Access-Control-Allow-Origin` line; if it does not, the browser will
 block the preflight and Element will fail to join a room.
