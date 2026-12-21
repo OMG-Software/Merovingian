@@ -146,6 +146,12 @@ shell = find_program('sh')
   )
 
   test(
+    'shipped-doc-links-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_shipped_doc_links.py'],
+  )
+
+  test(
     'packages-workflow-tooling',
     python,
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_packages_workflow.py'],

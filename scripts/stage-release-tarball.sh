@@ -10,7 +10,9 @@
 # <prefix>/bin and libexec/merovingian/ what it installs to
 # <prefix>/libexec/merovingian. The server and the thumbnail worker look for
 # their helpers under the build's own <prefix>/libexec/merovingian, so the
-# prefix is recorded in PACKAGE_ROOT/INSTALL-PREFIX.
+# prefix is recorded in PACKAGE_ROOT/INSTALL-PREFIX. The docs, and the list of
+# them, come from stage_release_docs.py (ADR-0881); PYTHON names its
+# interpreter (default python3).
 #
 # Refuses (exit 1) when PACKAGE_ROOT already exists or any of the four
 # executables a release must carry is missing. Re-runnable once PACKAGE_ROOT
@@ -49,7 +51,6 @@ done
 mkdir -p "${package_root}/bin" \
     "${package_root}/libexec/merovingian" \
     "${package_root}/config" \
-    "${package_root}/docs" \
     "${package_root}/packaging/deb" \
     "${package_root}/packaging/rpm" \
     "${package_root}/packaging/freebsd" \
@@ -63,8 +64,6 @@ cp -p "${installed_prefix}/bin/"* "${package_root}/bin/"
 cp -p "${installed_prefix}/libexec/merovingian/"* "${package_root}/libexec/merovingian/"
 printf '%s\n' "$prefix" > "${package_root}/INSTALL-PREFIX"
 cp config/merovingian.conf.example config/livekit.yaml.example "${package_root}/config/"
-cp LICENSE README.md "${package_root}/"
-cp docs/user-manual.md docs/release-process.md docs/security-review-checklist.md "${package_root}/docs/"
 cp packaging/systemd/merovingian.service packaging/systemd/merovingian-livekit.service \
     "${package_root}/packaging/systemd/"
 cp packaging/openrc/merovingian packaging/openrc/merovingian-livekit "${package_root}/packaging/openrc/"
@@ -76,6 +75,8 @@ cp packaging/freebsd/+MANIFEST "${package_root}/packaging/freebsd/"
 cp packaging/openbsd/DESCR packaging/openbsd/PLIST "${package_root}/packaging/openbsd/"
 cp packaging/netbsd/Makefile "${package_root}/packaging/netbsd/"
 rm -rf "$staging"
+# Last, so links to the files staged above stay relative (ADR-0881).
+"${PYTHON:-python3}" "$(dirname "$0")/stage_release_docs.py" "$package_root"
 
 printf 'Staged %s from %s (install prefix %s):\n' "$package_root" "$build_dir" "$prefix"
 find "${package_root}/bin" "${package_root}/libexec" -type f | sort

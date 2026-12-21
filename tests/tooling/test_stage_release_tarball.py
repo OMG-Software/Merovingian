@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +15,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = REPO_ROOT / "scripts" / "stage-release-tarball.sh"
 SH = shutil.which("sh")
 
-# The files the script copies from the checkout besides the binaries.
+# The files the script copies from the checkout besides the binaries. The docs
+# come from scripts/stage_release_docs.py, which reads this repository's own
+# (ADR-0881); shipped-doc-links-tooling checks them.
 CHECKOUT_FILES = (
     "config/merovingian.conf.example", "config/livekit.yaml.example", "LICENSE", "README.md",
     "docs/user-manual.md", "docs/release-process.md", "docs/security-review-checklist.md",
@@ -71,7 +74,7 @@ class StageReleaseTarballTests(unittest.TestCase):
         self.path = f"{tools}{os.pathsep}{os.environ.get('PATH', '')}"
 
     def stage(self, installed: tuple[str, ...], package_root: str = "pkg") -> subprocess.CompletedProcess[str]:
-        env = dict(os.environ, PATH=self.path, FAKE_MESON_INSTALL=" ".join(installed))
+        env = dict(os.environ, PATH=self.path, PYTHON=sys.executable, FAKE_MESON_INSTALL=" ".join(installed))
         return subprocess.run([SH, str(SCRIPT), "build", package_root], cwd=self.work, env=env,
                               capture_output=True, text=True, check=False)
 

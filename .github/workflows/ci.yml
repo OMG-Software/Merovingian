@@ -124,10 +124,11 @@ jobs:
 
       - name: Stage CI artifacts
         run: |
-          mkdir -p artifacts/bin artifacts/config artifacts/docs
+          mkdir -p artifacts/bin artifacts/config
           cp build/src/merovingian-server artifacts/bin/
           cp config/merovingian.conf.example artifacts/config/
-          cp README.md docs/user-manual.md docs/security-review-checklist.md artifacts/docs/
+          # The shipped docs and their links come from one script (ADR-0881).
+          python3 scripts/stage_release_docs.py artifacts
           tar -C artifacts -czf merovingian-ci-artifacts.tar.gz .
 
       - name: Upload CI artifacts
@@ -711,6 +712,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Stage the CI artifact's config and docs
+        # On the host, which has python3, before the VM action syncs the workspace into the
+        # guest; the guest adds the binary and packs the artifact. The shipped docs and their
+        # links come from one script (ADR-0881).
+        run: |
+          mkdir -p artifacts/config
+          cp config/merovingian.conf.example artifacts/config/
+          python3 scripts/stage_release_docs.py artifacts
+
       - name: Build on FreeBSD
         uses: vmactions/freebsd-vm@c46abacb49f09938ca4e1702d15d836285d694cc # v1.5.9
         with:
@@ -736,10 +746,9 @@ jobs:
                 echo "::endgroup::"
                 exit 1
             fi
-            mkdir -p artifacts/bin artifacts/config artifacts/docs
+            # The config and docs were staged on the host, before the VM started.
+            mkdir -p artifacts/bin
             cp build/src/merovingian-server artifacts/bin/
-            cp config/merovingian.conf.example artifacts/config/
-            cp README.md docs/user-manual.md docs/security-review-checklist.md artifacts/docs/
             tar -C artifacts -czf merovingian-freebsd-artifacts.tar.gz .
             # The VM action copies the workspace back over one connection. Without the
             # build tree that is megabytes, not gigabytes.
@@ -764,6 +773,15 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+
+      - name: Stage the CI artifact's config and docs
+        # On the host, which has python3, before the VM action syncs the workspace into the
+        # guest; the guest adds the binary and packs the artifact. The shipped docs and their
+        # links come from one script (ADR-0881).
+        run: |
+          mkdir -p artifacts/config
+          cp config/merovingian.conf.example artifacts/config/
+          python3 scripts/stage_release_docs.py artifacts
 
       - name: Build and test on OpenBSD
         uses: vmactions/openbsd-vm@f1ca8bc8ecc5b6ef7218e5b914836e067e1546d3 # v1.4.9
@@ -795,10 +813,9 @@ jobs:
                 echo "::endgroup::"
                 exit 1
             fi
-            mkdir -p artifacts/bin artifacts/config artifacts/docs
+            # The config and docs were staged on the host, before the VM started.
+            mkdir -p artifacts/bin
             cp build/src/merovingian-server artifacts/bin/
-            cp config/merovingian.conf.example artifacts/config/
-            cp README.md docs/user-manual.md docs/security-review-checklist.md artifacts/docs/
             tar -C artifacts -czf merovingian-openbsd-artifacts.tar.gz .
             # The VM action copies the workspace back over one connection. Without the
             # build tree that is megabytes, not gigabytes.
@@ -860,6 +877,15 @@ jobs:
         with:
           path: netbsd-packages
           key: netbsd-packages-${{ env.NETBSD_RELEASE }}-${{ env.NETBSD_ARCH }}-${{ hashFiles('netbsd-packages.lock') }}
+
+      - name: Stage the CI artifact's config and docs
+        # On the host, which has python3, before the VM action syncs the workspace into the
+        # guest; the guest adds the binary and packs the artifact. The shipped docs and their
+        # links come from one script (ADR-0881).
+        run: |
+          mkdir -p artifacts/config
+          cp config/merovingian.conf.example artifacts/config/
+          python3 scripts/stage_release_docs.py artifacts
 
       - name: Build and test on NetBSD
         uses: vmactions/netbsd-vm@c8a0d7ddb84619a7a8cc4e652efa7950b3fd9f92 # v1.5.2
@@ -963,10 +989,9 @@ jobs:
                 echo "::endgroup::"
                 exit 1
             fi
-            mkdir -p artifacts/bin artifacts/config artifacts/docs
+            # The config and docs were staged on the host, before the VM started.
+            mkdir -p artifacts/bin
             cp build/src/merovingian-server artifacts/bin/
-            cp config/merovingian.conf.example artifacts/config/
-            cp README.md docs/user-manual.md docs/security-review-checklist.md artifacts/docs/
             tar -C artifacts -czf merovingian-netbsd-artifacts.tar.gz .
             # The VM action copies the workspace back over one connection. Without the
             # build tree that is megabytes, not gigabytes.
