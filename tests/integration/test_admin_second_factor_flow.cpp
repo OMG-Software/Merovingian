@@ -19,6 +19,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/crypto/AdminTotpSecret.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/crypto/Totp.hpp"
 #include "merovingian/database/PersistentAuditEvent.hpp"
@@ -690,6 +691,91 @@ SCENARIO("Deactivation deletes the administrator's secret in its own transaction
     }
 }
 
+SCENARIO("A step-up and an enrolment fail closed when the store or the sealed secret fails",
+         "[g3][admin-mfa][security]")
+{
+    GIVEN("a file-backed SQLite store with an enrolled administrator")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-admin-mfa-faults", ".sqlite3");
+        auto database = merovingian::config::DatabaseConfig{};
+        database.backend = merovingian::config::DatabaseBackend::sqlite;
+        database.sqlite_path = path.string();
+        auto const config = make_config(database);
+        {
+            auto world = make_world(config);
+            auto& runtime = world.started.runtime;
+            auto& rows = runtime.homeserver.database.persistent_store.admin_totp_secrets;
+
+            WHEN("the used step cannot be recorded")
+            {
+                auto const code =
+                    merovingian::tests::next_admin_second_factor_code(runtime.homeserver, "@admin:example.org");
+                auto const last_used_before = rows.find("@admin:example.org")->second.last_used_step;
+                auto fault = merovingian::tests::SqliteInsertFault{path, "admin_totp_secrets", "fail_admin_totp_step",
+                                                                    {}, "UPDATE"};
+                auto const response = step_up(runtime, world.admin, code);
+
+                THEN("the step-up is a 500, the step is not spent, and the session holds no authority")
+                {
+                    REQUIRE(response.status == 500U);
+                    REQUIRE(response.body.find("the step cannot be recorded") != std::string::npos);
+                    REQUIRE(rows.find("@admin:example.org")->second.last_used_step == last_used_before);
+                    REQUIRE(audit_rows_of(runtime, "admin.mfa_verified") == 0U);
+                    REQUIRE(admin_send(runtime, "GET", audit_path, world.admin).status == 403U);
+                }
+
+                AND_WHEN("the fault is lifted and the same code is sent again")
+                {
+                    fault.clear();
+
+                    THEN("the code steps the session up")
+                    {
+                        REQUIRE(step_up(runtime, world.admin, code).status == 200U);
+                        REQUIRE(admin_send(runtime, "GET", audit_path, world.admin).status == 200U);
+                    }
+                }
+            }
+
+            WHEN("the stored secret does not open under the master key")
+            {
+                auto const code =
+                    merovingian::tests::next_admin_second_factor_code(runtime.homeserver, "@admin:example.org");
+                rows.find("@admin:example.org")->second.sealed_secret =
+                    std::string{merovingian::crypto::admin_totp_storage_prefix} + "AAAA";
+                auto const response = step_up(runtime, world.admin, code);
+
+                THEN("the step-up is a 500, never a grant, and no failure is counted against the administrator")
+                {
+                    REQUIRE(response.status == 500U);
+                    REQUIRE(response.body.find("second factor unavailable") != std::string::npos);
+                    REQUIRE(audit_rows_of(runtime, "admin.mfa_failed") == 0U);
+                    REQUIRE(admin_send(runtime, "GET", audit_path, world.admin).status == 403U);
+                }
+            }
+
+            WHEN("a new administrator's secret cannot be stored")
+            {
+                REQUIRE(
+                    merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, "second", std::string{password})
+                        .ok);
+                auto fault =
+                    merovingian::tests::SqliteInsertFault{path, "admin_totp_secrets", "fail_admin_totp_insert"};
+                auto const enrolled = enrol(runtime, "second");
+
+                THEN("the enrolment is a 500 and nothing is stored, though the URI was delivered")
+                {
+                    REQUIRE(enrolled.result.status == 500U);
+                    REQUIRE(enrolled.result.reason == "the secret cannot be stored");
+                    REQUIRE_FALSE(rows.contains("@second:example.org"));
+                    REQUIRE(audit_rows_of(runtime, "admin.totp_enrolled") == 0U);
+                }
+            }
+        }
+        std::error_code ignored;
+        std::filesystem::remove(path, ignored);
+    }
+}
+
 SCENARIO("The scrape token reads metrics and health on the admin listener and nothing else", "[g3][scrape-token]")
 {
     GIVEN("a server configured with a scrape token file")
@@ -760,6 +846,25 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
             THEN("the second factor is needed")
             {
                 REQUIRE(response.status == 403U);
+            }
+        }
+    }
+
+    GIVEN("a scrape token file whose token is too short or holds a space")
+    {
+        auto const contents = GENERATE(std::string{"short-token"},
+                                       std::string{"scrape-0123456789abcdef 0123456789abcdef"});
+        auto config = make_config();
+        auto const token_file = owner_only_file(contents);
+        config.listeners().admin.metrics_token_file = token_file.string();
+
+        WHEN("the server starts")
+        {
+            auto const started = merovingian::homeserver::start_client_server(config);
+
+            THEN("it refuses to start")
+            {
+                REQUIRE_FALSE(started.started);
             }
         }
     }

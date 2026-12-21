@@ -353,6 +353,7 @@ shell = find_program('sh')
       'unit/test_config_login_token.cpp',
       'unit/test_config_admin_listener.cpp',
       'unit/test_admin_step_up_table.cpp',
+      'unit/test_admin_totp_row_text.cpp',
       'unit/test_config_defaults.cpp',
       'unit/test_config_email.cpp',
       'unit/test_token_lifetime_policy.cpp',

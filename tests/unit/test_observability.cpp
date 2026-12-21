@@ -30,6 +30,7 @@
 #include <chrono>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -147,6 +148,21 @@ SCENARIO("The second-factor step-up is an operator route", "[observability][admi
                 REQUIRE(post.matched);
                 REQUIRE(post.route.operation == merovingian::observability::AdminOperation::mfa_step_up);
                 REQUIRE_FALSE(get.matched);
+            }
+        }
+
+        WHEN("the step-up operation and the private TLS surface are named for a log line")
+        {
+            auto const operation =
+                std::string_view{merovingian::observability::admin_operation_name(
+                    merovingian::observability::AdminOperation::mfa_step_up)};
+            auto const surface = std::string_view{merovingian::observability::admin_surface_name(
+                merovingian::observability::AdminSurface::private_https)};
+
+            THEN("each has its own stable name")
+            {
+                REQUIRE(operation == "mfa_step_up");
+                REQUIRE(surface == "private_https");
             }
         }
     }

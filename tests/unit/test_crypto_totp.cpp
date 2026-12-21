@@ -280,3 +280,41 @@ SCENARIO("A sealed administrator TOTP secret does not open with another key or w
         }
     }
 }
+
+SCENARIO("An administrator TOTP secret is neither sealed nor opened from refused input", "[crypto][totp][secretbox]")
+{
+    GIVEN("a master key file, a 32-byte secret and a 16-byte secret")
+    {
+        auto const key_file = merovingian::tests::master_key_file();
+        auto const secret = merovingian::crypto::generate_admin_totp_secret();
+        REQUIRE(secret.has_value());
+        auto const short_secret = std::vector<std::uint8_t>(16U, std::uint8_t{0x5AU});
+
+        WHEN("an empty secret is sealed, or a secret is sealed under a key file that does not exist")
+        {
+            auto const empty = merovingian::crypto::seal_admin_totp_secret({}, key_file);
+            auto const missing = merovingian::crypto::seal_admin_totp_secret(
+                value_of(secret).bytes(), key_file + ".missing");
+
+            THEN("nothing is sealed")
+            {
+                REQUIRE_FALSE(empty.has_value());
+                REQUIRE_FALSE(missing.has_value());
+            }
+        }
+
+        WHEN("stored text with the prefix but no base64 after it, or a sealed secret of the wrong length, is opened")
+        {
+            auto const not_base64 = std::string{merovingian::crypto::admin_totp_storage_prefix} + "not base64!";
+            auto const sealed_short = merovingian::crypto::seal_admin_totp_secret(short_secret, key_file);
+            REQUIRE(sealed_short.has_value());
+
+            THEN("neither opens: only a 32-byte secret is an administrator's secret")
+            {
+                REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(not_base64, key_file).has_value());
+                REQUIRE_FALSE(
+                    merovingian::crypto::open_admin_totp_secret(value_of(sealed_short), key_file).has_value());
+            }
+        }
+    }
+}

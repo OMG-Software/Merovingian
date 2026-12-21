@@ -10,6 +10,8 @@
 #include "merovingian/config/ConfigValidationFinding.hpp"
 #include "merovingian/config/DatabaseConfig.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
+#include "merovingian/config/ReloadChange.hpp"
+#include "merovingian/config/ReloadPlan.hpp"
 #include "merovingian/config/ReloadPolicy.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
@@ -241,6 +243,7 @@ SCENARIO("The admin listener never shares a bind with the client or federation l
             Case{"[::]:8010",              "127.0.0.1:8010"},
             Case{"localhost:8010",         "127.0.0.1:8010"},
             Case{"127.000.000.001:8010",   "127.0.0.1:8010"},
+            Case{"[::ffff:127.0.0.1]:8010", "127.0.0.1:8010"},
         };
 
         WHEN("they are validated")
@@ -311,6 +314,41 @@ SCENARIO("Changing an admin listener key needs a restart", "[config][admin][g3][
                     INFO(key);
                     REQUIRE(merovingian::config::reload_policy_for_key(key) ==
                             merovingian::config::ReloadPolicy::restart_required);
+                }
+            }
+        }
+    }
+
+    GIVEN("a config in which one listeners.admin key at a time differs from the defaults")
+    {
+        using Admin = merovingian::config::AdminListenerConfig;
+        struct Change final
+        {
+            std::string_view key;
+            void (*apply)(Admin&);
+        };
+        auto const changes = std::array{
+            Change{"listeners.admin.enabled", [](Admin& admin) { admin.enabled = !admin.enabled; }},
+            Change{"listeners.admin.bind", [](Admin& admin) { admin.bind = "[::1]:8011"; }},
+            Change{"listeners.admin.tls", [](Admin& admin) { admin.tls = !admin.tls; }},
+            Change{"listeners.admin.tls_certificate_file", [](Admin& admin) { admin.tls_certificate_file = "/c.pem"; }},
+            Change{"listeners.admin.tls_private_key_file", [](Admin& admin) { admin.tls_private_key_file = "/k.pem"; }},
+            Change{"listeners.admin.metrics_token_file", [](Admin& admin) { admin.metrics_token_file = "/token.txt"; }},
+        };
+
+        WHEN("a reload plan is built against the defaults")
+        {
+            THEN("the plan names that key, and only that key, as needing a restart")
+            {
+                for (auto const& change : changes)
+                {
+                    auto listeners = merovingian::config::ListenersConfig{};
+                    change.apply(listeners.admin);
+                    auto const plan = merovingian::config::build_reload_plan(config_with({}), config_with(listeners));
+                    INFO(change.key);
+                    REQUIRE(plan.changes().size() == 1U);
+                    REQUIRE(plan.changes().front().key == change.key);
+                    REQUIRE(plan.changes().front().policy == merovingian::config::ReloadPolicy::restart_required);
                 }
             }
         }
