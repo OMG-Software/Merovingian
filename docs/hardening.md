@@ -70,7 +70,7 @@ own primitives.
 * Passwords are hashed with Argon2id
   (`crypto_pwhash_str` / `crypto_pwhash_str_verify`). Registration tokens are
   256-bit random values that the server mints and that expire within 48 hours;
-  the database keeps only a keyed BLAKE2b hash of each (ADR-0880).
+  the database keeps only a keyed BLAKE2b hash of each (ADR-0881).
 * Access-token HMAC and signing-secret encryption keys are derived from the
   operator's master key with domain-separated libsodium generic hashes
   (`crypto_generichash`).

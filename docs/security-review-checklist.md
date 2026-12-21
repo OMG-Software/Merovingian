@@ -10,7 +10,7 @@ Use this checklist for every release candidate.
 - Token comparisons avoid early-exit secret comparison.
 - Public registration requires `security.registration.require_token=true` and a
   registration token an administrator minted, which expires within 48 hours and
-  is stored only as a keyed hash (ADR-0880). No change adds a token that does not
+  is stored only as a keyed hash (ADR-0881). No change adds a token that does not
   expire or a setting that widens the cap.
 - Admin bootstrap is explicit and cannot be claimed by enabling public
   registration.

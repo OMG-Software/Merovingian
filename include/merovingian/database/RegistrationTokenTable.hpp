@@ -17,7 +17,7 @@ namespace merovingian::database
 {
 
 // The most rows `registration_tokens` holds. A mint first drops every row that can no longer register, so the cap
-// counts tokens that are still usable; a mint past it is refused, never an eviction (ADR-0880).
+// counts tokens that are still usable; a mint past it is refused, never an eviction (ADR-0881).
 inline constexpr auto max_registration_tokens = std::size_t{1024U};
 // Caps on a row's text fields, enforced where a row is stored and where it is read back.
 inline constexpr auto max_registration_token_id_bytes = std::size_t{64U};
@@ -33,7 +33,7 @@ inline constexpr auto max_registration_token_creator_bytes = std::size_t{255U};
 [[nodiscard]] auto registration_token_is_live(PersistentRegistrationToken const& row, std::uint64_t now_ms) noexcept
     -> bool;
 
-// The in-memory copy of `registration_tokens` (migration 006, ADR-0880). The class owns the rows and shows them
+// The in-memory copy of `registration_tokens` (migration 006, ADR-0881). The class owns the rows and shows them
 // read-only, so a writer that bypasses it does not compile and its indexes cannot drift from the rows. Indexes: by
 // token ID and by token hash. The table has no lock: in main the caller holds `runtime.mutex`. A pointer it returns is
 // valid until the next write. Copy and move are defaulted: the indexes hold positions into the vector.

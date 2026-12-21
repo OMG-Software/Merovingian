@@ -2508,7 +2508,7 @@ classes); an empty password never passes and validation refuses a zero minimum; 
 CRITICAL on every start and needs a restart, so a reload cannot loosen it unannounced; the failed-login throttle
 (AUTH-2) still bounds guessing. Residual risk: a deliberately weakened policy is the operator's choice.
 
-### A registration token that never expired (1.1.3, CASA G1, ADR-0880)
+### A registration token that never expired (1.1.3, CASA G1, ADR-0881)
 
 - **Threat:** the one registration token in `security.registration.token_file`, written by the packages at install
   time, never expired and had no use limit. Anyone who once saw it (a leaked message, a backup, a former operator)

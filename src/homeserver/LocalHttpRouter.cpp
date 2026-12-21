@@ -6419,7 +6419,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
             observability_headers(correlation, reply.json ? "application/json" : "text/plain; charset=utf-8"));
     }
     // GET and POST /_merovingian/admin/registration_tokens and DELETE /_merovingian/admin/registration_tokens/{tokenId}
-    // (ADR-0880). Authentication first, so a caller who is not an administrator learns nothing about which tokens
+    // (ADR-0881). Authentication first, so a caller who is not an administrator learns nothing about which tokens
     // exist; the handlers run here under runtime.mutex and make no network call.
     if (is_admin_operation(observability::AdminOperation::registration_token_list) ||
         is_admin_operation(observability::AdminOperation::registration_token_mint) ||

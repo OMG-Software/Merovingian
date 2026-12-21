@@ -33,12 +33,12 @@ namespace merovingian::auth
 [[nodiscard]] auto hash_access_token_v4(std::string_view token, merovingian::crypto::TokenHmacKey const& key)
     -> std::optional<std::string>;
 
-// The prefix of every stored registration-token hash (ADR-0880).
+// The prefix of every stored registration-token hash (ADR-0881).
 inline constexpr auto registration_token_hash_prefix = std::string_view{"registration-token-hash:v1:"};
 
 // Hash a registration token with the v4 master-key-derived key, under its own domain label, so the digest of a
 // registration token never equals the digest of an access token with the same text. The token is a 256-bit secret
-// the server drew, so a keyed hash is enough; it is not a password and needs no Argon2id (ADR-0880). Nullopt for an
+// the server drew, so a keyed hash is enough; it is not a password and needs no Argon2id (ADR-0881). Nullopt for an
 // empty token or a failed hash.
 [[nodiscard]] auto hash_registration_token(std::string_view token, merovingian::crypto::TokenHmacKey const& key)
     -> std::optional<std::string>;

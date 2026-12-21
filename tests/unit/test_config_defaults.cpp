@@ -518,7 +518,7 @@ SCENARIO("Config validation rejects token-protected registration without token f
             };
             auto const findings = merovingian::config::validate(config);
 
-            THEN("no finding asks for a token file: tokens are minted by an administrator and expire (ADR-0880)")
+            THEN("no finding asks for a token file: tokens are minted by an administrator and expire (ADR-0881)")
             {
                 REQUIRE(std::ranges::none_of(findings, [](auto const& finding) {
                     return finding.field.starts_with("security.registration");

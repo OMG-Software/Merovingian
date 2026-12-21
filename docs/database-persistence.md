@@ -177,7 +177,7 @@ value. Test fixtures that do not exercise persistence select it through
     exactly, and a malformed duration; a duration whose delayed event is missing or finalised is ignored. The count is
     `PersistentStore::sticky_event_rows_skipped_at_load`, logged once at start-up as
     `sticky_events.rows_skipped_at_load`.
-- Version `6` (`registration_tokens`, 1.1.3, ADR-0880) adds the table behind administrator-minted registration tokens
+- Version `6` (`registration_tokens`, 1.1.3, ADR-0881) adds the table behind administrator-minted registration tokens
   that expire, and changes no existing table:
   - `registration_tokens` (`token_id TEXT PRIMARY KEY`, then `token_hash`, `created_by`, `created_ms`, `expires_ms`,
     `uses_allowed` and `uses_completed`, all `TEXT NOT NULL`; the times are wall-clock milliseconds since the epoch and

@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G1 (CASA 1.1.2, ASVS 2.3.1; ADR-0880): registration tokens are minted by an administrator, expire within 48 hours,
+// G1 (CASA 1.1.2, ASVS 2.3.1; ADR-0881): registration tokens are minted by an administrator, expire within 48 hours,
 // may carry a use limit, and can be revoked. These scenarios drive the operator routes and `POST /register` through the
 // client-server stack, and pin the token clock with `test_registration_token_clock_ms`, never with a sleep.
 #include "../support/InMemoryDatabaseConfig.hpp"

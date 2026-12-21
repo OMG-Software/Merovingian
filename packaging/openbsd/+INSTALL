@@ -25,7 +25,7 @@ POST-INSTALL)
     install -d -o merovingian -g merovingian -m 0750 /var/db/merovingian
     install -d -o merovingian -g merovingian -m 0750 /var/log/merovingian
 
-    # Registration tokens are minted by an operator and expire (ADR-0880): the
+    # Registration tokens are minted by an operator and expire (ADR-0881): the
     # package no longer writes one. Tell the operator about a token file left
     # by an older package; the server refuses to start while the config names it.
     if [ -f "/etc/merovingian/registration-token" ]; then

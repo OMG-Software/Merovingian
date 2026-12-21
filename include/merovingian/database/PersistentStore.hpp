@@ -608,7 +608,7 @@ struct PersistentStore final
     // expired, and a duration whose delayed event is missing or finalised, are not counted: they are dropped, not
     // malformed. The rows stay in the database. The homeserver warns once at start-up when this is not zero.
     std::size_t sticky_event_rows_skipped_at_load{0U};
-    // Migration 006 (ADR-0880): `registration_tokens`, the registration tokens an administrator minted. Read and write
+    // Migration 006 (ADR-0881): `registration_tokens`, the registration tokens an administrator minted. Read and write
     // through RegistrationTokenStore.hpp; it has no lock of its own, so in main `runtime.mutex` serialises it. The
     // federation worker never holds it.
     RegistrationTokenTable registration_tokens{};

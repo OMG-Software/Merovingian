@@ -90,7 +90,7 @@ namespace
     security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
     security.registration.enabled = true;
     security.registration.require_token = true;
-    // Registration tokens are minted, not read from a file (ADR-0880); the test seed stores this one.
+    // Registration tokens are minted, not read from a file (ADR-0881); the test seed stores this one.
     security.registration.test_seed_token = std::string{registration_token};
     return {
         merovingian::config::ServerConfig{},

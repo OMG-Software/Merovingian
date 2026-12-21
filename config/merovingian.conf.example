@@ -241,7 +241,7 @@ listeners.max_queued_connections=1024
 # POST /_merovingian/admin/registration_tokens; it expires within 48 hours
 # (24 by default) and may carry a use limit. Only its keyed hash is stored.
 # The security.registration.token_file key of earlier releases is retired: the
-# server refuses to start while it is set (ADR-0880).
+# server refuses to start while it is set (ADR-0881).
 #
 # WEAKENING: enabled=true with require_token=false is OPEN registration.
 # Anyone who can reach the client API can create as many accounts as they like,

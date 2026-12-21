@@ -50,7 +50,7 @@ namespace
     constexpr auto sticky_events_version = std::uint32_t{5U};
     constexpr auto sticky_events_name = std::string_view{"sticky_events"};
 
-    // Migration 006 (ADR-0880): migrations/006_registration_tokens.sql records it.
+    // Migration 006 (ADR-0881): migrations/006_registration_tokens.sql records it.
     constexpr auto registration_tokens_version = std::uint32_t{6U};
     constexpr auto registration_tokens_name = std::string_view{"registration_tokens"};
 

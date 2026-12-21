@@ -61,14 +61,14 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
-  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0880).
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0881).
 
 ## Security Fixes
 
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
-  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0880).
+  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0881).
 * The packages no longer write a registration token that never expires, and `security.registration.token_file` is
-  refused at startup (ADR-0880).
+  refused at startup (ADR-0881).
 
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).

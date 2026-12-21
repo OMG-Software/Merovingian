@@ -1522,7 +1522,7 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected boolean value");
             }
         }
-        // ADR-0880: the token file held one registration token that never expired and could be used without limit
+        // ADR-0881: the token file held one registration token that never expired and could be used without limit
         // (CASA 1.1.2). An administrator now mints expiring tokens through /_merovingian/admin/registration_tokens.
         // The key is refused, not ignored, so no long-lived token survives an upgrade unnoticed.
         else if (key == "security.registration.token_file")
@@ -1530,7 +1530,7 @@ namespace
             add_parse_finding(findings, std::string{key},
                               "retired in 1.1.3: registration tokens now expire and are minted with POST "
                               "/_merovingian/admin/registration_tokens; remove this line and delete the token file "
-                              "(ADR-0880)");
+                              "(ADR-0881)");
         }
         // Presence switch.
         else if (key == "presence.enabled")

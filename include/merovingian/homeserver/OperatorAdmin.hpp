@@ -45,7 +45,7 @@ inline constexpr auto operator_account_body_limit = std::size_t{4096U};
 // The largest body the registration-token mint reads: `{"lifetime_ms":...,"uses_allowed":...}`.
 inline constexpr auto operator_registration_token_body_limit = std::size_t{1024U};
 
-// GET and POST /_merovingian/admin/registration_tokens (ADR-0880). GET lists every stored token's public fields
+// GET and POST /_merovingian/admin/registration_tokens (ADR-0881). GET lists every stored token's public fields
 // (never a token or its hash). POST mints one: an optional JSON object with `lifetime_ms` (default 24 hours, 1 minute
 // to 48 hours) and `uses_allowed` (default 0, no limit; at most 100000); the answer is the only place the token
 // appears. `admin_id` is the authenticated administrator. Call under runtime.mutex; no blocking network call is made.

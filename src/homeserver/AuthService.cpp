@@ -1114,7 +1114,7 @@ namespace
 
     // The registration gates every password account passes (ADR-0783), in this order: the registration switch and
     // token requirement, the trust-and-safety registration policy for `client_key`, one use of a live registration
-    // token (claimed under runtime.mutex, released again if make_user fails; ADR-0880), then make_user (user ID,
+    // token (claimed under runtime.mutex, released again if make_user fails; ADR-0881), then make_user (user ID,
     // password policy, reserved, exists, hash, store). Shared by register_local_user and create_local_account.
     [[nodiscard]] auto register_password_account(HomeserverRuntime& runtime, std::string_view localpart,
                                                  std::string_view password, std::string_view registration_token,
@@ -1188,7 +1188,7 @@ namespace
             return make_operation_result(false, {}, decision.reason.code, 403U);
         }
 
-        // ADR-0880: a token is valid only while it is unexpired and not used up. Its use is counted before the
+        // ADR-0881: a token is valid only while it is unexpired and not used up. Its use is counted before the
         // account is made (make_user releases runtime.mutex to hash the password, so two registrations could
         // otherwise both pass a one-use token), and given back if the account is not made.
         auto claimed = std::optional<std::string>{};

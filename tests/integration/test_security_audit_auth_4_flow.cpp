@@ -102,7 +102,7 @@ SCENARIO("register_local_user sheds load when Argon2id admission is full", "[hom
 
         WHEN("a registration whose password must be hashed is submitted while no hash slot is available")
         {
-            // The registration token is checked with a keyed hash, not Argon2id (ADR-0880): the password hash is the
+            // The registration token is checked with a keyed hash, not Argon2id (ADR-0881): the password hash is the
             // Argon2id work this registration needs.
             auto const result = merovingian::homeserver::register_local_user(
                 runtime, "bob", "BobPass99!Battery", std::string{merovingian::tests::registration_token});

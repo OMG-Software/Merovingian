@@ -753,4 +753,4 @@
 * [0877 - CI failure reports print each failed test's section of the Meson log, not a tail of the whole log](0877-ci-failure-reports-print-each-failed-test-not-a-tail-of-the-log.md)
 * [0878 - The documentation takes the outlined-toggle brand's colours and marks](0878-the-documentation-takes-the-outlined-toggle-brand-colours-and-marks.md)
 * [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
-* [0880 - Registration tokens are minted by an administrator, expire within 48 hours and live in the database](0880-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md)
+* [0881 - Registration tokens are minted by an administrator, expire within 48 hours and live in the database](0881-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md)

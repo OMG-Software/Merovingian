@@ -12,7 +12,7 @@ namespace merovingian::tests
 
 inline constexpr auto registration_token = std::string_view{"test-registration-token"};
 
-// Registration tokens live in the database and expire (ADR-0880). A test registers with this known token, which
+// Registration tokens live in the database and expire (ADR-0881). A test registers with this known token, which
 // start_runtime seeds as an ordinary token (24-hour lifetime, no use limit) through the test-only
 // `RegistrationSecurityConfig::test_seed_token`, which no configuration file can set.
 inline auto enable_token_registration(config::SecurityConfig& security) -> void

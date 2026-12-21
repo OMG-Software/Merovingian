@@ -224,7 +224,7 @@ production-gated.
   traffic arrives. `query_user`/`query_room_alias` are invoked from
   `src/homeserver/ClientServerRuntime.cpp` when a lookup misses local state.
 - Unit coverage for identity validation, account lock/suspension behavior, password policy, token activity, and log redaction.
-- Registration tokens that expire (CASA 1.1.2, ADR-0880). A server administrator mints each token
+- Registration tokens that expire (CASA 1.1.2, ADR-0881). A server administrator mints each token
   with `POST /_merovingian/admin/registration_tokens` (`mint_registration_token` in
   `src/homeserver/RegistrationTokens.cpp`): 32 random bytes, returned once as 43 characters of
   URL-safe base64, inside the spec's opaque-identifier grammar. Every token has an expiry: 24 hours
@@ -1020,7 +1020,7 @@ The boundary establishes these guarantees:
 - Persisted key material is represented as server-blind sensitive JSON payloads
   and is not logged through prepared-statement summaries.
 - Registration tokens are kept only as a keyed hash in the database, expire
-  within 48 hours and may carry a use limit (ADR-0880). The token is shown once,
+  within 48 hours and may carry a use limit (ADR-0881). The token is shown once,
   in the mint answer; no log line, audit row or list answer holds it.
 - OpenID tokens (`POST /user/{userId}/openid/request_token`) are hashed and
   persisted in a table structurally disjoint from `access_tokens`, with
@@ -1140,7 +1140,7 @@ Phase 5a adds what the authorisation pages of phase 5b call; no route serves the
 - **Account creation** (`create_local_account`, ADR-0783) makes `POST /register`'s username checks and every
   registration gate, with the caller's client key given to the registration policy, and creates no device, token or
   session. `POST /register` calls it with `127.0.0.1`, the address its policy has always been judged for. The
-  registration token is checked and counted as for `POST /register` (ADR-0880): a successful account creation spends
+  registration token is checked and counted as for `POST /register` (ADR-0881): a successful account creation spends
   one use, and a refused one gives it back.
 - **Form posts** are accepted only from this server's origin (`oauth::form_post_origin_is_accepted`, ADR-0784), the
   pages send `Referrer-Policy: same-origin`, and the query of an OAuth request is never logged (ADR-0786).

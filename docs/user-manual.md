@@ -452,7 +452,7 @@ Rejected cases include:
 - a TLS listener without certificate/private-key paths, or a missing/unsafe
   configured certificate or private-key file
 - open registration without a token requirement
-- the retired key `security.registration.token_file` (1.1.3, ADR-0880): remove
+- the retired key `security.registration.token_file` (1.1.3, ADR-0881): remove
   it, delete the token file and mint tokens through the admin route
 - disabled default encryption for new rooms, or disabled direct-message
   encryption requirement
@@ -1415,7 +1415,7 @@ live TLS handshakes or worker certificate-file access. See
 | `security.password_policy.require_character_classes` | `true` | Require a lower-case and an upper-case ASCII letter, an ASCII digit and an ASCII symbol. `false` is logged at CRITICAL on every start. Appservice users' generated credentials are never checked. |
 | `security.password_hashing.max_concurrent` | `4` | How many Argon2id hashes (password logins, registrations, user-interactive password checks) run at once (1-128). A request past it is answered `429 M_LIMIT_EXCEEDED` with `retry_after_ms` 1000 at once, before any hash work, and is never counted as a failed attempt. Each hash is memory-hard: raise it only with the memory to match (ADR-0246, ADR-0090). |
 
-**Registration tokens expire (1.1.3, ADR-0880).** With `require_token=true` a
+**Registration tokens expire (1.1.3, ADR-0881).** With `require_token=true` a
 new account needs a registration token (`m.login.registration_token`). A server
 administrator mints each token with `POST /_merovingian/admin/registration_tokens`
 (see [Registration tokens](#registration-tokens)). Every token expires: the
@@ -3363,7 +3363,7 @@ user is `404`. Every action is recorded in the audit log under your user ID. Err
 #### Registration tokens
 
 `POST /_merovingian/admin/registration_tokens` mints a registration token
-(ADR-0880). The body is optional; when present it is a JSON object of at most
+(ADR-0881). The body is optional; when present it is a JSON object of at most
 1 KiB with these optional whole numbers:
 
 | Member | Default | Allowed values |

@@ -16,7 +16,7 @@ namespace merovingian::homeserver
 struct HomeserverRuntime;
 
 // Registration tokens (`m.login.registration_token`, Matrix v1.19 "Token-authenticated registration"), minted by an
-// administrator and kept in the database (migration 006, ADR-0880). Every token expires; CASA 1.1.2 (ASVS 2.3.1)
+// administrator and kept in the database (migration 006, ADR-0881). Every token expires; CASA 1.1.2 (ASVS 2.3.1)
 // requires an activation code to expire within 48 hours. Every function here reads or writes runtime state: call it
 // with `runtime.mutex` held. None makes a network call or runs Argon2id.
 
@@ -64,7 +64,7 @@ inline constexpr auto max_registration_token_uses = std::uint64_t{100000U};
 // errs towards fewer registrations.
 auto release_registration_token_use(HomeserverRuntime& runtime, std::string_view token_id) -> void;
 
-// Tests only (ADR-0880): when `config.security().registration.test_seed_token` is set, stores that token as an
+// Tests only (ADR-0881): when `config.security().registration.test_seed_token` is set, stores that token as an
 // ordinary one (default lifetime, no use limit) unless the store already holds it. Config parsing has no key that sets
 // the field, so a server started from a configuration file never seeds a token. Called once by `start_runtime`. False
 // only when a seed was asked for and could not be stored.

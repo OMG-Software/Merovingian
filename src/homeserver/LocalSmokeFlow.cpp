@@ -21,7 +21,7 @@ namespace
         return std::string{"LocalDemo"} + std::string{"Pass"} + std::string{"1!"};
     }
 
-    // The token a test seeded (ADR-0880); empty for a server started from a configuration file.
+    // The token a test seeded (ADR-0881); empty for a server started from a configuration file.
     [[nodiscard]] auto registration_token(config::Config const& config) -> std::string
     {
         if (!config.security().registration.require_token)

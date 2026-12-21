@@ -318,7 +318,7 @@ SCENARIO("Key-value config parser rejects unknown keys and malformed lines", "[c
     }
 }
 
-// G1 (CASA 1.1.2, ADR-0880): the token file held one registration token that never expired. Its key is refused, not
+// G1 (CASA 1.1.2, ADR-0881): the token file held one registration token that never expired. Its key is refused, not
 // ignored, so a server upgraded with the key set does not start until the operator removes it and its file.
 SCENARIO("Key-value config parser refuses the retired registration token file key", "[config][parser][casa]")
 {

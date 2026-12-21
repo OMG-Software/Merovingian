@@ -1480,7 +1480,7 @@ namespace
             }
         }
 
-        // Migration 006 (ADR-0880): registration tokens, main only. A row that is not read exactly is skipped and
+        // Migration 006 (ADR-0881): registration tokens, main only. A row that is not read exactly is skipped and
         // counted, never repaired; it registers nothing.
         if (table_load_profile_includes("registration_tokens", profile))
         {

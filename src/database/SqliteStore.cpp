@@ -827,7 +827,7 @@ namespace
                          });
     }
 
-    // Migration 006 (ADR-0880): registration tokens. A row that is not read exactly (a field empty, over its cap or not
+    // Migration 006 (ADR-0881): registration tokens. A row that is not read exactly (a field empty, over its cap or not
     // of its form, a number that is not digits, a duplicate token ID or hash) is skipped and counted, never repaired;
     // it registers nothing. Skipped for a profile that does not include the table, as PostgreSQL does.
     [[nodiscard]] auto load_registration_token_rows(sqlite3& connection, PersistentStore& store,
@@ -934,7 +934,7 @@ namespace
         {
             return false;
         }
-        // Migration 006 (ADR-0880): registration tokens, loaded the same way: the table depends on no other table and
+        // Migration 006 (ADR-0881): registration tokens, loaded the same way: the table depends on no other table and
         // none depends on it.
         if (!load_registration_token_rows(connection, store, profile))
         {

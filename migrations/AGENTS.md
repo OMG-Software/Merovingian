@@ -75,7 +75,7 @@ service runs in main), not in the allowlist.
 the file equal to the step. The side table exists because the framework has no add-column step and `delayed_events` is
 released. Both tables are classified in the worker's never-reads set, not in the allowlist.
 
-## Migration 006: registration tokens (ADR-0880)
+## Migration 006: registration tokens (ADR-0881)
 
 `006_registration_tokens.sql` creates `registration_tokens` (seven `TEXT` columns, `token_id` the primary key) and no
 index. It follows migration 005's pattern exactly: its own array `registration_token_tables` in `Schema.cpp`, a case in
