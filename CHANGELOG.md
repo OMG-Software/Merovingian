@@ -60,8 +60,15 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   evidence and gaps, and `casa-requirements-tooling` checks its rows, gap list and evidence paths (ADR-0879).
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0880).
 
 ## Security Fixes
+
+* Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
+  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0880).
+* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
+  refused at startup (ADR-0880).
 
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
@@ -215,7 +222,9 @@ carries its whole state once. A SQLite server no longer refuses writes under sus
 `database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
 is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. Registration tokens
+now expire and are minted by an administrator (migration 006, `registration_tokens`): remove
+`security.registration.token_file` and the old token file before the upgrade, or the server refuses to start.
 
 # Version 1.1.2
 

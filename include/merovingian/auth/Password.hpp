@@ -6,7 +6,6 @@
 #include <cstddef>
 #include <optional>
 #include <semaphore>
-#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -29,14 +28,5 @@ namespace merovingian::auth
 
 // Constant-time verify a password against an Argon2id hash produced by hash_password.
 [[nodiscard]] auto password_matches(std::string_view password_hash, std::string_view password) noexcept -> bool;
-
-// Argon2id-hash a registration token. Empty tokens are rejected so the failure is
-// obvious rather than producing a predictable hash.
-[[nodiscard]] auto hash_registration_token(std::span<std::uint8_t const> token) -> std::optional<std::string>;
-
-// Constant-time verify a presented registration token against an Argon2id hash
-// produced by hash_registration_token.
-[[nodiscard]] auto registration_token_matches(std::string_view expected_hash, std::string_view presented) noexcept
-    -> bool;
 
 } // namespace merovingian::auth

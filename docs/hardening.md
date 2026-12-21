@@ -67,8 +67,10 @@ own primitives.
 * `sodium_init()` is wrapped in per-module `static` `sodium_is_ready()` helpers
   so it is called once and failures are checked (`src/events/EventSigner.cpp`,
   `src/homeserver/AuthService.cpp`, `src/crypto/SecretBox.cpp`, etc.).
-* Passwords and the registration token are hashed with Argon2id
-  (`crypto_pwhash_str` / `crypto_pwhash_str_verify`).
+* Passwords are hashed with Argon2id
+  (`crypto_pwhash_str` / `crypto_pwhash_str_verify`). Registration tokens are
+  256-bit random values that the server mints and that expire within 48 hours;
+  the database keeps only a keyed BLAKE2b hash of each (ADR-0880).
 * Access-token HMAC and signing-secret encryption keys are derived from the
   operator's master key with domain-separated libsodium generic hashes
   (`crypto_generichash`).
@@ -84,11 +86,10 @@ own primitives.
   Not every signing-secret copy checks that result. See
   [crypto-boundary.md](crypto-boundary.md) for the precise guarantees.
 * **Locked memory is a per-process budget the operating system sets.** Each
-  secret locks at least one 4 KiB page, and a secret file (the registration
-  token, an appservice token) is not read at all when its buffer cannot be
+  secret locks at least one 4 KiB page, and a secret file (an appservice
+  token, the LiveKit API secret) is not read at all when its buffer cannot be
   locked. FreeBSD's `default` login class allows 64 KiB (`memorylocked`), which
-  is 16 secrets; a server over it refuses registration tokens and logs
-  `registration.token_file_unusable`. The FreeBSD rc.d script therefore sets
+  is 16 secrets; a server over it refuses the secrets it cannot lock. The FreeBSD rc.d script therefore sets
   `merovingian_limits` to `-l 128m` itself (override it in `rc.conf`). A
   server started any other way on FreeBSD (a login shell, another supervisor)
   needs the limit raised by whoever starts it, for example
@@ -118,7 +119,7 @@ POSIX metadata:
 * `src/platform/FileMetadataSupport.cpp` reads file kind and mode with `lstat`.
 * Configuration and TLS certificate files must be regular files without group
   or other write or any execute bit (`is_secure_config_file`).
-* Secret files (master key, TLS private key, registration token) must be
+* Secret files (master key, TLS private key, database URI file) must be
   regular owner-read-only, non-executable files with no group/other access
   (`is_secure_secret_file`). Until 0.12.5 the predicate did not actually check
   `owner_write`, so `0600` was accepted despite this line; it now enforces what

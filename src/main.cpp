@@ -298,14 +298,6 @@ struct BootstrapConfigResult final
         return federation_tls_validation;
     }
 
-    if (!config.security().registration.token_file.empty())
-    {
-        auto const token_required =
-            config.security().registration.enabled && config.security().registration.require_token;
-        return validate_existing_secret_file_metadata(config.security().registration.token_file,
-                                                      "security.registration.token_file", !token_required);
-    }
-
     return {};
 }
 
@@ -1336,6 +1328,14 @@ struct ListenerBinding final
     {
         LOG_WARNING("sticky_events.rows_skipped_at_load: " + std::to_string(skipped) +
                     " sticky event rows were not read and stay in the database");
+    }
+    // Likewise for registration token rows (ADR-0880): the count only, never a token ID, hash or other column. A row
+    // that is not read registers nothing.
+    if (auto const skipped = runtime.homeserver.database.persistent_store.registration_token_rows_skipped_at_load;
+        skipped != 0U)
+    {
+        LOG_WARNING("registration_tokens.rows_skipped_at_load: " + std::to_string(skipped) +
+                    " registration token rows were not read, stay in the database and register nothing");
     }
     // Wire federation callbacks and start the outbound dispatch worker now that
     // the runtime is in its final stable location (no further moves). Doing this

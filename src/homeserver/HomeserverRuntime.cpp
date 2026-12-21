@@ -31,6 +31,7 @@
 #include "merovingian/homeserver/LocalUser.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/RedactionService.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
@@ -1280,6 +1281,16 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         },
                        observability::LogEventSeverity::info);
         runtime.appservices = std::move(loaded.registry);
+    }
+    // ADR-0880: a test's known registration token. Nothing is seeded unless the test-only
+    // `registration.test_seed_token` is set, which no configuration file can do; the federation worker (signing
+    // disabled) never holds the token table.
+    if (!opts.signing_disabled && !seed_registration_token_for_tests(runtime))
+    {
+        log_diagnostic("start.rejected", {
+                                             {"reason", "the test registration token could not be stored", false}
+        });
+        return {false, "the test registration token could not be stored", {}};
     }
     // Tests run in a long-lived Catch2 process. Applying seccomp/pledge/unveil
     // there would permanently restrict that process and break every subsequent

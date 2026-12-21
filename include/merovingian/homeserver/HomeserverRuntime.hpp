@@ -262,6 +262,10 @@ struct HomeserverRuntime final
     // Test-only: added to the wall clock by `oauth_device_clock_ms`, so a test moves the device grant's time (expiry,
     // polling interval, the wrong-code window) without sleeping. Always 0 in production.
     std::uint64_t test_device_grant_clock_advance_ms{0U};
+    // Test-only: when set, `registration_token_clock_ms` reads this instead of the wall clock, so a test pins the
+    // registration token clock and moves a token to its expiry exactly, without sleeping (ADR-0880). Always empty in
+    // production.
+    std::optional<std::uint64_t> test_registration_token_clock_ms{};
     // What each local account's devices last asked of its presence, and when its presence last changed (ADR-0875,
     // ADR-0876). In memory only, bounded. Guarded by `mutex`. Takes its time from `presence_limit_clock_ms`.
     AccountPresenceTracker presence_tracker{};

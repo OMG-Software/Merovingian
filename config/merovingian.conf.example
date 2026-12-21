@@ -236,8 +236,12 @@ listeners.max_queued_connections=1024
 
 # Public registration
 # Registration is disabled by default. To let people sign up, set enabled=true
-# and keep require_token=true: only someone holding the token in token_file
-# (an owner-only file outside web roots) can create an account.
+# and keep require_token=true: only someone holding a registration token can
+# create an account. An administrator mints each token with
+# POST /_merovingian/admin/registration_tokens; it expires within 48 hours
+# (24 by default) and may carry a use limit. Only its keyed hash is stored.
+# The security.registration.token_file key of earlier releases is retired: the
+# server refuses to start while it is set (ADR-0880).
 #
 # WEAKENING: enabled=true with require_token=false is OPEN registration.
 # Anyone who can reach the client API can create as many accounts as they like,
@@ -248,7 +252,6 @@ listeners.max_queued_connections=1024
 # The server logs registration.open at CRITICAL on every start while it is open.
 security.registration.enabled=false
 security.registration.require_token=true
-security.registration.token_file=/etc/merovingian/registration-token
 security.registration.allow_open_registration=false
 
 # Password policy, for passwords a person chooses: registration, the bootstrap

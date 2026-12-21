@@ -21,6 +21,9 @@ enum class AdminOperation
     media_quarantine,
     media_release,
     media_remove,
+    registration_token_list,
+    registration_token_mint,
+    registration_token_revoke,
 };
 
 } // namespace merovingian::observability

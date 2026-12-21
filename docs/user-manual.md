@@ -302,7 +302,7 @@ commands, see [`docs/dev-environment.md`](dev-environment.md).
 
 | Path | Purpose |
 |---|---|
-| `/etc/merovingian/` | Configuration files and secret files (master key, DB URI, registration token). |
+| `/etc/merovingian/` | Configuration files and secret files (master key, DB URI). |
 | `/var/lib/merovingian/` | Database files (SQLite), runtime state, and federation queues. |
 | `/var/log/merovingian/` | Diagnostic log files when `--log-file` is used. |
 | `/usr/libexec/merovingian/` | Helper binaries (`merovingian-fed-worker`, thumbnail worker). |
@@ -451,8 +451,9 @@ Rejected cases include:
 - a cleartext listener on a non-loopback interface
 - a TLS listener without certificate/private-key paths, or a missing/unsafe
   configured certificate or private-key file
-- open registration without a token requirement, or token-protected
-  registration without a registration token file
+- open registration without a token requirement
+- the retired key `security.registration.token_file` (1.1.3, ADR-0880): remove
+  it, delete the token file and mint tokens through the admin route
 - disabled default encryption for new rooms, or disabled direct-message
   encryption requirement
 - invalid federation default policy, or deny-by-default federation without
@@ -1412,17 +1413,28 @@ live TLS handshakes or worker certificate-file access. See
 | `security.registration.allow_open_registration` | `false` | The explicit acknowledgement that `enabled=true` with `require_token=false` is intended: anyone who can reach the client API can create an account. Logged as `registration.open` at CRITICAL on every start (ADR-0232). |
 | `security.password_policy.min_length` | `12` | Minimum length in bytes (1-1024) of a password a person chooses: registration, the bootstrap administrator and `POST /account/password`. A refused password gets `400 M_WEAK_PASSWORD`. Below 12 is logged at CRITICAL on every start (ADR-0236). |
 | `security.password_policy.require_character_classes` | `true` | Require a lower-case and an upper-case ASCII letter, an ASCII digit and an ASCII symbol. `false` is logged at CRITICAL on every start. Appservice users' generated credentials are never checked. |
-| `security.password_hashing.max_concurrent` | `4` | How many Argon2id hashes (password logins, registrations, user-interactive password checks, registration-token checks) run at once (1-128). A request past it is answered `429 M_LIMIT_EXCEEDED` with `retry_after_ms` 1000 at once, before any hash work, and is never counted as a failed attempt. Each hash is memory-hard: raise it only with the memory to match (ADR-0246, ADR-0090). |
-| `security.registration.token_file` | (empty) | **Required** when registration is enabled with `require_token=true` (the default). Owner-only file containing the registration token. The shipped example sets `/etc/merovingian/registration-token`. |
+| `security.password_hashing.max_concurrent` | `4` | How many Argon2id hashes (password logins, registrations, user-interactive password checks) run at once (1-128). A request past it is answered `429 M_LIMIT_EXCEEDED` with `retry_after_ms` 1000 at once, before any hash work, and is never counted as a failed attempt. Each hash is memory-hard: raise it only with the memory to match (ADR-0246, ADR-0090). |
 
-The token file is read on startup and should contain the registration token
-on its first line. Treat it as a secret — owner-only, non-executable, outside
-web roots, and rotated whenever it may have been shared too broadly. The
-token is hashed with Argon2id at load time; only the hash is retained in
-process memory and the plaintext is zeroised after hashing. Changing the
-token-file path requires a restart. Successful public registration always
-creates a normal user; admin accounts can only be created through
-`--bootstrap-admin`.
+**Registration tokens expire (1.1.3, ADR-0880).** With `require_token=true` a
+new account needs a registration token (`m.login.registration_token`). A server
+administrator mints each token with `POST /_merovingian/admin/registration_tokens`
+(see [Registration tokens](#registration-tokens)). Every token expires: the
+default lifetime is 24 hours and the longest is 48 hours. A token can also carry
+a use limit. No config key turns the expiry off or makes it longer. The server
+keeps only a keyed hash of each token, in the database; the token itself is
+shown once, in the mint response. `GET /_matrix/client/v1/register/m.login.registration_token/validity`
+tells a client whether a token would register an account now, and spends no use.
+An expired, used-up or revoked token is refused with `403`. Successful public
+registration always creates a normal user; admin accounts can only be created
+through `--bootstrap-admin`.
+
+**Upgrade from 1.1.2 or earlier.** The key `security.registration.token_file`
+is retired. While the config names it, the server refuses to start with a
+message that names the admin route. Remove the line, delete the old token file
+(for example `/etc/merovingian/registration-token`), start the server, and mint
+a new token. Migration 006 adds the `registration_tokens` table. The packages
+no longer write a token file; on upgrade they print a notice if an old one is
+still there.
 
 #### At-rest secret protection — `security.secrets.*`
 
@@ -1457,8 +1469,7 @@ head -c 32 /dev/urandom > /etc/merovingian/master-key
 ```
 
 **Secret files must be mode `0400` (0.12.5).** Every path the server treats as a
-secret — `security.secrets.master_key_file`, `database.uri_file`,
-`security.registration.token_file`, and each listener's
+secret — `security.secrets.master_key_file`, `database.uri_file`, and each listener's
 `tls_private_key_file` — must be a regular, non-executable, owner-read-only file
 owned by the service account. `0600` was accepted until 0.12.5 despite
 `docs/hardening.md` documenting owner-read-only; the master key file itself
@@ -2141,7 +2152,6 @@ take effect.
 | `listeners.*.tls_certificate_file` | Restart required |
 | `listeners.*.tls_private_key_file` | Restart required |
 | `listeners.*.reverse_proxy` | Restart required |
-| `security.registration.token_file` | Restart required |
 | `security.federation.*` | Restart required |
 | `server.client_api.*` | Restart required |
 | `client_rate_limits.*` | Restart required |
@@ -2167,7 +2177,7 @@ take effect.
 | `security.login_throttle.*` | Reloadable |
 | `security.login_token.enabled` | Reloadable |
 | Other `listeners.*` keys (except `reverse_proxy`) | Reloadable |
-| `security.registration.*` (except `token_file`) | Reloadable |
+| `security.registration.*` | Reloadable |
 | `security.encryption.*` | Reloadable |
 | `security.media.thumbnail_cache_size` / `security.media.thumbnail_max_concurrent_per_user` | Restart required |
 | `security.media.url_preview_*` | Restart required |
@@ -3073,20 +3083,25 @@ merovingian-server --config /etc/merovingian/merovingian.conf \
 ```ini
 security.registration.enabled=true
 security.registration.require_token=true
-security.registration.token_file=/etc/merovingian/registration-token
 ```
 
-Generate the token:
+Mint a token as the administrator (`$ADMIN_TOKEN` is the administrator's
+access token). This one expires in 24 hours and registers one account:
 
 ```sh
-openssl rand -base64 48 | sudo tee /etc/merovingian/registration-token
-sudo chmod 600 /etc/merovingian/registration-token
+curl -s -X POST http://127.0.0.1:8008/_merovingian/admin/registration_tokens \
+  -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"lifetime_ms": 86400000, "uses_allowed": 1}'
 ```
+
+The response has the token in `token`. It is shown only this once: give it to
+the new user over a private channel.
 
 ### Register a user
 
 ```sh
-TOKEN=$(sudo cat /etc/merovingian/registration-token)
+TOKEN='<the token from the mint response>'
 curl -s -X POST http://127.0.0.1:8008/_matrix/client/v3/register \
   -H 'Content-Type: application/json' \
   -d "{\"username\":\"alice\",\"password\":\"CorrectHorse7!\", \
@@ -3319,6 +3334,9 @@ a non-admin user returns `403`. Implemented routes:
 | `GET` | `/_merovingian/admin/accounts/{userId}` | Summary of one local account. |
 | `POST` | `/_merovingian/admin/accounts/{userId}` | `deactivate`, `lock`, `unlock`, `suspend` or `unsuspend` an account. |
 | `POST` | `/_merovingian/admin/review/{targetType}/{targetId}` | Hold a target for review. |
+| `GET` | `/_merovingian/admin/registration_tokens` | List registration tokens, without the tokens themselves. |
+| `POST` | `/_merovingian/admin/registration_tokens` | Mint a registration token that expires. |
+| `DELETE` | `/_merovingian/admin/registration_tokens/{tokenId}` | Revoke a registration token. |
 
 #### Managing an account
 
@@ -3341,6 +3359,40 @@ The answer to a successful action is the same summary, after the change. Asking 
 is not an error (`200`). Once an account is deactivated, the four other actions are refused with `409`. You cannot act on
 your own account or on another administrator (`403`), and a user who is not on this server is `400`; an unknown local
 user is `404`. Every action is recorded in the audit log under your user ID. Errors come back as a line of plain text.
+
+#### Registration tokens
+
+`POST /_merovingian/admin/registration_tokens` mints a registration token
+(ADR-0880). The body is optional; when present it is a JSON object of at most
+1 KiB with these optional whole numbers:
+
+| Member | Default | Allowed values |
+|---|---|---|
+| `lifetime_ms` | `86400000` (24 hours) | `60000` (1 minute) to `172800000` (48 hours) |
+| `uses_allowed` | `0` (no use limit) | `0` to `100000` |
+
+A value outside these ranges, another member or a body that is not a JSON
+object is refused with `400`, and a body over 1 KiB with `413`. The answer is
+the token's record (below) plus `token`: 43 characters of URL-safe base64
+from 256 random bits. The server stores only a keyed hash of it, so the token
+cannot be shown again; every answer of these routes carries
+`Cache-Control: no-store`. At most 1024 usable tokens exist at once; a mint past
+that is refused with `409` until you revoke one. Expired and used-up tokens
+are deleted when the next token is minted.
+
+`GET /_merovingian/admin/registration_tokens` answers
+`{"registration_tokens": [...]}`. Each record has `token_id` (16 hex digits,
+the name used to revoke), `created_by`, `created_ms`, `expires_ms`,
+`uses_allowed`, `uses_completed` and `valid` (whether it would register an
+account now). It never shows a token or a hash.
+
+`DELETE /_merovingian/admin/registration_tokens/{tokenId}` revokes a token:
+`200` with `{}`, or `404` for an unknown ID. Accounts the token already created
+stay. A registration uses up one use when its account is created; a failed
+registration gives the use back. Minting and revoking are each recorded in the
+audit log (`admin.registration_token.minted`, `admin.registration_token.revoked`)
+in the same transaction as the change; if the audit row cannot be written the
+request is refused with `500` and nothing changes.
 
 #### Holding a target for review
 
@@ -3440,7 +3492,7 @@ diagnostic sessions rather than as the long-term log.
 Back up the database, the matching master key and all deployment configuration
 as one recovery set. Media bytes and delivery queues are in the database;
 there is no separate media-blob directory to reconstruct. Include the private
-connection files, appservice registrations, registration token and TLS files
+connection files, appservice registrations and TLS files
 referenced by the config, including any stored outside `/etc/merovingian`.
 Without the matching master key, encrypted signing secrets cannot be recovered.
 Preserve `server.name`, the signing key identity and the binary/package
@@ -3546,7 +3598,7 @@ until that failure is resolved.
    Install the recorded release and recreate the service account. Restore the
    saved config and its external dependencies to their original paths on the
    replacement host. Remap saved numeric ownership if the service UID changed.
-   The master key, private database URI files, registration token and TLS private
+   The master key, private database URI files and TLS private
    keys must be owned by the effective service UID and mode `0400`; the config
    and parent directories must also remain accessible to that account. Do not
    generate a replacement master key or change `server.name`.
@@ -3692,7 +3744,7 @@ Before opening a server to real users:
 - [ ] `server.name` and `server.public_baseurl` match the public DNS/TLS setup.
 - [ ] A 32-byte master key is generated and stored with owner-only permissions.
 - [ ] PostgreSQL is used for production; SQLite is only for evaluation.
-- [ ] Database URI, registration token, and TLS private keys are owner-only and
+- [ ] Database URI and TLS private keys are owner-only and
       outside web roots.
 - [ ] A reverse proxy terminates public TLS; Merovingian binds to loopback only.
 - [ ] `server.trusted_proxies` is set so per-IP rate limits work correctly.

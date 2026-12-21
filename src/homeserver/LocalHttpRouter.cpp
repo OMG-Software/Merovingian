@@ -6418,6 +6418,29 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
             reply.status, reply.body,
             observability_headers(correlation, reply.json ? "application/json" : "text/plain; charset=utf-8"));
     }
+    // GET and POST /_merovingian/admin/registration_tokens and DELETE /_merovingian/admin/registration_tokens/{tokenId}
+    // (ADR-0880). Authentication first, so a caller who is not an administrator learns nothing about which tokens
+    // exist; the handlers run here under runtime.mutex and make no network call.
+    if (is_admin_operation(observability::AdminOperation::registration_token_list) ||
+        is_admin_operation(observability::AdminOperation::registration_token_mint) ||
+        is_admin_operation(observability::AdminOperation::registration_token_revoke))
+    {
+        auto const admin = require_admin(runtime, request.access_token);
+        if (!admin.user_id.has_value())
+        {
+            return *admin_auth_denied(runtime, request.access_token, correlation);
+        }
+        auto constexpr tokens_prefix = std::string_view{"/_merovingian/admin/registration_tokens/"};
+        auto const reply =
+            is_admin_operation(observability::AdminOperation::registration_token_revoke)
+                ? operator_registration_token_revoke(runtime, *admin.user_id, request_path.substr(tokens_prefix.size()))
+                : operator_registration_tokens_request(runtime, *admin.user_id, request.method, request.body);
+        // The mint answer is the only place a token appears: no cache may keep it, or any other answer here.
+        auto headers =
+            observability_headers(correlation, reply.json ? "application/json" : "text/plain; charset=utf-8");
+        headers.emplace_back("Cache-Control", "no-store");
+        return response(reply.status, reply.body, std::move(headers));
+    }
     if (request.method == "GET" && request.target.substr(0U, request.target.find('?')) == "/_matrix/key/v2/server")
     {
         return response_from_operation(publish_server_signing_keys(runtime));

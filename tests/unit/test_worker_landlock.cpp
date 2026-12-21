@@ -1011,7 +1011,6 @@ SCENARIO("The shipped secret layout is not covered by any worker Landlock rule",
         config.database().sqlite_path = "/var/lib/merovingian/merovingian.sqlite3";
         config.database().uri_file = "/etc/merovingian/db-uri";
         config.security().secrets.master_key_file = "/etc/merovingian/master-key";
-        config.security().registration.token_file = "/etc/merovingian/registration-token";
         config.listeners().client.tls_private_key_file = "/etc/merovingian/client.key";
         config.listeners().federation.tls_private_key_file = "/etc/merovingian/federation.key";
         config.server().email.password_file = "/etc/merovingian/smtp-password";
@@ -1023,7 +1022,7 @@ SCENARIO("The shipped secret layout is not covered by any worker Landlock rule",
 
             THEN("every configured secret is listed and none is covered")
             {
-                REQUIRE(secrets.size() == 6U);
+                REQUIRE(secrets.size() == 5U);
                 REQUIRE_FALSE(merovingian::platform::find_landlock_rule_covering_secret(rules, secrets).has_value());
             }
         }

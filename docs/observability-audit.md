@@ -677,14 +677,21 @@ because static credentials are one configured pair shared by every user, and so 
 text. With a shared secret the username can be rebuilt from `user_id`, `ttl_seconds` and the line's timestamp, which is
 accepted: without the password it grants nothing (ADR-0871).
 
-## Registration token file diagnostics
+## Registration token diagnostics and audit (ADR-0880)
 
-When `security.registration.token_file` is set but yields no token hash, every `POST /register` that needs the token
-is refused `403 M_FORBIDDEN` ("registration token rejected"), which a client cannot tell from a wrong token. The `auth`
-module logs `registration.token_file_unusable` (warning) once per outage, not once per request, with one field,
-`reason`: the file could not be read into locked memory (unreadable, insecure, over 4096 bytes, or no locked memory
-left under `RLIMIT_MEMLOCK`), or the token was empty or could not be hashed. The next hash produced re-arms it. The
-token, the file's contents and the hash are never logged.
+Registration tokens are minted by an administrator and kept in the database. The token file and its diagnostic
+`registration.token_file_unusable` were removed in 1.1.3. A token that is unknown, expired, used up or revoked makes
+`POST /register` answer `403 M_FORBIDDEN` ("registration token rejected"), the same for each reason.
+
+| Event | Kind | Fields | When |
+|---|---|---|---|
+| `admin.registration_token.minted` | durable audit row (`admin` category) | actor: the administrator; target: the token ID; reason: `expires_ms=<ms> uses_allowed=<n>` | An administrator mints a token. Written in the same transaction as the token. |
+| `admin.registration_token.revoked` | durable audit row (`admin` category) | actor: the administrator; target: the token ID | An administrator revokes a token. Written in the same transaction as the deletion. |
+| `registration.token_use_not_recorded` | `auth` log, warning | `token_id` | The commit that counts a use failed; the registration is refused. |
+| `registration.token_use_not_released` | `auth` log, warning | `token_id` | A registration failed after it took a use, and the commit that gives the use back failed; the use stays counted. |
+
+The token ID is public (16 hex digits, returned by the list route). The token and its keyed hash are never in a log
+line, an audit row or a list answer.
 
 ## Outbound client request diagnostics (F-76, ADR-0418)
 

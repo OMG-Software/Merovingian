@@ -3,13 +3,12 @@
 
 #include "merovingian/homeserver/LocalSmokeFlow.hpp"
 
-#include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/LocalServices.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/RuntimeStartResult.hpp"
 
 #include <algorithm>
-#include <fstream>
 #include <string>
 
 namespace merovingian::homeserver
@@ -22,16 +21,14 @@ namespace
         return std::string{"LocalDemo"} + std::string{"Pass"} + std::string{"1!"};
     }
 
+    // The token a test seeded (ADR-0880); empty for a server started from a configuration file.
     [[nodiscard]] auto registration_token(config::Config const& config) -> std::string
     {
-        if (!config.security().registration.require_token || config.security().registration.token_file.empty())
+        if (!config.security().registration.require_token)
         {
             return {};
         }
-        auto input = std::ifstream{config.security().registration.token_file};
-        auto token = std::string{};
-        std::getline(input, token);
-        return token;
+        return config.security().registration.test_seed_token;
     }
 
 } // namespace

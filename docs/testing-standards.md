@@ -72,7 +72,7 @@ production stalls turned on.
 
 ## Password hashing cost in the test binaries
 
-The unit, conformance and integration binaries hash passwords and registration tokens at libsodium's minimum Argon2id cost
+The unit, conformance and integration binaries hash passwords at libsodium's minimum Argon2id cost
 ([ADR-0510](adr/0510-the-test-binaries-hash-passwords-at-minimum-cost.md)). `-Wl,--wrap=crypto_pwhash_str` sends the
 production code's call to `tests/support/RealPasswordHashCost.cpp`, so no production code changes.
 

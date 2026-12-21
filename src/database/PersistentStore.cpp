@@ -1872,6 +1872,16 @@ namespace
     }
 } // namespace
 
+auto stamped_audit_row(PersistentAuditEvent audit) -> PersistentAuditEvent
+{
+    return stamped_audit_event(std::move(audit));
+}
+
+auto audit_row_insert_statement(std::string name, PersistentAuditEvent const& audit) -> PreparedStatement
+{
+    return audit_insert_statement(std::move(name), audit);
+}
+
 [[nodiscard]] auto commit_user_account_state_with_audit(PersistentStore& store, std::string_view user_id,
                                                         bool suspended, bool locked, PersistentAuditEvent audit) -> bool
 {

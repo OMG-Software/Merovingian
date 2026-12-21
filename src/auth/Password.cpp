@@ -56,34 +56,4 @@ auto password_matches(std::string_view password_hash, std::string_view password)
                                     static_cast<unsigned long long>(password.size())) == 0;
 }
 
-auto hash_registration_token(std::span<std::uint8_t const> token) -> std::optional<std::string>
-{
-    if (!sodium_is_ready() || token.empty())
-    {
-        return std::nullopt;
-    }
-    auto output = std::array<char, crypto_pwhash_STRBYTES>{};
-    if (crypto_pwhash_str(output.data(), reinterpret_cast<char const*>(token.data()),
-                          static_cast<unsigned long long>(token.size()), crypto_pwhash_OPSLIMIT_INTERACTIVE,
-                          crypto_pwhash_MEMLIMIT_INTERACTIVE) != 0)
-    {
-        return std::nullopt;
-    }
-    return std::string{output.data()};
-}
-
-auto registration_token_matches(std::string_view expected_hash, std::string_view presented) noexcept -> bool
-{
-    if (!sodium_is_ready() || expected_hash.empty() || presented.empty())
-    {
-        return false;
-    }
-    // #434: see the identical fix in password_matches() above — copy into a
-    // std::string so the null-terminated-C-string contract is guaranteed
-    // regardless of the caller's buffer shape.
-    auto const expected_hash_str = std::string{expected_hash};
-    return crypto_pwhash_str_verify(expected_hash_str.c_str(), presented.data(),
-                                    static_cast<unsigned long long>(presented.size())) == 0;
-}
-
 } // namespace merovingian::auth

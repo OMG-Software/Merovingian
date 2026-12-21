@@ -8,8 +8,10 @@ Use this checklist for every release candidate.
 - Access tokens are CSPRNG-generated, high entropy, bearer-only, and stored as
   cryptographic hashes.
 - Token comparisons avoid early-exit secret comparison.
-- Public registration requires `security.registration.require_token=true` and
-  an owner-only `security.registration.token_file`.
+- Public registration requires `security.registration.require_token=true` and a
+  registration token an administrator minted, which expires within 48 hours and
+  is stored only as a keyed hash (ADR-0880). No change adds a token that does not
+  expire or a setting that widens the cap.
 - Admin bootstrap is explicit and cannot be claimed by enabling public
   registration.
 

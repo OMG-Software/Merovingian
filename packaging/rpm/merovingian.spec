@@ -97,12 +97,11 @@ fi
 %systemd_post merovingian.service
 install -d -o merovingian -g merovingian -m 0750 /var/lib/merovingian
 install -d -o merovingian -g merovingian -m 0750 /var/log/merovingian
-# Generate a registration token on first install. Never overwrite an existing token.
-TOKEN_FILE=%{_sysconfdir}/merovingian/registration-token
-if [ ! -f "${TOKEN_FILE}" ]; then
-    (umask 077; openssl rand -base64 48 > "${TOKEN_FILE}")
-    chmod 0400 "${TOKEN_FILE}"
-    chown merovingian:merovingian "${TOKEN_FILE}"
+# Registration tokens are minted by an operator and expire (ADR-0880): the
+# package no longer writes one. Tell the operator about a token file left
+# by an older package; the server refuses to start while the config names it.
+if [ -f "%{_sysconfdir}/merovingian/registration-token" ]; then
+    echo "merovingian: %{_sysconfdir}/merovingian/registration-token is no longer used. Remove security.registration.token_file from the config, delete the file and mint tokens with POST /_merovingian/admin/registration_tokens."
 fi
 
 %preun

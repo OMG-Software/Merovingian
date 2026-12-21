@@ -4561,10 +4561,8 @@ SCENARIO("Main binds worker EDU origins to genuinely verified pending federation
         config.security().registration.enabled = true;
         config.security().registration.require_token = true;
         auto const registration_token = fed12_random_credential();
-        auto const registration_token_path = directory / "registration.allow";
-        write_file(registration_token_path, registration_token + "\n");
-        std::filesystem::permissions(registration_token_path, std::filesystem::perms::owner_read);
-        config.security().registration.token_file = registration_token_path.string();
+        // Registration tokens are minted, not read from a file (ADR-0880); the test seed stores this one.
+        config.security().registration.test_seed_token = registration_token;
         auto started = homeserver::start_client_server(config);
         REQUIRE(started.started);
         auto& client = started.runtime;

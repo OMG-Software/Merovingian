@@ -49,7 +49,6 @@ SCENARIO("Key-value config parser applies known scalar values", "[config][parser
                                        "security.federation.per_origin_edu_rate=900/60s\n"
                                        "security.federation.per_origin_request_rate=700/60s\n"
                                        "security.federation.remote_timeout=45s\n"
-                                       "security.registration.token_file=/etc/merovingian/registration-token\n"
                                        "security.secrets.master_key_file=/etc/merovingian/master.key\n"
                                        "security.media.max_upload_size=25MiB\n"};
 
@@ -74,7 +73,6 @@ SCENARIO("Key-value config parser applies known scalar values", "[config][parser
                 REQUIRE(result.config.security().federation.per_origin_edu_rate.max_requests == 900U);
                 REQUIRE(result.config.security().federation.per_origin_request_rate.max_requests == 700U);
                 REQUIRE(result.config.security().federation.remote_timeout == "45s");
-                REQUIRE(result.config.security().registration.token_file == "/etc/merovingian/registration-token");
                 REQUIRE(result.config.security().secrets.master_key_file == "/etc/merovingian/master.key");
                 REQUIRE(result.config.security().media.max_upload_size == "25MiB");
             }
@@ -315,6 +313,46 @@ SCENARIO("Key-value config parser rejects unknown keys and malformed lines", "[c
             THEN("both issues are reported")
             {
                 REQUIRE(result.findings.size() == 2U);
+            }
+        }
+    }
+}
+
+// G1 (CASA 1.1.2, ADR-0880): the token file held one registration token that never expired. Its key is refused, not
+// ignored, so a server upgraded with the key set does not start until the operator removes it and its file.
+SCENARIO("Key-value config parser refuses the retired registration token file key", "[config][parser][casa]")
+{
+    GIVEN("a configuration that still names a registration token file")
+    {
+        auto const input = std::string{"security.registration.enabled=true\n"
+                                       "security.registration.token_file=/etc/merovingian/registration-token\n"};
+
+        WHEN("the config is parsed")
+        {
+            auto const result = merovingian::config::parse_key_value_config(input);
+
+            THEN("one finding names the key and tells the operator to mint tokens through the admin route")
+            {
+                REQUIRE(result.findings.size() == 1U);
+                REQUIRE(result.findings.front().field == "security.registration.token_file");
+                REQUIRE(result.findings.front().message.find("/_merovingian/admin/registration_tokens") !=
+                        std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("a configuration that tries to set the test-only seed token")
+    {
+        auto const input = std::string{"security.registration.test_seed_token=known-token\n"};
+
+        WHEN("the config is parsed")
+        {
+            auto const result = merovingian::config::parse_key_value_config(input);
+
+            THEN("the key is unknown and no seed token is set, so no configuration file can plant a token")
+            {
+                REQUIRE(result.findings.size() == 1U);
+                REQUIRE(result.config.security().registration.test_seed_token.empty());
             }
         }
     }

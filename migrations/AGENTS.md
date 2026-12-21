@@ -75,6 +75,15 @@ service runs in main), not in the allowlist.
 the file equal to the step. The side table exists because the framework has no add-column step and `delayed_events` is
 released. Both tables are classified in the worker's never-reads set, not in the allowlist.
 
+## Migration 006: registration tokens (ADR-0880)
+
+`006_registration_tokens.sql` creates `registration_tokens` (seven `TEXT` columns, `token_id` the primary key) and no
+index. It follows migration 005's pattern exactly: its own array `registration_token_tables` in `Schema.cpp`, a case in
+both `*_added_by` functions and in `schema_table_definition`, the step `registration_tokens_migration()` built with
+`schema_step_creating` and its downgrade `downgrade_registration_tokens_migration()` (`drop_registration_tokens`, to
+version 5) at the front of the downgrade catalog, and the file equal to the step. The table is classified in the
+worker's never-reads set (registration runs in main), not in the allowlist.
+
 ## File naming
 
 ```
@@ -83,7 +92,7 @@ NNN_snake_case_description.sql
 
 `NNN` is a zero-padded three-digit integer: `001`, `002`, ..., `010`, `011`, ...
 The next migration number is always `max(existing) + 1`.
-Current highest: `005`.
+Current highest: `006`.
 
 ## File format
 

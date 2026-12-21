@@ -128,6 +128,7 @@
 #include "merovingian/homeserver/PublicRooms.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RegistrationValidationSession.hpp"
 #include "merovingian/homeserver/RemoteDeviceListScope.hpp"
 #include "merovingian/homeserver/RemoteInviteResult.hpp"
@@ -230,7 +231,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -3101,21 +3101,15 @@ namespace
         return "M_UNKNOWN";
     }
 
+    // The smoke flow registers with the token a test seeded (ADR-0880); a server started from a configuration file
+    // has none, so the flow then registers without one and is refused while a token is required.
     [[nodiscard]] auto configured_registration_token(config::Config const& config) -> std::string
     {
-        if (!config.security().registration.require_token || config.security().registration.token_file.empty())
+        if (!config.security().registration.require_token)
         {
             return {};
         }
-        auto input = std::ifstream{config.security().registration.token_file};
-        auto token = std::string{};
-        std::getline(input, token);
-        // Trim trailing CR so CRLF token files compare equal to LF token files.
-        if (!token.empty() && token.back() == '\r')
-        {
-            token.pop_back();
-        }
-        return token;
+        return config.security().registration.test_seed_token;
     }
 
     [[nodiscard]] auto registration_request_body(config::Config const& config, std::string_view username,
@@ -17563,30 +17557,15 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return dispatch_err(req, rt, 400U, "M_MISSING_PARAM", "token is required");
         }
         // Spec: this endpoint must refuse to compare tokens when registration is
-        // disabled, otherwise it leaks whether a configured token exists and burns
-        // Argon2id work for unauthenticated callers (AUTH-4).
+        // disabled, otherwise it leaks whether a live token exists.
         if (!rt.homeserver.config.security().registration.enabled)
         {
             return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "registration is disabled");
         }
-        // Compare via the Argon2id hash rather than holding the plaintext token on
-        // the request path (matches /register).  Only the hash is consulted; a missing
-        // or unreadable token file means no token is configured -> valid:false.
-        // AUTH-4: route is now auth_sensitive, and verification runs without the
-        // runtime mutex so Argon2id work cannot block other requests. Admission is
-        // checked first so an unauthenticated endpoint cannot be used to pile on
-        // memory-hard work.
-        auto const argon_slot = rt.homeserver.argon2id_admission->try_acquire();
-        if (!argon_slot)
-        {
-            return dispatch_err(req, rt, 429U, "M_LIMIT_EXCEEDED", "too many concurrent authentication attempts",
-                                1000U);
-        }
-        auto const expected_hash = load_hashed_registration_token(rt.homeserver.config.security().registration);
-        auto const valid = [expected_hash = expected_hash.value_or(std::string{}), token = *token]() {
-            auto const released = merovingian::homeserver::RuntimeLockRelease{};
-            return !expected_hash.empty() && auth::registration_token_matches(expected_hash, token);
-        }();
+        // A token is valid while it is stored, unexpired and has a use left (ADR-0880). Only its keyed hash is
+        // compared, in constant time, so there is no Argon2id work and no admission slot. Asking spends no use:
+        // the use is claimed when the account is created.
+        auto const valid = registration_token_is_valid(rt.homeserver, *token);
         return dispatch_resp(req, rt, 200U,
                              json_serialize(json_obj({json_member("valid", canonicaljson::Value{valid})})));
     }

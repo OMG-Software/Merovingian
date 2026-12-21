@@ -224,11 +224,26 @@ production-gated.
   traffic arrives. `query_user`/`query_room_alias` are invoked from
   `src/homeserver/ClientServerRuntime.cpp` when a lookup misses local state.
 - Unit coverage for identity validation, account lock/suspension behavior, password policy, token activity, and log redaction.
-- Registration token verification using Argon2id (`crypto_pwhash_str` / `crypto_pwhash_str_verify`);
-  only the password hash is retained, and the plaintext token is zeroised after hashing. The
-  `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint verifies the
-  candidate through the same Argon2id hash (`registration_token_matches`) rather than comparing
-  plaintext, so the token material never sits on the request path.
+- Registration tokens that expire (CASA 1.1.2, ADR-0880). A server administrator mints each token
+  with `POST /_merovingian/admin/registration_tokens` (`mint_registration_token` in
+  `src/homeserver/RegistrationTokens.cpp`): 32 random bytes, returned once as 43 characters of
+  URL-safe base64, inside the spec's opaque-identifier grammar. Every token has an expiry: 24 hours
+  by default, from one minute to at most 48 hours, and no setting removes or widens the cap. A token
+  may carry a use limit (`uses_allowed`, 0 for none, at most 100 000). The `registration_tokens`
+  table (migration 006) keeps only `hash_registration_token`, a keyed BLAKE2b hash under the v4
+  token key with its own domain label, never the token. A slow hash is not needed: the server makes
+  the 256-bit token, so it cannot be guessed offline. Lookup uses a digest index and confirms each
+  candidate with `crypto::constant_time_equal`. `GET /_merovingian/admin/registration_tokens` lists
+  tokens without the token or hash; `DELETE …/{tokenId}` revokes one. Mint and revoke each commit a
+  durable audit row with the change.
+- A registration takes one use of its token before the account is created
+  (`claim_registration_token_use`, under `runtime.mutex`, committed before `make_user` releases the
+  lock to hash the password), so two concurrent registrations cannot spend one last use twice. A
+  registration that then fails gives the use back (`release_registration_token_use`). An unknown,
+  expired, used-up or revoked token is the same `403 M_FORBIDDEN`. The
+  `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint
+  (`registration_token_is_valid`) answers whether a token would register an account now and spends
+  no use. The retired `security.registration.token_file` key is a startup error.
 - `POST /register` without `username` gets a generated localpart, as the spec requires: 16
   lowercase hex characters from the CSPRNG, redrawn if reserved, already registered or inside an
   application service's namespace, then checked like a chosen name (0.12.38, conformance audit R12,
@@ -789,7 +804,6 @@ place a client request reaches it shares one concurrency budget, `HomeserverRunt
 |---|---|---|
 | `/login` (`login_local_user`) | slot, else 429 | user still exists and stored hash unchanged |
 | Ordinary and appservice registration (`make_user`) | slot, else 429 | username still free, else the duplicate-username error |
-| Registration token check | slot, else 429 | none: no runtime state is used |
 | `POST /account/password` (`change_local_user_password`) | slot, else 429 | account exists, stored hash unchanged since the request started, access token still valid; otherwise refused with 403 and nothing written |
 | UIA password check (`verify_local_user_password`) | slot, else 429 | account exists, stored hash unchanged, access token still valid; otherwise not verified |
 
@@ -1005,12 +1019,9 @@ The boundary establishes these guarantees:
   not uploaded key material.
 - Persisted key material is represented as server-blind sensitive JSON payloads
   and is not logged through prepared-statement summaries.
-- Registration tokens are verified with Argon2id and only the hash is retained;
-  plaintext tokens are zeroised with `sodium_memzero` after hashing. The hash is
-  cached against the *version* of the token file it was derived from (device,
-  inode, size, sub-second mtime), so rotating the token on disk takes effect
-  without a restart; an entry is only cached when the file did not change
-  between the two stats bracketing the read.
+- Registration tokens are kept only as a keyed hash in the database, expire
+  within 48 hours and may carry a use limit (ADR-0880). The token is shown once,
+  in the mint answer; no log line, audit row or list answer holds it.
 - OpenID tokens (`POST /user/{userId}/openid/request_token`) are hashed and
   persisted in a table structurally disjoint from `access_tokens`, with
   disjoint mint and lookup paths, so they can never authenticate an ordinary
@@ -1129,7 +1140,8 @@ Phase 5a adds what the authorisation pages of phase 5b call; no route serves the
 - **Account creation** (`create_local_account`, ADR-0783) makes `POST /register`'s username checks and every
   registration gate, with the caller's client key given to the registration policy, and creates no device, token or
   session. `POST /register` calls it with `127.0.0.1`, the address its policy has always been judged for. The
-  registration token is the token file's, checked with Argon2id and not counted, so no attempt spends it.
+  registration token is checked and counted as for `POST /register` (ADR-0880): a successful account creation spends
+  one use, and a refused one gives it back.
 - **Form posts** are accepted only from this server's origin (`oauth::form_post_origin_is_accepted`, ADR-0784), the
   pages send `Referrer-Policy: same-origin`, and the query of an OAuth request is never logged (ADR-0786).
 

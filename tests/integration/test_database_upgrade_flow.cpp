@@ -830,6 +830,7 @@ SCENARIO("A SQLite schema is built at v1 and stops there", "[database][upgrade][
                 REQUIRE_FALSE(has_table(migrated.state, "livekit_delegations"));
                 REQUIRE_FALSE(has_table(migrated.state, "sticky_events"));
                 REQUIRE_FALSE(has_table(migrated.state, "delayed_event_sticky_durations"));
+                REQUIRE_FALSE(has_table(migrated.state, "registration_tokens"));
                 REQUIRE(sqlite_count(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE 'oauth%'") == 0);
             }
         }
@@ -995,8 +996,8 @@ SCENARIO("A SQLite database migrated from v1 holds exactly the schema a fresh on
                 REQUIRE(migrated.ok);
                 REQUIRE(fresh.ok);
                 REQUIRE(migrated.store.schema.version == merovingian::database::current_schema_version());
-                REQUIRE(migrated.store.schema.applied_migrations.back().name == "sticky_events");
-                REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM schema_migrations") == 5);
+                REQUIRE(migrated.store.schema.applied_migrations.back().name == "registration_tokens");
+                REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM schema_migrations") == 6);
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM delayed_events") == 0);
                 REQUIRE(migrated.store.delayed_events.size() == 0U);
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM livekit_delegations") == 0);
@@ -1004,6 +1005,8 @@ SCENARIO("A SQLite database migrated from v1 holds exactly the schema a fresh on
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM sticky_events") == 0);
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM delayed_event_sticky_durations") == 0);
                 REQUIRE(migrated.store.sticky_events.size() == 0U);
+                REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM registration_tokens") == 0);
+                REQUIRE(migrated.store.registration_tokens.size() == 0U);
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM oauth_clients") == 0);
                 REQUIRE(sqlite_count(migrated_path, "SELECT count(*) FROM oauth_sessions") == 0);
                 REQUIRE(migrated.store.oauth.client_count() == 0U);
@@ -1121,6 +1124,7 @@ SCENARIO("A PostgreSQL schema is built at v1 and stops there", "[database][upgra
                 REQUIRE_FALSE(has_table(migrated.state, "livekit_delegations"));
                 REQUIRE_FALSE(has_table(migrated.state, "sticky_events"));
                 REQUIRE_FALSE(has_table(migrated.state, "delayed_event_sticky_durations"));
+                REQUIRE_FALSE(has_table(migrated.state, "registration_tokens"));
                 REQUIRE(pg_count(scratch.conninfo(), "SELECT count(*) FROM information_schema.tables WHERE "
                                                      "table_schema = 'public' AND table_name LIKE 'oauth%'") == 0);
             }
@@ -1255,12 +1259,13 @@ SCENARIO("A PostgreSQL database migrated from v1 holds exactly the schema a fres
                 REQUIRE(migrated.ok);
                 REQUIRE(fresh.ok);
                 REQUIRE(migrated.store.schema.version == merovingian::database::current_schema_version());
-                REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM schema_migrations") == 5);
+                REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM schema_migrations") == 6);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM delayed_events") == 0);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM livekit_delegations") == 0);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM sticky_events") == 0);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM delayed_event_sticky_durations") ==
                         0);
+                REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM registration_tokens") == 0);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM oauth_clients") == 0);
                 REQUIRE(pg_count(migrated_scratch.conninfo(), "SELECT count(*) FROM oauth_sessions") == 0);
                 auto const migrated_shape = pg_schema_shape(migrated_scratch.conninfo());
@@ -1378,6 +1383,8 @@ SCENARIO("The 1.0.3 release's own SQLite database is migrated and served by this
             sqlite_count(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE '%livekit_delegations%'");
         auto const sticky_objects_before =
             sqlite_count(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE '%sticky%'");
+        auto const registration_token_objects_before =
+            sqlite_count(path, "SELECT count(*) FROM sqlite_master WHERE name LIKE '%registration_tokens%'");
 
         WHEN("the migration path runs on it and the current runtime starts on the result")
         {
@@ -1412,6 +1419,12 @@ SCENARIO("The 1.0.3 release's own SQLite database is migrated and served by this
                 sqlite_count(path, "SELECT count(*) FROM delayed_event_sticky_durations WHERE delay_id = "
                                    "'upgrade-probe'") == 1 &&
                 sqlite_execute(path, "DELETE FROM delayed_event_sticky_durations WHERE delay_id = 'upgrade-probe'");
+            // Version 6's table takes a row and gives it back the same way.
+            auto const registration_tokens_usable =
+                sqlite_execute(path, "INSERT INTO registration_tokens VALUES ('upgrade-probe', 'hash', '@a:x', "
+                                     "'1000', '2000', '0', '0')") &&
+                sqlite_count(path, "SELECT count(*) FROM registration_tokens WHERE token_id = 'upgrade-probe'") == 1 &&
+                sqlite_execute(path, "DELETE FROM registration_tokens WHERE token_id = 'upgrade-probe'");
             auto started = merovingian::homeserver::start_client_server(
                 sqlite_fixture_config(path, master_key, expected.server_name));
             REQUIRE(started.started);
@@ -1427,10 +1440,11 @@ SCENARIO("The 1.0.3 release's own SQLite database is migrated and served by this
                 REQUIRE(delayed_objects_before == 0);
                 REQUIRE(delegation_objects_before == 0);
                 REQUIRE(sticky_objects_before == 0);
+                REQUIRE(registration_token_objects_before == 0);
                 REQUIRE(migrated.state.version == merovingian::database::current_schema_version());
                 REQUIRE(static_cast<std::int64_t>(migrated.state.version) > expected.schema_version);
                 REQUIRE(static_cast<std::int64_t>(migrated.state.applied_migrations.size()) > ledger_rows_before);
-                REQUIRE(migrated.state.applied_migrations.back().name == "sticky_events");
+                REQUIRE(migrated.state.applied_migrations.back().name == "registration_tokens");
                 REQUIRE(sqlite_count(path, "SELECT count(*) FROM schema_migrations") ==
                         static_cast<std::int64_t>(migrated.state.applied_migrations.size()));
                 REQUIRE(sqlite_count(path, "SELECT count(*) FROM oauth_clients") == 0);
@@ -1441,6 +1455,7 @@ SCENARIO("The 1.0.3 release's own SQLite database is migrated and served by this
                 REQUIRE(delayed_events_usable);
                 REQUIRE(livekit_delegations_usable);
                 REQUIRE(sticky_events_usable);
+                REQUIRE(registration_tokens_usable);
                 REQUIRE(sqlite_count(path, "SELECT count(*) FROM sticky_events") == 0);
                 REQUIRE(sqlite_count(path, "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name IN "
                                            "('idx_sticky_events_room_id', 'idx_sticky_events_sender')") == 2);
@@ -1493,6 +1508,9 @@ SCENARIO("The 1.0.3 release's own PostgreSQL database is migrated and served by 
         auto const sticky_tables_before =
             pg_count(scratch.conninfo(), "SELECT count(*) FROM information_schema.tables WHERE "
                                          "table_schema = 'public' AND table_name LIKE '%sticky%'");
+        auto const registration_token_tables_before =
+            pg_count(scratch.conninfo(), "SELECT count(*) FROM information_schema.tables WHERE "
+                                         "table_schema = 'public' AND table_name = 'registration_tokens'");
 
         WHEN("the migration path runs on it and the current runtime starts on the result")
         {
@@ -1529,6 +1547,12 @@ SCENARIO("The 1.0.3 release's own PostgreSQL database is migrated and served by 
                                              "'upgrade-probe'") == 1 &&
                 pg_execute(scratch.conninfo(),
                            "DELETE FROM delayed_event_sticky_durations WHERE delay_id = 'upgrade-probe'");
+            auto const registration_tokens_usable =
+                pg_execute(scratch.conninfo(), "INSERT INTO registration_tokens VALUES ('upgrade-probe', 'hash', "
+                                               "'@a:x', '1000', '2000', '0', '0')") &&
+                pg_count(scratch.conninfo(),
+                         "SELECT count(*) FROM registration_tokens WHERE token_id = 'upgrade-probe'") == 1 &&
+                pg_execute(scratch.conninfo(), "DELETE FROM registration_tokens WHERE token_id = 'upgrade-probe'");
             auto started = merovingian::homeserver::start_client_server(
                 postgresql_fixture_config(uri_file, master_key, expected.server_name));
             REQUIRE(started.started);
@@ -1544,16 +1568,18 @@ SCENARIO("The 1.0.3 release's own PostgreSQL database is migrated and served by 
                 REQUIRE(delayed_tables_before == 0);
                 REQUIRE(delegation_tables_before == 0);
                 REQUIRE(sticky_tables_before == 0);
+                REQUIRE(registration_token_tables_before == 0);
                 REQUIRE(migrated.state.version == merovingian::database::current_schema_version());
                 REQUIRE(static_cast<std::int64_t>(migrated.state.version) > expected.schema_version);
                 REQUIRE(static_cast<std::int64_t>(migrated.state.applied_migrations.size()) > ledger_rows_before);
-                REQUIRE(migrated.state.applied_migrations.back().name == "sticky_events");
+                REQUIRE(migrated.state.applied_migrations.back().name == "registration_tokens");
                 REQUIRE(pg_count(scratch.conninfo(), "SELECT count(*) FROM schema_migrations") ==
                         static_cast<std::int64_t>(migrated.state.applied_migrations.size()));
                 REQUIRE(oauth_tables_usable);
                 REQUIRE(delayed_events_usable);
                 REQUIRE(livekit_delegations_usable);
                 REQUIRE(sticky_events_usable);
+                REQUIRE(registration_tokens_usable);
                 REQUIRE(started.runtime.homeserver.database.schema_version ==
                         merovingian::database::current_schema_version());
                 require_fixture_served(view, expected);

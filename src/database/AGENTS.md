@@ -25,6 +25,10 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `StickyEventTable.cpp` | `StickyEventTable`, the in-memory copy of `sticky_events` (migration 005, ADR-0854): by event ID, by room and by sender (each ordered by expiry, then event ID) and by expiry; every reader takes `now_ms` and never returns an expired row; `rows_examined`; the cap `max_sticky_event_field_bytes` 255 and `sticky_event_is_storable` |
 | `StickyEventStore.cpp` | `record_sticky_event` (one transaction inserts the row and expires the sender's oldest unexpired rows past `max_per_sender`, then the room's fair-share victims past `max_per_room`, ADR-0857; returns a `StickyEventRecordOutcome` naming the other rooms that lost a row, ADR-0862), `delete_sticky_event`, `delete_sticky_events_of_user` (always runs the DELETE) and `prune_expired_sticky_events` (also deletes orphaned `delayed_event_sticky_durations` rows) |
 | `StickyEventView.cpp` | `attach_sticky_remaining` (adds `sticky_duration_remaining_ms` and `msc4354_sticky_duration_ttl_ms` to an unexpired sticky event's `unsigned`, called by `client_event_with_id`) and `sticky_clock_now_ms` (the clock the sticky readers judge against; `PersistentStore::test_sticky_clock_ms` overrides it in tests) |
+| `RegistrationTokenTable.cpp` | `RegistrationTokenTable`, the in-memory copy of `registration_tokens` (migration 006, ADR-0880): rows by token ID, and a digest index by hash whose every candidate is confirmed with `crypto::constant_time_equal`; `registration_token_is_storable`, `registration_token_is_live` and the caps (`max_registration_tokens` 1024) |
+| `RegistrationTokenStore.cpp` | `store_registration_token` (deletes dead rows and inserts one in one transaction, `full` at the cap, never evicts a live row), `set_registration_token_uses` and `delete_registration_token`; each takes an optional audit row committed in the same transaction |
+| `RegistrationTokenRowText.cpp` | `parse_registration_token_row`, the strict reading both loaders use; a bad row is skipped and counted (`registration_token_rows_skipped_at_load`), never repaired |
+| `StrictDecimal.cpp` | `parse_strict_u64`: one or more decimal digits that fit 64 bits, nothing else. Shared by the row readers of delayed events, LiveKit delegations and registration tokens |
 | `StickyEventRowText.cpp` | `parse_sticky_event_row` and `parse_sticky_duration_ms`, the strict readings both loaders use; a bad row is skipped and counted (`sticky_event_rows_skipped_at_load`), never repaired |
 | `OAuthStore.cpp` | The OAuth 2.0 store functions and their caps (`max_oauth_client_metadata_bytes` 16 KiB, `max_oauth_scope_bytes` 2048, `max_oauth_client_id_bytes` 128): insert-or-keep clients, the once-a-day touch, delete a set of clients, sessionless clients oldest first, and the session row's prepare/remember pair |
 | `EventTable.cpp` | `EventTable`, the in-memory mirror of the `events` table with its indexes by event ID, stream order, room and stream order, room and time, and relation target (ADR-0215, ADR-0300, ADR-0430, ADR-0435) |
@@ -246,6 +250,16 @@ single-table revokes. The grant's
 `PersistentStore::livekit_delegations` is a `LiveKitDelegationTable`: write it only through `LiveKitDelegationStore.hpp`
 (hydration uses `insert`), and ask it by `find`, `find_by_key` and `count_of_user`. The store functions change memory
 only after `commit_persistent_transaction` returns true. The federation worker's load profile never reads the table.
+
+## Registration tokens (migration 006, ADR-0880)
+
+`PersistentStore::registration_tokens` is a `RegistrationTokenTable`: write it only through `RegistrationTokenStore.hpp`
+(hydration uses `insert`). Look a token up by hash only with `find_by_hash`, which confirms in constant time; never
+compare a stored hash with `==` or scan the rows for one. The table holds a keyed hash only: never a token, and never log
+a hash. The store functions change memory only after `commit_persistent_transaction` returns true, and an audit row given
+to them commits in the same transaction. A new token deletes the dead rows in its own transaction; at
+`max_registration_tokens` live rows a mint is `full` and nothing is evicted. The federation worker's load profile never
+reads the table.
 
 ## Sticky events (migration 005, ADR-0854)
 
