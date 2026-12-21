@@ -8,6 +8,7 @@
 
 #if defined(MEROVINGIAN_TEST_THUMBNAIL_WORKER) && defined(MEROVINGIAN_TEST_THUMBNAIL_GATE) && !defined(_WIN32)
 
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/JsonTestSupport.hpp"
@@ -25,6 +26,7 @@
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/HttpConnectionDispatcher.hpp"
+#include "merovingian/homeserver/HttpDispatchMode.hpp"
 #include "merovingian/homeserver/HttpServeStats.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/HttpServer.hpp"
@@ -226,14 +228,17 @@ private:
 class DispatchedListener final
 {
 public:
-    explicit DispatchedListener(merovingian::homeserver::ClientServerRuntime& runtime)
+    // `mode` is the client listener by default; operator routes are served only by a listener in admin mode
+    // (ADR-0881).
+    explicit DispatchedListener(
+        merovingian::homeserver::ClientServerRuntime& runtime,
+        merovingian::homeserver::HttpDispatchMode mode = merovingian::homeserver::HttpDispatchMode::client_server)
         : m_dispatcher{runtime, m_stats, m_pool}
     {
         REQUIRE(m_acceptor.bind("127.0.0.1", 0U).ok);
         REQUIRE(m_dispatcher.start());
-        m_threads.emplace_back([this] {
-            merovingian::homeserver::serve_http(m_acceptor, m_dispatcher, m_shutdown,
-                                                merovingian::homeserver::HttpDispatchMode::client_server);
+        m_threads.emplace_back([this, mode] {
+            merovingian::homeserver::serve_http(m_acceptor, m_dispatcher, m_shutdown, mode);
         });
     }
     DispatchedListener(DispatchedListener const&) = delete;
@@ -491,6 +496,8 @@ private:
     auto const token = json_string(login.body, "access_token");
     REQUIRE(token.has_value());
     REQUIRE_FALSE(token->empty());
+    // Administrator authority needs the second factor too (ADR-0881).
+    merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }
 
@@ -655,6 +662,9 @@ SCENARIO("Local thumbnail decoding revalidates the moderated record rather than 
                     auto& runtime = started.runtime;
                     use_worker(runtime, MEROVINGIAN_TEST_THUMBNAIL_WORKER);
                     auto listener = DispatchedListener{runtime};
+                    auto admin_listener =
+                        DispatchedListener{runtime, merovingian::homeserver::HttpDispatchMode::admin};
+                    auto const admin_port = admin_listener.port();
                     auto const port = listener.port();
                     auto const token = login_admin(runtime, port);
                     auto const image = sample_png();
@@ -702,9 +712,10 @@ SCENARIO("Local thumbnail decoding revalidates the moderated record rather than 
                         REQUIRE(versions.status == 200U);
                         REQUIRE(pending.pending());
                         auto const action = remove ? "remove/" : "quarantine/";
-                        auto const moderated = transact(
-                            port, request("POST", std::string{"/_merovingian/admin/media/"} + action + original, token,
-                                          "MED-4 regression"));
+                        auto const moderated =
+                            transact(admin_port, request("POST", std::string{"/_merovingian/admin/media/"} + action +
+                                                                     original,
+                                                         token, "MED-4 regression"));
                         REQUIRE(moderated.complete);
                         REQUIRE(moderated.status == 200U);
                         REQUIRE(pending.pending());
@@ -730,7 +741,8 @@ SCENARIO("Local thumbnail decoding revalidates the moderated record rather than 
                     if (!remove)
                     {
                         auto const released =
-                            transact(port, request("POST", "/_merovingian/admin/media/release/" + original, token));
+                            transact(admin_port,
+                                     request("POST", "/_merovingian/admin/media/release/" + original, token));
                         REQUIRE(released.complete);
                         REQUIRE(released.status == 200U);
                         auto const persisted = durable_record(path, original);
@@ -778,6 +790,8 @@ SCENARIO("MED-4 a generated thumbnail is served from the cache only while its re
         auto& runtime = started.runtime;
         use_worker(runtime, MEROVINGIAN_TEST_THUMBNAIL_WORKER);
         auto listener = DispatchedListener{runtime};
+        auto admin_listener = DispatchedListener{runtime, merovingian::homeserver::HttpDispatchMode::admin};
+        auto const admin_port = admin_listener.port();
         auto const port = listener.port();
         auto const token = login_admin(runtime, port);
         auto const image = sample_png();
@@ -793,10 +807,12 @@ SCENARIO("MED-4 a generated thumbnail is served from the cache only while its re
                 require_thumbnail(transact(port, request("GET", thumbnail_target(id, 4U), token)), 4U);
                 check_not_served(transact(port, request("GET", thumbnail_target(id, 3U), token)), image);
                 auto const quarantined =
-                    transact(port, request("POST", "/_merovingian/admin/media/quarantine/" + id, token, "MED-4"));
+                    transact(admin_port,
+                             request("POST", "/_merovingian/admin/media/quarantine/" + id, token, "MED-4"));
                 REQUIRE(quarantined.status == 200U);
                 check_not_served(transact(port, request("GET", thumbnail_target(id, 4U), token)), image);
-                auto const released = transact(port, request("POST", "/_merovingian/admin/media/release/" + id, token));
+                auto const released =
+                    transact(admin_port, request("POST", "/_merovingian/admin/media/release/" + id, token));
                 REQUIRE(released.status == 200U);
                 require_thumbnail(transact(port, request("GET", thumbnail_target(id, 4U), token)), 4U);
             }
@@ -988,6 +1004,8 @@ SCENARIO("MED-4 a remote thumbnail decoded while its cached record is quarantine
         }
         runtime.rate_limit_engine.reset();
         auto listener = DispatchedListener{runtime};
+        auto admin_listener = DispatchedListener{runtime, merovingian::homeserver::HttpDispatchMode::admin};
+        auto const admin_port = admin_listener.port();
         auto const port = listener.port();
         auto const token = login_admin(runtime, port);
         auto const image = sample_png();
@@ -1025,7 +1043,8 @@ SCENARIO("MED-4 a remote thumbnail decoded while its cached record is quarantine
         WHEN("an administrator quarantines the cached record before the decode finishes")
         {
             auto const quarantined =
-                transact(port, request("POST", "/_merovingian/admin/media/quarantine/" + local_id, token, "MED-4"));
+                transact(admin_port,
+                         request("POST", "/_merovingian/admin/media/quarantine/" + local_id, token, "MED-4"));
             auto const completed = pending.collect();
 
             THEN("the thumbnail is not served")

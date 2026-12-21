@@ -25,9 +25,9 @@ value. Test fixtures that do not exercise persistence select it through
   migration statements (`INSERT`/`UPDATE`/`DELETE`) are accepted as no-op
   schema-state transitions, enabling backfill and corrective migrations
   should a later migration need one.
-- The schema has five steps. `schema::current_schema_version()` is `5`, and
+- The schema has six steps. `schema::current_schema_version()` is `6`, and
   `migrations/` holds `001_initial_schema.sql`, `002_oauth_tables.sql`, `003_delayed_events.sql`,
-  `004_livekit_delegations.sql` and `005_sticky_events.sql`.
+  `004_livekit_delegations.sql`, `005_sticky_events.sql` and `006_admin_totp_secrets.sql`.
 - Version `1` (`initial_schema`) is the frozen v1 schema. Every pre-1.0 migration (versions 2 to 26 as of
   0.12.46) was collapsed into it in 0.12.47
   ([ADR-0224](adr/0224-pre-1-0-migrations-collapse-into-one-frozen-v1-schema.md)),
@@ -43,15 +43,26 @@ value. Test fixtures that do not exercise persistence select it through
   `stream_ordering` is deliberately unindexed) Nothing is seeded or backfilled: the old
   state-transition backfill and state-group seeding only ever mattered for
   upgrading existing databases and no longer exist. The compiled catalog in
-  `src/database/Migration.cpp` has five upgrade steps (version `1`,
+  `src/database/Migration.cpp` has six upgrade steps (version `1`,
   `initial_schema`; version `2`, `oauth_tables`; version `3`, `delayed_events`; version `4`, `livekit_delegations`;
-  version `5`, `sticky_events`) and five downgrade steps, newest first (`drop_sticky_events` to version `4`,
+  version `5`, `sticky_events`; version `6`, `admin_totp_secrets`) and six downgrade steps, newest first
+  (`drop_admin_totp_secrets` to version `5`, `drop_sticky_events` to version `4`,
   `drop_livekit_delegations` to version `3`, `drop_delayed_events` to version `2`, `drop_oauth_tables` to version `1`,
   then `drop_initial_schema` to version `0`, which drops every v1 table).
   `migrations/001_initial_schema.sql` is the frozen record of v1,
   `002_oauth_tables.sql` of version 2, `003_delayed_events.sql` of version 3, `004_livekit_delegations.sql` of
-  version 4 and `005_sticky_events.sql` of version 5; a unit test requires each file to
+  version 4, `005_sticky_events.sql` of version 5 and `006_admin_totp_secrets.sql` of version 6; a unit test requires each file to
   match the build's step statement for statement.
+- Version `6` (`admin_totp_secrets`, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+  adds one table and changes no existing one: `admin_totp_secrets` (`user_id TEXT PRIMARY KEY`, `sealed_secret`,
+  `last_used_step`, `enrolled_at_ms`; all `TEXT`). `sealed_secret` is the administrator's TOTP secret in a secret box
+  (`totp-secretbox:v1:` prefix) under a key derived from the master key; the secret is never stored in clear.
+  `last_used_step` is the last accepted 30-second step: a step-up commits a later step before it grants authority, so a
+  code is used once, also across a restart. `PersistentStore::admin_totp_secrets` is the in-memory map, hydrated on
+  both backends (not for the federation worker profile); a row not read exactly is skipped and counted in
+  `admin_totp_rows_skipped_at_load`. Writes are `commit_admin_totp_enrolment_with_audit`,
+  `commit_admin_totp_step_with_audit` and `delete_admin_totp_secret` (account deactivation); each commit carries its
+  audit row.
 - Version `2` (`oauth_tables`, 1.1.0) adds the OAuth 2.0 tables
   ([ADR-0776](adr/0776-an-oauth-session-is-a-row-keyed-by-user-and-device-and-the-token-tables-do-not-change.md)),
   and changes no existing table:
@@ -1022,7 +1033,7 @@ value. Test fixtures that do not exercise persistence select it through
   (`[fixture]`, one per backend) open it, run `migrate_*_schema_to`, start the runtime on it and read back the users,
   access tokens, rooms, events, media, account data, pusher and device keys the manifest lists, then send a new
   event signed with the old release's key. Opening the 1.0.3 database applies migration 002 (the OAuth 2.0 tables), so
-  the scenarios first assert the v1 to v5 steps ran: the schema version is `current_schema_version()`, the ledger gained the
+  the scenarios first assert the v1 to v6 steps ran: the schema version is `current_schema_version()`, the ledger gained the
   `oauth_tables`, `delayed_events`, `livekit_delegations` and `sticky_events` rows, and `oauth_clients`, `oauth_sessions`,
   `delayed_events`, `livekit_delegations`, `sticky_events` and `delayed_event_sticky_durations` exist and take a row (the fixture held none of them before). They then assert everything the manifest lists is still served.
   The PostgreSQL scenario needs `MEROVINGIAN_TEST_POSTGRESQL_URI` and reports itself skipped without it.
@@ -1340,7 +1351,7 @@ migration's table cannot go unclassified:
   002; every OAuth 2.0 endpoint runs in main), `delayed_events` (migration 003; the federation worker sends no events
   and holds no signing key, so it never reads a scheduled event), `livekit_delegations` (migration 004; the token
   service runs in main and the worker keeps no delayed event alive), `sticky_events` and `delayed_event_sticky_durations`
-  (migration 005; the worker never serves a client or decides what is sticky), plus six tables `Schema.cpp`
+  (migration 005; the worker never serves a client or decides what is sticky) and `admin_totp_secrets` (migration 006; the worker must never hold a second-factor secret, ADR-0881), plus six tables `Schema.cpp`
   declares but that no runtime code path (main's or the worker's) ever
   populates or queries — `event_json`, `key_backups`, `push_rules`,
   `rate_limits`, `room_versions`, `state_group_edges` — vestigial from

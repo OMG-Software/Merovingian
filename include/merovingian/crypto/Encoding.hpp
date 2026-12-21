@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <string>
@@ -28,5 +29,9 @@ namespace merovingian::crypto
 // Decode standard base64 (with padding) into bytes. Returns std::nullopt on invalid
 // input or libsodium failure.
 [[nodiscard]] auto base64_original_decode(std::string_view input) -> std::optional<std::string>;
+
+// Encode bytes with the RFC 4648 base32 alphabet (A-Z, 2-7), without padding, as authenticator apps read a TOTP
+// secret in an otpauth URI (G3, ADR-0881). Empty input gives an empty string.
+[[nodiscard]] auto base32_encode_unpadded(std::span<std::uint8_t const> bytes) -> std::string;
 
 } // namespace merovingian::crypto

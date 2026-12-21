@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
 // Error, boundary, and anomaly tests for auth_service functions not covered
@@ -238,7 +239,7 @@ SCENARIO("bootstrap_admin_user creates a new user with admin privilege", "[homes
     }
 }
 
-SCENARIO("bootstrap_admin_user grants admin privilege detectable by authenticated_admin_user",
+SCENARIO("bootstrap_admin_user grants admin privilege detectable by authenticated_admin_user after a step-up",
          "[homeserver][auth][admin][bootstrap]")
 {
     GIVEN("a started runtime with a bootstrapped admin user logged in")
@@ -254,8 +255,19 @@ SCENARIO("bootstrap_admin_user grants admin privilege detectable by authenticate
             merovingian::homeserver::login_local_user(runtime, bootstrap.value, "AdminPass99!", "ADMIN_DEV");
         REQUIRE(login.ok);
 
-        WHEN("the admin token is presented to authenticated_admin_user")
+        WHEN("the admin token is presented to authenticated_admin_user before the second factor")
         {
+            auto const admin_user = merovingian::homeserver::authenticated_admin_user(runtime, login.value);
+
+            THEN("admin status is not confirmed, because authority needs a TOTP step-up (ADR-0881)")
+            {
+                REQUIRE_FALSE(admin_user.has_value());
+            }
+        }
+
+        WHEN("the admin token is presented to authenticated_admin_user after the session stepped up")
+        {
+            merovingian::tests::step_up_admin_token_on_runtime(runtime, login.value);
             auto const admin_user = merovingian::homeserver::authenticated_admin_user(runtime, login.value);
 
             THEN("admin status is confirmed")

@@ -24,6 +24,7 @@
 #include "merovingian/database/PersistentAccessToken.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentAdminAction.hpp"
+#include "merovingian/database/PersistentAdminTotpSecret.hpp"
 #include "merovingian/database/PersistentAppserviceDirectoryEntry.hpp"
 #include "merovingian/database/PersistentAppserviceOutboxEntry.hpp"
 #include "merovingian/database/PersistentAppserviceTxnCursor.hpp"
@@ -103,6 +104,7 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -607,6 +609,14 @@ struct PersistentStore final
     // expired, and a duration whose delayed event is missing or finalised, are not counted: they are dropped, not
     // malformed. The rows stay in the database. The homeserver warns once at start-up when this is not zero.
     std::size_t sticky_event_rows_skipped_at_load{0U};
+    // Migration 006 (ADR-0881): `admin_totp_secrets`, the administrators' sealed TOTP secrets, by user ID. Write only
+    // through `commit_admin_totp_enrolment_with_audit`, `commit_admin_totp_step_with_audit` and
+    // `delete_admin_totp_secret` (hydration inserts). No lock of its own: in main `runtime.mutex` serialises it. The
+    // federation worker never holds it.
+    std::map<std::string, PersistentAdminTotpSecret, std::less<>> admin_totp_secrets{};
+    // How many `admin_totp_secrets` rows the last hydration skipped because they were not read exactly. The rows stay
+    // in the database; such an administrator cannot step up until enrolled again. Logged once at start-up.
+    std::size_t admin_totp_rows_skipped_at_load{0U};
     std::vector<PersistentAppserviceTxnCursor> appservice_txn_cursors{};
     // Events queued for appservices, kept sorted by (appservice_id, stream_ordering). See
     // PersistentAppserviceOutboxEntry.
@@ -798,6 +808,19 @@ auto set_write_connection_limit(PersistentStore& store, std::uint32_t limit) -> 
 [[nodiscard]] auto commit_user_account_state_with_audit(PersistentStore& store, std::string_view user_id,
                                                         bool suspended, bool locked, PersistentAuditEvent audit)
     -> bool;
+// G3 (ADR-0881): stores `row` as the one TOTP secret of its user, with the enrolment's audit row, in one transaction
+// (any earlier row of the user is deleted). Memory changes only after the commit. False, writing nothing, when a field
+// is empty or over `max_admin_totp_field_bytes`, or the commit fails.
+[[nodiscard]] auto commit_admin_totp_enrolment_with_audit(PersistentStore& store, PersistentAdminTotpSecret row,
+                                                          PersistentAuditEvent audit) -> bool;
+// Records `step` as the last step `user_id` used, with the step-up's audit row, in one transaction. False, writing
+// nothing, when the user has no row, `step` is not later than the recorded step (a replay), or the commit fails. The
+// caller grants the step-up only after this returns true, so a code is used once even across a restart.
+[[nodiscard]] auto commit_admin_totp_step_with_audit(PersistentStore& store, std::string_view user_id,
+                                                     std::uint64_t step, PersistentAuditEvent audit) -> bool;
+// Deletes `user_id`'s TOTP secret. Always runs the DELETE, so a row hydration skipped goes too. True when the row is
+// gone, also when there was none; false only when the commit fails, with memory unchanged.
+[[nodiscard]] auto delete_admin_totp_secret(PersistentStore& store, std::string_view user_id) -> bool;
 [[nodiscard]] auto commit_user_deactivation_with_audit(PersistentStore& store, std::string_view user_id,
                                                        PersistentAuditEvent audit) -> bool;
 [[nodiscard]] auto store_device(PersistentStore& store, PersistentDevice device) -> bool;

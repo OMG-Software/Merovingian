@@ -5,6 +5,7 @@
 // with the runtime mutex released for the read. These scenarios fail against
 // the earlier design, which held every file's bytes in memory.
 
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
@@ -331,6 +332,8 @@ private:
     REQUIRE(login.response.status == 200U);
     auto const token = med7_json_string(login.response.body, "access_token");
     REQUIRE(!token.empty());
+    // Administrator authority needs the second factor too (ADR-0881).
+    merovingian::tests::step_up_admin_token(runtime, token);
     REQUIRE(merovingian::homeserver::authenticated_admin_user(runtime.homeserver, token).has_value());
     return token;
 }

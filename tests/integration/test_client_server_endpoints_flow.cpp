@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/CrossSigningFixture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
@@ -2653,6 +2654,8 @@ SCENARIO("Client-server runtime wires trust and safety report and admin review r
              R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@alice:example.org"},"password":"CorrectHorse7!","device_id":"DEVICE1"})"});
         REQUIRE(login.response.status == 200U);
         auto const token = login_token(login.response.body);
+        // Administrator authority needs the second factor too (ADR-0881).
+        merovingian::tests::step_up_admin_token(runtime, token);
 
         WHEN("the client reports an event and the admin reviews a media target")
         {
@@ -2711,6 +2714,8 @@ SCENARIO("Client-server admin safety routes manage persisted policy rules", "[ho
              R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@alice:example.org"},"password":"CorrectHorse7!","device_id":"DEVICE1"})"});
         REQUIRE(login.response.status == 200U);
         auto const token = login_token(login.response.body);
+        // Administrator authority needs the second factor too (ADR-0881).
+        merovingian::tests::step_up_admin_token(runtime, token);
         auto const upload = merovingian::homeserver::handle_client_server_request(
             runtime, {"POST",
                       "/_matrix/media/v3/upload",

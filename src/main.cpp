@@ -9,11 +9,13 @@
 #include "merovingian/config/ListenerConfig.hpp"
 #include "merovingian/config/ReloadPlan.hpp"
 #include "merovingian/config/ReloadPolicy.hpp"
+#include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/LibraryVersion.hpp"
 #include "merovingian/database/RuntimeDatabaseConfig.hpp"
 #include "merovingian/email/SmtpClient.hpp"
 #include "merovingian/email/SmtpEndpoint.hpp"
 #include "merovingian/federation/RuntimeFederationConfig.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
@@ -58,9 +60,12 @@
 #include "merovingian/platform/SeccompHardening.hpp"
 #include "merovingian/platform/SignalHardening.hpp"
 
+#include <fcntl.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -77,9 +82,6 @@
 #include <utility>
 #include <vector>
 
-#ifdef __FreeBSD__
-#include <fcntl.h>
-#endif
 
 namespace
 {
@@ -298,6 +300,29 @@ struct BootstrapConfigResult final
         return federation_tls_validation;
     }
 
+    // G3 (ADR-0881): the admin listener's TLS files, and its scrape token, which is a secret like the master key.
+    if (auto const& admin = config.listeners().admin; admin.enabled)
+    {
+        auto admin_tls_validation = validate_existing_listener_tls_files(
+            merovingian::config::ListenerConfig{admin.bind, admin.tls, false, admin.tls_certificate_file,
+                                                admin.tls_private_key_file},
+            "listeners.admin");
+        if (!admin_tls_validation.parsed.findings.empty())
+        {
+            return admin_tls_validation;
+        }
+        if (!admin.metrics_token_file.empty())
+        {
+            auto token_validation =
+                validate_existing_secret_file_metadata(admin.metrics_token_file, "listeners.admin.metrics_token_file",
+                                                       false);
+            if (!token_validation.parsed.findings.empty())
+            {
+                return token_validation;
+            }
+        }
+    }
+
     if (!config.security().registration.token_file.empty())
     {
         auto const token_required =
@@ -394,6 +419,9 @@ struct ParsedArgs final
     std::optional<std::string> log_file{};
     std::optional<std::string> bootstrap_admin_localpart{};
     std::optional<std::string> bootstrap_admin_password_file{};
+    // G3 (ADR-0881): enrol an administrator's TOTP secret, write its otpauth URI to a new owner-only file, and exit.
+    std::optional<std::string> enrol_admin_totp_localpart{};
+    std::optional<std::string> admin_totp_uri_file{};
     std::optional<std::string> error{};
     std::vector<std::string_view> positional{};
 };
@@ -465,6 +493,24 @@ struct ParsedArgs final
             parsed.bootstrap_admin_password_file = argv[++index];
             continue;
         }
+        if (argument == "--enrol-admin-totp" || argument == "--admin-totp-uri-file")
+        {
+            auto& slot = argument == "--enrol-admin-totp" ? parsed.enrol_admin_totp_localpart
+                                                          : parsed.admin_totp_uri_file;
+            if (slot.has_value())
+            {
+                parsed.error = std::string{argument} + " specified more than once";
+                return parsed;
+            }
+            if (index + 1 >= argc)
+            {
+                parsed.error = std::string{argument} +
+                               (argument == "--enrol-admin-totp" ? " requires a localpart" : " requires a path");
+                return parsed;
+            }
+            slot = argv[++index];
+            continue;
+        }
         parsed.positional.push_back(argument);
     }
     if (parsed.bootstrap_admin_localpart.has_value() != parsed.bootstrap_admin_password_file.has_value())
@@ -476,6 +522,16 @@ struct ParsedArgs final
     if (parsed.after_restore && (parsed.dry_run || parsed.bootstrap_admin_localpart.has_value()))
     {
         parsed.error = "--after-restore cannot be combined with --dry-run or --bootstrap-admin";
+    }
+    if (parsed.enrol_admin_totp_localpart.has_value() != parsed.admin_totp_uri_file.has_value())
+    {
+        parsed.error = "--enrol-admin-totp and --admin-totp-uri-file must be used together";
+    }
+    // G3 (ADR-0881): enrolment runs alone and exits, so nothing it could be combined with would run.
+    if (parsed.enrol_admin_totp_localpart.has_value() &&
+        (parsed.dry_run || parsed.after_restore || parsed.bootstrap_admin_localpart.has_value()))
+    {
+        parsed.error = "--enrol-admin-totp cannot be combined with --dry-run, --after-restore or --bootstrap-admin";
     }
     return parsed;
 }
@@ -509,6 +565,7 @@ struct ParsedArgs final
 
     return usage_error("usage: merovingian-server [--dry-run] [--debug] [--log-file <path>] [--config <path>] "
                        "[--after-restore] [--bootstrap-admin <localpart> --bootstrap-admin-password-file <path>] "
+                       "[--enrol-admin-totp <localpart> --admin-totp-uri-file <path>] "
                        "[--check-config <path>] [--plan-config-reload <current> <next>] [--help] [--version]");
 }
 
@@ -542,6 +599,7 @@ auto print_help() -> void
               << "  merovingian-server [--config <path>] --bootstrap-admin <localpart> "
                  "--bootstrap-admin-password-file <path>\n"
               << "  merovingian-server [--config <path>] --after-restore\n"
+              << "  merovingian-server [--config <path>] --enrol-admin-totp <localpart> --admin-totp-uri-file <path>\n"
               << "  merovingian-server --check-config <path>\n"
               << "  merovingian-server --plan-config-reload <current> <next>\n"
               << "  merovingian-server --help\n"
@@ -552,7 +610,10 @@ auto print_help() -> void
               << "--debug enables debug-level console diagnostics for request and room-flow triage.\n"
               << "--log-file <path> writes trace/debug diagnostics to the selected file.\n"
               << "--after-restore starts a fresh sync token epoch and exits. Run it once after restoring a database\n"
-              << "  backup, with the server stopped, before starting the server again.\n";
+              << "  backup, with the server stopped, before starting the server again.\n"
+              << "--enrol-admin-totp gives an administrator a new TOTP secret (replacing any earlier one), writes its\n"
+              << "  otpauth URI to a new mode-0400 file that must not exist yet, and exits. Load the URI into an\n"
+              << "  authenticator, then delete the file. The operator routes need a code from it.\n";
 }
 
 auto configure_logging(ParsedArgs const& args) -> void
@@ -570,6 +631,42 @@ auto configure_logging(ParsedArgs const& args) -> void
         LOG_ERROR("Log file refused, logging to the console only: --log-file must name a regular file owned by "
                   "the service user, not a symlink or device (ISO-6, ADR-0146)");
     }
+}
+
+// G3 (ADR-0881): creates a new file at `path`, mode 0400, refusing a path that exists or is a symbolic link. The
+// enrolment creates it before it changes anything, so a path that cannot be used leaves the old secret in place.
+[[nodiscard]] auto create_new_owner_only_file(std::string const& path) -> merovingian::core::FileDescriptor
+{
+    return merovingian::core::FileDescriptor{
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR)};
+}
+
+// Writes `text` to the file `create_new_owner_only_file` made at `path` and closes it. On a short write or a failed
+// close the file is removed, so no partial secret is left behind.
+[[nodiscard]] auto write_and_close_new_file(merovingian::core::FileDescriptor file, std::string const& path,
+                                            std::string_view text) -> bool
+{
+    auto written = std::size_t{0U};
+    while (written < text.size())
+    {
+        auto const result = ::write(file.get(), text.data() + written, text.size() - written);
+        if (result < 0 && errno == EINTR)
+        {
+            continue;
+        }
+        if (result <= 0)
+        {
+            break;
+        }
+        written += static_cast<std::size_t>(result);
+    }
+    auto const closed = ::close(file.release()) == 0;
+    if (written != text.size() || !closed)
+    {
+        std::ignore = ::unlink(path.c_str());
+        return false;
+    }
+    return true;
 }
 
 [[nodiscard]] auto read_bootstrap_admin_password(std::string const& path)
@@ -711,6 +808,8 @@ auto log_startup_summary(BootstrapConfigResult const& result) -> void
     LOG_INFO(merovingian::media::media_summary(runtime_media));
     LOG_INFO("Client listener: " + config.listeners().client.bind);
     LOG_INFO("Federation listener: " + config.listeners().federation.bind);
+    LOG_INFO("Admin listener: " +
+             (config.listeners().admin.enabled ? config.listeners().admin.bind : std::string{"disabled"}));
     LOG_INFO("Planned runtime listeners: " + std::to_string(runtime_listeners.count()));
     for (auto const& listener : runtime_listeners.plans())
     {
@@ -1122,9 +1221,18 @@ struct ListenerBinding final
         // than to the per-iteration alias `binding`, which would dangle once
         // the loop advances.
         threads.emplace_back([&shutdown, &dispatcher, &target = binding]() {
-            auto const mode = target.role == merovingian::net::ListenerRole::client
-                                  ? merovingian::homeserver::HttpDispatchMode::client_server
-                                  : merovingian::homeserver::HttpDispatchMode::federation;
+            auto const mode = [&target] {
+                switch (target.role)
+                {
+                case merovingian::net::ListenerRole::client:
+                    return merovingian::homeserver::HttpDispatchMode::client_server;
+                case merovingian::net::ListenerRole::admin:
+                    return merovingian::homeserver::HttpDispatchMode::admin;
+                case merovingian::net::ListenerRole::federation:
+                    break;
+                }
+                return merovingian::homeserver::HttpDispatchMode::federation;
+            }();
             if (target.tls_context.has_value())
             {
                 merovingian::homeserver::serve_tls_http(*target.tls_context, target.acceptor, dispatcher, shutdown,
@@ -1296,6 +1404,40 @@ struct ListenerBinding final
         LOG_INFO("Bootstrap admin user created: " + admin.value);
     }
 
+    // G3 (ADR-0881): enrolment is an offline operator step. The URI holds the secret, so it goes only to the new
+    // owner-only file, never to the log; the server exits without binding a listener.
+    if (args.enrol_admin_totp_localpart.has_value() && args.admin_totp_uri_file.has_value())
+    {
+        auto uri_file = create_new_owner_only_file(*args.admin_totp_uri_file);
+        if (!uri_file.valid())
+        {
+            LOG_CRITICAL("Administrator TOTP enrolment refused: --admin-totp-uri-file must name a new file, not one "
+                         "that exists or a symbolic link. Nothing was changed.");
+            return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
+        }
+        auto enrolled = merovingian::homeserver::enrol_admin_totp(runtime_result.runtime.homeserver,
+                                                                  *args.enrol_admin_totp_localpart);
+        if (!enrolled.ok)
+        {
+            uri_file.reset();
+            std::ignore = ::unlink(args.admin_totp_uri_file->c_str());
+            LOG_CRITICAL("Administrator TOTP enrolment failed: " + enrolled.reason);
+            return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
+        }
+        auto const written =
+            write_and_close_new_file(std::move(uri_file), *args.admin_totp_uri_file, enrolled.value + "\n");
+        std::fill(enrolled.value.begin(), enrolled.value.end(), '\0');
+        if (!written)
+        {
+            LOG_CRITICAL("Administrator TOTP enrolled, but the URI could not be written. Run the enrolment again "
+                         "with a new path; the secret just enrolled is unusable.");
+            return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
+        }
+        LOG_INFO("Administrator TOTP enrolled for " + *args.enrol_admin_totp_localpart + "; otpauth URI written to " +
+                 *args.admin_totp_uri_file);
+        return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::success);
+    }
+
     auto const plans = merovingian::net::make_runtime_listeners(result.parsed.config);
     auto bindings = std::vector<ListenerBinding>{};
     auto bind_error = std::string{};
@@ -1336,6 +1478,13 @@ struct ListenerBinding final
     {
         LOG_WARNING("sticky_events.rows_skipped_at_load: " + std::to_string(skipped) +
                     " sticky event rows were not read and stay in the database");
+    }
+    // G3 (ADR-0881): an administrator whose TOTP row was not read cannot step up until enrolled again.
+    if (auto const skipped = runtime.homeserver.database.persistent_store.admin_totp_rows_skipped_at_load;
+        skipped != 0U)
+    {
+        LOG_WARNING("admin_totp_secrets.rows_skipped_at_load: " + std::to_string(skipped) +
+                    " administrator TOTP rows were not read and stay in the database");
     }
     // Wire federation callbacks and start the outbound dispatch worker now that
     // the runtime is in its final stable location (no further moves). Doing this

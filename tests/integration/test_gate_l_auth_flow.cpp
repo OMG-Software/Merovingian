@@ -3,10 +3,12 @@
 //
 // Release-gate audit, low findings, authorization and room semantics. These are decisions of this server (ADR-0626 to
 // ADR-0631) or spec-silent behaviour, so they are integration tests.
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/AppserviceTestConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
@@ -33,7 +35,11 @@ constexpr auto password = std::string_view{"CorrectHorse7!"};
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    return merovingian::homeserver::handle_client_server_request(runtime, req).response;
+    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    auto const operator_route = req.target.starts_with("/_merovingian/admin/");
+    return merovingian::homeserver::handle_client_server_request(
+               runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
+        .response;
 }
 
 [[nodiscard]] auto login(ClientServerRuntime& runtime, std::string const& name) -> std::string
@@ -89,6 +95,7 @@ SCENARIO("A deactivated account's still-live access token is refused", "[gate-l]
         auto& runtime = started.runtime;
         REQUIRE(merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, "admin", std::string{password}).ok);
         auto const admin_token = login(runtime, "admin");
+        merovingian::tests::step_up_admin_token(runtime, admin_token);
         auto const bob_token = register_and_login(runtime, "bob");
         REQUIRE(send(runtime, "GET", "/_matrix/client/v3/joined_rooms", bob_token).status == 200U);
         REQUIRE(send(runtime, "GET", "/_merovingian/admin/health", admin_token).status == 200U);
@@ -202,6 +209,7 @@ SCENARIO("An application service asserting an administrator cannot redact as a s
         auto& runtime = started.runtime;
         REQUIRE(merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, "admin", std::string{password}).ok);
         auto const admin_token = login(runtime, "admin");
+        merovingian::tests::step_up_admin_token(runtime, admin_token);
         auto const bob = register_and_login(runtime, "bob");
         auto const room = member_string(
             send(runtime, "POST", "/_matrix/client/v3/createRoom", bob, R"({"preset":"public_chat"})").body, "room_id");

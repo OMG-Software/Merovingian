@@ -64,6 +64,7 @@
 #include "merovingian/federation/ServerDiscovery.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/homeserver/AdminAuthResult.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -593,9 +594,25 @@ namespace
         }
         auto const missing = admin.denial == AdminAuthResult::Denial::missing_token;
         auto const status = static_cast<std::uint16_t>(missing ? 401 : 403);
-        auto const body =
-            missing ? std::string{"admin authentication required"} : std::string{"admin privileges required"};
+        auto const body = missing ? std::string{"admin authentication required"}
+                          : admin.denial == AdminAuthResult::Denial::second_factor_required
+                              ? std::string{"admin second factor required"}
+                              : std::string{"admin privileges required"};
         return response(status, body, observability_headers(correlation, "text/plain; charset=utf-8"));
+    }
+
+    // G3 (ADR-0881): the read-only scrape routes (health, metrics, media metrics) also take the configured scrape
+    // token, which is no user and holds no other authority. Checked before `require_admin`, so a scrape is not
+    // audited as a rejected access token.
+    [[nodiscard]] auto scrape_auth_denied(HomeserverRuntime& runtime, std::string_view access_token,
+                                          observability::CorrelationContext const& correlation)
+        -> std::optional<LocalHttpResponse>
+    {
+        if (admin_scrape_token_matches(runtime, access_token))
+        {
+            return std::nullopt;
+        }
+        return admin_auth_denied(runtime, access_token, correlation);
     }
 
     [[nodiscard]] auto starts_with(std::string_view value, std::string_view prefix) noexcept -> bool
@@ -6326,7 +6343,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     };
     if (is_admin_operation(observability::AdminOperation::health))
     {
-        if (auto const denied = admin_auth_denied(runtime, request.access_token, correlation); denied.has_value())
+        if (auto const denied = scrape_auth_denied(runtime, request.access_token, correlation); denied.has_value())
         {
             return *denied;
         }
@@ -6335,7 +6352,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     }
     if (is_admin_operation(observability::AdminOperation::media_metrics))
     {
-        if (auto const denied = admin_auth_denied(runtime, request.access_token, correlation); denied.has_value())
+        if (auto const denied = scrape_auth_denied(runtime, request.access_token, correlation); denied.has_value())
         {
             return *denied;
         }
@@ -6344,12 +6361,24 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     }
     if (is_admin_operation(observability::AdminOperation::metrics))
     {
-        if (auto const denied = admin_auth_denied(runtime, request.access_token, correlation); denied.has_value())
+        if (auto const denied = scrape_auth_denied(runtime, request.access_token, correlation); denied.has_value())
         {
             return *denied;
         }
         return response(200U, admin_metrics_summary(runtime),
                         observability_headers(correlation, "text/plain; version=0.0.4; charset=utf-8"));
+    }
+    // POST /_merovingian/admin/mfa (G3, ADR-0881): the TOTP step-up. It judges the token itself
+    // (`require_admin_identity`), since its purpose is to give a token the step-up `require_admin` asks for.
+    if (is_admin_operation(observability::AdminOperation::mfa_step_up))
+    {
+        auto const result = step_up_admin_session(runtime, request.access_token, request.body);
+        auto headers = observability_headers(correlation, result.ok ? "application/json" : "text/plain; charset=utf-8");
+        if (result.retry_after_ms > 0U)
+        {
+            headers.emplace_back("Retry-After", std::to_string((result.retry_after_ms + 999U) / 1000U));
+        }
+        return response(result.status, result.ok ? result.value : result.reason, std::move(headers));
     }
     // The path alone is compared (F-73): `/_merovingian/admin/audit-anything` once matched this prefix too,
     // so a path the rate limiter files under the fallback counter was served as the audit view.

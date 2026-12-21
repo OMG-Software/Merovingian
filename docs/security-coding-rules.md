@@ -349,6 +349,15 @@ quickly finding everything a given `AGENTS.md` file contributed.
   and is the current best-practice choice for password storage.
   Source: `src/auth/AGENTS.md`.
 
+- **The administrator TOTP uses HMAC-SHA256, never SHA-1, and its secret is sealed under a derived key** (ADR-0881,
+  ADR-0480). `totp_code` and `verify_totp_code` (`Totp.cpp`) use libsodium's HMAC-SHA256, 6 digits, a 30-second step
+  and a window of one step either side; a step is accepted only after the last used one; codes are compared in
+  constant time. The secret is a 32-byte random value in a `SecretBuffer`, stored sealed (`totp-secretbox:v1:`) under
+  a key derived from the master key with the label `merovingian:admin-totp-secretbox:1`, derived per call and never
+  cached.
+  Why: ADR-0480 forbids a new use of SHA-1; a cached key would take a locked page for the life of the process.
+  Source: `src/crypto/AGENTS.md`.
+
 ## Authentication and authorization
 
 - **Always check the UIAA stage list from config before accepting an auth attempt.**
@@ -464,6 +473,34 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `:` addressed members on ported servers to the port, so they never received events (security
   audit run-1).
   Source: `src/auth/AGENTS.md`.
+
+- **Every use of server-administrator authority needs a live TOTP step-up** (G3, CASA 3.3.1, ADR-0881).
+  Every use of `LocalUser::admin` goes through `authenticated_admin_user` or `require_admin`, and both refuse
+  (`Denial::second_factor_required`, 403) a token that has not stepped up in the last 15 minutes. Only
+  `require_admin_identity`, called by `POST /_merovingian/admin/mfa` alone, skips the step-up. The redaction override
+  reaches `send_event_as_user` as `sender_holds_admin_authority`, computed by `authenticated_admin_user`; a delayed
+  event never holds it.
+  Why: a stolen administrator token or password must not be enough for administrator authority.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **The step-up is judged in constant time, throttled before the code is judged, and used once.** The step-up table
+  is in memory, bounded (256) and keyed by the session's stored token hash; it scans every entry. Five wrong codes per
+  account in 15 minutes answer 429 before any code is checked. A step is committed to the database before authority is
+  granted, so a code cannot be replayed, also across a restart. No route enrols a second factor: enrolment is the
+  `--enrol-admin-totp` command with the server stopped, and it writes the otpauth URI to a new `0400` file
+  (`O_CREAT|O_EXCL|O_NOFOLLOW`).
+  Why: a guessable 6-digit code survives only if guesses are capped; a route that could enrol a factor would let a
+  stolen token enrol one.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **The operator routes are served only on `listeners.admin`, and its bind is validated by
+  `observability::admin_surface_is_safe`.** Loopback without TLS; loopback or private (RFC 1918, IPv6 ULA) with TLS;
+  never a wildcard, a public address or a host name. The client listener answers `/_merovingian/admin/*` with 404, and
+  the admin listener answers every other path with 404. No config key, option or environment variable relaxes the
+  bind rule, and `listeners.admin.*` needs a restart. A scrape token (`metrics_token_file`, owner-only, hashed at
+  start) is accepted only for `GET` `health`, `metrics` and `media/metrics`.
+  Why: the operator surface must not be reachable from the public client API or the reverse proxy.
+  Source: `src/config/AGENTS.md`, `src/homeserver/AGENTS.md`, `src/observability/AGENTS.md`, `src/net/AGENTS.md`.
 
 ## Federation (the highest-risk surface — all input comes from untrusted remote servers)
 
@@ -2105,14 +2142,14 @@ For finding everything a specific file contributed, without re-reading the whole
 | `src/appservice/AGENTS.md` | Application Service API |
 | `src/identity/AGENTS.md` | Identity Service client |
 | `src/http/AGENTS.md` | HTTP and network boundary |
-| `src/net/AGENTS.md` | Memory safety; HTTP and network boundary |
+| `src/net/AGENTS.md` | Memory safety; HTTP and network boundary; Authentication and authorization |
 | `src/oauth/AGENTS.md` | OAuth 2.0 API |
 | `src/homeserver/AGENTS.md` | Secrets and logging; Authentication and authorization; OAuth 2.0 API; HTTP and network boundary; Federation; Media; Sync; Delayed events |
 | `src/media/AGENTS.md` | HTTP and network boundary; Media |
 | `src/database/AGENTS.md` | OAuth 2.0 API; Database; Delayed events |
 | `migrations/AGENTS.md` | Database |
-| `src/config/AGENTS.md` | Secrets and logging |
-| `src/observability/AGENTS.md` | Secrets and logging |
+| `src/config/AGENTS.md` | Secrets and logging; Authentication and authorization |
+| `src/observability/AGENTS.md` | Secrets and logging; Authentication and authorization |
 | `src/platform/AGENTS.md` | Platform hardening |
 | `src/federation_worker/AGENTS.md` | Platform hardening |
 | `src/ipc/AGENTS.md` | Federation |

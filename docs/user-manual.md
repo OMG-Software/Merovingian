@@ -48,6 +48,10 @@ Key design choices that affect operators:
   the loopback listeners. Public listeners must use TLS and set
   `reverse_proxy=false`; loopback cleartext without an explicit reverse-proxy
   declaration is rejected at startup.
+- **A separate admin listener.** The operator routes (`/_merovingian/admin/*`)
+  are served only on `listeners.admin.bind` (default `127.0.0.1:8010`), never on
+  the client or federation listener, and every use of administrator authority
+  needs a TOTP second factor (see [Admin API](#admin-api), ADR-0881).
 - **Fail-closed configuration.** Startup rejects unsafe or ambiguous settings
   before binding listeners, scaffolding the database, or launching federation
   workers.
@@ -387,6 +391,19 @@ running the server; it is not a one-shot command. The in-memory password buffer
 is wiped immediately after the bootstrap attempt. Delete the file from another
 service-account shell after the creation message, or stop the server to run the
 cleanup trap. Public registration never grants admin privileges.
+
+Then give the administrator a second factor. With the server stopped, as the
+service account:
+
+```sh
+merovingian-server --config /etc/merovingian/merovingian.conf \
+  --enrol-admin-totp alice \
+  --admin-totp-uri-file "$password_dir/alice-totp"
+```
+
+Load the `otpauth://` URI in that file into an authenticator app (most read it
+from a QR code: `qrencode -t ansiutf8 < "$password_dir/alice-totp"`), then delete
+the file. Administrator authority needs a code from it (see [Admin API](#admin-api)).
 
 ## Configuration
 
@@ -1306,7 +1323,7 @@ opaque provider id (may itself contain dots, e.g.
 | `server.sso.identity_providers.<idpId>.icon` | (empty) | Optional `mxc://` URI for the IdP's icon. |
 | `server.sso.identity_providers.<idpId>.brand` | (empty) | Optional UI brand hint (see the spec's IdP brand registry). |
 
-#### Listeners — `listeners.client.*` and `listeners.federation.*`
+#### Listeners — `listeners.client.*`, `listeners.federation.*` and `listeners.admin.*`
 
 | Key | Default | When to change |
 |---|---|---|
@@ -1320,6 +1337,12 @@ opaque provider id (may itself contain dots, e.g.
 | `listeners.federation.reverse_proxy` | `true` | Set `false` for a direct public TLS listener; must be `true` for loopback cleartext. |
 | `listeners.federation.tls_certificate_file` | (empty) | Required when federation TLS is enabled. |
 | `listeners.federation.tls_private_key_file` | (empty) | Required when federation TLS is enabled. |
+| `listeners.admin.enabled` | `true` | The operator routes' own listener (ADR-0881). Set `false` to serve no operator route at all. |
+| `listeners.admin.bind` | `127.0.0.1:8010` | The only place `/_merovingian/admin/*` is served. Cleartext only on `127.0.0.1` or `[::1]`; any other loopback or private address (`10/8`, `172.16/12`, `192.168/16`, `fc00::/7`) needs `listeners.admin.tls=true`. A public, wildcard, link-local or host name bind, or the bind of another listener, is refused at start-up. Write an IPv6 address in brackets. |
+| `listeners.admin.tls` | `false` | Set `true` to bind a private address, for example to scrape metrics over a private network. |
+| `listeners.admin.tls_certificate_file` | (empty) | Required when `listeners.admin.tls=true`. |
+| `listeners.admin.tls_private_key_file` | (empty) | Required when `listeners.admin.tls=true`; owner-only like the other keys. |
+| `listeners.admin.metrics_token_file` | (empty) | Optional. An owner-only (`0400`) file holding one line of 32 to 256 printable characters: the scrape token. It reads `GET /_merovingian/admin/metrics`, `/media/metrics` and `/health` on the admin listener, and nothing else. A file that cannot be read, or with looser permissions, stops start-up. |
 | `listeners.max_queued_connections` | `1024` | Accepted connections allowed to wait for their first request before new ones are refused. `0` disables the cap. |
 
 `listeners.max_queued_connections` bounds how many accepted connections may be
@@ -2141,6 +2164,7 @@ take effect.
 | `listeners.*.tls_certificate_file` | Restart required |
 | `listeners.*.tls_private_key_file` | Restart required |
 | `listeners.*.reverse_proxy` | Restart required |
+| `listeners.admin.*` | Restart required |
 | `security.registration.token_file` | Restart required |
 | `security.federation.*` | Restart required |
 | `server.client_api.*` | Restart required |
@@ -2166,7 +2190,7 @@ take effect.
 | `security.access_token_lifetime_ms` / `security.refresh_token_lifetime_ms` / `security.audit_log_retention_days` | Reloadable |
 | `security.login_throttle.*` | Reloadable |
 | `security.login_token.enabled` | Reloadable |
-| Other `listeners.*` keys (except `reverse_proxy`) | Reloadable |
+| Other `listeners.*` keys (except `reverse_proxy` and `listeners.admin.*`) | Reloadable |
 | `security.registration.*` (except `token_file`) | Reloadable |
 | `security.encryption.*` | Reloadable |
 | `security.media.thumbnail_cache_size` / `security.media.thumbnail_max_concurrent_per_user` | Restart required |
@@ -2360,6 +2384,8 @@ merovingian-server [--dry-run] --config <path>
 merovingian-server [--config <path>] --bootstrap-admin <localpart> \
   --bootstrap-admin-password-file <path>
 merovingian-server [--config <path>] --after-restore
+merovingian-server [--config <path>] --enrol-admin-totp <localpart> \
+  --admin-totp-uri-file <path>
 merovingian-server --check-config <path>
 merovingian-server --plan-config-reload <current> <next>
 merovingian-server --help
@@ -2374,6 +2400,8 @@ merovingian-server --version
 | `--after-restore` | Give the database a fresh sync token epoch and exit, without serving. Run it once after restoring a backup, before the server first starts on the restored database (see [Restore and recovery validation](#restore-and-recovery-validation), ADR-0592). Refuses the `memory` backend; cannot be combined with `--dry-run` or `--bootstrap-admin`. |
 | `--bootstrap-admin <localpart>` | Create an admin account during startup, then continue serving. Requires `--bootstrap-admin-password-file`. |
 | `--bootstrap-admin-password-file <path>` | Nonempty, service-owned mode-0400 regular password file, at most 4096 bytes; symlinks are rejected and the first line is read into locked memory. |
+| `--enrol-admin-totp <localpart>` | Give the administrator `@<localpart>:<server.name>` a new TOTP secret, replacing any earlier one, and exit without serving (ADR-0881). Requires `--admin-totp-uri-file`; cannot be combined with `--dry-run`, `--after-restore` or `--bootstrap-admin`. Needs `security.secrets.master_key_file`. See [Admin API](#admin-api). |
+| `--admin-totp-uri-file <path>` | Where to write the new secret's `otpauth://` URI: a new file (it must not exist; a symbolic link is refused), created mode `0400`. The file is created before the secret changes, so a path that is refused leaves the earlier secret in place. The URI holds the secret. Load it into an authenticator, then delete the file. |
 | `--plan-config-reload <current> <next>` | Compare two configs and report reloadability. |
 | `--debug` | Enable debug-level console diagnostics. |
 | `--log-file <path>` | Write trace/debug diagnostics to a file. |
@@ -3290,7 +3318,7 @@ policy denials) are written to the structured audit log. Query it through the
 admin endpoint:
 
 ```sh
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit?category=policy'
+curl -H "Authorization: Bearer $TOKEN" 'http://127.0.0.1:8010/_merovingian/admin/audit?category=policy'
 ```
 
 The endpoint answers a JSON object (`application/json`) whose `entries` array holds one
@@ -3305,17 +3333,64 @@ recorded as at most 255 bytes. See [`docs/observability-audit.md`](observability
 
 ### Admin API
 
-All `/_merovingian/admin/*` routes require a normal client access token
-(`Authorization: Bearer <token>`) belonging to a user whose account has the
-`admin` flag set: a missing or invalid token returns `401`, a valid token for
-a non-admin user returns `403`. Implemented routes:
+The operator routes (`/_merovingian/admin/*`) are served only on the admin
+listener (`listeners.admin.bind`, default `127.0.0.1:8010`). The client and
+federation listeners answer them `404`, and the admin listener answers every
+other path `404` (ADR-0881).
+
+Every route needs a normal client access token (`Authorization: Bearer <token>`)
+of a user whose account has the `admin` flag set, and that token's session must
+hold a **second-factor step-up**: a missing or invalid token returns `401`, a
+valid token for a non-admin user returns `403`, and an administrator's token
+without a live step-up returns `403` with the line `admin second factor required`.
+The scrape token (`listeners.admin.metrics_token_file`) is the one exception: it
+reads the health and metrics routes only.
+
+The same step-up is needed for every other use of administrator authority: the
+Matrix admin routes (`PUT`/`GET /_matrix/client/v1/admin/lock/{userId}` and
+`/suspend/{userId}`, `GET /_matrix/client/v3/admin/whois/{userId}`), the safety
+review and policy routes, the `m.account_moderation` capability, and an
+administrator's right to redact another local user's event. These stay on the
+client listener, as the Matrix specification places them.
+
+#### The second factor (TOTP)
+
+Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA256, six digits,
+30-second steps). It is enrolled offline with `--enrol-admin-totp`, stored sealed
+under a key derived from the master key, and replaced by enrolling again.
+Deactivating the account deletes it. An administrator who has never enrolled
+cannot step up and so cannot act as an administrator.
+
+To step up, post a code from the authenticator, with the token to step up, on
+the admin listener:
+
+```sh
+curl -s -X POST http://127.0.0.1:8010/_merovingian/admin/mfa \
+  -H "Authorization: Bearer $TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"code":"123456"}'
+```
+
+A correct code answers `200` with `{"expires_in_ms":900000}`: that one session
+(not the user's other devices) holds administrator authority for 15 minutes,
+fixed, then needs a new code. The authority is held in memory, so a restart ends
+every step-up. A code is accepted from the step before, the current step or the
+step after, and each step only once: a code already used, or an earlier one, is
+refused. Five wrong codes in 15 minutes for one account answer `429` with a
+`Retry-After` header until the window passes, even for a correct code.
+Re-enrolling ends every step-up of that administrator. Every step-up and every
+wrong code is in the audit log (`admin.mfa_verified`, `admin.mfa_failed`), and so
+is every enrolment (`admin.totp_enrolled`).
+
+Implemented routes:
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/_merovingian/admin/health` | Health summary. |
-| `GET` | `/_merovingian/health` | Not an admin route: no token. The probe for a load balancer or orchestrator. `200` with the body `ok` while the server serves requests, `503` with `unavailable` once it has stopped accepting them (shutdown). It reveals nothing else (no version, counts or configuration), is not rate-limited, and takes no lock a slow request can hold: it reads one atomic flag, so a busy server still answers it. It is served on every listener, so a probe may use the client or the federation port. |
-| `GET` | `/_merovingian/admin/metrics` | Prometheus-format server metrics. |
-| `GET` | `/_merovingian/admin/media/metrics` | Media-repository metrics. |
+| `POST` | `/_merovingian/admin/mfa` | Step the token's session up with a TOTP code (above). Needs only the administrator's own token. |
+| `GET` | `/_merovingian/admin/health` | Health summary. Also takes the scrape token. |
+| `GET` | `/_merovingian/health` | Not an admin route: no token. The probe for a load balancer or orchestrator. `200` with the body `ok` while the server serves requests, `503` with `unavailable` once it has stopped accepting them (shutdown). It reveals nothing else (no version, counts or configuration), is not rate-limited, and takes no lock a slow request can hold: it reads one atomic flag, so a busy server still answers it. It is served on every listener, so a probe may use the client, federation or admin port. |
+| `GET` | `/_merovingian/admin/metrics` | Prometheus-format server metrics. Also takes the scrape token. |
+| `GET` | `/_merovingian/admin/media/metrics` | Media-repository metrics. Also takes the scrape token. |
 | `GET` | `/_merovingian/admin/audit` | Audit log query (`?category=`, `?event_type=`); a JSON object with an `entries` array. |
 | `POST` | `/_merovingian/admin/media/quarantine/{mediaId}` | Quarantine a stored media item. |
 | `POST` | `/_merovingian/admin/media/release/{mediaId}` | Release a quarantined media item. |
@@ -3357,17 +3432,31 @@ There is no route that stops the server. Stop it with the service manager.
 ### Metrics and alerting
 
 `GET /_merovingian/admin/metrics` answers Prometheus text format
-(`text/plain; version=0.0.4`). It is an admin route, so it needs an access token
-of an admin user as `Authorization: Bearer <token>`; there is no separate
-metrics credential. It is served on the client listener (default
-`127.0.0.1:8008`). The reverse-proxy examples above route only `/_matrix/` paths,
-so they do not expose it: have Prometheus scrape the loopback listener directly,
-from the same host or over a private network.
+(`text/plain; version=0.0.4`). It is served only on the admin listener (default
+`127.0.0.1:8010`), which no reverse proxy example routes. Scrape it from the
+same host, or bind the admin listener to a private address with
+`listeners.admin.tls=true` and scrape it over a private network.
 
-The default access token lifetime is one hour (`security.access_token_lifetime_ms`),
-after which a scrape gets `401` and Prometheus marks the target `up == 0`. Either
-log in as a dedicated admin user and rewrite the token file before it expires, or
-set that lifetime to `0` (no expiry), which applies to every user's tokens.
+An administrator's token works only while its session holds a second-factor
+step-up (15 minutes), so an unattended scraper uses the **scrape token** instead
+(ADR-0881). Create it as an owner-only file and name it in the configuration:
+
+```sh
+umask 077
+openssl rand -hex 32 > /etc/merovingian/metrics-token
+chown merovingian: /etc/merovingian/metrics-token
+chmod 0400 /etc/merovingian/metrics-token
+```
+
+```ini
+listeners.admin.metrics_token_file=/etc/merovingian/metrics-token
+```
+
+The scrape token is not a user and holds no other authority: it reads
+`/_merovingian/admin/metrics`, `/_merovingian/admin/media/metrics` and
+`/_merovingian/admin/health` on the admin listener, and every other route answers
+it `401`. It is read once at start-up and kept only as a keyed hash. Give
+Prometheus a copy it can read:
 
 ```yaml
 scrape_configs:
@@ -3376,9 +3465,9 @@ scrape_configs:
     scheme: http
     authorization:
       type: Bearer
-      credentials_file: /etc/prometheus/merovingian-token
+      credentials_file: /etc/prometheus/merovingian-metrics-token
     static_configs:
-      - targets: ['127.0.0.1:8008']
+      - targets: ['127.0.0.1:8010']
 ```
 
 The metrics the server exports (`admin_metrics` in `src/homeserver/HomeserverRuntime.cpp`

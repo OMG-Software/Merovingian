@@ -100,8 +100,8 @@ Entry points: `src/main.cpp` (`merovingian-server`), `src/db_migrate.cpp`
 Modules form a layered dependency graph. Edge transport and routing sit at the
 top; protocol/domain services in the middle; shared foundations at the bottom.
 Dependencies point downward - foundations never depend on services, with one
-exception: `config` links `auth` and `email` (`src/config/meson.build`).
-`Config.cpp` validates the server name via `auth::server_name_is_valid` and
+exception: `config` links `auth`, `email` and `observability` (`src/config/meson.build`; `src/meson.build` builds `observability` before `config`).
+`Config.cpp` validates the admin listener's bind with `observability::admin_surface_is_safe` (G3, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)) and the server name via `auth::server_name_is_valid` and
 the SMTP settings via `email/SmtpEndpoint.hpp` and `email/MailboxAddress.hpp`. `email` in turn
 links `net` (an edge module) for the loopback-literal check
 (`src/email/meson.build`).
@@ -147,7 +147,7 @@ flowchart TB
     identity --> http
     push --> http & federation
     email --> http & platform & net
-    config --> email
+    config --> email & observability
     sync --> trust_safety
     services --> database
     events --> crypto & canonicaljson & rooms & auth
@@ -190,6 +190,7 @@ merovingian-server
   - client TLS listener thread: OpenSSL accept loop
   - federation listener thread: plain TCP accept loop
   - federation TLS listener thread: OpenSSL accept loop
+  - admin listener thread (plain TCP, or OpenSSL with `listeners.admin.tls`): the operator routes only, on a loopback or private address (ADR-0881)
   - DispatchWorker thread: outbound federation queue
   - WorkerPool: manages N WorkerSupervisor threads, one per federation shard,
     plus a handler pool that runs worker-to-main IPC request handlers off the

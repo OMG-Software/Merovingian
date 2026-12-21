@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 
 // Conformance tests for CSAZ-11: redactions are applied, served in their redacted form on every
@@ -976,6 +977,8 @@ SCENARIO("A server administrator may redact an event sent by a user on their ser
                 account.admin = true;
             }
         }
+        // Administrator authority also needs the second factor (ADR-0881).
+        merovingian::tests::step_up_admin_token(rt, bob);
 
         WHEN("the administrator redacts alice's message")
         {

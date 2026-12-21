@@ -19,6 +19,7 @@
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AccountSessionStore.hpp"
+#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
 #include "merovingian/homeserver/AppserviceDeliveryBackoff.hpp"
 #include "merovingian/homeserver/AppserviceEphemeralQueue.hpp"
@@ -273,6 +274,17 @@ struct HomeserverRuntime final
     // password change, a password reset and a deactivation (`AuthService.cpp`) end them. Guarded by `mutex`.
     AccountSessionStore account_sessions{};
     CrossSigningResetApprovals cross_signing_reset_approvals{};
+    // G3 (ADR-0881): the administrator sessions that stepped up with a TOTP code, and the wrong codes counted per
+    // administrator account. In memory only, bounded. Guarded by `mutex`. Here, not on `ClientServerRuntime`, because
+    // the admin gates in `AuthService.cpp` read them.
+    AdminStepUpTable admin_step_ups{};
+    auth::FailureWindowTable admin_mfa_failures{};
+    // Test-only: added to the clocks of the second factor (the TOTP time, the step-up expiry and the wrong-code
+    // window), so a test moves time without sleeping. Always 0 in production.
+    std::int64_t test_admin_second_factor_clock_advance_ms{0};
+    // The keyed hash of the scrape token read from `listeners.admin.metrics_token_file` at start; empty when none is
+    // configured. The token itself is not kept.
+    std::string admin_scrape_token_hash{};
     // Application Service API registry (Matrix v1.19). Built once at
     // start_runtime() time from config.appservice().registration_files and
     // never mutated afterward — every request reads it as an immutable,

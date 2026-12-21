@@ -4,6 +4,7 @@
 // G5 (ADR-0504, ADR-0505, ADR-0506): the operator account and review routes under /_merovingian/admin.
 // These are choices of this server, not Matrix spec, so they are integration tests and not conformance tests.
 #include "../support/SqliteInsertFault.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
@@ -23,6 +24,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentUser.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -81,7 +83,11 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    return merovingian::homeserver::handle_client_server_request(runtime, req).response;
+    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    auto const operator_route = req.target.starts_with("/_merovingian/admin/");
+    return merovingian::homeserver::handle_client_server_request(
+               runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
+        .response;
 }
 
 [[nodiscard]] auto login_body(std::string_view localpart, std::string_view device) -> std::string
@@ -115,7 +121,10 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
     REQUIRE(
         merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, std::string{localpart}, std::string{password})
             .ok);
-    return login(runtime, localpart, std::string{localpart} + "_DEV");
+    auto token = login(runtime, localpart, std::string{localpart} + "_DEV");
+    // Administrator authority needs the second factor too (ADR-0881).
+    merovingian::tests::step_up_admin_token(runtime, token);
+    return token;
 }
 
 struct World final
@@ -964,7 +973,12 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
         auto per_ip = std::unordered_map<std::string, merovingian::http::RateLimitPolicy>{};
         for (auto const& route : merovingian::observability::admin_routes())
         {
-            per_ip.emplace(route.path_template, merovingian::http::RateLimitPolicy{1U, 60U});
+            // The step-up route has no identifier, and both administrators of the world step up through it while it
+            // is built (ADR-0881), so one request a minute would refuse the second.
+            if (route.path_template != merovingian::homeserver::admin_step_up_path)
+            {
+                per_ip.emplace(route.path_template, merovingian::http::RateLimitPolicy{1U, 60U});
+            }
         }
         auto world = make_world(make_config(std::move(per_ip)));
 

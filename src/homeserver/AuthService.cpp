@@ -33,6 +33,7 @@
 #include "merovingian/federation/KeySignatures.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
 #include "merovingian/homeserver/AdminAuthResult.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/DeactivationAudit.hpp"
 #include "merovingian/homeserver/DeviceLimits.hpp"
 #include "merovingian/homeserver/LocalServices.hpp"
@@ -2240,10 +2241,26 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
     {
         return std::nullopt;
     }
+    // G3 (ADR-0881): administrator authority needs a live step-up of this session.
+    if (!admin_session_is_stepped_up(runtime, access_token, user->user_id))
+    {
+        return std::nullopt;
+    }
     return user->user_id;
 }
 
 auto require_admin(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult
+{
+    auto admin = require_admin_identity(runtime, access_token);
+    // G3 (ADR-0881): the token alone is not enough; the session must have stepped up with the second factor.
+    if (admin.user_id.has_value() && !admin_session_is_stepped_up(runtime, access_token, *admin.user_id))
+    {
+        return {std::nullopt, AdminAuthResult::Denial::second_factor_required};
+    }
+    return admin;
+}
+
+auto require_admin_identity(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult
 {
     // Two-step gate so /_merovingian/admin/* routes return 401 for a
     // missing/expired/unknown token and 403 for a valid token whose user is
@@ -2615,6 +2632,17 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
     if (!database::delete_sticky_events_of_user(runtime.database.persistent_store, user_id))
     {
         log_diagnostic("account.deactivated.sticky_events_removal_failed",
+                       {
+                           {"user_id", std::string{user_id}, false}
+        },
+                       observability::LogEventSeverity::warning);
+    }
+    // An administrator's TOTP secret goes too (G3, ADR-0881): a deactivated account holds no authority, and a later
+    // account of the same name must enrol its own. A failure is logged and deactivation goes on: the deactivated
+    // account cannot authenticate, so the secret alone grants nothing.
+    if (!database::delete_admin_totp_secret(runtime.database.persistent_store, user_id))
+    {
+        log_diagnostic("account.deactivated.admin_totp_removal_failed",
                        {
                            {"user_id", std::string{user_id}, false}
         },

@@ -81,6 +81,7 @@
 #include "merovingian/federation/Security.hpp"
 #include "merovingian/homeserver/AccountPage.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -16826,6 +16827,14 @@ auto start_client_server(config::Config const& config, ClientServerStartOptions 
     }
     auto rt = ClientServerRuntime{};
     rt.homeserver = std::move(started.runtime);
+    // G3 (ADR-0881): a configured scrape token that cannot be read is a start-up failure, never a scrape route
+    // left open or silently closed.
+    if (!load_admin_scrape_token(rt.homeserver))
+    {
+        return {false, "listeners.admin.metrics_token_file must be an owner-only file holding one line of 32 to 256 "
+                       "printable characters",
+                {}};
+    }
     rt.sliding_sync_debug_diagnostics_enabled = options.debug_startup_enabled;
     auto const& client_api = config.server().client_api;
     auto const configured_body_limit = config::parse_size_limit(client_api.max_body_size);
@@ -17305,7 +17314,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
     }
     // /_merovingian/admin/* — operational admin surface (health, metrics,
-    // audit, media moderation). Dispatched to the local router BEFORE the
+    // audit, media moderation). Reached only from the admin listener (G3,
+    // ADR-0881: `handle_client_server_request` answers 404 elsewhere, and the
+    // local router asks for the administrator's second-factor step-up).
+    // Dispatched to the local router BEFORE the
     // general user-token gate so require_admin() owns the 401/403 split
     // (missing/invalid token -> 401, valid non-admin -> 403), matching how
     // /_matrix/client/v3/logout is dispatched. Rate limiting is inherited
@@ -17319,7 +17331,6 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (!observability::match_admin_route(req.method, request_path).matched)
         {
             auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
-            apply_cors_headers(req, missing, rt.cors);
             return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
         }
         auto local = call_local(req);
@@ -17327,7 +17338,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             erase_login_tokens_of_deactivated_target(rt, request_path);
         }
-        apply_cors_headers(req, local, rt.cors);
+        // No CORS header: the admin listener serves no browser origin (ADR-0881).
         return DispatchResult{DispatchResult::Status::complete, std::move(local), {}};
     }
     // Spec: GET /_matrix/client/v3/publicRooms
@@ -25320,6 +25331,19 @@ auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest cons
         auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
         apply_cors_headers(req, result.response, rt.cors);
         return result;
+    }
+    // G3 (ADR-0881): the operator routes are served on the admin listener and nowhere else, and the admin listener
+    // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
+    // authentication, so neither listener tells a caller what the other serves.
+    if (path.starts_with("/_merovingian/admin/") != options.admin_listener)
+    {
+        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+        auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
+        if (!options.admin_listener)
+        {
+            apply_cors_headers(req, missing, rt.cors);
+        }
+        return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
     }
     // ADR-0121: the fetch deep in the media service reads this mode. In defer
     // mode a fetch that would go to the network records a deferral and returns;

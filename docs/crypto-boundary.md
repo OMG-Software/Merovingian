@@ -306,6 +306,16 @@ sign is covered by `tests/unit/test_crypto.cpp` and
 and that main refuses a `sign_request` without signing or taking the runtime lock
 by `tests/integration/test_federation_worker_flow.cpp` (same tag).
 
+## Administrator TOTP ([ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+
+`crypto/Totp.cpp` implements RFC 6238 with HMAC-SHA256 (libsodium `crypto_auth_hmacsha256`), 6 digits and a 30-second
+step. HMAC-SHA1, the RFC default, is not used (ADR-0480). `verify_totp_code` accepts the step before, at and after the
+given time, only for a step later than `last_used_step`, and compares codes in constant time.
+`crypto/AdminTotpSecret.cpp` generates the 32-byte secret into a `SecretBuffer` and seals it with a secret box
+(`totp-secretbox:v1:` prefix) under a key derived from the master key with the label
+`merovingian:admin-totp-secretbox:1`. The key is derived on each call and never cached. `base32_encode_unpadded`
+(`Encoding.cpp`) writes the secret into the otpauth URI. libsodium stays inside `src/crypto/`.
+
 ## Deliberately not included
 
 These remain deferred:

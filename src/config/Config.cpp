@@ -4,6 +4,7 @@
 #include "merovingian/config/Config.hpp"
 
 #include "merovingian/auth/Identity.hpp"
+#include "merovingian/config/AdminListenerConfig.hpp"
 #include "merovingian/config/AppserviceConfig.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/ConfigParser.hpp"
@@ -32,6 +33,9 @@
 #include "merovingian/oauth/HandOffAllowlist.hpp"
 #include "merovingian/oauth/OAuthBaseUrl.hpp"
 #include "merovingian/oauth/ParsedUri.hpp"
+#include "merovingian/observability/AdminControlSurface.hpp"
+#include "merovingian/observability/AdminSurface.hpp"
+#include "merovingian/observability/Observability.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -78,6 +82,50 @@ namespace
             findings.push_back(
                 {std::string{prefix} + ".tls_private_key_file", "TLS listener requires a private key file"});
         }
+    }
+
+    // G3 (ADR-0881): the admin listener must be a surface `observability::admin_surface_is_safe` accepts, an IP
+    // literal with a port, and never a bind another listener uses. A disabled one is not judged.
+    auto validate_admin_listener(std::vector<ConfigValidationFinding>& findings,
+                                 ListenersConfig const& listeners) -> void
+    {
+        auto const& admin = listeners.admin;
+        if (!admin.enabled)
+        {
+            return;
+        }
+        auto const separator = admin.bind.rfind(':');
+        auto host =
+            separator == std::string::npos ? std::string_view{} : std::string_view{admin.bind}.substr(0U, separator);
+        auto const port =
+            separator == std::string::npos ? 0U : parse_port(std::string_view{admin.bind}.substr(separator + 1U));
+        if (host.size() >= 2U && host.front() == '[' && host.back() == ']')
+        {
+            host = host.substr(1U, host.size() - 2U);
+        }
+        auto surface = observability::AdminControlSurface{};
+        surface.surface =
+            admin.tls ? observability::AdminSurface::private_https : observability::AdminSurface::loopback_http;
+        surface.bind_address = std::string{host};
+        surface.enabled = true;
+        surface.local_only = true;
+        surface.requires_admin_token = true;
+        surface.tls_required = admin.tls;
+        if (port == 0U || host.empty() || !observability::admin_surface_is_safe(surface))
+        {
+            findings.push_back({"listeners.admin.bind",
+                                admin.tls ? "admin listener must bind a loopback or private IP address and a port"
+                                          : "a cleartext admin listener must bind 127.0.0.1 or [::1] and a port; "
+                                            "any other private address needs listeners.admin.tls=true"});
+        }
+        else if (admin.bind == listeners.client.bind || admin.bind == listeners.federation.bind)
+        {
+            findings.push_back({"listeners.admin.bind", "admin listener must not share a bind with another listener"});
+        }
+        validate_listener_tls_files(
+            findings,
+            ListenerConfig{admin.bind, admin.tls, false, admin.tls_certificate_file, admin.tls_private_key_file},
+            "listeners.admin");
     }
 
     // Which LiveKit address a URL names: the SFU clients connect to, or the room service this server calls.
@@ -1703,6 +1751,7 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
         }
     }
     validate_listener_tls_files(findings, config.listeners().federation, "listeners.federation");
+    validate_admin_listener(findings, config.listeners());
 
     if (config.database().backend == DatabaseBackend::postgresql && config.database().uri_file.empty())
     {

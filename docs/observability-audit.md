@@ -266,6 +266,9 @@ event families" below for the rest of what `append_local_audit` records.
 | Suspended-user request rejected | `auth` | `auth` | `request.user_suspended` |
 | Registration policy denied | `auth` | `policy` | `registration_policy.denied` |
 | Federation ACL rejected | `federation` | `policy` | `federation.acl_rejected` |
+| Administrator TOTP secret enrolled (`--enrol-admin-totp`) | `admin_mfa` | `auth` | `admin.totp_enrolled` |
+| Administrator step-up granted | `admin_mfa` | `auth` | `admin.mfa_verified` |
+| Administrator step-up code refused (wrong or used) | `admin_mfa` | `auth` | `admin.mfa_failed` |
 
 `rate_limit.exceeded`, `access_token.rejected`, `request.rejected`,
 `login.rejected` and `login.throttled` are rate-capped per kind (10 durable rows
@@ -345,15 +348,20 @@ and sync HTTP pools before they start dequeuing work.
 
 ### Operator recipe
 
+The operator routes are served only on the admin listener (`listeners.admin.bind`, `127.0.0.1:8010` by default), and
+need an administrator's access token whose session stepped up with a TOTP code through `POST /_merovingian/admin/mfa`
+(ADR-0881; see the user manual's "Admin API").
+
 ```sh
 # All rate-limit hits in the last 24h, by category
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit?category=policy&event_type=rate_limit.exceeded'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" \
+  'http://127.0.0.1:8010/_merovingian/admin/audit?category=policy&event_type=rate_limit.exceeded'
 
 # All login rejections for a specific user (filter by event_type only)
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit?event_type=login.rejected'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" 'http://127.0.0.1:8010/_merovingian/admin/audit?event_type=login.rejected'
 
 # All audit rows
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" 'http://127.0.0.1:8010/_merovingian/admin/audit'
 ```
 
 A malformed `category=` value returns 400 with a clear
@@ -650,6 +658,17 @@ logged once under `client_server` at error level as `request.exception`, with `m
 template, no ID and no query) and `type` (the exception's mangled type name, `unknown` where the ABI cannot name it).
 The exception's message is never logged: it can quote request data. A `std::overflow_error` from the sync stream
 counter keeps its own answer and is not logged this way.
+
+## Administrator second factor diagnostics (G3, [ADR-0881](adr/0881-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+
+The step-up route, the enrolment command and the scrape token log under the `admin_mfa` module, with `user_id` only:
+`admin.totp.enrolled`, `admin.totp.enrolment_failed`, `admin.mfa.verified`, `admin.mfa.failed` and
+`admin.mfa.secret_unavailable`, and at start-up `admin.scrape_token.unreadable` and `admin.scrape_token.malformed`.
+The three audit rows above are durable. `admin.totp_enrolled` and `admin.mfa_verified` are written in the same
+transaction as the state they record (the enrolment, and the used step); `admin.mfa_failed` changes no state and is
+appended on its own. They are not rate-capped: only an administrator's own token can reach the step-up
+route, and the per-account throttle (5 wrong codes in 15 minutes) bounds `admin.mfa_failed`. Neither a log line nor an
+audit row holds a code, a secret, the otpauth URI or a token.
 
 ## Delayed event diagnostics (ADR-0823 to ADR-0826)
 

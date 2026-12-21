@@ -1102,6 +1102,13 @@ namespace
         case HttpDispatchMode::local_router:
             result.response = handle_local_http_request(runtime.homeserver, request);
             break;
+        case HttpDispatchMode::admin:
+            // No route on the admin listener long-polls or fetches remote media: only the operator routes answer.
+            result = handle_client_server_request(
+                runtime, request,
+                ClientServerDispatchOptions{.can_wait = false, .remote_media = RemoteMediaFetchMode::inline_fetch,
+                                            .admin_listener = true});
+            break;
         }
         return result;
     }

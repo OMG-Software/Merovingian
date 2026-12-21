@@ -65,6 +65,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Administrator authority needs a TOTP step-up of the session, at `POST /_merovingian/admin/mfa`, for 15 minutes;
+  secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0881).
+* The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
+  `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0881).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only
@@ -214,10 +218,13 @@ Version 1.1.3 is in progress: a LiveKit token service built into the server for 
 an exact `state_after` on `/sync`, and sticky events (MSC4354) for Element Call. It adds migrations 004
 (`livekit_delegations`) and 005 (`sticky_events`). After a restart, the first `state_after` sync of each room with news
 carries its whole state once. A SQLite server no longer refuses writes under sustained write load, and
-`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
-is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
-with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the
+upgrade is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear
+in lists with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue:
+turn the merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. Administrators
+must act before upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every
+administrator needs a TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus
+needs a scrape token; migration 006 is added (see the user manual, "Admin API").
 
 # Version 1.1.2
 

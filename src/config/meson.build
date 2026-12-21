@@ -11,5 +11,6 @@ config_lib = static_library(
   config_sources,
   include_directories: inc,
   # oauth_lib: validation reads server.public_baseurl and the hand-off allowlist with the OAuth readers.
-  link_with: [auth_lib, email_lib, oauth_lib],
+  # observability_lib: the admin listener is judged with `admin_surface_is_safe` (G3, ADR-0881).
+  link_with: [auth_lib, email_lib, oauth_lib, observability_lib],
 )

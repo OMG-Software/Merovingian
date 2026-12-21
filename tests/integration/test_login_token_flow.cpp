@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 
 // CS8 (ADR-0548): POST /_matrix/client/v1/login/get_token, the `m.login.token` login it feeds, the
@@ -18,6 +19,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -69,8 +71,11 @@ constexpr auto get_token_path = "/_matrix/client/v1/login/get_token";
 [[nodiscard]] auto send(hs::ClientServerRuntime& runtime, std::string method, std::string target, std::string token,
                         std::string body = {}) -> hs::LocalHttpResponse
 {
+    // Operator routes are served only on the admin listener (ADR-0881); every other route on the client listener.
+    auto const operator_route = target.starts_with("/_merovingian/admin/");
     return hs::handle_client_server_request(runtime,
-                                            {std::move(method), std::move(target), std::move(token), std::move(body)})
+                                            {std::move(method), std::move(target), std::move(token), std::move(body)},
+                                            hs::ClientServerDispatchOptions{.admin_listener = operator_route})
         .response;
 }
 
@@ -99,7 +104,10 @@ constexpr auto get_token_path = "/_matrix/client/v1/login/get_token";
                                 R"(:example.org"},"password":")" + password + R"(","device_id":"ADMINDEV"})");
     REQUIRE(login.status == 200U);
     auto const body = parse_object(login.body);
-    return *string_member(body, "access_token");
+    auto token = *string_member(body, "access_token");
+    // Administrator authority needs the second factor too (ADR-0881).
+    merovingian::tests::step_up_admin_token(runtime, token);
+    return token;
 }
 
 [[nodiscard]] auto password_auth(std::string_view supplied, std::string_view session = {}) -> std::string

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
 // +-------------------------------------------------------------------------+
@@ -86,6 +87,8 @@ using namespace merovingian::tests;
     auto const* token = string_member(body, "access_token");
     REQUIRE(token != nullptr);
     REQUIRE(!token->empty());
+    // The administrator steps up with the second factor (ADR-0881) before acting.
+    merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }
 

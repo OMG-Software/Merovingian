@@ -22,12 +22,18 @@
 #include "merovingian/observability/StructuredLogEvent.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -44,6 +50,66 @@ namespace
     [[nodiscard]] auto public_value(std::string_view value) -> database::BoundValue
     {
         return {std::string{value}, false};
+    }
+
+    // An IPv4 address literal in strict dotted-decimal form: four parts of 1 to 3 digits, each at most 255, with no
+    // leading zero (so "010.0.0.1" is refused rather than read as octal or decimal).
+    [[nodiscard]] auto strict_ipv4(std::string_view text) noexcept -> std::optional<std::array<std::uint8_t, 4U>>
+    {
+        auto octets = std::array<std::uint8_t, 4U>{};
+        for (auto index = std::size_t{0U}; index < octets.size(); ++index)
+        {
+            auto const end = index + 1U < octets.size() ? text.find('.') : text.size();
+            if (end == std::string_view::npos || end == 0U || end > 3U)
+            {
+                return std::nullopt;
+            }
+            auto const part = text.substr(0U, end);
+            if (part.size() > 1U && part.front() == '0')
+            {
+                return std::nullopt;
+            }
+            auto value = 0U;
+            for (auto const character : part)
+            {
+                if (character < '0' || character > '9')
+                {
+                    return std::nullopt;
+                }
+                value = (value * 10U) + static_cast<unsigned>(character - '0');
+            }
+            if (value > 255U)
+            {
+                return std::nullopt;
+            }
+            octets[index] = static_cast<std::uint8_t>(value);
+            text = end < text.size() ? text.substr(end + 1U) : std::string_view{};
+        }
+        return octets;
+    }
+
+    // Loopback (127.0.0.0/8, ::1), RFC 1918 (10/8, 172.16/12, 192.168/16) or IPv6 unique local (fc00::/7), as an
+    // address literal only: never a hostname, a bracketed form, a wildcard or a link-local address.
+    [[nodiscard]] auto bind_is_loopback_or_private(std::string const& bind) noexcept -> bool
+    {
+        if (auto const v4 = strict_ipv4(bind); v4.has_value())
+        {
+            auto const& o = *v4;
+            return o[0] == 127U || o[0] == 10U || (o[0] == 172U && o[1] >= 16U && o[1] <= 31U) ||
+                   (o[0] == 192U && o[1] == 168U);
+        }
+        if (bind.find(':') == std::string::npos)
+        {
+            return false;
+        }
+        auto v6 = in6_addr{};
+        if (::inet_pton(AF_INET6, bind.c_str(), &v6) != 1)
+        {
+            return false;
+        }
+        auto const* bytes = static_cast<unsigned char const*>(static_cast<void const*>(&v6));
+        auto const loopback = std::all_of(bytes, bytes + 15, [](unsigned char b) { return b == 0U; }) && bytes[15] == 1U;
+        return loopback || (bytes[0] & 0xFEU) == 0xFCU;
     }
 
     [[nodiscard]] auto route(std::string method, std::string path_template, AdminOperation operation) -> AdminRoute
@@ -267,6 +333,8 @@ auto admin_surface_name(AdminSurface surface) noexcept -> char const*
         return "local_socket";
     case AdminSurface::loopback_http:
         return "loopback_http";
+    case AdminSurface::private_https:
+        return "private_https";
     }
 
     return "unknown";
@@ -296,6 +364,8 @@ auto admin_operation_name(AdminOperation operation) noexcept -> char const*
         return "media_release";
     case AdminOperation::media_remove:
         return "media_remove";
+    case AdminOperation::mfa_step_up:
+        return "mfa_step_up";
     }
 
     return "unknown";
@@ -393,6 +463,10 @@ auto admin_surface_is_safe(AdminControlSurface const& surface) noexcept -> bool
         return surface.bind_address.empty() || starts_with(surface.bind_address, "/run/") ||
                starts_with(surface.bind_address, "/var/run/");
     }
+    if (surface.surface == AdminSurface::private_https)
+    {
+        return surface.tls_required && bind_is_loopback_or_private(surface.bind_address);
+    }
     return surface.bind_address == "127.0.0.1" || surface.bind_address == "::1";
 }
 
@@ -409,6 +483,7 @@ auto admin_routes() -> std::vector<AdminRoute> const&
         route("POST", "/_merovingian/admin/media/quarantine/{mediaId}", AdminOperation::media_quarantine),
         route("POST", "/_merovingian/admin/media/release/{mediaId}", AdminOperation::media_release),
         route("POST", "/_merovingian/admin/media/remove/{mediaId}", AdminOperation::media_remove),
+        route("POST", "/_merovingian/admin/mfa", AdminOperation::mfa_step_up),
     };
     return routes;
 }

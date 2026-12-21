@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/config/AdminListenerConfig.hpp"
 #include "merovingian/config/ListenerConfig.hpp"
 
 #include <cstdint>
@@ -13,6 +14,8 @@ struct ListenersConfig final
 {
     ListenerConfig client{"127.0.0.1:8008", false};
     ListenerConfig federation{"127.0.0.1:8009", false};
+    // The operator routes' own listener (G3, ADR-0881).
+    AdminListenerConfig admin{};
     // Maximum connections waiting for a worker thread before new connections
     // are refused (0.12.5 audit, finding 11). The accept loops queue one
     // closure per accepted connection, so without a cap a connection flood

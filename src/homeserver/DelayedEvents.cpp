@@ -281,8 +281,7 @@ namespace
                                        database::StickyEventCaps{runtime.limits.max_sticky_events_per_sender,
                                                                  runtime.limits.max_sticky_events_per_room}};
         }
-        return send_event_as_resolved_user(runtime.homeserver, row.user_id, row.room_id, *body, row.via_appservice,
-                                           sticky);
+        return send_event_as_resolved_user(runtime.homeserver, row.user_id, row.room_id, *body, sticky);
     }
 
     // Records the outcome of the send `result` of `row` as sent or failed, at `now_ms`, and logs it. A commit failure

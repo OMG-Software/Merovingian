@@ -9,6 +9,7 @@
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/GenericHash.hpp"
+#include "merovingian/database/AdminTotpRowText.hpp"
 #include "merovingian/database/DeferredPduAwaits.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/MediaBlobRead.hpp"
@@ -1895,6 +1896,75 @@ namespace
     it->suspended = suspended;
     it->locked = locked;
     remember_audit_event(store, std::move(audit));
+    return true;
+}
+
+[[nodiscard]] auto commit_admin_totp_enrolment_with_audit(PersistentStore& store, PersistentAdminTotpSecret row,
+                                                          PersistentAuditEvent audit) -> bool
+{
+    auto const storable = [](std::string_view text) {
+        return !text.empty() && text.size() <= max_admin_totp_field_bytes && text.find('\0') == std::string_view::npos;
+    };
+    if (!storable(row.user_id) || !storable(row.sealed_secret))
+    {
+        return false;
+    }
+    audit = stamped_audit_event(std::move(audit));
+    auto const statements = std::vector<PreparedStatement>{
+        record_statement("delete_admin_totp_secret_before_enrolment",
+                         "DELETE FROM admin_totp_secrets WHERE user_id = $1", {public_value(row.user_id)}),
+        record_statement("insert_admin_totp_secret",
+                         "INSERT INTO admin_totp_secrets (user_id, sealed_secret, last_used_step, enrolled_at_ms) "
+                         "VALUES ($1, $2, $3, $4)",
+                         {public_value(row.user_id), public_value(row.sealed_secret),
+                          public_value(std::to_string(row.last_used_step)),
+                          public_value(std::to_string(row.enrolled_at_ms))}),
+        audit_insert_statement("admin_totp_enrolment_audit", audit)};
+    if (!commit_persistent_transaction(store, statements))
+    {
+        return false;
+    }
+    auto user_id = row.user_id;
+    store.admin_totp_secrets.insert_or_assign(std::move(user_id), std::move(row));
+    remember_audit_event(store, std::move(audit));
+    return true;
+}
+
+[[nodiscard]] auto commit_admin_totp_step_with_audit(PersistentStore& store, std::string_view user_id,
+                                                     std::uint64_t step, PersistentAuditEvent audit) -> bool
+{
+    auto const found = store.admin_totp_secrets.find(user_id);
+    if (found == store.admin_totp_secrets.end() || step <= found->second.last_used_step)
+    {
+        return false;
+    }
+    audit = stamped_audit_event(std::move(audit));
+    auto const statements = std::vector<PreparedStatement>{
+        record_statement("update_admin_totp_last_used_step",
+                         "UPDATE admin_totp_secrets SET last_used_step = $2 WHERE user_id = $1",
+                         {public_value(user_id), public_value(std::to_string(step))}),
+        audit_insert_statement("admin_totp_step_audit", audit)};
+    if (!commit_persistent_transaction(store, statements))
+    {
+        return false;
+    }
+    found->second.last_used_step = step;
+    remember_audit_event(store, std::move(audit));
+    return true;
+}
+
+[[nodiscard]] auto delete_admin_totp_secret(PersistentStore& store, std::string_view user_id) -> bool
+{
+    auto const statement = record_statement("delete_admin_totp_secret",
+                                            "DELETE FROM admin_totp_secrets WHERE user_id = $1", {public_value(user_id)});
+    if (!commit_persistent_transaction(store, {statement}))
+    {
+        return false;
+    }
+    if (auto const found = store.admin_totp_secrets.find(user_id); found != store.admin_totp_secrets.end())
+    {
+        store.admin_totp_secrets.erase(found);
+    }
     return true;
 }
 

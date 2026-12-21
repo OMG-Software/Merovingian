@@ -6,6 +6,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/database/AdminTotpRowText.hpp"
 #include "merovingian/database/ConnectionPool.hpp"
 #include "merovingian/database/DelayedEventRowText.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -826,6 +827,38 @@ namespace
                          });
     }
 
+    // Migration 006 (ADR-0881): administrators' sealed TOTP secrets. A row that is not read exactly is skipped and
+    // counted, never repaired. Skipped for a profile that does not include the table, as PostgreSQL does.
+    [[nodiscard]] auto load_admin_totp_rows(sqlite3& connection, PersistentStore& store, TableLoadProfile profile)
+        -> bool
+    {
+        if (!table_load_profile_includes("admin_totp_secrets", profile))
+        {
+            return true;
+        }
+        return load_rows(connection,
+                         "SELECT user_id, sealed_secret, last_used_step, enrolled_at_ms FROM admin_totp_secrets "
+                         "ORDER BY user_id",
+                         [&store](sqlite3_stmt& row) {
+                             auto columns = std::array<std::string, admin_totp_row_columns>{};
+                             for (auto index = std::size_t{0U}; index < columns.size(); ++index)
+                             {
+                                 columns[index] = column_text(row, static_cast<int>(index));
+                             }
+                             auto parsed = parse_admin_totp_row(columns);
+                             if (!parsed.has_value())
+                             {
+                                 ++store.admin_totp_rows_skipped_at_load;
+                                 return;
+                             }
+                             auto user_id = parsed->user_id;
+                             if (!store.admin_totp_secrets.try_emplace(std::move(user_id), std::move(*parsed)).second)
+                             {
+                                 ++store.admin_totp_rows_skipped_at_load;
+                             }
+                         });
+    }
+
     // Migration 005 (ADR-0854): sticky events. A row that is not read exactly is skipped and counted, never repaired;
     // a row that had already expired is not loaded and not counted. The delayed-event sticky durations follow, after
     // `load_delayed_event_rows`: a duration attaches to a scheduled row, and one whose delayed event is missing or
@@ -908,6 +941,11 @@ namespace
         // Migration 005 (ADR-0854): sticky events and the durations of scheduled delayed events, loaded after both
         // tables they depend on (the durations attach to rows `load_delayed_event_rows` loaded).
         if (!load_sticky_event_rows(connection, store, profile))
+        {
+            return false;
+        }
+        // Migration 006 (ADR-0881): administrators' TOTP secrets; the table depends on no other table.
+        if (!load_admin_totp_rows(connection, store, profile))
         {
             return false;
         }

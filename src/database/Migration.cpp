@@ -50,6 +50,10 @@ namespace
     constexpr auto sticky_events_version = std::uint32_t{5U};
     constexpr auto sticky_events_name = std::string_view{"sticky_events"};
 
+    // Migration 006 (ADR-0881): migrations/006_admin_totp_secrets.sql records it.
+    constexpr auto admin_totp_secrets_version = std::uint32_t{6U};
+    constexpr auto admin_totp_secrets_name = std::string_view{"admin_totp_secrets"};
+
     [[nodiscard]] auto make_create_table_statement(SchemaTableDefinition const& table)
         -> std::optional<PreparedStatement>
     {
@@ -374,18 +378,29 @@ auto downgrade_sticky_events_migration() -> MigrationStep
     return schema_step_dropping(sticky_events_version, "drop_sticky_events");
 }
 
-// The next migration is v6: add its upgrade step at the end here, its downgrade
-// (to v5) at the front of the downgrade catalog, and its tables to
+auto admin_totp_secrets_migration() -> MigrationStep
+{
+    return schema_step_creating(admin_totp_secrets_version, admin_totp_secrets_name);
+}
+
+auto downgrade_admin_totp_secrets_migration() -> MigrationStep
+{
+    return schema_step_dropping(admin_totp_secrets_version, "drop_admin_totp_secrets");
+}
+
+// The next migration is v7: add its upgrade step at the end here, its downgrade
+// (to v6) at the front of the downgrade catalog, and its tables to
 // schema_definitions_added_by. Never change an earlier step.
 auto upgrade_migration_catalog() -> std::vector<MigrationStep>
 {
-    return {initial_schema_migration(), oauth_tables_migration(), delayed_events_migration(),
-            livekit_delegations_migration(), sticky_events_migration()};
+    return {initial_schema_migration(),      oauth_tables_migration(),  delayed_events_migration(),
+            livekit_delegations_migration(), sticky_events_migration(), admin_totp_secrets_migration()};
 }
 
 auto downgrade_migration_catalog() -> std::vector<MigrationStep>
 {
-    return {downgrade_sticky_events_migration(), downgrade_livekit_delegations_migration(),
+    return {downgrade_admin_totp_secrets_migration(), downgrade_sticky_events_migration(),
+            downgrade_livekit_delegations_migration(),
             downgrade_delayed_events_migration(), downgrade_oauth_tables_migration(),
             downgrade_initial_schema_migration()};
 }

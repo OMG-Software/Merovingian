@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -101,6 +102,8 @@ namespace
     auto const login = merovingian::homeserver::handle_local_http_request(
         runtime, {"POST", "/_matrix/client/v3/login", {}, "@alice:example.org|CorrectHorse7!|DEVICE1"});
     REQUIRE(login.status == 200U);
+    // Administrator authority needs the second factor too (ADR-0881).
+    merovingian::tests::step_up_admin_token_on_runtime(runtime, login.body);
     return login.body;
 }
 
@@ -182,6 +185,9 @@ SCENARIO("Removed media can be re-uploaded durably and erased again", "[med-3][m
             {
                 auto restarted = merovingian::homeserver::start_runtime(config);
                 REQUIRE(restarted.started);
+                // A step-up is held in memory only, so the administrator steps up again after the restart
+                // (ADR-0881).
+                merovingian::tests::step_up_admin_token_on_runtime(restarted.runtime, token);
                 auto const downloaded = merovingian::homeserver::handle_local_http_request(
                     restarted.runtime, {"GET", "/_matrix/client/v1/media/download/example.org/" + media_id, token, {}});
                 auto const removed = merovingian::homeserver::handle_local_http_request(
