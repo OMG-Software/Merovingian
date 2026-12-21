@@ -1,0 +1,383 @@
+#!/usr/bin/env python3
+"""Every link in the docs a release archive or CI artifact ships resolves (ADR-0885).
+
+The release tarball (scripts/stage-release-tarball.sh), the static Linux
+fallback (scripts/build-static-linux.sh) and the four CI artifacts in
+.github/workflows/ci.yml ship a few docs from the repository. A relative link
+in one of them must open a file the archive holds; any other repository link
+must be an absolute GitHub URL pinned to one full commit ID, never a branch or
+a tag that can move.
+
+The links are read here with a reader of the test's own, not the stager's, so a
+fault in the stager's reader cannot hide itself.
+"""
+from __future__ import annotations
+
+import importlib.util
+import os
+import posixpath
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from urllib.parse import unquote
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPTS = REPO_ROOT / "scripts"
+STAGER = SCRIPTS / "stage_release_docs.py"
+TARBALL_SCRIPT = SCRIPTS / "stage-release-tarball.sh"
+STATIC_SCRIPT = SCRIPTS / "build-static-linux.sh"
+CI_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+SH = shutil.which("sh")
+
+REPO_URL = "https://github.com/OMG-Software/Merovingian"
+SHIPPED_DOCS = (
+    "LICENSE",
+    "README.md",
+    "docs/user-manual.md",
+    "docs/release-process.md",
+    "docs/security-review-checklist.md",
+)
+CI_JOBS = (
+    "ubuntu-build-and-test",
+    "freebsd-build-and-test",
+    "openbsd-build-and-test",
+    "netbsd-build-and-test",
+)
+CI_DOCS_STEP = "python3 scripts/stage_release_docs.py artifacts"
+CI_CONFIG_STEP = "cp config/merovingian.conf.example artifacts/config/"
+
+FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+CODE_SPAN = re.compile(r"(`+).+?\1")
+INLINE = re.compile(r"\]\(\s*(<[^>]+>|[^)\s]+)")
+REFERENCE = re.compile(r"^ {0,3}\[[^\]]+\]:\s*(<[^>]+>|\S+)")
+SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+PINNED = re.compile(re.escape(REPO_URL) + r"/(blob|tree)/([^/]+)/([^#]*)")
+COMMIT_ID = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+
+# Each step's `merovingian-*` executables, so the layouts stage as they would.
+FAKE_MESON = """#!/bin/sh
+set -eu
+command=$1
+destdir=
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --destdir) destdir=$2; shift 2 ;;
+        *) shift ;;
+    esac
+done
+[ "$command" = install ] || exit 0
+[ -n "$destdir" ] || exit 64
+for path in $FAKE_MESON_INSTALL; do
+    mkdir -p "$(dirname "$destdir/$path")"
+    printf 'binary %s\\n' "$path" > "$destdir/$path"
+    chmod 0755 "$destdir/$path"
+done
+"""
+FAKE_QUIET = "#!/bin/sh\nexit 0\n"
+INSTALLED = (
+    "usr/bin/merovingian-server",
+    "usr/bin/merovingian-db-migrate",
+    "usr/libexec/merovingian/merovingian-fed-worker",
+    "usr/libexec/merovingian/merovingian-thumbnail-worker",
+)
+
+
+def link_targets(markdown: str) -> list[tuple[int, str]]:
+    """Return (line number, target) for every link outside code."""
+    found = []
+    fence = ""
+    for number, line in enumerate(markdown.splitlines(), 1):
+        opening = FENCE.match(line)
+        if fence:
+            if opening and opening.group(1)[0] == fence[0] and len(opening.group(1)) >= len(fence):
+                fence = ""
+            continue
+        if opening:
+            fence = opening.group(1)
+            continue
+        prose = CODE_SPAN.sub("", line)
+        for target in INLINE.findall(prose) + REFERENCE.findall(prose):
+            found.append((number, target[1:-1] if target.startswith("<") else target))
+    return found
+
+
+def broken_links(archive: Path) -> list[str]:
+    """Return a description of every link in the archive's Markdown that does not resolve."""
+    problems = []
+    commits = set()
+    for document in sorted(archive.rglob("*.md")):
+        relative_document = document.relative_to(archive).as_posix()
+        for number, target in link_targets(document.read_text(encoding="utf-8")):
+            where = f"{relative_document}:{number}: {target}"
+            pinned = PINNED.match(target)
+            if pinned:
+                kind, ref, path = pinned.groups()
+                commits.add(ref)
+                if not COMMIT_ID.match(ref):
+                    problems.append(f"{where} is not pinned to a full commit ID")
+                location = REPO_ROOT / unquote(path)
+                if not (location.is_file() if kind == "blob" else location.is_dir()):
+                    problems.append(f"{where} names no {('file' if kind == 'blob' else 'directory')} in the repository")
+                continue
+            if SCHEME.match(target) or target.startswith("#"):
+                continue
+            if target.startswith("/"):
+                problems.append(f"{where} is an absolute path")
+                continue
+            path = unquote(target.partition("#")[0])
+            if path.startswith("/"):
+                problems.append(f"{where} decodes to an absolute path")
+                continue
+            resolved = posixpath.normpath(posixpath.join(posixpath.dirname(relative_document), path))
+            if resolved == ".." or resolved.startswith("../"):
+                problems.append(f"{where} leaves the archive")
+            elif not (archive / resolved).is_file():
+                problems.append(f"{where} is not a file in the archive")
+    if len(commits) > 1:
+        problems.append(f"links are pinned to more than one commit: {sorted(commits)}")
+    return problems
+
+
+def ci_job(workflow: str, job: str) -> str:
+    match = re.search(r"^  " + re.escape(job) + r":\n(.*?)(?=^  [A-Za-z0-9_-]+:\n|\Z)",
+                      workflow, re.MULTILINE | re.DOTALL)
+    assert match is not None, f"{job} is missing from ci.yml"
+    return match.group(1)
+
+
+def load_stager():
+    spec = importlib.util.spec_from_file_location("stage_release_docs", STAGER)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    saved_path = sys.path.copy()
+    sys.path.insert(0, str(SCRIPTS))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path[:] = saved_path
+    return module
+
+
+class Workspace:
+    """A scratch checkout holding what the staging scripts copy, plus fake build tools."""
+
+    def __init__(self, test: unittest.TestCase) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        test.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        for relative in ("LICENSE", "README.md", "docs/user-manual.md", "docs/release-process.md",
+                         "docs/security-review-checklist.md"):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(REPO_ROOT / relative, target)
+        shutil.copytree(REPO_ROOT / "config", self.root / "config")
+        shutil.copytree(REPO_ROOT / "packaging", self.root / "packaging")
+        (self.root / "build").mkdir()
+        tools = self.root / "tools"
+        tools.mkdir()
+        for name, body in (("meson", FAKE_MESON), ("readelf", FAKE_QUIET), ("sha256sum", FAKE_QUIET)):
+            (tools / name).write_text(body, encoding="utf-8", newline="\n")
+            (tools / name).chmod(0o755)
+        self.env = dict(
+            os.environ,
+            PATH=f"{tools}{os.pathsep}{os.environ.get('PATH', '')}",
+            PYTHON=sys.executable,
+            FAKE_MESON_INSTALL=" ".join(INSTALLED),
+            MEROVINGIAN_VERSION="0.0.0",
+        )
+
+    def run(self, *command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(list(command), cwd=self.root, env=self.env,
+                              capture_output=True, text=True, check=False)
+
+
+@unittest.skipUnless(SH, "needs a POSIX sh")
+class ShippedDocLinkTests(unittest.TestCase):
+    def assert_no_broken_links(self, archive: Path) -> None:
+        for relative in SHIPPED_DOCS:
+            self.assertTrue((archive / relative).is_file(), f"{relative} is not shipped")
+        problems = broken_links(archive)
+        self.assertEqual(problems, [], "\n".join(problems))
+
+    def test_the_release_tarball_links_resolve(self) -> None:
+        # GIVEN a checkout and a build that installs the four release executables.
+        workspace = Workspace(self)
+
+        # WHEN the release tarball directory is staged.
+        result = workspace.run(SH, str(TARBALL_SCRIPT), "build", "pkg")
+
+        # THEN it ships the documented docs, and every link in them opens a file
+        # in the tarball or a repository file at one pinned commit.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_broken_links(workspace.root / "pkg")
+
+    def test_the_static_linux_fallback_links_resolve(self) -> None:
+        # GIVEN a checkout and a static build that installs the release executables.
+        workspace = Workspace(self)
+
+        # WHEN the static Linux fallback is built.
+        result = workspace.run(SH, str(STATIC_SCRIPT))
+
+        # THEN its package directory ships the documented docs, and every link
+        # in them opens a file in the tarball or a pinned repository file.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_broken_links(workspace.root / "merovingian-0.0.0-linux-static-x86_64")
+
+    def test_every_ci_artifact_stages_its_docs_with_the_one_stager(self) -> None:
+        # GIVEN the CI workflow.
+        workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+
+        for job in CI_JOBS:
+            # WHEN the job that packs a CI artifact is read.
+            text = ci_job(workflow, job)
+
+            # THEN it copies the example config and then runs the shared stager,
+            # and copies no Markdown of its own.
+            with self.subTest(job=job):
+                self.assertIn("-artifacts.tar.gz", text)
+                self.assertEqual(text.count(CI_DOCS_STEP), 1)
+                config = text.find(CI_CONFIG_STEP)
+                self.assertGreater(config, -1)
+                self.assertGreater(text.find(CI_DOCS_STEP), config)
+                self.assertIsNone(re.search(r"^\s*cp .*\.md\b", text, re.MULTILINE))
+
+    def test_the_ci_artifact_links_resolve(self) -> None:
+        # GIVEN an artifact directory with the example config, as every CI job stages it.
+        workspace = Workspace(self)
+        (workspace.root / "artifacts" / "config").mkdir(parents=True)
+        shutil.copyfile(REPO_ROOT / "config" / "merovingian.conf.example",
+                        workspace.root / "artifacts" / "config" / "merovingian.conf.example")
+
+        # WHEN the docs are staged the way the CI step stages them.
+        result = workspace.run(sys.executable, str(STAGER), "artifacts")
+
+        # THEN every link in them opens a file in the artifact or a pinned repository file.
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assert_no_broken_links(workspace.root / "artifacts")
+
+
+class StagerRuleTests(unittest.TestCase):
+    COMMIT = "0123456789abcdef0123456789abcdef01234567"
+
+    def setUp(self) -> None:
+        self.stager = load_stager()
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.archive = Path(tmp.name)
+        (self.archive / "docs").mkdir()
+        (self.archive / "docs" / "user-manual.md").write_text("x", encoding="utf-8")
+        (self.archive / "config").mkdir()
+        (self.archive / "config" / "merovingian.conf.example").write_text("x", encoding="utf-8")
+
+    def rewrite(self, markdown: str, source: str = "docs/security-review-checklist.md") -> str:
+        return self.stager.rewrite_links(markdown, source=source, archive_root=self.archive,
+                                         repo_root=REPO_ROOT, repo_url=REPO_URL, ref=self.COMMIT)
+
+    def test_a_link_to_a_file_the_archive_holds_stays_relative(self) -> None:
+        # GIVEN links to a shipped doc and to the shipped example config.
+        markdown = "[manual](user-manual.md#install) and [config](<../config/merovingian.conf.example>)\n"
+
+        # WHEN the links are rewritten for the archive.
+        rewritten = self.rewrite(markdown)
+
+        # THEN both stay as written, so they work offline.
+        self.assertEqual(rewritten, markdown)
+
+    def test_a_link_to_a_file_the_archive_lacks_is_pinned_to_the_commit(self) -> None:
+        # GIVEN links to a repository file and directory the archive does not hold.
+        markdown = "[CASA](casa-requirements.md#the-casa-minimum) [todos](todos)\n[ADR]: <adr/index.md>\n"
+
+        # WHEN the links are rewritten for the archive.
+        rewritten = self.rewrite(markdown)
+
+        # THEN each opens on GitHub at the given commit, keeping its anchor and brackets.
+        self.assertEqual(
+            rewritten,
+            f"[CASA]({REPO_URL}/blob/{self.COMMIT}/docs/casa-requirements.md#the-casa-minimum) "
+            f"[todos]({REPO_URL}/tree/{self.COMMIT}/docs/todos)\n"
+            f"[ADR]: <{REPO_URL}/blob/{self.COMMIT}/docs/adr/index.md>\n",
+        )
+
+    def test_urls_anchors_and_code_are_left_alone(self) -> None:
+        # GIVEN an absolute URL, an anchor, a code span and a fenced block that look like links.
+        markdown = ("[site](https://omg-software.github.io/Merovingian/) [here](#top) `[x](missing.md)`\n"
+                    "```md\n[y](missing.md)\n```\n")
+
+        # WHEN the links are rewritten for the archive.
+        rewritten = self.rewrite(markdown)
+
+        # THEN nothing changes.
+        self.assertEqual(rewritten, markdown)
+
+    def test_a_link_to_nothing_is_refused(self) -> None:
+        # GIVEN a link whose target exists neither in the archive nor in the repository.
+        markdown = "[gone](no-such-document.md)\n"
+
+        # WHEN the links are rewritten for the archive.
+        # THEN staging refuses, naming the link, rather than ship it broken.
+        with self.assertRaisesRegex(self.stager.StagingError, "no-such-document.md"):
+            self.rewrite(markdown)
+
+    def test_a_link_out_of_the_repository_is_refused(self) -> None:
+        # GIVEN a link that climbs above the repository root.
+        markdown = "[outside](../../etc/passwd)\n"
+
+        # WHEN the links are rewritten for the archive.
+        # THEN staging refuses it.
+        with self.assertRaisesRegex(self.stager.StagingError, "outside the repository"):
+            self.rewrite(markdown)
+
+    def test_an_encoded_absolute_path_is_refused(self) -> None:
+        # GIVEN links whose percent-decoded path is absolute, to a file that exists on the host.
+        for target in ("%2Fetc%2Fpasswd", "<%2fetc/passwd>", "/etc/passwd"):
+            markdown = f"[host]({target})\n"
+
+            # WHEN the links are rewritten for the archive.
+            # THEN staging refuses each, rather than keep it or pin a path outside the repository.
+            with self.subTest(target=target), self.assertRaisesRegex(self.stager.StagingError, "absolute path"):
+                self.rewrite(markdown)
+
+    def test_a_link_through_a_symlink_out_of_the_archive_is_refused(self) -> None:
+        # GIVEN an archive directory that is a symlink to a directory outside the archive.
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        (Path(outside.name) / "secret.md").write_text("x", encoding="utf-8")
+        (self.archive / "docs" / "elsewhere").symlink_to(outside.name, target_is_directory=True)
+
+        # WHEN a link through it is rewritten for the archive.
+        # THEN staging refuses it: the archive holds no such file of its own.
+        with self.assertRaisesRegex(self.stager.StagingError, "outside the archive"):
+            self.rewrite("[secret](elsewhere/secret.md)\n")
+
+    def test_only_a_full_commit_id_is_accepted_as_the_ref(self) -> None:
+        # GIVEN refs that can move or are not commit IDs.
+        for ref in ("main", "v1.1.3", "0123456", self.COMMIT.upper(), self.COMMIT + "\n"):
+            # WHEN one is checked.
+            # THEN it is refused: a shipped link must keep naming the release's own text.
+            with self.subTest(ref=ref), self.assertRaises(self.stager.StagingError):
+                self.stager.checked_ref(ref)
+
+        # AND a full SHA-1 or SHA-256 commit ID is accepted.
+        self.assertEqual(self.stager.checked_ref(self.COMMIT), self.COMMIT)
+        self.assertEqual(self.stager.checked_ref("a" * 64), "a" * 64)
+
+    def test_the_stager_names_the_shipped_docs(self) -> None:
+        # GIVEN the stager's list of shipped docs.
+        # WHEN it is compared with what release-process.md documents.
+        # THEN it is the documented set.
+        self.assertEqual(tuple(self.stager.SHIPPED_DOCS), SHIPPED_DOCS)
+
+    def test_the_repository_url_is_the_one_mkdocs_names(self) -> None:
+        # GIVEN mkdocs.yml, the one place the repository URL is configured.
+        # WHEN the stager reads it.
+        # THEN it is the project's GitHub repository.
+        self.assertEqual(self.stager.repository_url(REPO_ROOT), REPO_URL)
+
+
+if __name__ == "__main__":
+    unittest.main()

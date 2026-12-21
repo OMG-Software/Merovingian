@@ -755,3 +755,4 @@
 * [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
 * [0880 - TLS 1.3 is the minimum on every connection](0880-tls-1-3-is-the-minimum-on-every-connection.md)
 * [0883 - The dependency advisory check uses OSV and fails at CVSS 7.0, unscored advisories included](0883-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)
+* [0885 - Shipped docs keep links to files the archive holds and pin the rest to the build commit](0885-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)

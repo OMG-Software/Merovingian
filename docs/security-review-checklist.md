@@ -205,9 +205,14 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
 
 ## Release evidence
 
-- A `v<version>` tag naming the `meson.build` version publishes hardened Linux
-  and FreeBSD tarballs, carrying both workers, plus SHA-256 checksum files
-  through `.github/workflows/release.yml`; any other tag is refused (ADR-0597).
+- A `v<version>` tag naming the `meson.build` version publishes, through
+  `.github/workflows/release.yml`, the package set `latest` ships, built again
+  at the tag, with its `SHA256SUMS`; any other tag is refused (ADR-0597,
+  ADR-0742). The only tarball in it is the static Linux one; its contents are
+  listed in `docs/release-process.md`.
+- Every link in the docs the static tarball and the CI artifacts ship opens a
+  file in the archive or a repository file on GitHub at the commit the archive
+  was built from; `shipped-doc-links-tooling` checks each layout (ADR-0885).
 - CI (`ci.yml`, covering Linux and BSD build/test jobs), sanitizers
   (`sanitizers.yml`), static-analysis (`static-analysis.yml`), fuzz
   (`fuzz.yml`), and reproducible-build (`reproducible-build.yml`) workflows

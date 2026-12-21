@@ -47,6 +47,8 @@ require_file scripts/generate-license-summary.py
 require_file scripts/generate_sbom.py
 require_file scripts/check_dependency_advisories.py
 require_file scripts/stage-release-tarball.sh
+require_file scripts/stage_release_docs.py
+require_file scripts/markdown_links.py
 require_file scripts/verify-wrap-pins.sh
 require_file scripts/build-linux.sh
 require_file scripts/build-static-linux.sh
