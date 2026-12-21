@@ -9,6 +9,7 @@
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
+#include "merovingian/auth/Token.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
@@ -212,7 +213,7 @@ SCENARIO("An administrator mints a registration token that expires in 24 hours b
                 REQUIRE(listed.status == 200U);
                 REQUIRE(listed.body.find(minted.token_id) != std::string::npos);
                 REQUIRE(listed.body.find(minted.token) == std::string::npos);
-                REQUIRE(listed.body.find("registration-token-hash") == std::string::npos);
+                REQUIRE(listed.body.find(merovingian::auth::registration_token_hash_prefix) == std::string::npos);
                 REQUIRE(listed.body.find("\"valid\":true") != std::string::npos);
             }
 

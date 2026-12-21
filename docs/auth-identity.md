@@ -231,7 +231,7 @@ production-gated.
   by default, from one minute to at most 48 hours, and no setting removes or widens the cap. A token
   may carry a use limit (`uses_allowed`, 0 for none, at most 100 000). The `token_hash` column of
   the `registration_tokens` table (migration 006) keeps only the output of
-  `auth::hash_registration_token`: the prefix `registration-token-hash:v1:` and the 64 hex digits of
+  `auth::hash_registration_token`: the prefix `registration-token-digest:v1:` and the 64 hex digits of
   a keyed BLAKE2b hash under the v4 token key with its own domain label, never the token. A slow hash is not needed: the server makes
   the 256-bit token, so it cannot be guessed offline. Lookup uses a digest index and confirms each
   candidate with `crypto::constant_time_equal`. `GET /_merovingian/admin/registration_tokens` lists

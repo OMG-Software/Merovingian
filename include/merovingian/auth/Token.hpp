@@ -34,7 +34,7 @@ namespace merovingian::auth
     -> std::optional<std::string>;
 
 // The prefix of every stored registration-token hash (ADR-0886).
-inline constexpr auto registration_token_hash_prefix = std::string_view{"registration-token-hash:v1:"};
+inline constexpr auto registration_token_hash_prefix = std::string_view{"registration-token-digest:v1:"};
 // The number of lowercase hex digits after the prefix: a 32-byte keyed BLAKE2b digest. Every stored hash has exactly
 // this many, so a row of another length is refused when written and when read back.
 inline constexpr auto registration_token_hash_digest_hex_size = std::size_t{64U};

@@ -75,8 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
 * The packages no longer write a registration token that never expires, and `security.registration.token_file` is
   refused at startup (ADR-0886).
-* A registration token revoked or expired while the new account's password is hashed creates no account: the token
-  is judged again just before the account commits, and a stored token hash must have exactly 64 hex digits (ADR-0886).
+* A registration token revoked or expired during the password hash creates no account: it is judged again just before
+  the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only

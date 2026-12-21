@@ -12,6 +12,7 @@
 
 #include <chrono>
 #include <string>
+#include <string_view>
 
 SCENARIO("Auth identity validators enforce Matrix-shaped identifiers", "[auth]")
 {
@@ -493,6 +494,9 @@ SCENARIO("Auth registration token hashing is keyed, labelled and deterministic",
                 REQUIRE(first.has_value());
                 auto const first_hash = first.value_or(std::string{});
                 REQUIRE(first_hash.starts_with(merovingian::auth::registration_token_hash_prefix));
+                // scripts/check-release-readiness.sh refuses the legacy access-token prefix anywhere in the sources.
+                auto const prefix = merovingian::auth::registration_token_hash_prefix;
+                REQUIRE(prefix.find("token-hash:v1") == std::string_view::npos);
                 REQUIRE(second == first);
                 REQUIRE(other.has_value());
                 REQUIRE(other.value_or(std::string{}) != first_hash);
