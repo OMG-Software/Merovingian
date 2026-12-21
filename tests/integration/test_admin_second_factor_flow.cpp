@@ -383,6 +383,22 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                 }
             }
 
+            AND_WHEN("the stepped-up session is revoked by signing out")
+            {
+                REQUIRE(send(world.started.runtime, "POST", "/_matrix/client/v3/logout", world.admin).status == 200U);
+
+                THEN("the step-up gives the revoked token nothing: authority is judged on the session at each use")
+                {
+                    REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 401U);
+                    auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
+                    REQUIRE_FALSE(merovingian::homeserver::admin_session_is_stepped_up(
+                        world.started.runtime.homeserver, world.admin, "@admin:example.org"));
+                    REQUIRE_FALSE(
+                        merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
+                            .has_value());
+                }
+            }
+
             AND_WHEN("the administrator's account is locked")
             {
                 // One administrator may not lock another through the routes, so the operator's write is used.
