@@ -52,7 +52,7 @@ install -m 0755 "${STAGING}/usr/libexec/merovingian/merovingian-fed-worker" \
     "${PACKAGE_ROOT}/libexec/merovingian/"
 install -m 0644 config/merovingian.conf.example "${PACKAGE_ROOT}/config/merovingian.conf.example"
 # Last, so links to the files staged above stay relative; the docs, and the
-# list of them, come from stage_release_docs.py (ADR-0881). PYTHON names its
+# list of them, come from stage_release_docs.py (ADR-0885). PYTHON names its
 # interpreter (default python3).
 "${PYTHON:-python3}" "$(dirname "$0")/stage_release_docs.py" "$PACKAGE_ROOT"
 

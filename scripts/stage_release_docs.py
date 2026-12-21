@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Copy the docs a release archive or CI artifact ships, with links that resolve (ADR-0881).
+"""Copy the docs a release archive or CI artifact ships, with links that resolve (ADR-0885).
 
 Usage: stage_release_docs.py [--ref COMMIT] PACKAGE_ROOT
 

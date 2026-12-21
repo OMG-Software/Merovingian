@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Every link in the docs a release archive or CI artifact ships resolves (ADR-0881).
+"""Every link in the docs a release archive or CI artifact ships resolves (ADR-0885).
 
 The release tarball (scripts/stage-release-tarball.sh), the static Linux
 fallback (scripts/build-static-linux.sh) and the four CI artifacts in

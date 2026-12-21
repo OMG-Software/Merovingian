@@ -17,7 +17,7 @@ SH = shutil.which("sh")
 
 # The files the script copies from the checkout besides the binaries. The docs
 # come from scripts/stage_release_docs.py, which reads this repository's own
-# (ADR-0881); shipped-doc-links-tooling checks them.
+# (ADR-0885); shipped-doc-links-tooling checks them.
 CHECKOUT_FILES = (
     "config/merovingian.conf.example", "config/livekit.yaml.example", "LICENSE", "README.md",
     "docs/user-manual.md", "docs/release-process.md", "docs/security-review-checklist.md",

@@ -11,7 +11,7 @@
 # <prefix>/libexec/merovingian. The server and the thumbnail worker look for
 # their helpers under the build's own <prefix>/libexec/merovingian, so the
 # prefix is recorded in PACKAGE_ROOT/INSTALL-PREFIX. The docs, and the list of
-# them, come from stage_release_docs.py (ADR-0881); PYTHON names its
+# them, come from stage_release_docs.py (ADR-0885); PYTHON names its
 # interpreter (default python3).
 #
 # Refuses (exit 1) when PACKAGE_ROOT already exists or any of the four
@@ -75,7 +75,7 @@ cp packaging/freebsd/+MANIFEST "${package_root}/packaging/freebsd/"
 cp packaging/openbsd/DESCR packaging/openbsd/PLIST "${package_root}/packaging/openbsd/"
 cp packaging/netbsd/Makefile "${package_root}/packaging/netbsd/"
 rm -rf "$staging"
-# Last, so links to the files staged above stay relative (ADR-0881).
+# Last, so links to the files staged above stay relative (ADR-0885).
 "${PYTHON:-python3}" "$(dirname "$0")/stage_release_docs.py" "$package_root"
 
 printf 'Staged %s from %s (install prefix %s):\n' "$package_root" "$build_dir" "$prefix"

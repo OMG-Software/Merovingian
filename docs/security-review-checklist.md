@@ -210,7 +210,7 @@ answer are in [the threat model](threat-model.md#oauth-20-api-110-adr-0766-to-ad
   listed in `docs/release-process.md`.
 - Every link in the docs the static tarball and the CI artifacts ship opens a
   file in the archive or a repository file on GitHub at the commit the archive
-  was built from; `shipped-doc-links-tooling` checks each layout (ADR-0881).
+  was built from; `shipped-doc-links-tooling` checks each layout (ADR-0885).
 - CI (`ci.yml`, covering Linux and BSD build/test jobs), sanitizers
   (`sanitizers.yml`), static-analysis (`static-analysis.yml`), fuzz
   (`fuzz.yml`), and reproducible-build (`reproducible-build.yml`) workflows

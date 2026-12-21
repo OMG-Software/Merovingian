@@ -127,7 +127,7 @@ jobs:
           mkdir -p artifacts/bin artifacts/config
           cp build/src/merovingian-server artifacts/bin/
           cp config/merovingian.conf.example artifacts/config/
-          # The shipped docs and their links come from one script (ADR-0881).
+          # The shipped docs and their links come from one script (ADR-0885).
           python3 scripts/stage_release_docs.py artifacts
           tar -C artifacts -czf merovingian-ci-artifacts.tar.gz .
 
@@ -715,7 +715,7 @@ jobs:
       - name: Stage the CI artifact's config and docs
         # On the host, which has python3, before the VM action syncs the workspace into the
         # guest; the guest adds the binary and packs the artifact. The shipped docs and their
-        # links come from one script (ADR-0881).
+        # links come from one script (ADR-0885).
         run: |
           mkdir -p artifacts/config
           cp config/merovingian.conf.example artifacts/config/
@@ -777,7 +777,7 @@ jobs:
       - name: Stage the CI artifact's config and docs
         # On the host, which has python3, before the VM action syncs the workspace into the
         # guest; the guest adds the binary and packs the artifact. The shipped docs and their
-        # links come from one script (ADR-0881).
+        # links come from one script (ADR-0885).
         run: |
           mkdir -p artifacts/config
           cp config/merovingian.conf.example artifacts/config/
@@ -881,7 +881,7 @@ jobs:
       - name: Stage the CI artifact's config and docs
         # On the host, which has python3, before the VM action syncs the workspace into the
         # guest; the guest adds the binary and packs the artifact. The shipped docs and their
-        # links come from one script (ADR-0881).
+        # links come from one script (ADR-0885).
         run: |
           mkdir -p artifacts/config
           cp config/merovingian.conf.example artifacts/config/

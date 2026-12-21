@@ -102,7 +102,7 @@ each ships the same docs at the same paths. A link in a shipped doc to a file
 the tarball holds stays relative and works offline. Every other repository
 link opens on GitHub at the commit the tarball was built from, so it shows that
 release's text. A link to nothing fails the build
-([ADR-0881](adr/0881-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)).
+([ADR-0885](adr/0885-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)).
 
 It is built with the prefix `/usr`, so the server looks for the federation
 worker at `/usr/libexec/merovingian/merovingian-fed-worker`. Install it there,
