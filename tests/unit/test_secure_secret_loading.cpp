@@ -11,12 +11,14 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/observability/LogLevel.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -312,6 +314,138 @@ SCENARIO("One secret file read under two configuration keys logs a new load for 
             }
         }
     }
+}
+
+SCENARIO("Past 256 remembered secret files the oldest is forgotten and its next read logs a new load",
+         "[platform][secret_files][logging]")
+{
+    GIVEN("one secret file read once, then 256 other secret files read once each")
+    {
+        auto scratch = SecretScratch{};
+        auto const first = scratch.path / "first-secret";
+        write_fixture(first, "first-remembered-secret-value\n");
+        auto const module_level =
+            merovingian::tests::ModuleLogLevel{"secret_files", merovingian::observability::LogLevel::debug};
+        auto const capture = merovingian::tests::ConsoleLogCapture{merovingian::observability::LogLevel::debug};
+        auto const first_read =
+            merovingian::platform::read_secure_secret_file("test.evicted_secret_file", first.string(), 64);
+        auto others_read = std::size_t{0U};
+        for (auto index = 0; index < 256; ++index)
+        {
+            auto const other = scratch.path / ("other-secret-" + std::to_string(index));
+            write_fixture(other, "other-remembered-secret-value\n");
+            auto const other_secret =
+                merovingian::platform::read_secure_secret_file("test.filler_secret_file", other.string(), 64);
+            if (other_secret.has_value())
+            {
+                ++others_read;
+            }
+        }
+
+        WHEN("the first file is read again, unchanged")
+        {
+            auto const again =
+                merovingian::platform::read_secure_secret_file("test.evicted_secret_file", first.string(), 64);
+
+            THEN("it was forgotten, so the read logs a new load at info again, not an unchanged one at debug")
+            {
+                REQUIRE(first_read.has_value());
+                REQUIRE(others_read == 256U);
+                REQUIRE(again.has_value());
+                auto const text = capture.text();
+                auto const name_field = std::string{"name=test.evicted_secret_file"};
+                CHECK(count_lines_with(text, {"<INFO>", "event=secret_file.loaded", name_field, "change=new"}) == 2U);
+                CHECK(count_lines_with(text, {"event=secret_file.loaded", name_field, "change=unchanged"}) == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("The descriptor reader refuses a descriptor that does not name an owner-read-only regular file",
+         "[platform][secret_files][iso7-descriptor]")
+{
+    // open_secure_secret_file refuses these before the read, so only a descriptor opened elsewhere reaches the
+    // reader's own checks. They must hold on their own.
+    auto scratch = SecretScratch{};
+    auto const module_level =
+        merovingian::tests::ModuleLogLevel{"secret_files", merovingian::observability::LogLevel::debug};
+    auto const capture = merovingian::tests::ConsoleLogCapture{merovingian::observability::LogLevel::debug};
+    auto const read_descriptor = [](merovingian::core::FileDescriptor const& descriptor, std::string const& path) {
+        return merovingian::platform::read_secure_secret_file(descriptor, "test.refused_descriptor", path, 64);
+    };
+
+    GIVEN("a descriptor that is not open")
+    {
+        auto const descriptor = merovingian::core::FileDescriptor{};
+
+        WHEN("it is read")
+        {
+            auto const loaded = read_descriptor(descriptor, "unopened");
+
+            THEN("the read fails")
+            {
+                CHECK_FALSE(loaded.has_value());
+            }
+        }
+    }
+
+    GIVEN("a descriptor of a directory")
+    {
+        auto const descriptor =
+            merovingian::core::FileDescriptor{::open(scratch.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC)};
+        REQUIRE(descriptor.valid());
+
+        WHEN("it is read")
+        {
+            auto const loaded = read_descriptor(descriptor, scratch.path.string());
+
+            THEN("the read fails because it is not a regular file")
+            {
+                CHECK_FALSE(loaded.has_value());
+            }
+        }
+    }
+
+    GIVEN("a descriptor of a world-readable file")
+    {
+        auto const file = scratch.path / "world-readable";
+        write_fixture(file, "world-readable-secret-value\n");
+        REQUIRE(::chmod(file.c_str(), 0644) == 0);
+        auto const descriptor = merovingian::core::FileDescriptor{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+        REQUIRE(descriptor.valid());
+
+        WHEN("it is read")
+        {
+            auto const loaded = read_descriptor(descriptor, file.string());
+
+            THEN("the read fails because the mode is not 0400")
+            {
+                CHECK_FALSE(loaded.has_value());
+            }
+        }
+    }
+
+    GIVEN("a descriptor of a file its owner can write")
+    {
+        auto const file = scratch.path / "owner-writable";
+        write_fixture(file, "owner-writable-secret-value\n");
+        REQUIRE(::chmod(file.c_str(), 0600) == 0);
+        auto const descriptor = merovingian::core::FileDescriptor{::open(file.c_str(), O_RDONLY | O_CLOEXEC)};
+        REQUIRE(descriptor.valid());
+
+        WHEN("it is read")
+        {
+            auto const loaded = read_descriptor(descriptor, file.string());
+
+            THEN("the read fails because the mode is not 0400")
+            {
+                CHECK_FALSE(loaded.has_value());
+            }
+        }
+    }
+
+    // Whichever case ran, a refused descriptor logs no load.
+    CHECK(count_lines_with(capture.text(), {"event=secret_file.loaded", "name=test.refused_descriptor"}) == 0U);
 }
 
 SCENARIO("A refused secret file read is not logged as a load", "[platform][secret_files][logging]")
