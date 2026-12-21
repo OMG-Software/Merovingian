@@ -366,10 +366,8 @@ SCENARIO("The descriptor reader refuses a descriptor that does not name an owner
 {
     // open_secure_secret_file refuses these before the read, so only a descriptor opened elsewhere reaches the
     // reader's own checks. They must hold on their own.
+    // That a refused read logs no load is "A refused secret file read is not logged as a load".
     auto scratch = SecretScratch{};
-    auto const module_level =
-        merovingian::tests::ModuleLogLevel{"secret_files", merovingian::observability::LogLevel::debug};
-    auto const capture = merovingian::tests::ConsoleLogCapture{merovingian::observability::LogLevel::debug};
     auto const read_descriptor = [](merovingian::core::FileDescriptor const& descriptor, std::string const& path) {
         return merovingian::platform::read_secure_secret_file(descriptor, "test.refused_descriptor", path, 64);
     };
@@ -443,9 +441,6 @@ SCENARIO("The descriptor reader refuses a descriptor that does not name an owner
             }
         }
     }
-
-    // Whichever case ran, a refused descriptor logs no load.
-    CHECK(count_lines_with(capture.text(), {"event=secret_file.loaded", "name=test.refused_descriptor"}) == 0U);
 }
 
 SCENARIO("A refused secret file read is not logged as a load", "[platform][secret_files][logging]")
