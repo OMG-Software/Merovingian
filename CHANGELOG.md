@@ -60,8 +60,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   evidence and gaps; `casa-requirements-tooling` needs an evidence file in each row and checks the gap list (ADR-0879).
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
-* TLS 1.3 is the minimum on every connection; every reverse-proxy example now accepts TLS 1.3 only, and raising
-  the server's own TLS 1.2 floors is tracked as CASA gap G4 (ADR-0880).
+* TLS 1.3 is the minimum on every connection, and every reverse-proxy example now accepts TLS 1.3 only (ADR-0880).
 
 ## Security Fixes
 
@@ -93,8 +92,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
-* Outbound TLS (federation, push, identity, application services, LiveKit, URL previews) and SMTP pin TLS 1.2 and the
-  listener's cipher list, refusing plain-RSA and CBC suites; a failed setopt fails the request (CASA 4.1.1, ADR-0880).
+* Every TLS connection requires TLS 1.3: the listeners, outbound requests and SMTP pin it in code and fail closed,
+  and PostgreSQL connections carry `ssl_min_protocol_version=TLSv1.3` (CASA G4 closed, ADR-0880, ADR-0882).
+* A PostgreSQL connection string that sets `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+  `TLSv1.3` is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
 * Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
   backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 
@@ -221,7 +222,9 @@ carries its whole state once. A SQLite server no longer refuses writes under sus
 `database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
 is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. Every TLS connection
+now needs TLS 1.3: federation peers, push gateways, identity servers, application services, SMTP relays and PostgreSQL
+servers that offer only TLS 1.2 can no longer be reached, so check each before upgrading (`docs/user-manual.md`).
 
 # Version 1.1.2
 

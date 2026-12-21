@@ -1181,7 +1181,7 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 - **Every TLS connection, inbound or outbound, requires TLS 1.3 or later** (ADR-0880). That covers
   the listeners, federation, push gateways, identity servers, application services, LiveKit, URL
-  previews, SMTP and remote PostgreSQL. No setting may lower the floor for a host or a connection.
+  previews, SMTP and PostgreSQL. No setting may lower the floor for a host or a connection.
   The rule sets the version of every connection that uses TLS; it neither adds nor removes a
   cleartext path. The cleartext paths are:
   - a loopback client or federation listener that declares `reverse_proxy`, so a local proxy owns
@@ -1189,21 +1189,25 @@ quickly finding everything a given `AGENTS.md` file contributed.
   - SMTP to a loopback IP literal when `server.email.require_tls` is false (ADR-0220);
   - application services at a loopback IP literal, or on the hosts in
     `appservice.allow_cleartext_hosts` (ADR-0515), a switch the CASA document lists as loosening a
-    control;
+    control, kept by the owner for local backends only, with each listed host logged at CRITICAL
+    on start (ADR-0881);
   - LiveKit's room service at a loopback IP literal (`server.rtc.livekit.api_url`, ADR-0830);
   - URL previews of `http` pages, which carry no credential (ADR-0213);
   - PostgreSQL on a local socket or loopback address, since remote PostgreSQL needs
     `sslmode=verify-full`.
 
-  The owner decides whether the allowlist stays when G4 is fixed. Until then none of these paths may
-  be widened, and no new one may be added without the owner.
+  None of these paths may be widened, and no new one may be added without the owner.
   Why: TLS 1.3 removes the legacy key exchanges, static RSA, renegotiation and CBC suites that every
   TLS 1.2 downgrade and padding attack has relied on, and encrypts the certificate. A per-host
   exception would be exactly the downgrade the rule prevents (CWE-326, CWE-757).
-  Status: the code still accepts TLS 1.2 inbound and on SMTP and sets no floor on the shared outbound
-  client; that is [CASA gap G4](casa-requirements.md#gaps), and until it closes no change may lower a
-  floor or add a connection without one.
-  Source: ADR-0880, `src/http/AGENTS.md`, `src/email/AGENTS.md`.
+  How: each client pins the floor in its own code and a failure to pin it stops the connection
+  (ADR-0882): `SSL_CTX_set_min_proto_version(TLS1_3_VERSION)` in `make_tls_server_context`,
+  `CURLOPT_SSLVERSION` = `CURL_SSLVERSION_TLSv1_3` in `configure_security_options` and SMTP's
+  `configure_session`, and `ssl_min_protocol_version=TLSv1.3` on every PostgreSQL connection
+  (`postgresql_connection_parameters`), whose connection string may not set another floor or ceiling
+  (`validate_postgresql_conninfo`). TLS 1.3's suites are the library's defaults. A new TLS
+  connection pins the floor the same way, with a test against a TLS 1.2-only peer.
+  Source: ADR-0880, ADR-0882, `src/http/AGENTS.md`, `src/email/AGENTS.md`.
 
 - **Rate limiting is applied before any auth check.** Do not move it after auth.
   Why: if rate limiting runs after authentication, an unauthenticated attacker can send
@@ -1261,6 +1265,10 @@ quickly finding everything a given `AGENTS.md` file contributed.
   address in 127.0.0.0/8, `::1` (`net::is_loopback_ip_literal`, the same
   definition SMTP uses), or an exact ASCII-case-insensitive entry of
   `appservice.allow_cleartext_hosts`. `localhost` is a name, not a literal. A
+  listed host must be a local backend: on the same machine or a private
+  container network the operator controls, never a host reached over a shared
+  or public network. `start_runtime` logs each listed host at CRITICAL on every
+  start (`appservice.cleartext_host_allowed`, ADR-0881); never remove that line. A
   `url` with userinfo or a query is refused. The check runs in
   `load_registrations` and again in `AppserviceClient` before any lookup; never
   remove the second as redundant, and never add an `http://` or `https://`
@@ -1890,8 +1898,8 @@ media-fetch-pool task.
   before it reaches libcurl or a header.** Why: a CR, LF, NUL or `>` in an address is SMTP command
   or header injection, and a repaired address may belong to someone else (CWE-93, CWE-147).
   Source: `src/email/AGENTS.md`.
-- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.3 minimum by ADR-0880; the code
-  still pins TLS 1.2 until CASA gap G4 closes) except to a loopback IP literal with
+- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.3 minimum pinned by
+  `CURL_SSLVERSION_TLSv1_3`, ADR-0880) except to a loopback IP literal with
   `require_tls=false`, and credentials are never sent without it.** Why:
   opportunistic STARTTLS can be stripped by anyone on the path, exposing the recipient and the
   password (CWE-319, ADR-0220).

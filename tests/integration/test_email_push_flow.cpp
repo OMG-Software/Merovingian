@@ -112,7 +112,8 @@ class MockSmtpRelay final
 {
 public:
     // `tls12_only_suites`, when given, pins the relay's TLS to version 1.2 and to that cipher list, at OpenSSL
-    // security level 0, so it offers what a weak relay would. It is applied before the serving thread starts.
+    // security level 0, so it offers what a relay without TLS 1.3 would. It is applied before the serving thread
+    // starts. The listener's context refuses everything below TLS 1.3, so the floor is lowered before the ceiling.
     explicit MockSmtpRelay(RelayMode mode, char const* tls12_only_suites = nullptr)
         : mode_{mode}
         , certificate_{tls_mock::write_test_tls_certificate(std::string{smtp_host})}
@@ -124,6 +125,7 @@ public:
         {
             auto& native = tls_.context->native_handle();
             SSL_CTX_set_security_level(&native, 0);
+            REQUIRE(SSL_CTX_set_min_proto_version(&native, TLS1_2_VERSION) == 1);
             REQUIRE(SSL_CTX_set_max_proto_version(&native, TLS1_2_VERSION) == 1);
             REQUIRE(SSL_CTX_set_cipher_list(&native, tls12_only_suites) == 1);
         }
@@ -1103,21 +1105,20 @@ SCENARIO("A submission relay must start TLS before mail is sent to it", "[integr
     }
 }
 
-// CASA 4.1.1 (ASVS 9.1.3; NIST SP 800-52r2): the SMTP client uses the same TLS 1.2 cipher list as the listener and
-// the outbound HTTP client, so a relay that offers only a suite without forward secrecy, or a CBC suite, is refused.
-SCENARIO("A relay that offers only TLS 1.2 suites the listener refuses is not sent mail",
-         "[integration][push][email][security][casa]")
+// The SMTP floor is TLS 1.3 (ADR-0880), above CASA 4.1.1's TLS 1.2 (ASVS 9.1.2; NIST SP 800-52r2): a relay that
+// offers only TLS 1.2 is refused, even with a forward-secret AEAD suite that libcurl and OpenSSL accept by default.
+SCENARIO("A relay that offers only TLS 1.2 is not sent mail", "[integration][push][email][security][casa]")
 {
     if (!smtp_supported(RelayMode::implicit_tls))
     {
         SKIP(smtp_unsupported);
     }
 
-    auto const weak_suite = GENERATE(as<char const*>{}, "AES128-GCM-SHA256", "ECDHE-RSA-AES128-SHA");
+    auto const suite = GENERATE(as<char const*>{}, "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-CHACHA20-POLY1305");
 
-    GIVEN("an implicit-TLS relay that offers only the suite " + std::string{weak_suite})
+    GIVEN("an implicit-TLS relay pinned to TLS 1.2 that offers only the suite " + std::string{suite})
     {
-        auto const relay = MockSmtpRelay{RelayMode::implicit_tls, weak_suite};
+        auto const relay = MockSmtpRelay{RelayMode::implicit_tls, suite};
         auto started = merovingian::homeserver::start_client_server(email_test_config());
         REQUIRE(started.started);
         auto& runtime = started.runtime;
@@ -1521,8 +1522,9 @@ SCENARIO("Reset emails to one address are throttled across sessions and answer a
                 }
                 REQUIRE(first.response.body.size() == second.response.body.size());
                 REQUIRE(sid_from(resend) == sid_from(first));
-                // The throttled session holds no code of its own, so a wrong code fails it. (A code mailed to the address is
-                // also good for the throttled session, ADR-0685; test_password_reset_address_throttle_flow.cpp covers it.)
+                // The throttled session holds no code of its own, so a wrong code fails it. (A code mailed to the
+                // address is also good for the throttled session, ADR-0685;
+                // test_password_reset_address_throttle_flow.cpp covers it.)
                 REQUIRE(errcode_from(submit_code(runtime, sid_from(second), "throttle_two", "AAAAAAAA")) ==
                         "M_TOKEN_INCORRECT");
                 // The throttled resend did not clear the first session's code or its attempts.

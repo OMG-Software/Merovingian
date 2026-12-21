@@ -1388,6 +1388,15 @@ when the parent has a secure `PGSSLMODE` default. The minimal federation worker
 does not inherit libpq environment defaults. No insecure remote opt-out is
 provided, and service-file indirection is rejected.
 
+Every PostgreSQL connection, local or remote, is opened with
+`ssl_min_protocol_version=TLSv1.3` (ADR-0880, ADR-0882): the server must offer
+TLS 1.3 whenever the connection uses TLS. A connection string that sets
+`ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+`TLSv1.3` is refused before connecting, and `PGSSLMINPROTOCOLVERSION` is
+ignored. A PostgreSQL server that offers only TLS 1.2 can no longer be reached:
+its OpenSSL must support TLS 1.3 (OpenSSL 1.1.1 or newer), and its
+`ssl_max_protocol_version`, if set, must not be below `TLSv1.3`.
+
 The existing local exemption covers Unix-socket destinations, literal
 `localhost` and IPv4/IPv6 loopback addresses. Every effective `host` and
 `hostaddr` entry must be local to use the exemption; an arbitrary DNS name is
@@ -3651,6 +3660,25 @@ check the permissions and test the new pair with `openssl` before restarting. A
 deployment where a reverse proxy terminates TLS renews the certificate in the
 proxy and needs no Merovingian restart.
 
+### TLS 1.3 on every connection
+
+Every connection that uses TLS requires TLS 1.3 or newer (ADR-0880, ADR-0882):
+the client and federation listeners, federation requests, push gateways,
+identity servers, application services over `https`, LiveKit, URL previews,
+SMTP relays and PostgreSQL. No setting lowers the floor. A peer that offers only
+TLS 1.2 is refused:
+
+- federation with a server, or through its proxy, that offers only TLS 1.2
+  fails, and the log shows a TLS failure for that destination;
+- pushes to a TLS 1.2-only push gateway, lookups at a TLS 1.2-only identity
+  server and transactions to a TLS 1.2-only application service fail;
+- email to a TLS 1.2-only SMTP relay is not sent, and is retried later;
+- a TLS 1.2-only PostgreSQL server is not reached, so the server does not
+  start (see [PostgreSQL TLS admission](#postgresql-tls-admission)).
+
+Check a peer with `openssl s_client -connect host:port -tls1_3`. A connection
+that already uses TLS 1.3 needs no change.
+
 ### Signing-key rotation
 
 The server generates its Ed25519 federation signing key on first start and
@@ -3714,7 +3742,9 @@ Before opening a server to real users:
 - [ ] PostgreSQL is used for production; SQLite is only for evaluation.
 - [ ] Database URI, registration token, and TLS private keys are owner-only and
       outside web roots.
-- [ ] A reverse proxy terminates public TLS; Merovingian binds to loopback only.
+- [ ] A reverse proxy terminates public TLS, accepts TLS 1.3 only, and Merovingian binds to loopback only.
+- [ ] Every SMTP relay, push gateway, identity server, `https` application service and PostgreSQL server
+      this server talks to offers TLS 1.3 (see [TLS 1.3 on every connection](#tls-13-on-every-connection)).
 - [ ] `server.trusted_proxies` is set so per-IP rate limits work correctly.
 - [ ] The proxy overwrites `X-Forwarded-For` with the direct peer IP.
 - [ ] The proxy does **not** emit `Access-Control-Allow-*` headers for

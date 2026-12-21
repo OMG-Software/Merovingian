@@ -102,18 +102,26 @@ auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
     return response;
 }
 
-// Narrows a mock peer's server context to exactly one protocol version and one TLS 1.2-and-below cipher list,
-// at OpenSSL security level 0, so the peer offers what a weak server would. True only when every setting took
-// and the context reports the version it was given: on a TLS library that cannot speak `version` at all, the
-// caller stops rather than passing a scenario whose peer never offered that version.
+// Narrows a mock peer's server context to exactly one protocol version and, for TLS 1.2 and below, one cipher list
+// (`cipher_list` may be null to keep the library's suites), at OpenSSL security level 0, so the peer offers only
+// what an older server would. True only when every setting took and the context reports the version it was given:
+// on a TLS library that cannot speak `version` at all, the caller stops rather than passing a scenario whose peer
+// never offered that version.
 [[nodiscard]] auto pin_peer_tls(merovingian::homeserver::TlsServerContext& context, int version,
                                 char const* cipher_list) -> bool
 {
     auto& native = context.native_handle();
     SSL_CTX_set_security_level(&native, 0);
-    return SSL_CTX_set_min_proto_version(&native, version) == 1 &&
-           SSL_CTX_set_max_proto_version(&native, version) == 1 && SSL_CTX_set_cipher_list(&native, cipher_list) == 1 &&
-           SSL_CTX_get_min_proto_version(&native) == version && SSL_CTX_get_max_proto_version(&native) == version;
+    // The listener's context refuses everything below TLS 1.3; lift the floor before the ceiling is set.
+    if (SSL_CTX_set_min_proto_version(&native, version) != 1 || SSL_CTX_set_max_proto_version(&native, version) != 1)
+    {
+        return false;
+    }
+    if (cipher_list != nullptr && SSL_CTX_set_cipher_list(&native, cipher_list) != 1)
+    {
+        return false;
+    }
+    return SSL_CTX_get_min_proto_version(&native) == version && SSL_CTX_get_max_proto_version(&native) == version;
 }
 
 [[nodiscard]] auto make_localhost_request(std::uint16_t port, std::string const& host_in_url,
@@ -211,9 +219,8 @@ SCENARIO("OutboundClient rejects a TLS handshake whose certificate hostname does
     }
 }
 
-// CASA 4.1.1 and 7.1.1 (ASVS 9.1.2, 9.1.3; NIST SP 800-52r2): outbound TLS is 1.2 or later, and a TLS 1.2
-// connection uses only the forward-secret AEAD suites the inbound listener allows. These peers offer only what a
-// weak server would, so the client must refuse them before it sends a byte of the request.
+// The outbound floor is TLS 1.3 (ADR-0880; CASA 4.1.1 and 7.1.1, ASVS 9.1.2 and 9.1.3, ask for TLS 1.2 or later).
+// These peers offer only an older version, so the client must refuse them before it sends a byte of the request.
 SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.1", "[http][outbound][tls][integration][casa]")
 {
     GIVEN("a trusted TLS server pinned to TLS 1.1 with every TLS 1.1 suite enabled")
@@ -255,21 +262,21 @@ SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.1", "[http][outbo
     }
 }
 
-SCENARIO("OutboundClient refuses a TLS 1.2 peer that offers only suites the inbound listener refuses",
+SCENARIO("OutboundClient refuses a peer that speaks only TLS 1.2, even with a forward-secret AEAD suite",
          "[http][outbound][tls][integration][casa]")
 {
-    // Each suite below is one that the libcurl and OpenSSL defaults accept on their own: plain RSA key exchange
-    // (no forward secrecy) and a CBC suite with an HMAC-SHA1 record MAC. Only the pinned cipher list refuses them.
-    auto const weak_suite = GENERATE(as<char const*>{}, "AES128-GCM-SHA256", "AES256-GCM-SHA384",
-                                     "ECDHE-RSA-AES128-SHA", "ECDHE-RSA-AES256-SHA384");
+    // Each suite is one the listener's own TLS 1.2 list names, and one libcurl and OpenSSL accept by default: only
+    // the pinned TLS 1.3 floor refuses the peer.
+    auto const suite = GENERATE(as<char const*>{}, "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384",
+                                "ECDHE-RSA-CHACHA20-POLY1305");
 
-    GIVEN("a trusted TLS 1.2 server that offers only the suite " + std::string{weak_suite})
+    GIVEN("a trusted TLS server pinned to TLS 1.2 that offers only the suite " + std::string{suite})
     {
         auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                             certificate.private_key_file);
         REQUIRE(tls_context.ok());
-        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_2_VERSION, weak_suite));
+        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_2_VERSION, suite));
 
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
@@ -302,21 +309,16 @@ SCENARIO("OutboundClient refuses a TLS 1.2 peer that offers only suites the inbo
     }
 }
 
-SCENARIO("OutboundClient completes a request to a TLS 1.2 peer that offers a forward-secret AEAD suite",
+SCENARIO("OutboundClient completes a request to a peer that speaks only TLS 1.3",
          "[http][outbound][tls][integration][casa]")
 {
-    // The floor is TLS 1.2, not TLS 1.3: a peer that cannot speak TLS 1.3 still works when it offers a suite of
-    // the inbound list.
-    auto const strong_suite = GENERATE(as<char const*>{}, "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-AES256-GCM-SHA384",
-                                       "ECDHE-RSA-CHACHA20-POLY1305");
-
-    GIVEN("a trusted TLS 1.2 server that offers only the suite " + std::string{strong_suite})
+    GIVEN("a trusted TLS server pinned to TLS 1.3 with the library's TLS 1.3 suites")
     {
         auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                             certificate.private_key_file);
         REQUIRE(tls_context.ok());
-        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_2_VERSION, strong_suite));
+        REQUIRE(pin_peer_tls(*tls_context.context, TLS1_3_VERSION, nullptr));
 
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);

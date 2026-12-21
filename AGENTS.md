@@ -128,7 +128,7 @@ the same name in `include/`: `src/appservice/RegistrationYaml.cpp`, `src/databas
 │   ├── identity/          #   Identity Service API client (outbound only)
 │   ├── ipc/               #   Authenticated, encrypted AF_UNIX channel between main process and federation worker
 │   ├── media/             #   Media repository, MIME/quarantine security, sandboxed thumbnailer
-│   ├── net/               #   Listener, TCP acceptor, thread pool, shutdown signal, the shared TLS 1.2 cipher list
+│   ├── net/               #   Listener, TCP acceptor, thread pool, shutdown signal
 │   ├── oauth/             #   OAuth 2.0 API: PKCE, scope, URI reader, redirect URI and client metadata rules, page renderer, base URL, server metadata, hand-off allowlist
 │   ├── observability/     #   Logger, observability
 │   ├── platform/          #   Runtime hardening, seccomp, ELF probe, file metadata, self-check

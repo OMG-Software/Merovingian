@@ -1107,8 +1107,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   reach libcurl or a header. (3) **disclosure** — an email carries only the
   unread count and the server name, never room, sender or message content.
   (4) **cleartext interception and STARTTLS stripping** — `smtp://` requires
-  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum in code
-  (the project minimum is TLS 1.3, ADR-0880; CASA gap G4); cleartext
+  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.3 minimum in code
+  (`CURL_SSLVERSION_TLSv1_3`, ADR-0880, ADR-0882); cleartext
   is allowed only to a loopback IP literal by explicit `require_tls=false`, and
   never with credentials. (5) **credential exposure** — the SMTP password is in
   an owner-only secret file read for each send; it never enters the config
@@ -1645,8 +1645,12 @@ threat it closes; the controls above are the standing defences these reinforce.
   (ADR-0515): `http://` is accepted only to a loopback IP literal
   (127.0.0.0/8, `::1`) or an exact host named in
   `appservice.allow_cleartext_hosts`, checked at registration load and again
-  before each call; a URL with userinfo or a query is refused. A bridge on
-  another machine therefore needs `https://` or a deliberate opt-in. If this trust boundary is ever
+  before each call; a URL with userinfo or a query is refused. A listed host
+  must be a local backend, on the same machine or a private container network
+  the operator controls, and each listed host is logged at CRITICAL on every
+  start (ADR-0881); the server cannot verify that limit from a host name, so
+  the log line is the control. A bridge on another machine needs `https://`,
+  which takes the TLS 1.3 floor. If this trust boundary is ever
   weakened — e.g. registration files become editable by a lower-privilege
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
@@ -2508,6 +2512,19 @@ choose guessable passwords. Mitigations: the defaults are the rule enforced befo
 classes); an empty password never passes and validation refuses a zero minimum; a weaker policy is logged at
 CRITICAL on every start and needs a restart, so a reload cannot loosen it unannounced; the failed-login throttle
 (AUTH-2) still bounds guessing. Residual risk: a deliberately weakened policy is the operator's choice.
+
+### Every TLS connection takes the TLS 1.3 floor (CASA G4, ADR-0880 to ADR-0882)
+
+Threat: the shared outbound client (federation, push, identity, application services, LiveKit, URL previews) set no
+TLS version, so it took whatever libcurl and OpenSSL allowed; the listener and SMTP accepted TLS 1.2; PostgreSQL took
+libpq's TLS 1.2 default, or a lower floor from the connection string or `PGSSLMINPROTOCOLVERSION`. A peer or a path
+attacker could then hold a connection to an older protocol. Mitigations: the listener, the outbound client and SMTP
+pin TLS 1.3 in code and stop the connection if the pin fails; every PostgreSQL connection is opened with
+`ssl_min_protocol_version=TLSv1.3`, and a connection string that sets another floor or ceiling is refused; tests
+prove each floor against a TLS 1.2-only peer. No setting lowers it. Residual risk: a peer, relay, gateway or database
+that offers only TLS 1.2 can no longer be reached, by design; TLS 1.3's suites follow the TLS library's defaults; and
+the application-service cleartext hosts stay for local backends, limited by documentation and a CRITICAL log line,
+not a check (ADR-0881).
 
 ## Security principles
 

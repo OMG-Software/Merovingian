@@ -7,7 +7,6 @@
 #include "merovingian/homeserver/TlsConnectionResult.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
-#include "merovingian/net/TlsCipherPolicy.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -155,7 +154,9 @@ auto make_tls_server_context(std::string const& certificate_file, std::string co
     SSL_CTX_set_options(context.m_context, SSL_OP_NO_RENEGOTIATION);
 #endif
 
-    if (SSL_CTX_set_min_proto_version(context.m_context, TLS1_2_VERSION) != 1)
+    // TLS 1.3 at least (ADR-0880, beyond CASA 4.1.1's TLS 1.2). No setting lowers it. TLS 1.3's suites are
+    // OpenSSL's defaults, every one AEAD with forward secrecy (ADR-0882).
+    if (SSL_CTX_set_min_proto_version(context.m_context, TLS1_3_VERSION) != 1)
     {
         return {{}, openssl_error_string("unable to enforce TLS minimum protocol version")};
     }
@@ -167,8 +168,11 @@ auto make_tls_server_context(std::string const& certificate_file, std::string co
     // (ECDHE/DHE) AEAD suites only. This list governs TLS 1.2 and below only;
     // TLS 1.3 ciphersuites are negotiated separately via OpenSSL's compiled-in
     // defaults (SSL_CTX_set_ciphersuites is never called here) and are
-    // unaffected. The list is net::tls12_cipher_list, which the outbound and SMTP clients use too (ADR-0880).
-    if (SSL_CTX_set_cipher_list(context.m_context, net::tls12_cipher_list) != 1)
+    // unaffected. With the TLS 1.3 floor above no TLS 1.2 suite is ever
+    // negotiated; the list stays so that a floor lowered by mistake still
+    // admits only these suites (ADR-0882).
+    if (SSL_CTX_set_cipher_list(context.m_context,
+                                "ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1") != 1)
     {
         return {{}, openssl_error_string("unable to configure TLS cipher list")};
     }

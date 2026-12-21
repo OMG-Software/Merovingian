@@ -212,12 +212,12 @@ SCENARIO("TLS server context excludes non-forward-secret cipher suites", "[http]
     }
 }
 
-SCENARIO("A TLS listener refuses a TLS 1.0 or TLS 1.1 handshake and completes a TLS 1.2 one",
+SCENARIO("A TLS listener refuses a TLS 1.0, 1.1 or 1.2 handshake and completes a TLS 1.3 one",
          "[http][tls][security][casa]")
 {
-    // CASA 4.1.1 (ASVS 9.1.2; NIST SP 800-52r2): the inbound minimum is TLS 1.2. The server context is lowered to
-    // OpenSSL security level 0 first, which on its own would allow TLS 1.0 and 1.1, so that only the version floor
-    // and cipher list make_tls_server_context sets stand between an old client and a session.
+    // The inbound minimum is TLS 1.3 (ADR-0880), above CASA 4.1.1's TLS 1.2 (ASVS 9.1.2; NIST SP 800-52r2). The
+    // server context is lowered to OpenSSL security level 0 first, which on its own would allow TLS 1.0 and 1.1, so
+    // that only the version floor make_tls_server_context sets stands between an old client and a session.
     GIVEN("a TLS server context built by make_tls_server_context, at security level 0")
     {
         auto certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
@@ -231,9 +231,9 @@ SCENARIO("A TLS listener refuses a TLS 1.0 or TLS 1.1 handshake and completes a 
         {
             auto const minimum = SSL_CTX_get_min_proto_version(&server.native_handle());
 
-            THEN("it is TLS 1.2")
+            THEN("it is TLS 1.3")
             {
-                REQUIRE(minimum == TLS1_2_VERSION);
+                REQUIRE(minimum == TLS1_3_VERSION);
             }
         }
 
@@ -249,9 +249,23 @@ SCENARIO("A TLS listener refuses a TLS 1.0 or TLS 1.1 handshake and completes a 
             }
         }
 
-        WHEN("a client that offers only TLS 1.2 and a forward-secret AEAD suite connects")
+        WHEN("a client that offers only TLS 1.2, with a forward-secret AEAD suite the listener's TLS 1.2 list names, "
+             "connects")
         {
-            auto const outcome = handshake_with(server, TLS1_2_VERSION, "ECDHE-RSA-AES128-GCM-SHA256");
+            auto const suite =
+                GENERATE(as<char const*>{}, "ECDHE-RSA-AES128-GCM-SHA256", "ECDHE-RSA-CHACHA20-POLY1305");
+            auto const outcome = handshake_with(server, TLS1_2_VERSION, suite);
+
+            THEN("neither side completes the handshake")
+            {
+                REQUIRE_FALSE(outcome.server_accepted);
+                REQUIRE_FALSE(outcome.client_connected);
+            }
+        }
+
+        WHEN("a client that offers only TLS 1.3, with the library's TLS 1.3 suites, connects")
+        {
+            auto const outcome = handshake_with(server, TLS1_3_VERSION, "DEFAULT");
 
             THEN("both sides complete the handshake")
             {

@@ -12,8 +12,9 @@ Technical Story: CASA v2.1.1 gap G4 (requirements 4.1.1 and 7.1.1), recorded by
 ADR-0515 lets an application-service registration `url` use plain `http` to a loopback IP literal, or to a host the
 operator lists in `appservice.allow_cleartext_hosts`. The homeserver sends the registration's `hs_token` in every
 request, so a listed host receives it, and the room events, in cleartext. CASA 7.1.1 asks for webhooks over HTTPS with
-TLS 1.2 or later only. CASA 4.1.1 asks for TLS on every connection, but exempts a justified connection to a local
-backend. Complement's image needs `host.docker.internal` and `localhost` listed (ADR-0750). Does the setting stay?
+TLS 1.2 or later only, and the project asks for TLS 1.3 (ADR-0880). CASA 4.1.1 asks for TLS on every connection, but
+exempts a justified connection to a local backend. Complement's image needs `host.docker.internal` and `localhost`
+listed (ADR-0750). Does the setting stay?
 
 ## Decision Drivers
 
@@ -21,7 +22,8 @@ backend. Complement's image needs `host.docker.internal` and `localhost` listed 
 * A bridge beside the homeserver, on loopback or in a container on the same host, is the common deployment and has
   no certificate to offer.
 * The rule must stay decidable from the URL text, without DNS at request time (ADR-0515).
-* The CASA minimum forbids widening a switch without the owner's agreement (ADR-0879).
+* The CASA minimum forbids widening a switch without the owner's agreement (ADR-0879), and ADR-0880 left this
+  switch for the owner to decide when G4 was fixed.
 
 ## Considered Options
 
@@ -43,7 +45,7 @@ covers, and an operator who lists a host is reminded of it at every start.
   list on every start of the main process (the federation worker loads no registrations, ADR-0296). The loopback IP
   literals need no entry and are not logged.
 * The rule itself is ADR-0515's, unchanged: the registration and the client both refuse plain `http` to any other
-  host, and `https` connections take the TLS floor of [ADR-0880](0880-every-tls-client-pins-tls-1-2-and-the-listeners-cipher-list-in-code.md).
+  host, and `https` connections take the TLS 1.3 floor of [ADR-0880](0880-tls-1-3-is-the-minimum-on-every-connection.md).
 * `docs/casa-requirements.md` rows 4.1.1 and 7.1.1 name this as the owner's recorded exemption. An application
   service is an operator-configured backend, not a subscriber that registers its own callback, so 7.1.1's HTTPS rule
   is met for every webhook a user or remote party can choose (push gateways are `https` only), and the operator's
@@ -79,4 +81,4 @@ covers, and an operator who lists a host is reminded of it at every start.
 
 * Refines [ADR-0515](0515-appservice-cleartext-http-only-to-loopback-literals-or-listed-hosts.md)
 * Related: [ADR-0750](0750-complements-image-also-lists-localhost-as-a-cleartext-appservice-host.md)
-* Related: [ADR-0880](0880-every-tls-client-pins-tls-1-2-and-the-listeners-cipher-list-in-code.md)
+* Related: [ADR-0880](0880-tls-1-3-is-the-minimum-on-every-connection.md)

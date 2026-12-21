@@ -11,6 +11,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -59,6 +60,13 @@ private:
     std::optional<std::string> previous_;
     bool applied_{false};
 };
+// Whether the policy admits `base` with ` keyword=value` appended.
+[[nodiscard]] auto validate_postgresql_conninfo_with(std::string const& base, std::string_view keyword,
+                                                     std::string_view value) -> bool
+{
+    auto const conninfo = base + " " + std::string{keyword} + "=" + std::string{value};
+    return merovingian::database::validate_postgresql_conninfo(conninfo).allowed;
+}
 } // namespace
 
 SCENARIO("Remote PostgreSQL TLS admission requires an explicit mode even with secure inherited defaults",
@@ -180,6 +188,115 @@ SCENARIO("PostgreSQL diagnostics never include connection options", "[database][
                 REQUIRE_FALSE(opened.ok);
                 auto const safe = opened.reason.find(std::string(17, 'q')) == std::string::npos && opened.reason.find(std::string(19, 'z')) == std::string::npos;
                 REQUIRE(safe);
+            }
+        }
+    }
+}
+
+// The project's minimum is TLS 1.3 on every connection (ADR-0880), above CASA 4.1.1's TLS 1.2. A connection string
+// may repeat the floor, but never lower it, on a remote or a local destination alike.
+SCENARIO("PostgreSQL connection options that lower the TLS 1.3 floor are refused", "[database][tls][casa]")
+{
+    GIVEN("remote and local destinations that set ssl_min_protocol_version or ssl_max_protocol_version")
+    {
+        auto const destinations = std::array{"host=db.example.org sslmode=verify-full", "host=/var/run/postgresql"};
+
+        WHEN("the policy validates them")
+        {
+            THEN("any floor or ceiling other than TLS 1.3 is refused, and TLS 1.3 itself is admitted")
+            {
+                for (auto const* const destination : destinations)
+                {
+                    auto const base = std::string{destination};
+                    for (auto const* const lower :
+                         std::array{"TLSv1", "TLSv1.1", "TLSv1.2", "tlsv1.2", "SSLv3", "TLSv1.4"})
+                    {
+                        auto const floor = validate_postgresql_conninfo_with(base, "ssl_min_protocol_version", lower);
+                        auto const ceiling = validate_postgresql_conninfo_with(base, "ssl_max_protocol_version", lower);
+                        REQUIRE_FALSE(floor);
+                        REQUIRE_FALSE(ceiling);
+                    }
+                    for (auto const* const same : std::array{"TLSv1.3", "tlsv1.3"})
+                    {
+                        auto const floor = validate_postgresql_conninfo_with(base, "ssl_min_protocol_version", same);
+                        auto const ceiling = validate_postgresql_conninfo_with(base, "ssl_max_protocol_version", same);
+                        REQUIRE(floor);
+                        REQUIRE(ceiling);
+                    }
+                }
+                auto const uri = merovingian::database::validate_postgresql_conninfo(
+                    "postgresql://db.example.org/matrix?sslmode=verify-full&ssl_min_protocol_version=TLSv1.2");
+                REQUIRE_FALSE(uri.allowed);
+            }
+        }
+    }
+}
+
+SCENARIO("Every PostgreSQL connection is opened with ssl_min_protocol_version TLSv1.3", "[database][tls][casa]")
+{
+    GIVEN("remote, local, URI and floor-repeating connection strings")
+    {
+        auto const conninfos = std::array{
+            "host=db.example.org sslmode=verify-full dbname=matrix", "host=/var/run/postgresql dbname=matrix",
+            "postgresql://db.example.org/matrix?sslmode=verify-full",
+            "host=db.example.org sslmode=verify-full ssl_min_protocol_version=TLSv1.3 gssencmode=prefer"};
+
+        WHEN("the parameters handed to libpq are built")
+        {
+            THEN("each carries the TLS 1.3 floor and gssencmode=disable exactly once, and keeps the given options")
+            {
+                for (auto const* const conninfo : conninfos)
+                {
+                    auto const parameters = merovingian::database::postgresql_connection_parameters(conninfo);
+                    REQUIRE(parameters.has_value());
+                    auto floors = std::vector<std::string>{};
+                    auto gss = std::vector<std::string>{};
+                    auto has_host = false;
+                    for (auto const& [keyword, value] : *parameters)
+                    {
+                        if (keyword == "ssl_min_protocol_version")
+                        {
+                            floors.push_back(value);
+                        }
+                        if (keyword == "gssencmode")
+                        {
+                            gss.push_back(value);
+                        }
+                        has_host = has_host || keyword == "host";
+                    }
+                    REQUIRE(floors == std::vector<std::string>{"TLSv1.3"});
+                    REQUIRE(gss == std::vector<std::string>{"disable"});
+                    REQUIRE(has_host);
+                }
+            }
+        }
+
+        WHEN("the environment asks libpq for a lower floor")
+        {
+            auto const lowered = ScopedEnvironmentVariable{"PGSSLMINPROTOCOLVERSION", std::string{"TLSv1.2"}};
+            REQUIRE(lowered.applied());
+            auto const parameters =
+                merovingian::database::postgresql_connection_parameters("host=db.example.org sslmode=verify-full");
+
+            THEN("the explicit TLS 1.3 floor is still passed, so it overrides the environment")
+            {
+                REQUIRE(parameters.has_value());
+                auto found = false;
+                for (auto const& [keyword, value] : *parameters)
+                {
+                    found = found || (keyword == "ssl_min_protocol_version" && value == "TLSv1.3");
+                }
+                REQUIRE(found);
+            }
+        }
+
+        WHEN("the options do not parse")
+        {
+            auto const parameters = merovingian::database::postgresql_connection_parameters("host='unterminated");
+
+            THEN("no parameters are built")
+            {
+                REQUIRE_FALSE(parameters.has_value());
             }
         }
     }
