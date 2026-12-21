@@ -30,10 +30,12 @@ REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
 GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
 # A backticked repository path: a top-level directory the project keeps, then a
-# path. Globs and placeholders (`*`, `<`) are not checked.
+# path; or a file at the repository root. Globs and placeholders (`*`, `<`) are
+# not checked.
 EVIDENCE_PATH = re.compile(
     r"`((?:src|include|tests|scripts|packaging|config|migrations|docs|subprojects|\.github|\.agent)"
-    r"/[^`*<>\s]+|meson\.build|meson\.options|build\.py)`"
+    r"/[^`*<>\s]+"
+    r"|[A-Za-z][A-Za-z0-9_-]*\.(?:build|options|py|yml|yaml|md|txt|toml|json))`"
 )
 
 
@@ -211,6 +213,18 @@ class CasaShapeCheckTests(unittest.TestCase):
 
         # THEN the missing evidence is reported.
         self.assertIn("evidence path src/http/NoSuchFile.cpp does not exist", problems)
+
+    def test_a_wrong_root_level_evidence_file_is_reported(self) -> None:
+        # GIVEN a row that names a misspelt root-level file beside one that exists.
+        rows = [row if not row.startswith("| 6.4.1 |")
+                else "| 6.4.1 | 10.3.3 | summary | Owner | how | `meson.build`; `mkdocz.yml` |"
+                for row in full_rows()]
+
+        # WHEN its shape is checked.
+        problems = document_problems(sample(rows, []), REPO_ROOT)
+
+        # THEN the misspelt file is reported, though the row still names a file that exists.
+        self.assertIn("evidence path mkdocz.yml does not exist", problems)
 
     def test_a_row_without_evidence_is_reported(self) -> None:
         # GIVEN a row whose evidence cell is empty.

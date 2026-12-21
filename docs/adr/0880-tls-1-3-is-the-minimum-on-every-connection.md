@@ -37,10 +37,13 @@ exception to erode.
 
 * The rule covers the client and federation listeners, the shared outbound client, SMTP and remote PostgreSQL.
   It sets the version of every connection that uses TLS, and neither adds nor removes a cleartext path. The
-  cleartext paths are separate rules and stay as they are: Unix sockets, SMTP to a loopback IP literal when
-  `server.email.require_tls` is false (ADR-0220), and application services on the hosts in
-  `appservice.allow_cleartext_hosts` (ADR-0515). The last is a switch that loosens a control; the owner decides
-  whether it stays when G4 is fixed, and until then none of these may be widened.
+  cleartext paths are separate rules and stay as they are, each local or carrying no credential except the
+  allowlist: loopback listeners that declare `reverse_proxy`; SMTP to a loopback IP literal when
+  `server.email.require_tls` is false (ADR-0220); application services at a loopback IP literal or on the hosts in
+  `appservice.allow_cleartext_hosts` (ADR-0515); LiveKit's room service at a loopback IP literal (ADR-0830); `http`
+  URL previews (ADR-0213); and PostgreSQL on a local socket or loopback address. The allowlist is a switch that
+  loosens a control; the owner decides whether it stays when G4 is fixed, and until then none of these may be
+  widened. `docs/security-coding-rules.md` keeps the list.
 * The reverse-proxy examples in the user manual accept TLS 1.3 only, since the proxy terminates public TLS.
 * The code does not enforce this yet: the listener and SMTP accept TLS 1.2, and the outbound client and remote
   PostgreSQL set no floor. That is CASA gap G4 in `docs/casa-requirements.md`, and it is fixed before feature work.
@@ -63,3 +66,4 @@ exception to erode.
 * Refines [ADR-0879](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
 * Related: [ADR-0220](0220-smtp-goes-through-libcurl-with-tls-required-except-to-a-loopback-literal.md) for SMTP's TLS requirement
 * Related: [ADR-0515](0515-appservice-cleartext-http-only-to-loopback-literals-or-listed-hosts.md) for the application-service cleartext hosts
+* Related: [ADR-0213](0213-url-previews-fetch-through-one-ssrf-gate.md) and [ADR-0830](0830-every-call-to-livekit-goes-to-the-configured-address-with-a-token-of-its-own.md) for the URL-preview and LiveKit cleartext paths

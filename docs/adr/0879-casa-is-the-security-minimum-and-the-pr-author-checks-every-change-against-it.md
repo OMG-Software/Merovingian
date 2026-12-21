@@ -45,9 +45,9 @@ Chosen option: 1.
   reason, no new switch, build option or environment variable that turns a control off or loosens it, and no
   loosened project rule that goes beyond CASA. A change that needs one stops and asks the owner before the PR is
   raised. A failure against CASA blocks the change whatever its severity; the review skill ranks it a Blocker. A
-  change fails when it makes a requirement fail or a gap worse. Recording a gap the code already has is not a
-  failure: the first assessment's gaps were recorded by the PR that adopted this minimum, and like any found gap they
-  are fixed before feature work.
+  change fails when it makes a requirement fail or a gap worse. Recording a gap the code already has, or correcting a
+  wrong status to Gap, is neither a failure nor erosion: the first assessment's gaps were recorded by the PR that
+  adopted this minimum, and like any found gap they are fixed before feature work.
 * **The author answers for it.** An agent that prepares a PR for its human is the author for this purpose. The
   reviewer's check is a second line of defence.
 * **`casa-requirements-tooling`** (`tests/tooling/test_casa_requirements.py`) checks the document's shape: every

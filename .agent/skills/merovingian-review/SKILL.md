@@ -210,7 +210,9 @@ under Verification as not reviewed.
 
 A failure against CASA (a requirement that no longer holds, or any erosion that
 [the CASA minimum](../../../docs/casa-requirements.md#the-casa-minimum) forbids) is a **[Blocker]**, whatever
-severity the defect would otherwise have. A PR that does not name its CASA requirements gets **request changes**.
+severity the defect would otherwise have. A PR with no CASA section, or whose section neither names the requirements
+it touches nor explains why it touches none, gets **request changes**. Correcting a wrong status to Gap records a
+found gap; it is not erosion.
 
 Calibration from this project's history:
 
