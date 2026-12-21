@@ -46,14 +46,19 @@ and it wins if they disagree ([ADR-0879](adr/0879-casa-is-the-security-minimum-a
 
    If the work cannot be done without one of these, stop and ask the owner before raising the pull request. The
    owner's agreement and its reason are recorded in the pull request and, where it changes a row, in that row.
-4. **A failure against CASA blocks the change**, whatever its severity. A newly found gap is recorded in the
-   [gap list](#gaps), with its row set to Gap, and it is fixed before feature work.
+4. **A failure against CASA blocks the change**, whatever its severity: a change that makes a requirement fail, or
+   makes a gap worse, is not merged. A newly found gap is recorded in the [gap list](#gaps), with its row set to Gap,
+   and it is fixed before feature work. Recording a gap that the code already has, including correcting a status that
+   was wrong, is neither a failure of the change that records it nor erosion under rule 3, because it makes this
+   document true. The gaps found by the first assessment, when this minimum was adopted, are fixed before feature work
+   in the same way.
 
 A change that strengthens a control, or closes a gap, updates the affected rows in the same pull request.
 `casa-requirements-tooling` (`tests/tooling/test_casa_requirements.py`) checks that every CASA v2.1.1 requirement has
-exactly one row with a defined status and evidence, that every Gap is in the gap list, and that every repository file
-named here exists. It cannot tell whether the evidence still proves the requirement: the author and the reviewer do
-that.
+exactly one well-formed row with a defined status, that each row names at least one repository file as evidence (a
+directory alone is not enough), that the gap list names exactly the requirements whose status is Gap, and that every
+repository path named here exists. It cannot tell whether the evidence still proves the requirement: the author and
+the reviewer do that.
 
 ## Statuses
 
@@ -130,7 +135,7 @@ by file and scenario name. Line numbers are left out because they change with ev
 
 | CASA | ASVS 4.0.3 | Requirement | Status | How it is met | Evidence |
 |---|---|---|---|---|---|
-| 4.1.1 | 9.1.1, 9.1.2, 9.1.3 | TLS on every connection, TLS 1.2 or later, strong ciphers only (CASA: NIST SP 800-52r2). | Met | **One floor for every endpoint** (ADR-0880): TLS 1.2 minimum and one TLS 1.2 cipher list, `net::tls12_cipher_list` (ECDHE or DHE key exchange with AES-GCM or ChaCha20-Poly1305 only: no plain RSA, CBC, SHA-1 MAC, RC4 or 3DES); TLS 1.3 suites are OpenSSL's defaults, all AEAD and forward-secret. No setting changes either. **Inbound:** the listener sets both, with no compression or renegotiation; a cleartext listener is refused unless it is on loopback behind a declared reverse proxy, which then terminates TLS. **Outbound:** `configure_security_options` sets `CURLOPT_SSLVERSION` to TLS 1.2 and the same cipher list for federation, push, identity, application-service, LiveKit, policy-server and URL-preview traffic, and the SMTP client does the same; a failed setopt fails the request closed before a byte is sent. HTTPS only unless an operator opts in, certificates always verified, remote PostgreSQL must use `verify-full`. **Local-backend exemption** (owner decision, ADR-0881): plain `http` to an application service only on a loopback IP literal or a host in `appservice.allow_cleartext_hosts`, which is for hosts on the same machine or a private network the operator controls, each logged at CRITICAL on every start. | `include/merovingian/net/TlsCipherPolicy.hpp` (`tls12_cipher_list`); `src/homeserver/Tls.cpp` (`make_tls_server_context`); `src/http/OutboundClient.cpp` (`configure_security_options`); `src/email/SmtpClient.cpp` (`configure_session`); `src/config/Config.cpp` (`is_safe_cleartext_listener`); `src/database/PostgresqlStore.cpp`; `src/homeserver/HomeserverRuntime.cpp` (`appservice.cleartext_host_allowed`). Tests: `tests/integration/test_federation_outbound_flow.cpp` "OutboundClient refuses a peer that speaks only TLS 1.1", "OutboundClient refuses a TLS 1.2 peer that offers only suites the inbound listener refuses", "OutboundClient completes a request to a TLS 1.2 peer that offers a forward-secret AEAD suite"; `tests/unit/test_http_connection_guard.cpp` "A TLS listener refuses a TLS 1.0 or TLS 1.1 handshake and completes a TLS 1.2 one", "TLS server context excludes non-forward-secret cipher suites"; `tests/integration/test_email_push_flow.cpp` "A relay that offers only TLS 1.2 suites the listener refuses is not sent mail"; `tests/integration/test_homeserver_weakened_settings_log_flow.cpp` "Each host listed in appservice.allow_cleartext_hosts is logged at CRITICAL on start"; `tests/unit/test_config_defaults.cpp` "Config validation rejects public cleartext listeners"; `tests/unit/test_postgresql_security_policy.cpp` "Remote PostgreSQL requires authenticated TLS across every destination" |
+| 4.1.1 | 9.1.1, 9.1.2, 9.1.3 | TLS on every connection, TLS 1.2 or later, strong ciphers only (CASA: NIST SP 800-52r2). | Gap | **The project's own minimum is TLS 1.3 on every connection**, beyond CASA's TLS 1.2 ([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md)). **Inbound:** TLS 1.2 minimum, forward-secret AEAD ciphers only, no compression or renegotiation; a cleartext listener is refused unless it is on loopback behind a declared reverse proxy, which then terminates TLS. **Outbound:** HTTPS only unless an operator opts in, certificates always verified, SMTP pinned to TLS 1.2, remote PostgreSQL must use `verify-full`. **But the shared outbound client sets no minimum TLS version or cipher list**, so federation, push, identity, application-service and LiveKit traffic rely on the libcurl and OpenSSL defaults; and the listener and SMTP still accept TLS 1.2, under the project's TLS 1.3 minimum ([G4](#gaps)). | `src/homeserver/Tls.cpp` (`make_tls_server_context`); `src/config/Config.cpp` (`is_safe_cleartext_listener`); `src/http/OutboundClient.cpp` (`configure_security_options`); `src/email/SmtpClient.cpp`; `src/database/PostgresqlStore.cpp`. Tests: `tests/unit/test_http_connection_guard.cpp` "TLS server context excludes non-forward-secret cipher suites"; `tests/unit/test_config_defaults.cpp` "Config validation rejects public cleartext listeners"; `tests/unit/test_postgresql_security_policy.cpp` "Remote PostgreSQL requires authenticated TLS across every destination" |
 | 4.1.2 | 9.2.1 | Connections use trusted certificates. | Met | Every outbound TLS connection verifies the peer and the host name, and fails closed when it cannot; no setting turns this off. Federation settings that would skip TLS or signature checks are refused at validation. | `src/http/OutboundClient.cpp` (`configure_security_options`). Tests: `tests/integration/test_federation_outbound_flow.cpp` "OutboundClient rejects an untrusted self-signed certificate", "OutboundClient rejects a TLS handshake whose certificate hostname does not match the URL" |
 | 4.1.3 | 6.2.5 | No weak cryptography protects confidential data. | Met | libsodium for Ed25519, BLAKE2b, secretbox, secretstream and Argon2id, called only inside the crypto boundary (`scripts/reject-unsafe.sh`). SHA-256 only where a protocol names it. No MD5, DES, RC4 or ECB. HMAC-SHA1 is used only for TURN passwords, because coturn's REST API defines it (ADR-0480); HMAC-SHA1 is not a broken construction. | `src/crypto/`; `scripts/reject-unsafe.sh`; `src/crypto/HmacSha1.cpp`. Tests: `tests/unit/test_turn_shared_secret.cpp` "hmac_sha1 matches the RFC 2202 vectors"; `tests/unit/test_crypto.cpp` |
 | 4.1.4 | 6.2.1 | Cryptographic modules fail securely, with no padding oracle. | Met | Only authenticated encryption: secretbox and XChaCha20-Poly1305 secretstream. A failed MAC or short input returns no plaintext and no detail. No CBC mode exists. The master key refuses to load if it cannot be locked in memory. | `src/crypto/SecretBox.cpp` (`secret_box_decrypt`); `src/crypto/IpcStreamCipher.cpp`. Tests: `tests/unit/test_crypto.cpp` "SecretBox fails closed when ciphertext is tampered", "Master key material is refused when it cannot be locked into memory"; `tests/unit/test_ipc_stream_cipher.cpp` |
@@ -170,7 +175,7 @@ application services (an address the operator configures), and a webhook consume
 
 | CASA | ASVS 4.0.3 | Requirement | Status | How it is met | Evidence |
 |---|---|---|---|---|---|
-| 7.1.1 | none (CASA's own) | Webhooks travel only over HTTPS with TLS 1.2 or later. | Met | Push gateways, the only callback address a user or remote party can choose, must be `https`, and every outbound delivery takes the TLS floor of 4.1.1 (TLS 1.2 minimum, `net::tls12_cipher_list`, ADR-0880). LiveKit webhooks arrive on the client listener, under the inbound rules of 4.1.1. Application services are backends the operator configures, not subscribers: `https`, or plain `http` only to a loopback IP literal or a host in `appservice.allow_cleartext_hosts` (ADR-0515), which the owner keeps under the 4.1.1 local-backend exemption for hosts on the same machine or a private network the operator controls, each logged at CRITICAL on every start (ADR-0881). See [weaknesses](#weaknesses-that-do-not-fail-casa). | `src/push/PushGatewayClient.cpp` (`parse_push_gateway_url`); `src/http/OutboundClient.cpp` (`configure_security_options`); `src/appservice/CleartextPolicy.cpp`; `src/homeserver/HomeserverRuntime.cpp` (`appservice.cleartext_host_allowed`). Tests: `tests/integration/test_federation_outbound_flow.cpp` "OutboundClient refuses a peer that speaks only TLS 1.1"; `tests/unit/test_appservice_client.cpp` "AppserviceClient refuses cleartext http to a host that is not permitted"; `tests/unit/test_config_appservice_cleartext_hosts.cpp`; `tests/integration/test_homeserver_weakened_settings_log_flow.cpp` "Each host listed in appservice.allow_cleartext_hosts is logged at CRITICAL on start" |
+| 7.1.1 | none (CASA's own) | Webhooks travel only over HTTPS with TLS 1.2 or later. | Gap | The project requires TLS 1.3 (ADR-0880). Push gateways must be `https`. LiveKit webhooks arrive on the client listener, under the inbound rules of 4.1.1. **But** outbound deliveries have no TLS floor in code (as in 4.1.1), and `appservice.allow_cleartext_hosts` lets the operator send application-service transactions, with `hs_token`, over `http` to listed hosts (ADR-0515) ([G4](#gaps)). | `src/push/PushGatewayClient.cpp` (`parse_push_gateway_url`); `src/appservice/CleartextPolicy.cpp`. Tests: `tests/unit/test_appservice_client.cpp` "AppserviceClient refuses cleartext http to a host that is not permitted"; `tests/unit/test_config_appservice_cleartext_hosts.cpp` |
 | 7.1.2 | none (CASA's own) | A webhook provider checks that the subscriber controls the address before delivering. | Gap | **No ownership check exists.** The Matrix Push Gateway API defines none, so a user's client can register any `https` push gateway. Mitigations: the fixed notify path, the SSRF filter, per-user caps and the circuit breaker. Application-service addresses come only from the operator ([G8](#gaps)). | `src/push/PushGatewayClient.cpp`. Test: as for 7.3.1 |
 | 7.2.1 | none (CASA's own) | An inbound webhook is authenticated with HMAC-SHA256 or stronger. | Met | A LiveKit webhook must carry exactly one `Authorization` token, verified as HS256 (HMAC-SHA256) under the operator's key, whose `sha256` claim must match the body. An authentic event only prompts a check against LiveKit. | `src/homeserver/LiveKitDelegations.cpp` (`receive_livekit_webhook`); `src/crypto/LiveKitToken.cpp` (`verify_hs256_token`). Test: `tests/integration/test_livekit_delegation_flow.cpp` "A LiveKit webhook is believed only when LiveKit signed it, and then only prompts a check" |
 | 7.2.2 | none (CASA's own) | Signature checks compare in constant time. | Met | The MAC, the issuer and the body hash are compared with `constant_time_equal`. | `src/crypto/LiveKitToken.cpp`; `src/crypto/ConstantTime.cpp`. Test: `tests/unit/test_crypto_livekit_token.cpp` "The verifier refuses a token that is altered, malformed or under another key" |
@@ -193,7 +198,7 @@ changes are areas too.
 | Room events, auth rules, power levels (`src/events/`, `src/rooms/`, `RoomPower`) | 3.1.1, 3.1.2, 3.1.3 |
 | `src/appservice/` | 2.3.3, 3.1.1, 4.1.1, 5.1.3, 6.7.1, 7.1.1, 7.3.2 |
 | `src/http/`, `src/net/` (server, request parsing, rate limits, outbound client) | 1.1.1, 2.1.1, 3.1.5, 4.1.1, 4.1.2, 5.1.1, 5.1.2, 5.1.5, 5.1.7, 7.1.1 |
-| TLS and listeners (`src/homeserver/Tls.cpp`, `include/merovingian/net/TlsCipherPolicy.hpp`, listener config) | 4.1.1, 4.1.2, 7.1.1 |
+| TLS and listeners (`src/homeserver/Tls.cpp`, listener config) | 4.1.1, 4.1.2, 7.1.1 |
 | `src/federation/`, `src/federation_worker/`, `src/ipc/` | 3.1.1, 4.1.1, 4.1.2, 4.1.4, 5.1.5 |
 | `src/push/`, `src/identity/` | 4.1.1, 5.1.5, 7.1.1, 7.1.2, 7.3.1 |
 | `src/email/` | 1.3.1–1.3.4, 4.1.1, 5.1.4, 6.7.1 |
@@ -215,14 +220,14 @@ changes are areas too.
 ## Gaps
 
 Every Gap row above is listed here. Under [the CASA minimum](#the-casa-minimum) each is fixed before feature work.
-These were found by the first assessment against CASA v2.1.1 (ADR-0879). G4 (the outbound TLS floor, CASA 4.1.1 and
-7.1.1) is closed by ADR-0880 and ADR-0881; the gap numbers are not reused.
+These were found by the first assessment against CASA v2.1.1 (ADR-0879); none is yet fixed.
 
 | Gap | CASA | What is missing | What would close it |
 |---|---|---|---|
 | G1 | 1.1.2 | The registration token never expires and can be used without limit, so it can become a long-term secret. | Give registration tokens an expiry of at most 48 hours, or a use limit with expiry, and make the packages create such tokens. |
 | G2 | 2.2.3 | `server.turn.ttl_seconds` accepts values above 86400, so a TURN credential that cannot be revoked can outlive 24 hours. | Refuse a value above 86400 at config validation, with a test. |
 | G3 | 3.3.1 | Administrator routes have no multi-factor authentication and are served on the public client listener; `admin_surface_is_safe` is not enforced. | Require a second factor for administrator access, or serve administrator routes only on a separate loopback or private listener and enforce `admin_surface_is_safe`; record the choice in an ADR. |
+| G4 | 4.1.1, 7.1.1 | The project's minimum is TLS 1.3 on every connection (ADR-0880), but the shared outbound client pins no minimum TLS version, the listener and SMTP accept TLS 1.2, and remote PostgreSQL sets no `ssl_min_protocol_version`; application-service traffic may go over `http` to hosts in `appservice.allow_cleartext_hosts`. No test proves that an older version is refused, inbound or outbound. | Require TLS 1.3 on the listener (`SSL_CTX_set_min_proto_version`), the shared outbound client and SMTP (`CURLOPT_SSLVERSION` with `CURL_SSLVERSION_TLSv1_3`) and remote PostgreSQL (`ssl_min_protocol_version=TLSv1.3`), with tests against TLS 1.2-only peers; decide in an ADR whether cleartext application-service hosts stay, given 7.1.1. |
 | G5 | 6.1.1 | No automated vulnerability check is shown to cover the C and C++ dependencies, and the scheduled scan never fails. | Add a check of the wrap and system library versions against an advisory database (for example OSV) that fails at CVSS 7.0, and make the scheduled scan fail or open an issue. |
 | G6 | 6.2.1 | The production binary honours `MEROVINGIAN_TEST_DISABLE_HARDENING`, which turns off its runtime hardening. | Compile the opt-out out of release and package builds, or refuse to start with it outside a test build; log it at CRITICAL meanwhile. |
 | G7 | 6.7.1 | Application-service registration files, which hold `as_token` and `hs_token`, are read without the owner-only, `0400`, no-symlink checks; reads of secrets are not shown to be logged or monitored. | Read registration files through the secure secret-file reader, with tests, and log each secret load; document the access policy in the user manual. |
@@ -249,13 +254,6 @@ behind it. They are listed so that nothing is hidden. None may be made worse; cl
 - The administrator role is one flag, with no finer roles ([threat model](threat-model.md)).
 - A legacy plaintext signing-key row is still accepted on read and only logged.
 - The secret scan's configuration excludes all of `tests/`.
-- `appservice.allow_cleartext_hosts` is for local backends only (ADR-0881), but the server cannot check that a listed
-  host is local without DNS at request time; the CRITICAL line at every start is the control. A strict reading of
-  CASA 7.1.1 would allow no cleartext application-service host at all.
-- The TLS 1.2 list keeps `ECDHE+CHACHA20`, and TLS 1.3 keeps OpenSSL's default ChaCha20 suite. Both are AEAD and
-  forward-secret, but NIST SP 800-52r2 names only AES-GCM and AES-CCM suites (ADR-0880).
-- The cipher list is in OpenSSL syntax. The packages link libcurl against OpenSSL or LibreSSL; a libcurl built on
-  another TLS backend reads the list differently and is not supported (ADR-0880).
 
 ## Switches that loosen a control
 
@@ -268,7 +266,7 @@ agreement first.
 | `MEROVINGIAN_TEST_DISABLE_HARDENING` (environment) | Skips the runtime hardening plan; meant for tests only ([G6](#gaps)) | 6.2.1 |
 | Meson option `hardening=false` | Drops compile and link hardening flags; the startup self-check and `scripts/check-elf-hardening.sh` catch it | 6.2.1 |
 | `federation.worker.allow_without_landlock` | Runs the federation worker without Landlock; logged CRITICAL | 6.2.1 |
-| `appservice.allow_cleartext_hosts` | Allows `http` and a cleartext `hs_token` to the listed hosts (ADR-0515); for hosts on the same machine or a private network the operator controls only, each logged CRITICAL on every start (ADR-0881) | 4.1.1, 7.1.1 |
+| `appservice.allow_cleartext_hosts` | Allows `http` and a cleartext `hs_token` to the listed hosts (ADR-0515) | 4.1.1, 7.1.1 |
 | `security.federation.allow_private_ip_ranges` | Opens RFC 1918 and ULA ranges to federation, never loopback or link-local, never push; logged CRITICAL | 5.1.5 |
 | `server.email.require_tls=false` | Cleartext SMTP to a loopback relay with no credentials only | 4.1.1 |
 | `listeners.*.reverse_proxy=true` with `tls=false` | Cleartext on a loopback listener behind a proxy that terminates TLS | 4.1.1 |

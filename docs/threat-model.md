@@ -1107,8 +1107,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   reach libcurl or a header. (3) **disclosure** — an email carries only the
   unread count and the server name, never room, sender or message content.
   (4) **cleartext interception and STARTTLS stripping** — `smtp://` requires
-  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum with the
-  listener's cipher list (ADR-0880); cleartext
+  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum in code
+  (the project minimum is TLS 1.3, ADR-0880; CASA gap G4); cleartext
   is allowed only to a loopback IP literal by explicit `require_tls=false`, and
   never with credentials. (5) **credential exposure** — the SMTP password is in
   an owner-only secret file read for each send; it never enters the config
@@ -1646,11 +1646,7 @@ threat it closes; the controls above are the standing defences these reinforce.
   (127.0.0.0/8, `::1`) or an exact host named in
   `appservice.allow_cleartext_hosts`, checked at registration load and again
   before each call; a URL with userinfo or a query is refused. A bridge on
-  another machine therefore needs `https://` or a deliberate opt-in. The list is
-  for hosts on the same machine or a private network the operator controls
-  (CASA 4.1.1 local-backend exemption, ADR-0881), and each entry is logged at
-  CRITICAL on every start; the server cannot check that a name is local without
-  DNS, so the CRITICAL line is the control. If this trust boundary is ever
+  another machine therefore needs `https://` or a deliberate opt-in. If this trust boundary is ever
   weakened — e.g. registration files become editable by a lower-privilege
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
@@ -1974,13 +1970,6 @@ threats they represent, and the mitigations now in place:
   under a per-process random key.
 - **Recorded TLS traffic was retrospectively decryptable.** The cipher list
   permitted plain-RSA key exchange. Mitigation: ephemeral AEAD suites only.
-- **Outbound TLS took the library's defaults.** Federation, push, identity,
-  application-service, LiveKit, policy-server and URL-preview connections set no
-  minimum version or cipher list, so a peer, or an attacker on the path who can
-  make the peer look like one, could settle on TLS 1.0 or 1.1 where the library
-  allows it, or on plain-RSA or CBC suites in TLS 1.2 everywhere. Mitigation: the
-  outbound and SMTP clients pin TLS 1.2 and the listener's cipher list, and fail
-  closed if they cannot (CASA 4.1.1, ADR-0880).
 - **Rotating a registration token had no effect until restart.** Mitigation: the
   Argon2id hash is cached against the token file's version, not its path.
 - **Concurrent server starts could strand the schema.** Mitigation: a

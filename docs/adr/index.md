@@ -753,5 +753,4 @@
 * [0877 - CI failure reports print each failed test's section of the Meson log, not a tail of the whole log](0877-ci-failure-reports-print-each-failed-test-not-a-tail-of-the-log.md)
 * [0878 - The documentation takes the outlined-toggle brand's colours and marks](0878-the-documentation-takes-the-outlined-toggle-brand-colours-and-marks.md)
 * [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
-* [0880 - Every TLS client pins TLS 1.2 and the listener's cipher list in code, with no setting](0880-every-tls-client-pins-tls-1-2-and-the-listeners-cipher-list-in-code.md)
-* [0881 - Cleartext application-service hosts stay, for local backends only, and are logged at CRITICAL](0881-cleartext-application-service-hosts-stay-for-local-backends-only.md)
+* [0880 - TLS 1.3 is the minimum on every connection](0880-tls-1-3-is-the-minimum-on-every-connection.md)

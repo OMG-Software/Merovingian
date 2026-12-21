@@ -1179,6 +1179,32 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## HTTP and network boundary
 
+- **Every TLS connection, inbound or outbound, requires TLS 1.3 or later** (ADR-0880). That covers
+  the listeners, federation, push gateways, identity servers, application services, LiveKit, URL
+  previews, SMTP and remote PostgreSQL. No setting may lower the floor for a host or a connection.
+  The rule sets the version of every connection that uses TLS; it neither adds nor removes a
+  cleartext path. The cleartext paths are:
+  - a loopback client or federation listener that declares `reverse_proxy`, so a local proxy owns
+    TLS (`is_safe_cleartext_listener`);
+  - SMTP to a loopback IP literal when `server.email.require_tls` is false (ADR-0220);
+  - application services at a loopback IP literal, or on the hosts in
+    `appservice.allow_cleartext_hosts` (ADR-0515), a switch the CASA document lists as loosening a
+    control;
+  - LiveKit's room service at a loopback IP literal (`server.rtc.livekit.api_url`, ADR-0830);
+  - URL previews of `http` pages, which carry no credential (ADR-0213);
+  - PostgreSQL on a local socket or loopback address, since remote PostgreSQL needs
+    `sslmode=verify-full`.
+
+  The owner decides whether the allowlist stays when G4 is fixed. Until then none of these paths may
+  be widened, and no new one may be added without the owner.
+  Why: TLS 1.3 removes the legacy key exchanges, static RSA, renegotiation and CBC suites that every
+  TLS 1.2 downgrade and padding attack has relied on, and encrypts the certificate. A per-host
+  exception would be exactly the downgrade the rule prevents (CWE-326, CWE-757).
+  Status: the code still accepts TLS 1.2 inbound and on SMTP and sets no floor on the shared outbound
+  client; that is [CASA gap G4](casa-requirements.md#gaps), and until it closes no change may lower a
+  floor or add a connection without one.
+  Source: ADR-0880, `src/http/AGENTS.md`, `src/email/AGENTS.md`.
+
 - **Rate limiting is applied before any auth check.** Do not move it after auth.
   Why: if rate limiting runs after authentication, an unauthenticated attacker can send
   unlimited requests that all fail auth cheaply but still consume server resources —
@@ -1215,16 +1241,6 @@ quickly finding everything a given `AGENTS.md` file contributed.
   codebase bypasses that vetted path entirely.
   Source: `src/http/AGENTS.md`.
 
-- **Every TLS endpoint pins TLS 1.2 and `net::tls12_cipher_list` in code (ADR-0880).** The listener
-  (`SSL_CTX_set_min_proto_version`, `SSL_CTX_set_cipher_list`), `configure_security_options` in the
-  outbound client (`CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_2`, `CURLOPT_SSL_CIPHER_LIST`) and the SMTP
-  client use the one list in `include/merovingian/net/TlsCipherPolicy.hpp`; a failed setopt fails the
-  request before a byte is sent. Never write a second copy of the list, never leave a TLS client on the
-  library's defaults, and never add a setting that changes the version or the list.
-  Why: the defaults differ by platform and all of them accept plain-RSA and CBC suites in TLS 1.2, so a
-  connection this server opens would be weaker than one it accepts (CASA 4.1.1, NIST SP 800-52r2).
-  Source: `src/http/AGENTS.md`.
-
 - **One documented exception: Application Service transaction delivery is not
   SSRF-filtered.** `appservice::AppserviceClient` (`src/appservice/
   AppserviceClient.cpp`) resolves an appservice's `url` directly and sets
@@ -1248,11 +1264,7 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `url` with userinfo or a query is refused. The check runs in
   `load_registrations` and again in `AppserviceClient` before any lookup; never
   remove the second as redundant, and never add an `http://` or `https://`
-  literal to the client. A listed host must be one whose connection never leaves
-  the machine or a private network the operator controls, and `start_runtime`
-  logs each entry at CRITICAL (`appservice.cleartext_host_allowed`) on every
-  start (CASA 4.1.1 local-backend exemption, ADR-0881); never drop that line or
-  widen what the list admits. Why: a network observer could otherwise read the token
+  literal to the client. Why: a network observer could otherwise read the token
   and impersonate the homeserver. Source: `src/appservice/AGENTS.md`.
 
 - **`security.federation.allow_private_ip_ranges` reaches federation callers
@@ -1878,8 +1890,9 @@ media-fetch-pool task.
   before it reaches libcurl or a header.** Why: a CR, LF, NUL or `>` in an address is SMTP command
   or header injection, and a repaired address may belong to someone else (CWE-93, CWE-147).
   Source: `src/email/AGENTS.md`.
-- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.2 minimum, `net::tls12_cipher_list`) except to a loopback IP
-  literal with `require_tls=false`, and credentials are never sent without it.** Why:
+- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.3 minimum by ADR-0880; the code
+  still pins TLS 1.2 until CASA gap G4 closes) except to a loopback IP literal with
+  `require_tls=false`, and credentials are never sent without it.** Why:
   opportunistic STARTTLS can be stripped by anyone on the path, exposing the recipient and the
   password (CWE-319, ADR-0220).
   Source: `src/email/AGENTS.md`.
@@ -2036,6 +2049,17 @@ media-fetch-pool task.
   Why: tying a rule to a concrete vulnerability class keeps the rule set grounded in real
   failure modes rather than accumulating "because we said so" style entries that are hard to
   evaluate for continued relevance.
+  Source: `security/AGENTS.md`.
+
+- **CASA v2.1.1 is the security minimum, and a rule that goes beyond it is still binding:
+  a change must not loosen it without the owner's agreement, asked for before the PR is
+  raised.** [`casa-requirements.md`](casa-requirements.md) gives each CASA requirement's
+  status and evidence; [its CASA minimum](casa-requirements.md#the-casa-minimum) is the
+  binding text (ADR-0879).
+  Why: many rules in this document are stricter than CASA, such as the TLS 1.3 minimum
+  (ADR-0880). Without this rule, "CASA still holds" could be read as leave to relax one of
+  them, and the project's security would drift down to the external minimum one change at a
+  time.
   Source: `security/AGENTS.md`.
 
 - **Changes to the security rule set require a security review comment in the PR.**
