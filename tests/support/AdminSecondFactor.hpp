@@ -71,9 +71,11 @@ inline auto admin_second_factor_secret(homeserver::HomeserverRuntime& runtime, s
     return std::move(*opened);
 }
 
-// A code for `user_id` that the step-up will accept now: the earliest step of the accepted window after the last step
-// used. When the window holds none (three step-ups inside one step), the second-factor clock is moved on to the next
-// step first, which ages every step-up by at most 30 seconds.
+// A code for `user_id` that the step-up will accept: the earliest step at or after the current one that is after the
+// last step used. Never the previous step: the window moves on at the next 30-second boundary, and a slow run (the
+// coverage build) can cross one between choosing the code and the step-up checking it. The current and next steps
+// stay in the window across one boundary. When neither is after the last step used (two step-ups inside one step),
+// the second-factor clock is moved on to the next step first, which ages every step-up by at most 30 seconds.
 inline auto next_admin_second_factor_code(homeserver::HomeserverRuntime& runtime, std::string_view user_id)
     -> std::string
 {
@@ -91,7 +93,7 @@ inline auto next_admin_second_factor_code(homeserver::HomeserverRuntime& runtime
             static_cast<std::int64_t>(crypto::totp_step_seconds) * 1000;
         current = crypto::totp_step_at(unix_seconds());
     }
-    auto const step = last_used >= current - 1U ? last_used + 1U : current - 1U;
+    auto const step = last_used >= current ? last_used + 1U : current;
     auto code = crypto::totp_code(secret.bytes(), step);
     REQUIRE(code.has_value());
     return std::move(*code);

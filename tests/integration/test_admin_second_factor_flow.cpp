@@ -438,6 +438,29 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
     }
 }
 
+SCENARIO("A code chosen before a 30-second boundary is still accepted after it", "[g3][admin-mfa]")
+{
+    GIVEN("an enrolled administrator and the code the test helper chooses now")
+    {
+        auto world = make_world(make_config());
+        auto const code =
+            merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, "@admin:example.org");
+
+        WHEN("the clock moves on one whole step before the code is posted, as a slow run can")
+        {
+            world.started.runtime.homeserver.test_admin_second_factor_clock_advance_ms +=
+                static_cast<std::int64_t>(merovingian::crypto::totp_step_seconds) * 1000;
+            auto const stepped = step_up(world.started.runtime, world.admin, code);
+
+            THEN("the code is still in the window of one step either side, and the session steps up")
+            {
+                INFO(stepped.body);
+                REQUIRE(stepped.status == 200U);
+            }
+        }
+    }
+}
+
 SCENARIO("The step-up refuses wrong codes and throttles guessing", "[g3][admin-mfa][security]")
 {
     GIVEN("an enrolled administrator")
