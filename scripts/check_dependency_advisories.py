@@ -334,7 +334,9 @@ def target_body(target: Target) -> dict:
 
 
 def has_fix(vuln: dict, target: Target) -> bool:
-    """Whether the advisory names a version of the target's package that is not affected."""
+    """Whether the advisory names a version of the target's package that is not affected. A
+    last_affected event counts: OSV defines the versions after it as not affected, and reading
+    it as no fix would let a system package pass that a fixed release exists for (ADR-0883)."""
     for affected in vuln.get("affected") or []:
         if not isinstance(affected, dict):
             continue
@@ -551,7 +553,6 @@ def check(
 
     report = Report()
     records: list[Finding] = []
-    seen_records: set[tuple[str, str]] = set()
     seen_versions: set[tuple[str, str]] = set()
     fixed_only: dict[str, bool] = {}
     for target in targets:
@@ -559,10 +560,9 @@ def check(
         if (target.component, target.version) not in seen_versions:
             seen_versions.add((target.component, target.version))
             report.checked.append((target.component, target.version, target.ecosystem))
+        # Every record goes to merge_records, repeats included: the same ID returned for two
+        # repository spellings merges there, keeping the highest score and any fix.
         for vuln in query(fetch, target_body(target)):
-            if (target.component, str(vuln["id"])) in seen_records:
-                continue
-            seen_records.add((target.component, str(vuln["id"])))
             # A malformed alias list is ignored: the record then merges with nothing, which can only
             # leave it unscored and failing, never hide it.
             aliases = tuple(
@@ -698,11 +698,18 @@ def main(
     if report.passed:
         print(f"no unexcepted advisory at CVSS {THRESHOLD} or above in {len(report.checked)} components")
         return 0
-    print(
-        f"{len(report.failures)} advisories at CVSS {THRESHOLD} or above and {len(report.expired)} expired "
-        "exceptions: move the component to a fixed release, or record a dated exception (ADR-0883)",
-        file=sys.stderr,
-    )
+    if report.failures:
+        print(
+            f"{len(report.failures)} advisories at CVSS {THRESHOLD} or above: move the component to a fixed "
+            "release, or record a dated exception (ADR-0883)",
+            file=sys.stderr,
+        )
+    if report.expired:
+        print(
+            f"{len(report.expired)} exceptions past their review date: review each and renew it with a new "
+            "reason and dates, or remove it (ADR-0883)",
+            file=sys.stderr,
+        )
     return 1
 
 

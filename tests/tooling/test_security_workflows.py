@@ -249,6 +249,8 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertIn("    permissions:\n      issues: write\n\n", job)
         self.assertNotIn("actions/checkout", job)
         self.assertIn('gh api "repos/${REPOSITORY}/issues"', job)
+        # Every page of open issues is read, so an existing issue is found however many are open.
+        self.assertIn('gh api --paginate "repos/${REPOSITORY}/issues?state=open&per_page=100"', job)
         self.assertIn('gh api "repos/${REPOSITORY}/issues/${number}/comments"', job)
 
     def test_the_static_tarball_checks_every_library_it_links(self) -> None:

@@ -264,6 +264,21 @@ class WrapCheckTests(unittest.TestCase):
         self.assertIn("FAIL | libcurl", out)
         self.assertIn("CVE-2099-0020 | score 7.5", out)
 
+    def test_the_same_record_from_both_repository_spellings_keeps_its_higher_score(self) -> None:
+        # GIVEN OSV returning one advisory ID for both spellings of curl's repository, rated Low in the
+        # first answer and carrying a CVSS 9.8 vector in the second.
+        workspace = Workspace(self)
+        answers = known_affected()
+        tag = pinned_tags()["libcurl"]
+        answers[("GIT", CURL[0], tag)] = [vuln("CVE-2099-0030", rating="Low")]
+        answers[("GIT", CURL[1], tag)] = [vuln("CVE-2099-0030", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H")]
+
+        # WHEN the check runs. THEN the second record is merged, not dropped, and its score fails it once.
+        status, out, _ = workspace.run(FakeOsv(answers))
+        self.assertEqual(status, 1, out)
+        self.assertEqual(out.count("FAIL | libcurl"), 1, out)
+        self.assertIn("CVE-2099-0030 | score 9.8", out)
+
     def test_every_page_of_an_answer_is_read(self) -> None:
         # GIVEN OSV answering the pinned curl in pages of one, with a 9.8 advisory on the third page.
         workspace = Workspace(self)
@@ -326,10 +341,13 @@ class ExceptionTests(unittest.TestCase):
         ])
 
         # WHEN the check runs.
-        status, out, _ = self.workspace.run(self.fetch)
+        status, out, err = self.workspace.run(self.fetch)
 
-        # THEN it fails on the expired entry alone, which is not reported as merely unused.
+        # THEN it fails on the expired entry alone, which is not reported as merely unused, and the
+        # message asks for the exception to be reviewed, not for a component to be moved.
         self.assertEqual(status, 1, out)
+        self.assertIn("1 exceptions past their review date: review each and renew it", err)
+        self.assertNotIn("move the component", err)
         self.assertIn("EXCEPTED until 2027-03-01", out)
         self.assertIn("exception for CVE-2020-0001 in libcurl passed its review date 2026-12-20", out)
         self.assertNotIn("CVE-2020-0001 in libcurl matches no advisory", out)
@@ -392,6 +410,15 @@ class ExceptionTests(unittest.TestCase):
             self.assertEqual(status, 2, entries)
             self.assertIn("refused", err)
             self.assertEqual(fetch.queries, [])
+
+    def test_an_advisory_failure_asks_for_a_fixed_release(self) -> None:
+        # GIVEN curl pinned to 8.3.0 and no exception. WHEN the check runs.
+        status, _, err = self.workspace.run(self.fetch)
+
+        # THEN the message asks for a fixed release, and says nothing of expired exceptions.
+        self.assertEqual(status, 1)
+        self.assertIn("1 advisories at CVSS 7.0 or above: move the component to a fixed release", err)
+        self.assertNotIn("past their review date", err)
 
     def test_the_repository_exception_list_is_well_formed(self) -> None:
         # GIVEN the exception list the workflows use.
@@ -500,6 +527,19 @@ class AlpineCheckTests(unittest.TestCase):
         status, out, _, _ = self.run_alpine("openssl-libs-static")
         self.assertEqual(status, 1)
         self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-1", out)
+
+    def test_a_last_affected_bound_counts_as_a_fix(self) -> None:
+        # GIVEN a CVSS 7.5 OpenSSL advisory whose range ends at the installed release with last_affected,
+        # so OSV defines every later release as not affected, and names no fixed release.
+        record = vuln("ALPINE-CVE-2099-3", cvss3="CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:N/I:N/A:H", fixed=False,
+                      ecosystem="Alpine:v3.23", package="openssl")
+        record["affected"][0]["ranges"][0]["events"].append({"last_affected": "3.5.4-r0"})
+        self.answers[("Alpine:v3.23", "openssl", "3.5.4-r0")] = [record]
+
+        # WHEN the check runs. THEN it fails, as for a fixed advisory (ADR-0883 rule 5).
+        status, out, _, _ = self.run_alpine("openssl-libs-static")
+        self.assertEqual(status, 1, out)
+        self.assertIn("FAIL | openssl (Alpine:v3.23) 3.5.4-r0 | ALPINE-CVE-2099-3", out)
 
     def test_an_unfixed_distribution_advisory_is_reported_not_failed(self) -> None:
         # GIVEN a CVSS 9.8 advisory against the installed libsodium with no fix in Alpine yet.
