@@ -2,12 +2,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // A setting that weakens the server is announced at CRITICAL every time the
-// server starts (ADR-0232, ADR-0236): open registration, and a password policy
-// weaker than the default. A server at its defaults announces neither.
+// server starts (ADR-0232, ADR-0236, ADR-0880): open registration, a password
+// policy weaker than the default, and each host application-service traffic may
+// reach in cleartext. A server at its defaults announces none of them.
 
 #include "../support/ConsoleLogCapture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
+#include "merovingian/config/AppserviceConfig.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
@@ -23,10 +25,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <functional>
 #include <iostream>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <utility>
 
@@ -48,6 +52,24 @@ namespace
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
+}
+
+// The lines of `text` that carry the level tag, the event name and `needle` together.
+[[nodiscard]] auto lines_with(std::string const& text, std::string_view level, std::string_view event,
+                              std::string_view needle) -> std::size_t
+{
+    auto const tag = "<" + std::string{level} + ">";
+    auto lines = std::istringstream{text};
+    auto count = std::size_t{0U};
+    for (auto line = std::string{}; std::getline(lines, line);)
+    {
+        if (line.find(tag) != std::string::npos && line.find(event) != std::string::npos &&
+            line.find(needle) != std::string::npos)
+        {
+            ++count;
+        }
+    }
+    return count;
 }
 
 } // namespace
@@ -109,6 +131,51 @@ SCENARIO("Weakened registration and password settings are logged at CRITICAL on 
                 REQUIRE(started_stricter.started);
                 REQUIRE_FALSE(capture.has_line("CRITICAL", "registration.open"));
                 REQUIRE_FALSE(capture.has_line("CRITICAL", "registration.password_policy_relaxed"));
+            }
+        }
+    }
+}
+
+// CASA 4.1.1 and 7.1.1, ADR-0880: application-service traffic, with the hs_token, may go over plain http to a host
+// the operator lists in appservice.allow_cleartext_hosts. The exemption is for a backend on the same machine or a
+// private container network, and each listed host is announced at CRITICAL on every start so it is never forgotten.
+SCENARIO("Each host listed in appservice.allow_cleartext_hosts is logged at CRITICAL on start",
+         "[homeserver][startup][security][appservice][casa]")
+{
+    GIVEN("a server that lists two cleartext application-service hosts")
+    {
+        auto config = config_with({}, {});
+        config.appservice().allow_cleartext_hosts = {"bridge.internal", "Host.Docker.Internal"};
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("each host is announced once at CRITICAL, by name")
+            {
+                REQUIRE(started.started);
+                auto const text = capture.text();
+                REQUIRE(lines_with(text, "CRITICAL", "appservice.cleartext_host_allowed", "bridge.internal") == 1U);
+                REQUIRE(lines_with(text, "CRITICAL", "appservice.cleartext_host_allowed", "Host.Docker.Internal") ==
+                        1U);
+            }
+        }
+    }
+
+    GIVEN("a server at its defaults, which lists none")
+    {
+        auto const config = config_with({}, {});
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("no cleartext application-service host is announced")
+            {
+                REQUIRE(started.started);
+                REQUIRE_FALSE(capture.has_line("CRITICAL", "appservice.cleartext_host_allowed"));
             }
         }
     }

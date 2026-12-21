@@ -32,7 +32,8 @@ is why `email` is built before `config` in `src/meson.build`.
    registration already did.
 3. **TLS is required unless the relay is a loopback IP literal and the operator set
    `require_tls=false`** (ADR-0220). `smtp://` uses `CURLUSESSL_ALL`, never `CURLUSESSL_TRY`;
-   verification of peer and host name stays on; the floor is TLS 1.2. Credentials are never sent
+   verification of peer and host name stays on; the floor is TLS 1.2, with `net::tls12_cipher_list`, the
+   listener's TLS 1.2 cipher list (ADR-0880). Credentials are never sent
    without TLS. A name such as `localhost` is not loopback here.
 4. **The password is read from its secret file for each send**, into a `core::SecretBuffer`, and
    never logged, copied into a `std::string`, or put in a finding or outcome detail.

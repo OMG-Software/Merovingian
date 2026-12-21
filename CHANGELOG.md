@@ -91,6 +91,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
+* Outbound TLS (federation, push, identity, application services, LiveKit, URL previews) and SMTP pin TLS 1.2 and the
+  listener's cipher list, refusing plain-RSA and CBC suites; a failed setopt fails the request (CASA 4.1.1, ADR-0880).
+* Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
+  backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 
 ## Bug fixes
 

@@ -1215,6 +1215,16 @@ quickly finding everything a given `AGENTS.md` file contributed.
   codebase bypasses that vetted path entirely.
   Source: `src/http/AGENTS.md`.
 
+- **Every TLS endpoint pins TLS 1.2 and `net::tls12_cipher_list` in code (ADR-0880).** The listener
+  (`SSL_CTX_set_min_proto_version`, `SSL_CTX_set_cipher_list`), `configure_security_options` in the
+  outbound client (`CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_2`, `CURLOPT_SSL_CIPHER_LIST`) and the SMTP
+  client use the one list in `include/merovingian/net/TlsCipherPolicy.hpp`; a failed setopt fails the
+  request before a byte is sent. Never write a second copy of the list, never leave a TLS client on the
+  library's defaults, and never add a setting that changes the version or the list.
+  Why: the defaults differ by platform and all of them accept plain-RSA and CBC suites in TLS 1.2, so a
+  connection this server opens would be weaker than one it accepts (CASA 4.1.1, NIST SP 800-52r2).
+  Source: `src/http/AGENTS.md`.
+
 - **One documented exception: Application Service transaction delivery is not
   SSRF-filtered.** `appservice::AppserviceClient` (`src/appservice/
   AppserviceClient.cpp`) resolves an appservice's `url` directly and sets
@@ -1238,7 +1248,11 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `url` with userinfo or a query is refused. The check runs in
   `load_registrations` and again in `AppserviceClient` before any lookup; never
   remove the second as redundant, and never add an `http://` or `https://`
-  literal to the client. Why: a network observer could otherwise read the token
+  literal to the client. A listed host must be one whose connection never leaves
+  the machine or a private network the operator controls, and `start_runtime`
+  logs each entry at CRITICAL (`appservice.cleartext_host_allowed`) on every
+  start (CASA 4.1.1 local-backend exemption, ADR-0881); never drop that line or
+  widen what the list admits. Why: a network observer could otherwise read the token
   and impersonate the homeserver. Source: `src/appservice/AGENTS.md`.
 
 - **`security.federation.allow_private_ip_ranges` reaches federation callers
@@ -1864,7 +1878,7 @@ media-fetch-pool task.
   before it reaches libcurl or a header.** Why: a CR, LF, NUL or `>` in an address is SMTP command
   or header injection, and a repaired address may belong to someone else (CWE-93, CWE-147).
   Source: `src/email/AGENTS.md`.
-- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.2 minimum) except to a loopback IP
+- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.2 minimum, `net::tls12_cipher_list`) except to a loopback IP
   literal with `require_tls=false`, and credentials are never sent without it.** Why:
   opportunistic STARTTLS can be stripped by anyone on the path, exposing the recipient and the
   password (CWE-319, ADR-0220).

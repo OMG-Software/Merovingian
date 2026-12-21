@@ -381,6 +381,11 @@ in `include/merovingian/http/OutboundRequest.hpp`:
    rejection exists specifically for attacker/client-influenced
    destinations, which an appservice URL is not. The bypass is
    `AppserviceClient`'s own code, not an effect of the flag.
+   `appservice_url_problem` (ADR-0515) admits `http` only to a loopback IP
+   literal or a host in `appservice.allow_cleartext_hosts`, which is for
+   hosts on the same machine or a private network the operator controls;
+   each listed host is logged at CRITICAL (`appservice.cleartext_host_allowed`)
+   on every start (CASA 4.1.1 local-backend exemption, ADR-0881).
 2. A URL preview hop (ADR-0213), made only through `gated_fetch` in
    `src/homeserver/UrlPreviewService.cpp`: the page, each redirect it
    follows itself, and the `og:image`. The URL is client-named, so the
@@ -405,6 +410,12 @@ posture:
 
 - `CURLOPT_SSL_VERIFYPEER = 1` — reject untrusted certificate chains
 - `CURLOPT_SSL_VERIFYHOST = 2` — require the certificate to match the URL host
+- `CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_2` — TLS 1.2 is the minimum; the
+  maximum is the newest the library speaks (ADR-0880)
+- `CURLOPT_SSL_CIPHER_LIST = net::tls12_cipher_list` — in TLS 1.2, only the
+  forward-secret AEAD suites the listener accepts: no plain-RSA key exchange, CBC
+  suite or HMAC-SHA1 record MAC. TLS 1.3 suites are the library's defaults, all
+  AEAD with forward secrecy. No setting changes the version or the list
 - `CURLOPT_FOLLOWLOCATION = 0` — redirects are refused by the client. A caller that must follow one does it itself, one
   pinned request per hop: the URL preview gate (ADR-0213) and the `.well-known/matrix/server` fetch (ADR-0483)
 - `CURLOPT_PROTOCOLS_STR = "https"` — no cleartext fallback, unless the
@@ -442,12 +453,26 @@ and calls `std::terminate`, aborting the whole process. Exceeding either cap
 aborts the transfer (`response_too_large`); allocation failures inside the
 callback are also caught and mapped the same way instead of propagating.
 
+`configure_security_options` sets the verification, redirect, protocol, version
+and cipher options, and a failure of any one fails the request with
+`network_error` before a byte is sent: a request never runs on the library's
+defaults. A peer that offers only TLS 1.0 or 1.1, or only suites outside the list,
+fails the handshake, which surfaces as `tls_verification_failed`;
+`tests/integration/test_federation_outbound_flow.cpp` proves both against such
+peers, and that a TLS 1.2-only peer with a listed suite still works. On OpenSSL 3
+the library's default security level would refuse TLS 1.1 on its own, so there the
+weak-suite scenarios are the ones that fail without the pin. The SMTP client pins
+the same version and list (ADR-0220, ADR-0880).
+
 libcurl error codes map onto `OutboundError`: TLS verification failures
 collapse to `tls_verification_failed`, connect/resolve failures to
 `connection_failed`, timeouts to `timeout`, and the catch-all is
 `network_error`.
 
-The TLS backend is whatever the system libcurl was built against. A
+The TLS backend is whatever the system libcurl was built against. The cipher
+list is in OpenSSL syntax: the packages link libcurl against OpenSSL or LibreSSL
+(`libcurl4-openssl-dev`, the `--with-openssl` wrap), and another backend reads the
+list differently and is not supported (ADR-0880). A
 per-platform integration suite (Linux, FreeBSD, OpenBSD) is wired up in
 slice 3 alongside the federation outbound transaction integration so
 backend drift surfaces in CI rather than at runtime. The
@@ -509,8 +534,12 @@ behind a local reverse proxy (`reverse_proxy=true`). Public listeners must set
 TLS startup fails closed when OpenSSL cannot initialise, load the certificate
 chain, load the private key, or verify that the private key matches the
 certificate. Handshakes use a bounded timeout aligned with the current
-per-connection read deadline. The server currently enforces TLS 1.2 or newer and
-keeps TLS connections alive across requests (see keep-alive above).
+per-connection read deadline. The server enforces TLS 1.2 or newer
+(`SSL_CTX_set_min_proto_version`) and keeps TLS connections alive across requests
+(see keep-alive above). `tests/unit/test_http_connection_guard.cpp` proves that a
+TLS 1.0 or 1.1 client is refused even with the context at OpenSSL security level 0,
+so the floor in code, not the library's default level, is what refuses it (CASA
+4.1.1, ADR-0880).
 
 **The client socket stays non-blocking for the life of the connection**, not
 just for the handshake (fixed in 0.12.7 — previously `accept_tls_connection`
@@ -531,7 +560,9 @@ layer may perform a blocking I/O call on a connection descriptor.
 
 The cipher list configured with `SSL_CTX_set_cipher_list` is restricted to
 authenticated ephemeral (ECDHE/DHE) AEAD suites:
-`ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1`. The
+`ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1`. It is
+`net::tls12_cipher_list` (`include/merovingian/net/TlsCipherPolicy.hpp`), the one
+list the outbound client and the SMTP client use too (ADR-0880). The
 previous `HIGH:!aNULL:!MD5:!RC4:!3DES` still permitted plain-RSA key exchange,
 so an attacker who recorded traffic and later obtained the server's private key
 could decrypt it retrospectively. This list governs TLS 1.2 and below only;

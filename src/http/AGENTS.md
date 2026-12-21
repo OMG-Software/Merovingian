@@ -39,6 +39,13 @@ implementation and no users. The listening server lives in `homeserver/HttpServe
   `OutboundError::invalid_header`. Header values carry client input (an identity server access
   token), and libcurl writes header lines verbatim. Keep the check in both
   `validate_outbound_request` and `perform`.
+- **`outbound_client` pins TLS 1.2 and the listener's cipher list (CASA 4.1.1, ADR-0880).**
+  `configure_security_options` sets `CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_2` and
+  `CURLOPT_SSL_CIPHER_LIST = net::tls12_cipher_list` (`include/merovingian/net/TlsCipherPolicy.hpp`, the list
+  `make_tls_server_context` and the SMTP client use) with the verification options; any failed setopt fails the
+  request before a byte is sent. Never copy the list, never drop either option, and never make them settings.
+  TLS 1.3 suites stay at OpenSSL's defaults. `tests/integration/test_federation_outbound_flow.cpp` holds the
+  TLS 1.1-only, weak-suite and TLS 1.2 forward-secret peers that prove it.
 - **`outbound_client` logs a URL without its query (F-76, ADR-0418).** The `url` field of
   `request.success`, `request.error` and `request.redirect_rejected` is `loggable_url`: scheme, host,
   port and path. A query can hold an identity server's `client_secret` or a user's URL. A new log site

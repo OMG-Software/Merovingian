@@ -1,14 +1,106 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
+#include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/http/SlowlorisPolicy.hpp"
 #include "merovingian/http/ConnectionGuard.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <openssl/ssl.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 
+#include <array>
+#include <memory>
 #include <string>
+#include <thread>
+#include <tuple>
+
+namespace
+{
+
+struct SslCtxDeleter final
+{
+    auto operator()(SSL_CTX* context) const noexcept -> void
+    {
+        SSL_CTX_free(context);
+    }
+};
+
+struct SslDeleter final
+{
+    auto operator()(SSL* connection) const noexcept -> void
+    {
+        SSL_free(connection);
+    }
+};
+
+// A TLS client on `fd` that offers exactly `version` and `cipher_list`, at OpenSSL security level 0, so it asks
+// for what an old client would. It does not verify the server: the handshake's outcome is all that is asked. True
+// when the handshake completed. The socket has a five-second receive timeout, so a server that never answers
+// fails the handshake instead of holding the test.
+[[nodiscard]] auto client_handshake(int fd, int version, char const* cipher_list) noexcept -> bool
+{
+    auto const timeout = ::timeval{5, 0};
+    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0)
+    {
+        return false;
+    }
+    auto const context = std::unique_ptr<SSL_CTX, SslCtxDeleter>{SSL_CTX_new(TLS_client_method())};
+    if (context == nullptr)
+    {
+        return false;
+    }
+    SSL_CTX_set_security_level(context.get(), 0);
+    SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
+    if (SSL_CTX_set_min_proto_version(context.get(), version) != 1 ||
+        SSL_CTX_set_max_proto_version(context.get(), version) != 1 ||
+        SSL_CTX_set_cipher_list(context.get(), cipher_list) != 1)
+    {
+        return false;
+    }
+    auto const connection = std::unique_ptr<SSL, SslDeleter>{SSL_new(context.get())};
+    if (connection == nullptr || SSL_set_fd(connection.get(), fd) != 1)
+    {
+        return false;
+    }
+    return SSL_connect(connection.get()) == 1;
+}
+
+// The outcome of one handshake between `server` and a client offering `version` and `cipher_list`, over a socket
+// pair: whether each side completed it.
+struct HandshakeOutcome final
+{
+    bool server_accepted{false};
+    bool client_connected{false};
+};
+
+[[nodiscard]] auto handshake_with(merovingian::homeserver::TlsServerContext& server, int version,
+                                  char const* cipher_list) -> HandshakeOutcome
+{
+    auto fds = std::array<int, 2>{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) == 0);
+    auto const server_end = merovingian::core::SocketHandle{fds[0]};
+    auto const client_end = merovingian::core::SocketHandle{fds[1]};
+
+    auto outcome = HandshakeOutcome{};
+    auto client = std::thread{[&outcome, &client_end, version, cipher_list]() {
+        outcome.client_connected = client_handshake(client_end.native_handle(), version, cipher_list);
+    }};
+    auto const join = merovingian::tests::tls_mock::ScopedThreadJoin{client};
+    auto accepted = merovingian::homeserver::accept_tls_connection(server, server_end.native_handle(), 5000);
+    outcome.server_accepted = accepted.connection.has_value();
+    // Closing the server's end ends a client that is still waiting for an answer.
+    accepted.connection.reset();
+    std::ignore = ::shutdown(server_end.native_handle(), SHUT_RDWR);
+    client.join();
+    return outcome;
+}
+
+} // namespace
 
 SCENARIO("HTTP slowloris policy validates conservative bounds", "[http][slowloris]")
 {
@@ -115,6 +207,56 @@ SCENARIO("TLS server context excludes non-forward-secret cipher suites", "[http]
             {
                 REQUIRE_FALSE(saw_rsa_key_exchange);
                 REQUIRE(saw_tls13_suite);
+            }
+        }
+    }
+}
+
+SCENARIO("A TLS listener refuses a TLS 1.0 or TLS 1.1 handshake and completes a TLS 1.2 one",
+         "[http][tls][security][casa]")
+{
+    // CASA 4.1.1 (ASVS 9.1.2; NIST SP 800-52r2): the inbound minimum is TLS 1.2. The server context is lowered to
+    // OpenSSL security level 0 first, which on its own would allow TLS 1.0 and 1.1, so that only the version floor
+    // and cipher list make_tls_server_context sets stand between an old client and a session.
+    GIVEN("a TLS server context built by make_tls_server_context, at security level 0")
+    {
+        auto certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto result = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                       certificate.private_key_file);
+        REQUIRE(result.ok());
+        auto& server = *result.context;
+        SSL_CTX_set_security_level(&server.native_handle(), 0);
+
+        WHEN("its protocol floor is read")
+        {
+            auto const minimum = SSL_CTX_get_min_proto_version(&server.native_handle());
+
+            THEN("it is TLS 1.2")
+            {
+                REQUIRE(minimum == TLS1_2_VERSION);
+            }
+        }
+
+        WHEN("a client that offers only TLS 1.0 or TLS 1.1, with every suite of that version, connects")
+        {
+            auto const version = GENERATE(TLS1_VERSION, TLS1_1_VERSION);
+            auto const outcome = handshake_with(server, version, "ALL:@SECLEVEL=0");
+
+            THEN("neither side completes the handshake")
+            {
+                REQUIRE_FALSE(outcome.server_accepted);
+                REQUIRE_FALSE(outcome.client_connected);
+            }
+        }
+
+        WHEN("a client that offers only TLS 1.2 and a forward-secret AEAD suite connects")
+        {
+            auto const outcome = handshake_with(server, TLS1_2_VERSION, "ECDHE-RSA-AES128-GCM-SHA256");
+
+            THEN("both sides complete the handshake")
+            {
+                REQUIRE(outcome.server_accepted);
+                REQUIRE(outcome.client_connected);
             }
         }
     }

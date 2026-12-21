@@ -12,6 +12,7 @@ No Matrix-specific logic lives here.
 | `ThreadPool.cpp` | Fixed-size thread pool; tasks submitted via `submit()`; `worker_count()` sizes the dispatcher's caps |
 | `ConnectionParker.cpp` | `ConnectionParker`: one `poll(2)` thread holding connections that wait for input; hands a connection out only once readable, under a global and a per-client cap with an RAII `ActiveShare` (ADR-0077) |
 | `LoopbackLiteral.cpp` | `is_loopback_ip_literal`: a 127.0.0.0/8 dotted quad or `::1` (bracketed or bare), never a name; shared by SMTP and the appservice cleartext rule |
+| `TlsCipherPolicy.hpp` (header only) | `tls12_cipher_list`: the one TLS 1.2-and-below cipher list the listener, the outbound client and SMTP set (ADR-0880); never write a cipher list anywhere else |
 | `ShutdownSignal.cpp` | Catches `SIGTERM` / `SIGINT` and initiates graceful shutdown |
 
 ## Rules

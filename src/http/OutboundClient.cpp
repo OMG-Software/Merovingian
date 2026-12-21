@@ -12,6 +12,7 @@
 #include "merovingian/http/OutboundResult.hpp"
 #include "merovingian/http/ParsedOutboundUrl.hpp"
 #include "merovingian/http/SystemCaTrust.hpp"
+#include "merovingian/net/TlsCipherPolicy.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -553,6 +554,17 @@ namespace
             return false;
         }
         if (curl_easy_setopt(handle, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK)
+        {
+            return false;
+        }
+        // CASA 4.1.1 (ADR-0880): TLS 1.2 at least, and in TLS 1.2 only the forward-secret AEAD suites the
+        // listener accepts, on every platform whatever its library's defaults. TLS 1.3 suites stay at the
+        // library's defaults, all AEAD with forward secrecy. No setting changes either.
+        if (curl_easy_setopt(handle, CURLOPT_SSLVERSION, static_cast<long>(CURL_SSLVERSION_TLSv1_2)) != CURLE_OK)
+        {
+            return false;
+        }
+        if (curl_easy_setopt(handle, CURLOPT_SSL_CIPHER_LIST, net::tls12_cipher_list) != CURLE_OK)
         {
             return false;
         }

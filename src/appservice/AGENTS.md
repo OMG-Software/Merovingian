@@ -132,6 +132,11 @@ directory network (appservice, protocol) it names without asking the appservice 
   never contains a token) and again by `AppserviceClient` before any lookup (defence in depth; the client takes
   the list from `config::AppserviceConfig`). `AppserviceClient.cpp` holds no `http://`/`https://` literal: it
   rebuilds the request URL from `http::parse_outbound_url` parts.
+- **A listed cleartext host is a local backend, and is announced (ADR-0881).** `appservice.allow_cleartext_hosts`
+  stays only under CASA 4.1.1's exemption for local backends: a host whose connection never leaves the machine or a
+  private network the operator controls. `start_runtime` logs `appservice.cleartext_host_allowed` at CRITICAL, with
+  the host, for each entry on every start of the main process. Do not widen what the list admits, add a wildcard or
+  a DNS-based rule, or drop the log line; a change of that kind needs the owner's agreement first (ADR-0879).
 - `as_token` and `hs_token` live in `core::SecretBuffer`. Never log them. The
   `hs_token` must stay reversible because it is transmitted to the appservice;
   it cannot be stored as a hash.
