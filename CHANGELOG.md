@@ -81,6 +81,16 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
 * The administrator TOTP uses HMAC-SHA512, and the enrolment URI says `algorithm=SHA512`; the authenticator app
   must support SHA-512 (ADR-0890).
+* Locking or suspending an administrator ends that account's TOTP step-ups, so lifting the lock within 15 minutes
+  needs a fresh code (ADR-0887).
+* The otpauth URI and a new registration token's random bytes are wiped with `core::secure_zero`, and the URI is
+  built in one buffer, so no copy of the TOTP secret or the token is freed unwiped.
+* The federation worker's Landlock check also guards `listeners.admin.tls_private_key_file` and
+  `listeners.admin.metrics_token_file`, and the sealed TOTP secret is bound to its SQL insert as a sensitive value.
+* The store refuses a registration token row whose expiry is more than 48 hours after its creation, at a mint and
+  when the row is read back from the database (CASA 1.1.2).
+* CASA gap G9 is recorded: `federation.worker.apply_hardening=false` still turns off the worker's seccomp filter on
+  Linux in a release build; requirement 6.2.1 is a Gap until the owner chooses the fix.
 * No answer of the admin listener carries a CORS header, for any origin: with `server.cors.allowed_origins` at its `*`
   default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
 * A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
@@ -265,8 +275,16 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0885).
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
+* A mint deletes only expired registration tokens, so a registration holding a token's last use during its password
+  hash is no longer refused when another token is minted; the cap of 1024 counts unexpired tokens (ADR-0893).
+* `scripts/check_dependency_advisories.py` exits 2 with a reason, not a traceback, when OSV's answer is cut short,
+  has a bad status line or is not UTF-8; a test drives each transport failure through the real `osv_post`.
+* The workflow test reads the advisory step as a step, so a chained `|| true`, a step-level `if:` or
+  `continue-on-error` fails it, and the start-up hardening test binds the admin listener on a free port.
+* TOTP tests check a code with a leading zero and that the step after the last one used is accepted, and new tests
+  show a minted registration token is stored only as its keyed hash.
 * The database docs give the schema as seven steps at version 7, as migration 007 made it, and the capability
-  tracker lists the CASA security minimum as `production-gated`, since no gap is open and releases are gated on it.
+  tracker lists the CASA security minimum as `production-gated`, as releases are gated on its document's checks.
 
 ## Release notes
 

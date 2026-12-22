@@ -1,6 +1,6 @@
 # Registration tokens are minted by an administrator, expire within 48 hours and live in the database
 
-* Status: accepted; amended by [ADR-0891](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md) (2026-12-22)
+* Status: accepted; amended by [ADR-0891](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md) and [ADR-0893](0893-a-mint-purges-only-expired-registration-tokens.md) (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-12-21
 
@@ -51,7 +51,8 @@ The rules the code depends on:
    Argon2id ran on every `/validity` request. Lookup goes through a digest index, and every candidate is confirmed
    with `crypto::constant_time_equal` (src/auth/AGENTS.md rule 3).
 3. **Limits.** At most 1024 live tokens. A mint deletes every dead token (expired or used up) in the same transaction
-   and is refused with 409 at the cap; it never evicts a live token.
+   and is refused with 409 at the cap; it never evicts a live token. Amended by ADR-0893: a mint deletes only expired
+   tokens, and the cap counts every unexpired token, used up or not.
 4. **Use counting.** Registration claims one use before it creates the account, under `runtime.mutex`, and commits
    the new count before it continues. If the account is not created, the use is given back. A failed give-back
    leaves the use counted, which errs towards fewer registrations. `/validity` spends no use.

@@ -45,14 +45,16 @@ auto store_registration_token(PersistentStore& store, PersistentRegistrationToke
     {
         return RegistrationTokenStoreOutcome::refused;
     }
-    if (tokens.live_count(now_ms) >= max_registration_tokens)
+    if (tokens.unexpired_count(now_ms) >= max_registration_tokens)
     {
         return RegistrationTokenStoreOutcome::full;
     }
     auto statements = std::vector<PreparedStatement>{};
+    // Only expired rows go. A used-up row stays until it expires, because a registration may hold its last use while
+    // the password is hashed, and deleting the row would refuse that registration and lose the use (ADR-0893).
     for (auto const& held : tokens.rows())
     {
-        if (!registration_token_is_live(held, now_ms))
+        if (now_ms >= held.expires_ms)
         {
             statements.push_back(delete_statement(held.token_id));
         }
@@ -82,7 +84,7 @@ auto store_registration_token(PersistentStore& store, PersistentRegistrationToke
     {
         remember_audit_event(store, std::move(*audit));
     }
-    std::ignore = tokens.erase_dead(now_ms);
+    std::ignore = tokens.erase_expired(now_ms);
     return tokens.insert(std::move(row)) ? RegistrationTokenStoreOutcome::stored : RegistrationTokenStoreOutcome::failed;
 }
 

@@ -258,8 +258,9 @@ only after `commit_persistent_transaction` returns true. The federation worker's
 (hydration uses `insert`). Look a token up by hash only with `find_by_hash`, which confirms in constant time; never
 compare a stored hash with `==` or scan the rows for one. The table holds a keyed hash only: never a token, and never log
 a hash. The store functions change memory only after `commit_persistent_transaction` returns true, and an audit row given
-to them commits in the same transaction. A new token deletes the dead rows in its own transaction; at
-`max_registration_tokens` live rows a mint is `full` and nothing is evicted. The federation worker's load profile never
+to them commits in the same transaction. A new token deletes the expired rows in its own transaction, never a used-up
+one that has not expired (a registration may hold its last use, ADR-0893); at `max_registration_tokens` unexpired rows a
+mint is `full` and nothing is evicted. A stored row lives at most `max_registration_token_lifetime_ms` (48 hours). The federation worker's load profile never
 reads the table.
 
 ## Sticky events (migration 005, ADR-0854)

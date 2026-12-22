@@ -10,7 +10,7 @@ enum class RegistrationTokenStoreOutcome
 {
     // The row is in the database and in memory.
     stored,
-    // `max_registration_tokens` usable tokens are held; nothing was written.
+    // `max_registration_tokens` unexpired tokens are held, used up or not; nothing was written.
     full,
     // The row is not storable, or its token ID or hash is held; nothing was written.
     refused,

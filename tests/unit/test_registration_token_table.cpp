@@ -60,6 +60,21 @@ SCENARIO("A registration token row is storable only inside its rules", "[databas
             }
         }
 
+        WHEN("its lifetime is exactly 48 hours, and then one millisecond longer")
+        {
+            auto longest = token_row("0a", 'a', 1'000U + db::max_registration_token_lifetime_ms);
+            auto const at_cap = db::registration_token_is_storable(longest);
+            longest.expires_ms += 1U;
+            auto const over_cap = db::registration_token_is_storable(longest);
+
+            THEN("the first is storable and the second is not: a stored token never outlives 48 hours (CASA 1.1.2)")
+            {
+                REQUIRE(db::max_registration_token_lifetime_ms == 48ULL * 60ULL * 60ULL * 1000ULL);
+                REQUIRE(at_cap);
+                REQUIRE_FALSE(over_cap);
+            }
+        }
+
         WHEN("one field breaks a rule")
         {
             auto const broken =
@@ -118,6 +133,8 @@ SCENARIO("A registration token row is storable only inside its rules", "[databas
                                  }()},
                          RowCase{"an expiry equal to the creation time", token_row("0a", 'a', 1'000U)},
                          RowCase{"an expiry before the creation time", token_row("0a", 'a', 999U)},
+                         RowCase{"a lifetime past 48 hours",
+                                 token_row("0a", 'a', 1'000U + db::max_registration_token_lifetime_ms + 1U)},
                          RowCase{"more uses completed than allowed", token_row("0a", 'a', 2'000U, 2U, 3U)});
             INFO(broken.name);
 
@@ -205,8 +222,8 @@ SCENARIO("The registration token table keeps its lookups in step with every writ
                 REQUIRE(table.find("0d") == nullptr);
                 REQUIRE(table.find_by_hash(hash_of('d')) == nullptr);
                 REQUIRE(table.find_by_hash(hash_of('a').substr(0U, hash_of('a').size() - 1U)) == nullptr);
-                REQUIRE(table.live_count(1'000U) == 3U);
-                REQUIRE(table.live_count(2'000U) == 2U);
+                REQUIRE(table.unexpired_count(1'000U) == 3U);
+                REQUIRE(table.unexpired_count(2'000U) == 2U);
             }
         }
 
@@ -239,19 +256,22 @@ SCENARIO("The registration token table keeps its lookups in step with every writ
             }
         }
 
-        WHEN("the dead rows are erased at 2000 ms after the one-use token was used")
+        WHEN("the expired rows are erased at 2000 ms after the one-use token was used")
         {
             REQUIRE(table.set_uses_completed("0c", 1U));
-            auto const removed = table.erase_dead(2'000U);
+            auto const removed = table.erase_expired(2'000U);
 
-            THEN("the expired and the used-up rows go, and the live one stays findable both ways")
+            THEN("only the expired row goes; the used-up row stays until it expires, and both stay findable both ways")
             {
-                REQUIRE(removed == 2U);
-                REQUIRE(table.size() == 1U);
+                REQUIRE(removed == 1U);
+                REQUIRE(table.size() == 2U);
                 REQUIRE(table.find("0a") != nullptr);
                 REQUIRE(table.find_by_hash(hash_of('a')) == table.find("0a"));
                 REQUIRE(table.find("0b") == nullptr);
-                REQUIRE(table.find_by_hash(hash_of('c')) == nullptr);
+                REQUIRE(table.find_by_hash(hash_of('b')) == nullptr);
+                REQUIRE(table.find("0c") != nullptr);
+                REQUIRE(table.find_by_hash(hash_of('c')) == table.find("0c"));
+                REQUIRE(table.unexpired_count(2'000U) == 2U);
             }
         }
 

@@ -152,7 +152,8 @@ struct TempDir final
 // A master key file is generated so the federation worker IPC channel can be
 // mutually authenticated (issue #318); the worker fails closed without it.
 auto write_minimal_config(std::filesystem::path const& config_path, std::filesystem::path const& db_path,
-                          std::string_view worker_binary, std::uint16_t client_port, std::uint16_t fed_port) -> void
+                          std::string_view worker_binary, std::uint16_t client_port, std::uint16_t fed_port,
+                          std::uint16_t admin_port) -> void
 {
     auto const master_key_path = merovingian::tests::master_key_file();
     {
@@ -163,6 +164,9 @@ auto write_minimal_config(std::filesystem::path const& config_path, std::filesys
           << "listeners.client.tls=false\n"
           << "listeners.federation.bind=127.0.0.1:" << fed_port << "\n"
           << "listeners.federation.tls=false\n"
+          // The admin listener is on by default at 127.0.0.1:8010; a free port keeps this test from failing when
+          // anything else on the machine holds 8010 (ADR-0887).
+          << "listeners.admin.bind=127.0.0.1:" << admin_port << "\n"
           << "database.backend=sqlite\n"
           << "database.sqlite_path=" << db_path.string() << "\n"
           << "security.secrets.master_key_file=" << master_key_path << "\n"
@@ -557,10 +561,12 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
 
         auto const client_port = probe_free_port();
         auto const fed_port = probe_free_port();
+        auto const admin_port = probe_free_port();
         REQUIRE(client_port != 0);
         REQUIRE(fed_port != 0);
+        REQUIRE(admin_port != 0);
 
-        write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port);
+        write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port, admin_port);
 
         // Set the old opt-out in the child environment: the server must still
         // apply full seccomp + capability drop + no-new-privs (ADR-0884).

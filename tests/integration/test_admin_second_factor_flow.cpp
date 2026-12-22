@@ -532,6 +532,22 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                         merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
                 }
+
+                AND_WHEN("the account is unlocked well inside the fifteen minutes")
+                {
+                    REQUIRE(merovingian::homeserver::set_local_user_moderation(
+                                world.started.runtime.homeserver, "@ops:example.org", "@admin:example.org", false,
+                                false, "account.unlocked", "unlocked")
+                                .ok);
+
+                    THEN("the lock ended the step-up: the same token needs a fresh code")
+                    {
+                        REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                        auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
+                        REQUIRE_FALSE(merovingian::homeserver::admin_session_is_stepped_up(
+                            world.started.runtime.homeserver, world.admin, "@admin:example.org"));
+                    }
+                }
             }
 
             AND_WHEN("the administrator's account is suspended")
@@ -549,6 +565,22 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                     REQUIRE_FALSE(
                         merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
+                }
+
+                AND_WHEN("the suspension is lifted well inside the fifteen minutes")
+                {
+                    REQUIRE(merovingian::homeserver::set_local_user_moderation(
+                                world.started.runtime.homeserver, "@ops:example.org", "@admin:example.org", false,
+                                false, "account.unsuspended", "unsuspended")
+                                .ok);
+
+                    THEN("the suspension ended the step-up: the same token needs a fresh code")
+                    {
+                        REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                        auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
+                        REQUIRE_FALSE(merovingian::homeserver::admin_session_is_stepped_up(
+                            world.started.runtime.homeserver, world.admin, "@admin:example.org"));
+                    }
                 }
             }
         }

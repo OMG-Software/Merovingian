@@ -93,6 +93,10 @@ SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA512 test vectors", "[crypto][tot
             {
                 REQUIRE(code.has_value());
                 REQUIRE(value_of(code) == "693936");
+                // 25091201 at T = 1111111109: its last six digits start with a zero, which the code must keep.
+                auto const padded =
+                    merovingian::crypto::totp_code(seed, merovingian::crypto::totp_step_at(1111111109U));
+                REQUIRE(value_of(padded) == "091201");
             }
         }
     }
@@ -164,6 +168,22 @@ SCENARIO("A TOTP code for a step already used, or an earlier one, is refused", "
             {
                 REQUIRE_FALSE(replayed.has_value());
                 REQUIRE_FALSE(older.has_value());
+            }
+
+            THEN("the next step's code is still accepted: only used and earlier steps are refused")
+            {
+                auto const next = merovingian::crypto::totp_code(seed, step + 1U).value_or(std::string{});
+                REQUIRE(merovingian::crypto::verify_totp_code(seed, next, now, step) == step + 1U);
+            }
+        }
+
+        WHEN("the step just before the current one was the last one used")
+        {
+            auto const accepted = merovingian::crypto::verify_totp_code(seed, current, now, step - 1U);
+
+            THEN("the current code is accepted and reports its step")
+            {
+                REQUIRE(accepted == step);
             }
         }
     }

@@ -16,16 +16,20 @@
 namespace merovingian::database
 {
 
-// The most rows `registration_tokens` holds. A mint first drops every row that can no longer register, so the cap
-// counts tokens that are still usable; a mint past it is refused, never an eviction (ADR-0886).
+// The most rows `registration_tokens` holds. A mint first drops every expired row, so the cap counts tokens that have
+// not expired, used up or not; a mint past it is refused, never an eviction (ADR-0886, ADR-0893).
 inline constexpr auto max_registration_tokens = std::size_t{1024U};
+// The longest lifetime a stored token may have, from its creation to its expiry: 48 hours (CASA 1.1.2). A row read
+// from the database is held to it as well as a mint, so no token outlives it whatever wrote the row.
+inline constexpr auto max_registration_token_lifetime_ms = std::uint64_t{48ULL * 60ULL * 60ULL * 1000ULL};
 // Caps on a row's text fields, enforced where a row is stored and where it is read back.
 inline constexpr auto max_registration_token_id_bytes = std::size_t{64U};
 inline constexpr auto max_registration_token_creator_bytes = std::size_t{255U};
 
 // Whether `row` may be stored: a token ID of lowercase hex digits within its cap; a hash of the registration-token
 // prefix and exactly `auth::registration_token_hash_digest_hex_size` lowercase hex digits; a creator with no NUL byte
-// within its cap; an expiry after the creation time; and, with a use limit, no more uses completed than allowed.
+// within its cap; an expiry after the creation time and at most `max_registration_token_lifetime_ms` after it; and,
+// with a use limit, no more uses completed than allowed.
 [[nodiscard]] auto registration_token_is_storable(PersistentRegistrationToken const& row) noexcept -> bool;
 
 // Whether `row` can register an account at `now_ms`: before its expiry and, with a use limit, not used up.
@@ -43,8 +47,8 @@ public:
     [[nodiscard]] auto find(std::string_view token_id) const -> PersistentRegistrationToken const*;
     // The row whose hash is `token_hash`, or nullptr.
     [[nodiscard]] auto find_by_hash(std::string_view token_hash) const -> PersistentRegistrationToken const*;
-    // How many rows can register an account at `now_ms`.
-    [[nodiscard]] auto live_count(std::uint64_t now_ms) const noexcept -> std::size_t;
+    // How many rows have not expired at `now_ms`, used up or not.
+    [[nodiscard]] auto unexpired_count(std::uint64_t now_ms) const noexcept -> std::size_t;
     [[nodiscard]] auto size() const noexcept -> std::size_t
     {
         return m_rows.size();
@@ -63,8 +67,9 @@ public:
     auto set_uses_completed(std::string_view token_id, std::uint64_t uses_completed) -> bool;
     // Removes the row for `token_id`. False when absent.
     auto erase(std::string_view token_id) -> bool;
-    // Removes every row that cannot register at `now_ms`, returning how many.
-    auto erase_dead(std::uint64_t now_ms) -> std::size_t;
+    // Removes every row that has expired at `now_ms`, returning how many. A used-up row stays until it expires: a
+    // registration may still hold its last use while the password is hashed (ADR-0893).
+    auto erase_expired(std::uint64_t now_ms) -> std::size_t;
     // Removes every row, for hydration.
     auto clear() noexcept -> void;
 

@@ -117,16 +117,38 @@ namespace
         return escaped;
     }
 
+    // Erases a string's bytes with `core::secure_zero`, which the compiler may not remove as a dead store.
+    auto wipe(std::string& text) noexcept -> void
+    {
+        core::secure_zero(std::as_writable_bytes(std::span{text.data(), text.size()}));
+    }
+
     // The otpauth URI an authenticator reads (Key Uri Format): issuer and account in the label, then the secret in
-    // unpadded base32 and the parameters this server checks.
+    // unpadded base32 and the parameters this server checks. The URI holds the secret, so it is built in one buffer
+    // reserved to its full size, and the base32 copy is wiped: no buffer holding the secret is freed unwiped.
     [[nodiscard]] auto otpauth_uri(std::string_view server_name, std::string_view user_id,
                                    std::span<std::uint8_t const> secret) -> std::string
     {
         auto const issuer = uri_escape(std::string{issuer_prefix} + std::string{server_name});
-        return "otpauth://totp/" + issuer + ":" + uri_escape(user_id) +
-               "?secret=" + crypto::base32_encode_unpadded(secret) + "&issuer=" + issuer +
-               "&algorithm=SHA512&digits=" + std::to_string(crypto::totp_code_digits) +
-               "&period=" + std::to_string(crypto::totp_step_seconds);
+        auto const account = uri_escape(user_id);
+        auto const parameters = "&issuer=" + issuer +
+                                "&algorithm=SHA512&digits=" + std::to_string(crypto::totp_code_digits) +
+                                "&period=" + std::to_string(crypto::totp_step_seconds);
+        auto encoded = crypto::base32_encode_unpadded(secret);
+        constexpr auto scheme = std::string_view{"otpauth://totp/"};
+        constexpr auto secret_key = std::string_view{"?secret="};
+        auto uri = std::string{};
+        uri.reserve(scheme.size() + issuer.size() + 1U + account.size() + secret_key.size() + encoded.size() +
+                    parameters.size());
+        uri.append(scheme)
+            .append(issuer)
+            .append(":")
+            .append(account)
+            .append(secret_key)
+            .append(encoded)
+            .append(parameters);
+        wipe(encoded);
+        return uri;
     }
 
     [[nodiscard]] auto find_local_user(HomeserverRuntime const& runtime, std::string_view user_id) -> LocalUser const*
@@ -217,7 +239,7 @@ auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,
     {
         auto uri = otpauth_uri(server_name, user_id, secret->bytes());
         auto const delivered = deliver(uri);
-        std::ranges::fill(uri, '\0');
+        wipe(uri);
         if (!delivered)
         {
             log_diagnostic("admin.totp.enrolment_failed",

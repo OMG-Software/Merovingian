@@ -4,6 +4,7 @@
 #include "merovingian/homeserver/RegistrationTokens.hpp"
 
 #include "merovingian/auth/Token.hpp"
+#include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/crypto/Random.hpp"
 #include "merovingian/crypto/TokenHmacKeys.hpp"
@@ -20,6 +21,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -138,7 +140,7 @@ auto mint_registration_token(HomeserverRuntime& runtime, std::string_view create
     {
         return {database::RegistrationTokenStoreOutcome::refused, {}, {}};
     }
-    auto const random = crypto::secure_random_bytes(registration_token_bytes);
+    auto random = crypto::secure_random_bytes(registration_token_bytes);
     if (!random.has_value())
     {
         return {};
@@ -147,6 +149,8 @@ auto mint_registration_token(HomeserverRuntime& runtime, std::string_view create
     // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
     auto const random_view = std::string_view{reinterpret_cast<char const*>(random->data()), random->size()};
     auto token = crypto::base64_urlsafe_encode(random_view);
+    // The random bytes are the token in another form: wiped before their vector is freed.
+    core::secure_zero(std::as_writable_bytes(std::span{*random}));
     if (!token.has_value())
     {
         return {};

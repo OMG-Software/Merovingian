@@ -243,7 +243,8 @@ production-gated.
   registration that then fails gives the use back (`release_registration_token_use`). Once the
   password is hashed and the lock is held again, `make_user` asks
   `registration_token_use_still_holds` before the account commits: a token revoked or expired while
-  the password was hashed creates no account, and the use is given back. An unknown,
+  the password was hashed creates no account, and the use is given back. A mint in that window deletes only expired
+  tokens, so it never takes away the row a registration holds (ADR-0893). An unknown,
   expired, used-up or revoked token is the same `403 M_FORBIDDEN`. The
   `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint
   (`registration_token_is_valid`) answers whether a token would register an account now and spends
@@ -739,7 +740,8 @@ only while its access token holds a live step-up. `require_admin` and `authentic
 (`src/homeserver/AuthService.cpp`) are the only two gates and both refuse a token with no step-up (403 `admin second
 factor required`, `AdminAuthResult::Denial::second_factor_required`). `require_admin_identity` is the identity-only
 check, used by the step-up route alone. All three refuse a locked or suspended account, even while its step-up is
-live. The Matrix routes that need it are lock, suspend, whois and the safety
+live, and locking or suspending the account ends its step-ups (`set_local_user_moderation`), so lifting the lock needs
+a fresh code. The Matrix routes that need it are lock, suspend, whois and the safety
 routes, and the powers inside ordinary routes (aliases, directory visibility, redacting another local user's event).
 An asserted identity (an application service) never holds it, and a delayed event never carries it.
 

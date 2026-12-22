@@ -3552,7 +3552,9 @@ every step-up. A code is accepted from the step before, the current step or the
 step after, and each step only once: a code already used, or an earlier one, is
 refused. Five wrong codes in 15 minutes for one account answer `429` with a
 `Retry-After` header until the window passes, even for a correct code.
-Re-enrolling ends every step-up of that administrator. Every step-up and every
+Re-enrolling ends every step-up of that administrator, and so does locking or
+suspending the account: after the lock is lifted, the administrator posts a
+fresh code. Every step-up and every
 wrong code is in the audit log (`admin.mfa_verified`, `admin.mfa_failed`), and so
 is every enrolment (`admin.totp_enrolled`).
 
@@ -3614,9 +3616,10 @@ object is refused with `400`, and a body over 1 KiB with `413`. The answer is
 the token's record (below) plus `token`: 43 characters of URL-safe base64
 from 256 random bits. The server stores only a keyed hash of it, so the token
 cannot be shown again; every answer of these routes carries
-`Cache-Control: no-store`. At most 1024 usable tokens exist at once; a mint past
-that is refused with `409` until you revoke one. Expired and used-up tokens
-are deleted when the next token is minted.
+`Cache-Control: no-store`. At most 1024 unexpired tokens exist at once, used
+up or not; a mint past that is refused with `409` until one expires or you
+revoke one. Expired tokens are deleted when the next token is minted; a
+used-up token stays, shown as not valid, until it expires (ADR-0893).
 
 `GET /_merovingian/admin/registration_tokens` answers
 `{"registration_tokens": [...]}`. Each record has `token_id` (16 hex digits,

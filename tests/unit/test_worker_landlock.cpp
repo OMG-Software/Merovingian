@@ -1001,6 +1001,48 @@ SCENARIO("A LiveKit API secret file the worker could read is detected",
     }
 }
 
+SCENARIO("The admin listener's private key and scrape token are secrets the worker may not read",
+         "[platform][security][worker_landlock][admin-listener]")
+{
+    GIVEN(
+        "the admin listener's TLS key and scrape-token file under /etc/ssl/certs, which the worker reads for CA trust")
+    {
+        auto config = merovingian::config::Config{};
+        config.listeners().admin.tls_private_key_file = "/etc/ssl/certs/admin.key";
+        config.listeners().admin.metrics_token_file = "/etc/ssl/certs/scrape-token";
+
+        WHEN("the worker's rules are checked against its secret paths")
+        {
+            auto const rules = merovingian::platform::build_worker_landlock_rules(config);
+            auto const secrets = merovingian::platform::worker_landlock_secret_paths(config);
+            auto const exposure = merovingian::platform::find_landlock_rule_covering_secret(rules, secrets);
+
+            THEN("both files are secrets and the exposure names one, so the worker refuses to start")
+            {
+                REQUIRE(std::ranges::count(secrets, "/etc/ssl/certs/admin.key"sv) == 1);
+                REQUIRE(std::ranges::count(secrets, "/etc/ssl/certs/scrape-token"sv) == 1);
+                REQUIRE(exposure.has_value());
+                REQUIRE(exposure->rule_path == "/etc/ssl/certs");
+            }
+        }
+    }
+
+    GIVEN("neither file set")
+    {
+        auto const config = merovingian::config::Config{};
+
+        WHEN("the worker's secret paths are listed")
+        {
+            auto const secrets = merovingian::platform::worker_landlock_secret_paths(config);
+
+            THEN("no empty path is listed for them")
+            {
+                REQUIRE(std::ranges::count(secrets, ""sv) == 0);
+            }
+        }
+    }
+}
+
 SCENARIO("The shipped secret layout is not covered by any worker Landlock rule",
          "[platform][security][worker_landlock]")
 {

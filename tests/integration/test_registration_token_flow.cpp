@@ -631,6 +631,79 @@ SCENARIO("A registration token revoked or expired while the password is hashed c
     }
 }
 
+SCENARIO("A token whose last use is held while the password is hashed survives a mint", "[registration-token][race]")
+{
+    GIVEN("a one-use token, and a registration that reaches the password hash holding that use")
+    {
+        auto started = merovingian::homeserver::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const admin = admin_login(runtime);
+        auto const minted = mint(runtime, admin, R"({"uses_allowed":1})");
+
+        WHEN("the administrator mints another token while the password is hashed")
+        {
+            // The hook runs with runtime.mutex released, as a concurrent mint request would. ADR-0893: a mint purges
+            // only expired tokens, so the used-up row this registration holds is still there when the hash ends.
+            auto other_outcome = merovingian::database::RegistrationTokenStoreOutcome::failed;
+            runtime.homeserver.test_registration_password_hash_hook = [&runtime, &other_outcome]() {
+                auto const guard = std::lock_guard{runtime.homeserver.mutex};
+                other_outcome = merovingian::homeserver::mint_registration_token(
+                                    runtime.homeserver, "@admin:example.org",
+                                    merovingian::homeserver::default_registration_token_lifetime_ms, 0U)
+                                    .outcome;
+            };
+            auto const status = register_with(runtime, "patient", minted.token);
+            runtime.homeserver.test_registration_password_hash_hook = {};
+
+            THEN("the registration succeeds, the use is counted once, and the other token is stored")
+            {
+                REQUIRE(other_outcome == merovingian::database::RegistrationTokenStoreOutcome::stored);
+                REQUIRE(status == 200U);
+                auto const& users = runtime.homeserver.database.users;
+                REQUIRE(std::ranges::any_of(users, [](merovingian::homeserver::LocalUser const& user) {
+                    return user.user_id == "@patient:example.org";
+                }));
+                auto const* row =
+                    runtime.homeserver.database.persistent_store.registration_tokens.find(minted.token_id);
+                REQUIRE(row != nullptr);
+                REQUIRE(row->uses_completed == 1U);
+                REQUIRE(register_with(runtime, "second", minted.token) == 403U);
+            }
+        }
+    }
+}
+
+SCENARIO("A minted registration token is stored only as its keyed hash", "[registration-token][casa][storage]")
+{
+    GIVEN("a server and an administrator")
+    {
+        auto started = merovingian::homeserver::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const admin = admin_login(runtime);
+
+        WHEN("a token is minted")
+        {
+            auto const minted = mint(runtime, admin);
+
+            THEN("its row holds the keyed hash, not the token, and no row anywhere holds the token")
+            {
+                auto const& tokens = runtime.homeserver.database.persistent_store.registration_tokens;
+                auto const* row = tokens.find(minted.token_id);
+                REQUIRE(row != nullptr);
+                REQUIRE(row->token_hash.starts_with(merovingian::auth::registration_token_hash_prefix));
+                REQUIRE(row->token_hash.find(minted.token) == std::string::npos);
+                REQUIRE(row->token_id.find(minted.token) == std::string::npos);
+                REQUIRE(std::ranges::none_of(tokens.rows(), [&minted](auto const& held) {
+                    return held.token_hash.find(minted.token) != std::string::npos || held.token_id == minted.token ||
+                           held.created_by.find(minted.token) != std::string::npos;
+                }));
+            }
+        }
+    }
+}
+
 SCENARIO("The registration token validity endpoint answers only while registration is enabled",
          "[registration-token][validity]")
 {
