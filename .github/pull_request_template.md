@@ -46,7 +46,8 @@ Owner-agreed exception: none.
 ## Author's check
 
 - [ ] Before raising this pull request, I checked the change against `docs/casa-requirements.md`. It lowers no
-  requirement's status (a correction of a wrong status to Gap is a found gap, not erosion), removes or weakens no
+  requirement's status (a correction of a wrong status to Gap is a found gap, not erosion), adds or widens no
+  owner-agreed exception, removes or weakens no
   code or test named as evidence, widens no "Not applicable" reason or makes one untrue, adds no switch, build option
   or environment variable that turns a control off or loosens it, and loosens none of the project's own security
   rules. If it does any of these, the owner agreed beforehand, and the agreement and its reason are recorded above

@@ -26,12 +26,20 @@ CASA_REQUIREMENTS = (
     "6.1.1", "6.2.1", "6.3.1", "6.4.1", "6.5.1", "6.6.1", "6.7.1",
     "7.1.1", "7.1.2", "7.2.1", "7.2.2", "7.2.3", "7.3.1", "7.3.2",
 )
-STATUSES = ("Met", "By design", "Not applicable", "Owner", "Gap")
+STATUSES = ("Met", "By design", "Not applicable", "Owner", "Exception", "Gap")
 
 REQUIREMENT_ROW = re.compile(r"^\|\s*(\d+\.\d+\.\d+)\s*\|")
 GAPS_HEADING = "## Gaps"
-GAP_ROW = re.compile(r"^\|\s*G\d+\s*\|\s*([\d., ]+?)\s*\|")
-GAP_ROW_START = re.compile(r"^\|\s*(G\d+)\s*\|")
+EXCEPTIONS_HEADING = "## Owner-agreed exceptions"
+# Each list's heading, the letter its entries are numbered with, the status its entries must have, and whether an
+# entry must name the ADR that records the owner's agreement.
+LISTS = {
+    GAPS_HEADING: ("G", "Gap", False),
+    EXCEPTIONS_HEADING: ("E", "Exception", True),
+}
+LIST_ENTRY_START = re.compile(r"^\|\s*([A-Z])(\d+)\s*\|")
+TABLE_SEPARATOR = re.compile(r"^\|(\s*:?-+:?\s*\|)+\s*$")
+ADR_REFERENCE = re.compile(r"\bADR-\d{4}\b")
 # The extensions a backticked file at the repository root is recognised by, in
 # any case, and the root-level file names with no extension that are recognised
 # by name.
@@ -85,22 +93,57 @@ def cells(row: str) -> list[str]:
     return [cell.strip() for cell in row.strip().strip("|").split("|")]
 
 
+LIST_NAMES = {GAPS_HEADING: "gap list", EXCEPTIONS_HEADING: "exception list"}
+ENTRY_KINDS = {GAPS_HEADING: "gap", EXCEPTIONS_HEADING: "exception"}
+
+
+def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
+    """Read one line of the gap or exception list into listed; return a problem when it cannot be read.
+
+    Prose is allowed. A table line must be the header, the separator or a well-formed entry: `| G<n> | numbers |`
+    in the gap list, `| E<n> | numbers |` naming an ADR in the exception list. A list item is refused, because
+    the check would otherwise skip it and a stale entry would pass unseen.
+    """
+    letter, _, needs_adr = LISTS[heading]
+    stripped = line.strip()
+    if not stripped:
+        return None
+    if stripped.startswith(("- ", "* ", "+ ")) or re.match(r"^\d+\.\s", stripped):
+        return f"the {LIST_NAMES[heading]} has an entry that is not a table row: {stripped[:60]!r}"
+    if not stripped.startswith("|"):
+        return None
+    if TABLE_SEPARATOR.match(stripped):
+        return None
+    first = cells(stripped)[0]
+    if first in ("Gap", "Exception"):
+        return None
+    match = LIST_ENTRY_START.match(stripped)
+    if match is None or match.group(1) != letter:
+        return f"the {LIST_NAMES[heading]} has an entry it cannot read: {first!r}"
+    entry = f"{ENTRY_KINDS[heading]} {letter}{match.group(2)}"
+    row = cells(stripped)
+    named = {part.strip() for part in row[1].split(",") if part.strip()} if len(row) > 1 else set()
+    if not named or not all(re.fullmatch(r"\d+\.\d+\.\d+", part) for part in named):
+        return f"{entry} does not name its CASA requirements as numbers"
+    if needs_adr and not ADR_REFERENCE.search(stripped):
+        return f"{entry} names no ADR for the owner's agreement"
+    listed.update(named)
+    return None
+
+
 def document_problems(text: str, root: Path) -> list[str]:
     """Return every way text breaks the CASA document's shape; empty when it holds."""
     problems: list[str] = []
     rows: dict[str, list[str]] = {}
-    gap_listed: set[str] = set()
-    in_gaps = False
+    listed: dict[str, set[str]] = {heading: set() for heading in LISTS}
+    in_list: str | None = None
     for line in text.split("\n"):
         if line.startswith("## "):
-            in_gaps = line.strip() == GAPS_HEADING
-        if in_gaps:
-            match = GAP_ROW.match(line)
-            named = {part.strip() for part in match.group(1).split(",") if part.strip()} if match else set()
-            if named:
-                gap_listed.update(named)
-            elif start := GAP_ROW_START.match(line):
-                problems.append(f"gap {start.group(1)} does not name its CASA requirements as numbers")
+            in_list = line.strip() if line.strip() in LISTS else None
+        if in_list is not None:
+            problem = list_line_problem(line, in_list, listed[in_list])
+            if problem:
+                problems.append(problem)
             continue
         match = REQUIREMENT_ROW.match(line)
         if not match:
@@ -121,10 +164,14 @@ def document_problems(text: str, root: Path) -> list[str]:
         status = row[3].strip("*")
         if status not in STATUSES:
             problems.append(f"CASA {requirement} has status {status!r}, expected one of {list(STATUSES)}")
-        if status == "Gap" and requirement not in gap_listed:
-            problems.append(f"CASA {requirement} is a Gap but is not in the gap list")
-        if status != "Gap" and requirement in gap_listed:
-            problems.append(f"the gap list names CASA {requirement}, whose status is {status!r}, not Gap")
+        for heading, (_, list_status, _) in LISTS.items():
+            name = LIST_NAMES[heading]
+            if status == list_status and requirement not in listed[heading]:
+                article = "an" if list_status[0] in "AEIOU" else "a"
+                problems.append(f"CASA {requirement} is {article} {list_status} but is not in the {name}")
+            if status != list_status and requirement in listed[heading]:
+                problems.append(
+                    f"the {name} names CASA {requirement}, whose status is {status!r}, not {list_status}")
         # A directory may give context, but each row must name at least one file that exists.
         resolved = [in_repository(root, path) for path in EVIDENCE_PATH.findall(row[5])]
         if not any(found is not None and found.is_file() for found in resolved):
@@ -132,9 +179,11 @@ def document_problems(text: str, root: Path) -> list[str]:
     for requirement in rows:
         if requirement not in CASA_REQUIREMENTS:
             problems.append(f"CASA {requirement} is not a CASA v2.1.1 requirement")
-    for requirement in sorted(gap_listed):
-        if requirement not in CASA_REQUIREMENTS:
-            problems.append(f"the gap list names {requirement}, which is not a CASA v2.1.1 requirement")
+    for heading, requirements in listed.items():
+        for requirement in sorted(requirements):
+            if requirement not in CASA_REQUIREMENTS:
+                problems.append(
+                    f"the {LIST_NAMES[heading]} names {requirement}, which is not a CASA v2.1.1 requirement")
 
     for path in sorted(set(EVIDENCE_PATH.findall(text))):
         if in_repository(root, path) is None:
@@ -146,14 +195,21 @@ def document_problems(text: str, root: Path) -> list[str]:
     return problems
 
 
-def sample(rows: list[str], gaps: list[str]) -> str:
-    """Build a small document with the given requirement rows and gap rows."""
+def sample(rows: list[str], gaps: list[str], exceptions: list[str] | None = None) -> str:
+    """Build a small document with the given requirement rows, gap rows and, if given, exception rows."""
     header = "| CASA | ASVS 4.0.3 | Requirement | Status | How it is met | Evidence |\n|---|---|---|---|---|---|\n"
     gap_header = "| Gap | CASA | What is missing | Plan |\n|---|---|---|---|\n"
-    return (
-        "# CASA requirements\n\n## Requirements\n\n" + header + "\n".join(rows)
-        + "\n\n" + GAPS_HEADING + "\n\n" + gap_header + "\n".join(gaps) + "\n"
+    exception_header = (
+        "| Exception | CASA | The case | Owner's agreement | Risk that remains |\n|---|---|---|---|---|\n"
     )
+    text = (
+        "# CASA requirements\n\n## Requirements\n\n" + header + "\n".join(rows)
+        + "\n\n" + GAPS_HEADING + "\n\nEvery Gap row above is listed here.\n\n" + gap_header + "\n".join(gaps)
+        + "\n"
+    )
+    if exceptions is not None:
+        text += "\n" + EXCEPTIONS_HEADING + "\n\n" + exception_header + "\n".join(exceptions) + "\n"
+    return text
 
 
 def full_rows(status_of: dict[str, str] | None = None, evidence: str = "`meson.build`") -> list[str]:
@@ -225,7 +281,7 @@ class CasaShapeCheckTests(unittest.TestCase):
         self.assertIn("CASA 1.1.1 has more than one row", problems)
 
     def test_an_undefined_status_is_reported(self) -> None:
-        # GIVEN a row whose status is not one of the five defined statuses.
+        # GIVEN a row whose status is not one of the six defined statuses.
         text = sample(full_rows({"4.1.1": "Partly"}), [])
 
         # WHEN its shape is checked.
@@ -355,6 +411,71 @@ class CasaShapeCheckTests(unittest.TestCase):
         # THEN both rows are reported, as they name no requirement.
         self.assertIn("gap G8 does not name its CASA requirements as numbers", problems)
         self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
+
+    def test_a_gap_list_entry_the_check_cannot_read_is_reported(self) -> None:
+        # GIVEN gap-list entries that are a list item, a lower-case number, a suffixed number and an exception's letter.
+        for entry in ("- G6: 6.2.1 still open", "| g6 | 6.2.1 | missing | plan |", "| G6a | 6.2.1 | missing | plan |",
+                      "| E1 | 6.2.1 | missing | plan |"):
+            with self.subTest(entry=entry):
+                text = sample(full_rows(), [entry])
+
+                # WHEN its shape is checked.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the entry is reported rather than skipped, so a stale gap cannot hide in the list.
+                self.assertTrue(any(problem.startswith("the gap list has an entry") for problem in problems),
+                                problems)
+
+    def test_a_listed_exception_with_its_adr_passes(self) -> None:
+        # GIVEN an Exception row for CASA 4.1.1 and an exception-list row that names it and an ADR.
+        text = sample(full_rows({"4.1.1": "Exception"}), [],
+                      ["| E1 | 4.1.1 | the case | [ADR-0887](adr/0887-x.md) | the risk |"])
+
+        # WHEN its shape is checked.
+        # THEN no problem is reported.
+        self.assertEqual(document_problems(text, REPO_ROOT), [])
+
+    def test_an_exception_missing_from_the_exception_list_is_reported(self) -> None:
+        # GIVEN Exception rows for CASA 4.1.1 and 7.1.1, and an exception list that names only 4.1.1.
+        text = sample(full_rows({"4.1.1": "Exception", "7.1.1": "Exception"}), [],
+                      ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the unlisted exception is reported, and the listed one is not.
+        self.assertIn("CASA 7.1.1 is an Exception but is not in the exception list", problems)
+        self.assertNotIn("CASA 4.1.1 is an Exception but is not in the exception list", problems)
+
+    def test_the_exception_list_naming_a_met_requirement_is_reported(self) -> None:
+        # GIVEN an exception-list row for CASA 3.3.1, whose row is Met.
+        text = sample(full_rows(), [], ["| E1 | 3.3.1 | the case | ADR-0887 | the risk |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the stale exception is reported.
+        self.assertIn("the exception list names CASA 3.3.1, whose status is 'Met', not Exception", problems)
+
+    def test_an_exception_that_names_no_adr_is_reported(self) -> None:
+        # GIVEN an exception-list row with no ADR for the owner's agreement.
+        text = sample(full_rows({"4.1.1": "Exception"}), [], ["| E1 | 4.1.1 | the case | the owner said so | risk |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the row is reported: an exception stands only on a recorded decision.
+        self.assertIn("exception E1 names no ADR for the owner's agreement", problems)
+
+    def test_an_exception_with_no_list_is_reported(self) -> None:
+        # GIVEN an Exception row in a document that has no exception list.
+        text = sample(full_rows({"4.1.1": "Exception"}), [])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the exception is reported as unlisted.
+        self.assertIn("CASA 4.1.1 is an Exception but is not in the exception list", problems)
 
     def test_a_missing_security_directory_path_is_reported(self) -> None:
         # GIVEN a row that names a missing file under security/ beside one that exists.

@@ -765,3 +765,4 @@
 * [0889 - Push gateways are limited to an operator allowlist of host names](0889-push-gateways-are-limited-to-an-operator-allowlist.md)
 * [0890 - The administrator TOTP uses HMAC-SHA512](0890-the-administrator-totp-uses-hmac-sha512.md)
 * [0891 - The retired registration token-file key is ignored and announced at CRITICAL](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md)
+* [0892 - A requirement met but for one owner-agreed case has the status Exception](0892-a-requirement-met-but-for-one-owner-agreed-case-has-the-status-exception.md)
