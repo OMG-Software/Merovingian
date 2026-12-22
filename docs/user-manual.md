@@ -3527,8 +3527,10 @@ client listener, as the Matrix specification places them.
 
 #### The second factor (TOTP)
 
-Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA256, six digits,
-30-second steps). It is enrolled offline with `--enrol-admin-totp`, stored sealed
+Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA512, six digits,
+30-second steps). The authenticator app must support SHA-512: the enrolment URI
+says `algorithm=SHA512`, and an app that ignores it shows codes the server
+refuses. The secret is enrolled offline with `--enrol-admin-totp`, stored sealed
 under a key derived from the master key, and replaced by enrolling again with a
 new `--admin-totp-uri-file` path (delete the old file: it holds the old secret).
 Deactivating the account deletes it. An administrator who has never enrolled

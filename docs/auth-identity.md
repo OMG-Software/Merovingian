@@ -748,9 +748,9 @@ An asserted identity (an application service) never holds it, and a delayed even
   entries and is lost at restart.
 - **Throttle.** Five refused codes for one account in 15 minutes answer 429 with `Retry-After` before any code is
   judged, so the right code is refused too until the window ends.
-- **Code.** RFC 6238 TOTP, HMAC-SHA256, 6 digits, 30-second step, one step either side accepted. The step is committed
-  to the database before authority is granted, so a code is used once, also across a restart. The step-up reads the
-  session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
+- **Code.** RFC 6238 TOTP, HMAC-SHA512 (ADR-0890), 6 digits, 30-second step, one step either side accepted. The step
+  is committed to the database before authority is granted, so a code is used once, also across a restart. The step-up
+  reads the session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
 - **Enrolment.** `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>` with the server
   stopped. It creates a new `0400` file first (a path that exists or is a symbolic link is refused and changes nothing),
   writes and syncs the `otpauth://` URI to it, and only then commits the new secret, so a failed write changes

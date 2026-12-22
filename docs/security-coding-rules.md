@@ -349,12 +349,12 @@ quickly finding everything a given `AGENTS.md` file contributed.
   and is the current best-practice choice for password storage.
   Source: `src/auth/AGENTS.md`.
 
-- **The administrator TOTP uses HMAC-SHA256, never SHA-1, and its secret is sealed under a derived key** (ADR-0887,
-  ADR-0480). `totp_code` and `verify_totp_code` (`Totp.cpp`) use libsodium's HMAC-SHA256, 6 digits, a 30-second step
-  and a window of one step either side; a step is accepted only after the last used one; codes are compared in
-  constant time. The secret is a 32-byte random value in a `SecretBuffer`, stored sealed (`totp-secretbox:v1:`) under
-  a key derived from the master key with the label `merovingian:admin-totp-secretbox:1`, derived per call and never
-  cached.
+- **The administrator TOTP uses HMAC-SHA512, never SHA-1, and its secret is sealed under a derived key** (ADR-0887,
+  ADR-0890, ADR-0480). `totp_code` and `verify_totp_code` (`Totp.cpp`) use libsodium's HMAC-SHA512, 6 digits, a
+  30-second step and a window of one step either side; a step is accepted only after the last used one; codes are
+  compared in constant time. The secret is a 32-byte random value in a `SecretBuffer`, stored sealed
+  (`totp-secretbox:v1:`) under a key derived from the master key with the label `merovingian:admin-totp-secretbox:1`,
+  derived per call and never cached.
   Why: ADR-0480 forbids a new use of SHA-1; a cached key would take a locked page for the life of the process.
   Source: `src/crypto/AGENTS.md`.
 

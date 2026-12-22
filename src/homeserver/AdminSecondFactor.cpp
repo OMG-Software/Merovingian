@@ -125,7 +125,7 @@ namespace
         auto const issuer = uri_escape(std::string{issuer_prefix} + std::string{server_name});
         return "otpauth://totp/" + issuer + ":" + uri_escape(user_id) +
                "?secret=" + crypto::base32_encode_unpadded(secret) + "&issuer=" + issuer +
-               "&algorithm=SHA256&digits=" + std::to_string(crypto::totp_code_digits) +
+               "&algorithm=SHA512&digits=" + std::to_string(crypto::totp_code_digits) +
                "&period=" + std::to_string(crypto::totp_step_seconds);
     }
 

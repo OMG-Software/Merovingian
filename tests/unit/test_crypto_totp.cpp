@@ -1,8 +1,8 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// G3 (ADR-0887): the administrator second factor's TOTP (RFC 6238 with HMAC-SHA256), its base32 enrolment encoding
-// (RFC 4648) and the sealing of its secret under the master key.
+// G3 (ADR-0887): the administrator second factor's TOTP (RFC 6238 with HMAC-SHA512, ADR-0890), its base32 enrolment
+// encoding (RFC 4648) and the sealing of its secret under the master key.
 #include "../support/MasterKey.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/AdminTotpSecret.hpp"
@@ -25,10 +25,10 @@
 namespace
 {
 
-// RFC 6238 Appendix B: the SHA-256 seed is the ASCII string "12345678901234567890123456789012".
-[[nodiscard]] auto rfc6238_sha256_seed() -> std::vector<std::uint8_t>
+// RFC 6238 Appendix B: the SHA-512 seed is the 64-byte ASCII string "1234567890" six times, then "1234".
+[[nodiscard]] auto rfc6238_sha512_seed() -> std::vector<std::uint8_t>
 {
-    constexpr auto seed = std::string_view{"12345678901234567890123456789012"};
+    constexpr auto seed = std::string_view{"1234567890123456789012345678901234567890123456789012345678901234"};
     return {seed.begin(), seed.end()};
 }
 
@@ -51,11 +51,11 @@ template <typename T>
 
 } // namespace
 
-SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA256 test vectors", "[crypto][totp]")
+SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA512 test vectors", "[crypto][totp]")
 {
-    GIVEN("the RFC 6238 SHA-256 seed")
+    GIVEN("the RFC 6238 SHA-512 seed")
     {
-        auto const seed = rfc6238_sha256_seed();
+        auto const seed = rfc6238_sha512_seed();
 
         WHEN("8-digit codes are computed at each of the RFC's times")
         {
@@ -65,12 +65,12 @@ SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA256 test vectors", "[crypto][tot
                 std::string_view code;
             };
             constexpr auto vectors = std::array{
-                Vector{59U,          "46119246"},
-                Vector{1111111109U,  "68084774"},
-                Vector{1111111111U,  "67062674"},
-                Vector{1234567890U,  "91819424"},
-                Vector{2000000000U,  "90698825"},
-                Vector{20000000000U, "77737706"},
+                Vector{59U,          "90693936"},
+                Vector{1111111109U,  "25091201"},
+                Vector{1111111111U,  "99943326"},
+                Vector{1234567890U,  "93441116"},
+                Vector{2000000000U,  "38618901"},
+                Vector{20000000000U, "47863826"},
             };
 
             THEN("every code is the RFC's")
@@ -92,7 +92,7 @@ SCENARIO("TOTP codes match the RFC 6238 HMAC-SHA256 test vectors", "[crypto][tot
             THEN("it is the last six digits of the RFC's 8-digit value, zero padded")
             {
                 REQUIRE(code.has_value());
-                REQUIRE(value_of(code) == "119246");
+                REQUIRE(value_of(code) == "693936");
             }
         }
     }
@@ -103,7 +103,7 @@ SCENARIO("A TOTP code is refused for an empty secret or an unsupported length", 
     GIVEN("an empty secret and a usable one")
     {
         auto const empty = std::vector<std::uint8_t>{};
-        auto const seed = rfc6238_sha256_seed();
+        auto const seed = rfc6238_sha512_seed();
 
         WHEN("codes are asked for")
         {
@@ -121,7 +121,7 @@ SCENARIO("A TOTP code is accepted for the previous, current or next step only", 
 {
     GIVEN("a secret and a time in the middle of a step")
     {
-        auto const seed = rfc6238_sha256_seed();
+        auto const seed = rfc6238_sha512_seed();
         constexpr auto now = std::uint64_t{1234567890U};
         auto const step = merovingian::crypto::totp_step_at(now);
         auto const code_at = [&seed](std::uint64_t at) {
@@ -149,7 +149,7 @@ SCENARIO("A TOTP code for a step already used, or an earlier one, is refused", "
 {
     GIVEN("a secret, the current step and its code")
     {
-        auto const seed = rfc6238_sha256_seed();
+        auto const seed = rfc6238_sha512_seed();
         constexpr auto now = std::uint64_t{1234567890U};
         auto const step = merovingian::crypto::totp_step_at(now);
         auto const current = merovingian::crypto::totp_code(seed, step).value_or(std::string{});
@@ -173,7 +173,7 @@ SCENARIO("A TOTP code that is not exactly six ASCII digits is refused", "[crypto
 {
     GIVEN("a secret and the current code")
     {
-        auto const seed = rfc6238_sha256_seed();
+        auto const seed = rfc6238_sha512_seed();
         constexpr auto now = std::uint64_t{1234567890U};
         auto const current =
             merovingian::crypto::totp_code(seed, merovingian::crypto::totp_step_at(now)).value_or(std::string{});

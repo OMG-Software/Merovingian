@@ -763,3 +763,4 @@
 * [0887 - Administrator authority needs a TOTP step-up, and the operator routes a private listener](0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)
 * [0888 - Registration files are secret files, and every secret-file load is logged](0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)
 * [0889 - Push gateways are limited to an operator allowlist of host names](0889-push-gateways-are-limited-to-an-operator-allowlist.md)
+* [0890 - The administrator TOTP uses HMAC-SHA512](0890-the-administrator-totp-uses-hmac-sha512.md)
