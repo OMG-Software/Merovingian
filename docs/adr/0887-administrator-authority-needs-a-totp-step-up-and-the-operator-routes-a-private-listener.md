@@ -84,7 +84,10 @@ Chosen option: "(c) both", with a session step-up and a separate scrape token, c
    never a wildcard, a public address or a host name. Its address and port must not be one another listener binds,
    compared as addresses (`[::1]` and `[0:0:0:0:0:0:0:1]` are one), and a listener on a wildcard or a host name on
    the same port is a conflict too. The admin listener answers `OPTIONS` with the same `404` as any other method the
-   route table does not declare: it serves no browser, so it answers no CORS preflight.
+   route table does not declare: it serves no browser, so it answers no CORS preflight. No answer it gives carries
+   a CORS header (`Access-Control-*`, or the `Vary: Origin` that goes with one), whatever `server.cors.*` allows:
+   `handle_client_server_request` removes them from every admin-listener answer, served, refused or a 500, in the
+   one place every answer passes, because the handlers and error paths add them where they answer.
 7. **The Matrix admin routes stay on the client listener**, as the specification expects, and need the same step-up.
    An administrator who uses them from a client steps up first on the admin listener with the same access token.
 8. **Prometheus reads metrics with a scrape token** (`listeners.admin.metrics_token_file`, empty by default). It is

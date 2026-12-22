@@ -25332,93 +25332,133 @@ auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest cons
     return handle_client_server_request(rt, req, ClientServerDispatchOptions{.can_wait = can_wait});
 }
 
+namespace
+{
+
+    // G3 (ADR-0887): the admin listener is no browser API, so none of its answers may carry a CORS header. The
+    // handlers and the error paths below add CORS headers wherever they answer (`dispatch_resp`, `dispatch_err`,
+    // `apply_client_response_headers`), so the admin listener's answers are cleaned here, in the one place every
+    // answer passes, and a new route or error path cannot add one back. `Vary: Origin` goes too: only CORS adds it.
+    auto remove_cors_headers(LocalHttpResponse& response) -> void
+    {
+        std::erase_if(response.headers, [](std::pair<std::string, std::string> const& header) {
+            auto const& name = header.first;
+            constexpr auto cors_prefix = std::string_view{"access-control-"};
+            auto const is_cors =
+                name.size() >= cors_prefix.size() &&
+                http::header_names_equal(std::string_view{name}.substr(0U, cors_prefix.size()), cors_prefix);
+            return is_cors || (http::header_names_equal(name, "vary") && header.second == "Origin");
+        });
+    }
+
+    auto dispatch_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
+                                        ClientServerDispatchOptions const& options) -> DispatchResult;
+
+} // namespace
+
 auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
                                   ClientServerDispatchOptions const& options) -> DispatchResult
 {
-    auto const path = std::string_view{req.target}.substr(0U, req.target.find('?'));
-    if (core::path_component_contains_nul(path))
+    auto result = dispatch_client_server_request(rt, req, options);
+    if (options.admin_listener)
     {
-        // Refuse before any decoder or handler runs, without catching unrelated
-        // invalid_argument failures or reflecting the untrusted target (DB-6).
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    // G3 (ADR-0887): the operator routes are served on the admin listener and nowhere else, and the admin listener
-    // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
-    // authentication, so neither listener tells a caller what the other serves. On the admin listener an OPTIONS
-    // request is that 404 too: no route declares OPTIONS and no CORS preflight is answered there, so the admin
-    // listener never sends an `Access-Control-` header. Any other undeclared path or method on it reaches the rate
-    // limiter first and then its 404, so invented paths spend the admin allowance.
-    if (path.starts_with("/_merovingian/admin/") != options.admin_listener ||
-        (options.admin_listener && req.method == "OPTIONS"))
-    {
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
-        if (!options.admin_listener)
-        {
-            apply_cors_headers(req, missing, rt.cors);
-        }
-        return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
-    }
-    // ADR-0121: the fetch deep in the media service reads this mode. In defer
-    // mode a fetch that would go to the network records a deferral and returns;
-    // its placeholder response is discarded here and the transport hands the
-    // request to the media fetch pool.
-    auto const fetch_scope = RemoteMediaFetchScope{options.remote_media};
-    auto result = DispatchResult{};
-    try
-    {
-        result = handle_client_server_request_impl(rt, req, options);
-    }
-    catch (std::overflow_error const&)
-    {
-        // ADR-0315: what takes a sync position first fails here with nothing stored. Without this the
-        // client's connection is dropped rather than answered.
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "sync stream counter exhausted");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    catch (...)
-    {
-        // ADR-0803: any other exception a handler lets escape is answered here, so the client gets a 500 instead of
-        // a closed connection. The handler's RuntimeLock and RequestLockScope were unwound before this block runs
-        // (a RuntimeLockRelease scope re-acquires on unwind, and the guard then releases), so the lock is taken
-        // afresh, as the overflow_error answer does. The log names the route's template and the exception's type,
-        // never its message: what() can carry request data (a parser quoting its input, a path, a value).
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        log_diagnostic("request.exception",
-                       {
-                           {"method", req.method,                          false},
-                           {"route",  normalized_target(req.target),       false},
-                           {"type",   core::current_exception_type_name(), false}
-        },
-                       observability::LogEventSeverity::error);
-        if (request_serves_page(rt, req, path))
-        {
-            // A browser is on the other end: a fixed page with the pages' own headers, and no CORS header (ADR-0785).
-            return DispatchResult{DispatchResult::Status::complete,
-                                  oauth_error_page_response(500U, oauth::HtmlText{"Something went wrong"},
-                                                            oauth::HtmlText{"The server could not answer this page. "
-                                                                            "Try again later."}),
-                                  {}};
-        }
-        result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "internal server error");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    if (fetch_scope.deferred())
-    {
-        return DispatchResult{DispatchResult::Status::needs_media_fetch, {}, {}};
-    }
-    if (result.status == DispatchResult::Status::complete)
-    {
-        apply_client_response_headers(req, result.response, rt.cors);
+        remove_cors_headers(result.response);
     }
     return result;
 }
+
+namespace
+{
+
+    auto dispatch_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
+                                        ClientServerDispatchOptions const& options) -> DispatchResult
+    {
+        auto const path = std::string_view{req.target}.substr(0U, req.target.find('?'));
+        if (core::path_component_contains_nul(path))
+        {
+            // Refuse before any decoder or handler runs, without catching unrelated
+            // invalid_argument failures or reflecting the untrusted target (DB-6).
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        // G3 (ADR-0887): the operator routes are served on the admin listener and nowhere else, and the admin listener
+        // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
+        // authentication, so neither listener tells a caller what the other serves. On the admin listener an OPTIONS
+        // request is that 404 too: no route declares OPTIONS and no CORS preflight is answered there. No answer of the
+        // admin listener carries an `Access-Control-` header: `handle_client_server_request` removes them all. Any
+        // other undeclared path or method on it reaches the rate limiter first and then its 404, so invented paths
+        // spend the admin allowance.
+        if (path.starts_with("/_merovingian/admin/") != options.admin_listener ||
+            (options.admin_listener && req.method == "OPTIONS"))
+        {
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
+            apply_cors_headers(req, missing, rt.cors);
+            return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
+        }
+        // ADR-0121: the fetch deep in the media service reads this mode. In defer
+        // mode a fetch that would go to the network records a deferral and returns;
+        // its placeholder response is discarded here and the transport hands the
+        // request to the media fetch pool.
+        auto const fetch_scope = RemoteMediaFetchScope{options.remote_media};
+        auto result = DispatchResult{};
+        try
+        {
+            result = handle_client_server_request_impl(rt, req, options);
+        }
+        catch (std::overflow_error const&)
+        {
+            // ADR-0315: what takes a sync position first fails here with nothing stored. Without this the
+            // client's connection is dropped rather than answered.
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "sync stream counter exhausted");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        catch (...)
+        {
+            // ADR-0803: any other exception a handler lets escape is answered here, so the client gets a 500 instead of
+            // a closed connection. The handler's RuntimeLock and RequestLockScope were unwound before this block runs
+            // (a RuntimeLockRelease scope re-acquires on unwind, and the guard then releases), so the lock is taken
+            // afresh, as the overflow_error answer does. The log names the route's template and the exception's type,
+            // never its message: what() can carry request data (a parser quoting its input, a path, a value).
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            log_diagnostic("request.exception",
+                           {
+                               {"method", req.method,                          false},
+                               {"route",  normalized_target(req.target),       false},
+                               {"type",   core::current_exception_type_name(), false}
+            },
+                           observability::LogEventSeverity::error);
+            if (request_serves_page(rt, req, path))
+            {
+                // A browser is on the other end: a fixed page with the pages' own headers, and no CORS header
+                // (ADR-0785).
+                return DispatchResult{
+                    DispatchResult::Status::complete,
+                    oauth_error_page_response(500U, oauth::HtmlText{"Something went wrong"},
+                                              oauth::HtmlText{"The server could not answer this page. "
+                                                              "Try again later."}),
+                    {}};
+            }
+            result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "internal server error");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        if (fetch_scope.deferred())
+        {
+            return DispatchResult{DispatchResult::Status::needs_media_fetch, {}, {}};
+        }
+        if (result.status == DispatchResult::Status::complete)
+        {
+            apply_client_response_headers(req, result.response, rt.cors);
+        }
+        return result;
+    }
+
+} // namespace
 
 auto apply_client_response_headers(LocalHttpRequest const& req, LocalHttpResponse& response,
                                    config::CorsConfig const& cors) -> void

@@ -26,21 +26,25 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
+#include "merovingian/http/Header.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -61,6 +65,7 @@ constexpr auto metrics_path = std::string_view{"/_merovingian/admin/metrics"};
 constexpr auto step_up_path = std::string_view{"/_merovingian/admin/mfa"};
 constexpr auto lock_alice_path = std::string_view{"/_matrix/client/v1/admin/lock/%40alice%3Aexample.org"};
 constexpr auto scrape_token = std::string_view{"scrape-0123456789abcdef0123456789abcdef"};
+constexpr auto allowed_origin = std::string_view{"https://app.example.com"};
 
 [[nodiscard]] auto make_config(merovingian::config::DatabaseConfig database =
                                    merovingian::tests::in_memory_database_config()) -> merovingian::config::Config
@@ -92,6 +97,37 @@ constexpr auto scrape_token = std::string_view{"scrape-0123456789abcdef012345678
 {
     return merovingian::tests::send_on_admin_listener(runtime, std::move(method), std::string{target},
                                                       std::move(token), std::move(body));
+}
+
+// A request from the browser origin `allowed_origin`, on the admin listener or on the client listener.
+[[nodiscard]] auto send_from_origin(ClientServerRuntime& runtime, bool on_admin_listener, std::string method,
+                                    std::string_view target, std::string token = {}) -> LocalHttpResponse
+{
+    auto request = LocalHttpRequest{std::move(method), std::string{target}, std::move(token), {}};
+    request.remote_addr = on_admin_listener ? "127.0.0.1" : "192.0.2.44";
+    request.headers = {
+        merovingian::http::Header{"Origin", std::string{allowed_origin}}
+    };
+    auto const options = merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = on_admin_listener};
+    return merovingian::homeserver::handle_client_server_request(runtime, request, options).response;
+}
+
+// Whether `response` carries any CORS header, in any letter case, or the `Vary: Origin` that goes with one.
+[[nodiscard]] auto has_cors_header(LocalHttpResponse const& response) -> bool
+{
+    return std::ranges::any_of(response.headers, [](auto const& header) {
+        auto name = header.first;
+        std::ranges::transform(name, name.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+        return name.starts_with("access-control-") || (name == "vary" && header.second == "Origin");
+    });
+}
+
+[[nodiscard]] auto has_header(LocalHttpResponse const& response, std::string_view name, std::string_view value)
+    -> bool
+{
+    return std::ranges::any_of(response.headers, [name, value](auto const& header) {
+        return header.first == name && header.second == value;
+    });
 }
 
 [[nodiscard]] auto login(ClientServerRuntime& runtime, std::string_view localpart, std::string_view device)
@@ -257,6 +293,82 @@ SCENARIO("The operator routes are served on the admin listener only", "[g3][admi
                 REQUIRE(std::ranges::none_of(response.headers, [](auto const& header) {
                     return header.first.starts_with("Access-Control-");
                 }));
+            }
+        }
+    }
+}
+
+SCENARIO("The admin listener sends no CORS header, even for an allowed origin", "[g3][admin-listener][cors]")
+{
+    // ADR-0887: the admin listener is no browser API, so no answer it gives, served, refused or failed, may let
+    // another origin read it. The client listener's CORS answer for the same origin proves CORS is on in this test.
+    GIVEN("a server whose CORS policy allows an origin, with a scrape token and a stepped-up administrator")
+    {
+        auto config = make_config();
+        config.server().cors.allowed_origins = {std::string{allowed_origin}};
+        auto const token_file = owner_only_file(std::string{scrape_token} + "\n");
+        config.listeners().admin.metrics_token_file = token_file.string();
+        auto world = make_world(config);
+        auto& runtime = world.started.runtime;
+        auto const unstepped = login(runtime, "admin", "ADMIN_SECOND_DEV");
+        merovingian::tests::step_up_admin_token(runtime, world.admin);
+
+        WHEN("that origin asks the client listener for a client API route")
+        {
+            auto const response = send_from_origin(runtime, false, "GET", "/_matrix/client/versions");
+
+            THEN("the client listener grants it, so CORS is on")
+            {
+                REQUIRE(response.status == 200U);
+                REQUIRE(has_header(response, "Access-Control-Allow-Origin", allowed_origin));
+            }
+        }
+
+        WHEN("that origin gets an answer from the admin listener that is served, refused, missing or a preflight")
+        {
+            auto const served = send_from_origin(runtime, true, "GET", audit_path, world.admin);
+            auto const scraped = send_from_origin(runtime, true, "GET", metrics_path, std::string{scrape_token});
+            auto const refused = send_from_origin(runtime, true, "GET", audit_path, unstepped);
+            auto const missing = send_from_origin(runtime, true, "GET", "/_merovingian/admin/not-a-route");
+            auto const preflight = send_from_origin(runtime, true, "OPTIONS", audit_path);
+
+            THEN("none carries a CORS header")
+            {
+                REQUIRE(served.status == 200U);
+                REQUIRE(scraped.status == 200U);
+                REQUIRE(refused.status == 403U);
+                REQUIRE(missing.status == 404U);
+                REQUIRE(preflight.status == 404U);
+                for (auto const* response : {&served, &scraped, &refused, &missing, &preflight})
+                {
+                    INFO(response->status);
+                    REQUIRE_FALSE(has_cors_header(*response));
+                }
+            }
+        }
+
+        WHEN("an operator route fails with an exception the dispatch boundary answers")
+        {
+            // Both 500 answers of the boundary: the exhausted sync counter and any other exception.
+            runtime.homeserver.test_client_request_hook = [](std::string_view path) {
+                if (path == audit_path)
+                {
+                    throw std::overflow_error{"counter"};
+                }
+                if (path == metrics_path)
+                {
+                    throw std::runtime_error{"handler"};
+                }
+            };
+            auto const overflowed = send_from_origin(runtime, true, "GET", audit_path, world.admin);
+            auto const failed = send_from_origin(runtime, true, "GET", metrics_path, world.admin);
+
+            THEN("each is a 500 without a CORS header")
+            {
+                REQUIRE(overflowed.status == 500U);
+                REQUIRE(failed.status == 500U);
+                REQUIRE_FALSE(has_cors_header(overflowed));
+                REQUIRE_FALSE(has_cors_header(failed));
             }
         }
     }
