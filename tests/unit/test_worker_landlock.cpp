@@ -1022,7 +1022,10 @@ SCENARIO("The admin listener's private key and scrape token are secrets the work
                 REQUIRE(std::ranges::count(secrets, "/etc/ssl/certs/admin.key"sv) == 1);
                 REQUIRE(std::ranges::count(secrets, "/etc/ssl/certs/scrape-token"sv) == 1);
                 REQUIRE(exposure.has_value());
-                REQUIRE(exposure->rule_path == "/etc/ssl/certs");
+                if (exposure.has_value())
+                {
+                    REQUIRE(exposure->rule_path == "/etc/ssl/certs");
+                }
             }
         }
     }

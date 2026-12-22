@@ -80,11 +80,10 @@ constexpr auto hour_ms = std::uint64_t{60U} * 60U * 1000U;
 }
 
 // A SQLite database file under a unique temporary path, removed with its WAL and shared-memory files on scope exit.
-struct SqliteFile
+class SqliteFile
 {
-    std::filesystem::path path;
-
-    explicit SqliteFile(std::string_view stem) : path{merovingian::tests::unique_temporary_path(stem, ".db")}
+public:
+    explicit SqliteFile(std::string_view stem) : m_path{merovingian::tests::unique_temporary_path(stem, ".db")}
     {
     }
     SqliteFile(SqliteFile const&) = delete;
@@ -96,9 +95,17 @@ struct SqliteFile
         auto ignored = std::error_code{};
         for (auto const* suffix : {"", "-wal", "-shm"})
         {
-            std::filesystem::remove(path.string() + suffix, ignored);
+            std::filesystem::remove(m_path.string() + suffix, ignored);
         }
     }
+
+    [[nodiscard]] auto path() const -> std::filesystem::path const&
+    {
+        return m_path;
+    }
+
+private:
+    std::filesystem::path m_path;
 };
 
 // The bytes of the database file and its WAL file, as written so far.
@@ -673,7 +680,7 @@ SCENARIO("A token whose last use is held while the password is hashed survives a
     GIVEN("a SQLite server, a one-use token, and a registration that reaches the password hash holding that use")
     {
         auto const database = SqliteFile{"merovingian-registration-token-race"};
-        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path));
+        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path()));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
         auto const admin = admin_login(runtime);
@@ -717,7 +724,7 @@ SCENARIO("A minted registration token is stored only as its keyed hash", "[regis
     GIVEN("a SQLite server and an administrator")
     {
         auto const database = SqliteFile{"merovingian-registration-token-hash"};
-        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path));
+        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path()));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
         auto const admin = admin_login(runtime);
@@ -729,7 +736,7 @@ SCENARIO("A minted registration token is stored only as its keyed hash", "[regis
             THEN("its row holds the keyed hash, not the token, no row anywhere holds the token, and nor does the "
                  "database file")
             {
-                REQUIRE(sqlite_bytes(database.path).find(minted.token) == std::string::npos);
+                REQUIRE(sqlite_bytes(database.path()).find(minted.token) == std::string::npos);
                 auto const& tokens = runtime.homeserver.database.persistent_store.registration_tokens;
                 auto const* row = tokens.find(minted.token_id);
                 REQUIRE(row != nullptr);
