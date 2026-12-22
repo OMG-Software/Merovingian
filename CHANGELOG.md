@@ -157,6 +157,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
   when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
+* The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
+  and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
 
 ## Bug fixes
 
