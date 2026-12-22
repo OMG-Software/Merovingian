@@ -273,6 +273,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The `get_missing_events` request percent-encodes the room ID.
 * A federated join is refused with `502` while the room's encryption, server ACL or history visibility cannot be
   verified; before, the room was joined without the setting and apps sent plain text (ADR-0942).
+* The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
+  and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
 
 ## Bug fixes
 
