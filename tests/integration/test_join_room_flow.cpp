@@ -43,6 +43,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/QueryParams.hpp"
 #include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -57,6 +58,10 @@
 #include "merovingian/federation/InviteRoomState.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
+#include "merovingian/federation/ResolvedAddressSet.hpp"
+#include "merovingian/federation/ServerDiscoveryNetwork.hpp"
+#include "merovingian/federation/SrvRecord.hpp"
+#include "merovingian/federation/WellKnownServerResult.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
@@ -65,6 +70,8 @@
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
+#include "merovingian/homeserver/RemoteAlias.hpp"
+#include "merovingian/homeserver/RemoteAliasLookup.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
@@ -89,8 +96,10 @@
 #include <charconv>
 #include <functional>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -421,8 +430,10 @@ struct ResidentRoomChain final
     }
 };
 
+// `second_admin`, when given, has the creator's power level.
 [[nodiscard]] auto resident_room_chain(std::string const& room_id, std::string const& creator,
-                                       merovingian::rooms::RoomVersionPolicy const& policy) -> ResidentRoomChain
+                                       merovingian::rooms::RoomVersionPolicy const& policy,
+                                       std::string const& second_admin = {}) -> ResidentRoomChain
 {
     auto const event = [&](std::string const& type, std::string const& state_key, std::string const& content, int depth,
                            std::string const& prev, std::string const& auth) {
@@ -442,8 +453,9 @@ struct ResidentRoomChain final
                                quoted(chain.create_id));
     chain.creator_join_id = reference_event_id(chain.creator_join, policy);
     auto const creator_auth = quoted(chain.create_id) + "," + quoted(chain.creator_join_id);
-    chain.power_levels = event("m.room.power_levels", "", R"({"users":{")" + creator + R"(":100}})", 3,
-                               quoted(chain.creator_join_id), creator_auth);
+    chain.power_levels = event("m.room.power_levels", "", R"({"users":{")" + creator + R"(":100)" +
+                                   (second_admin.empty() ? std::string{} : ",\"" + second_admin + "\":100") + "}}",
+                               3, quoted(chain.creator_join_id), creator_auth);
     chain.power_levels_id = reference_event_id(chain.power_levels, policy);
     chain.join_rules = event("m.room.join_rules", "", R"({"join_rule":"public"})", 4, quoted(chain.power_levels_id),
                              creator_auth + "," + quoted(chain.power_levels_id));
@@ -3727,6 +3739,378 @@ SCENARIO("A federated join is refused when the room's create event does not decl
             {
                 REQUIRE_FALSE(result.ok);
                 REQUIRE_FALSE(room_is_stored());
+            }
+        }
+    }
+}
+
+namespace
+{
+
+auto constexpr directory_server = "directory.example.org";
+
+// The names discovery was asked for, from any thread.
+class AskedNames final
+{
+public:
+    auto add(std::string_view name) -> void
+    {
+        auto const lock = std::lock_guard{mutex_};
+        names_.emplace(name);
+    }
+
+    [[nodiscard]] auto names() const -> std::set<std::string>
+    {
+        auto const lock = std::lock_guard{mutex_};
+        return names_;
+    }
+
+private:
+    mutable std::mutex mutex_{};
+    std::set<std::string> names_{};
+};
+
+// Finds no server, and records which it was asked for. Each candidate of a join is asked for by its well-known file
+// first, so those names are the candidates tried.
+class RecordingDiscoveryNetwork final : public merovingian::federation::ServerDiscoveryNetwork
+{
+public:
+    explicit RecordingDiscoveryNetwork(AskedNames& asked)
+        : asked_{asked}
+    {
+    }
+
+    [[nodiscard]] auto fetch_well_known(std::string_view server_name,
+                                        std::uint32_t) -> merovingian::federation::WellKnownServerResult override
+    {
+        asked_.get().add(server_name);
+        return {};
+    }
+
+    [[nodiscard]] auto lookup_srv(std::string_view) -> std::vector<merovingian::federation::SrvRecord> override
+    {
+        return {};
+    }
+
+    [[nodiscard]] auto lookup_addresses(std::string_view,
+                                        std::uint16_t) -> merovingian::federation::ResolvedAddressSet override
+    {
+        return {false, {}, "not found"};
+    }
+
+private:
+    std::reference_wrapper<AskedNames> asked_;
+};
+
+// `count` names of the length a real homeserver's has, each after a comma.
+[[nodiscard]] auto real_length_names(std::size_t count) -> std::string
+{
+    auto names = std::string{};
+    for (auto index = std::size_t{0U}; index < count; ++index)
+    {
+        auto const digits = std::to_string(index);
+        names += R"(,"matrix-)" + std::string(6U - digits.size(), '0') + digits + R"(.community.example.net")";
+    }
+    return names;
+}
+
+[[nodiscard]] auto directory_answer(std::string const& room_id, std::string const& servers) -> std::string
+{
+    return R"({"room_id":")" + room_id + R"(","servers":[)" + servers + "]}";
+}
+
+} // namespace
+
+// Spec: server-server-api.md, GET /_matrix/federation/v1/query/directory: "servers: ... an array of server names that
+// are likely to hold the given room". The answer of another server is input: a join keeps no more valid names than it
+// may try, before it does anything else with them, and reads no answer over 1 MiB (ADR-0915).
+SCENARIO("A join by a remote alias uses only as much of the directory's server list as a join may try",
+         "[homeserver][federation][join][join-by-alias][security][integration]")
+{
+    GIVEN("a logged-in user, a directory server and a resident server")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto asked = AskedNames{};
+        // The network the runtime started with. Its delivery thread keeps a reference to it, so it must outlive the
+        // runtime.
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto started = merovingian::homeserver::start_client_server(registration_enabled_config());
+        REQUIRE(started.started);
+        auto& client_runtime = started.runtime;
+        auto& runtime = client_runtime.homeserver;
+        replaced_network =
+            std::exchange(runtime.discovery_network, std::make_unique<RecordingDiscoveryNetwork>(asked));
+        auto const reg = merovingian::homeserver::register_local_user(runtime, "alice", "CorrectHorse7!",
+                                                                      merovingian::tests::registration_token);
+        REQUIRE(reg.ok);
+        auto const login = merovingian::homeserver::login_local_user(runtime, reg.value, "CorrectHorse7!", "DEVICE1");
+        REQUIRE(login.ok);
+        auto const alice = reg.value;
+
+        auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                            certificate.private_key_file);
+        REQUIRE(tls_context.ok());
+        auto directory = merovingian::net::TcpAcceptor{};
+        REQUIRE(directory.bind("127.0.0.1", 0U).ok);
+        auto resident = merovingian::net::TcpAcceptor{};
+        REQUIRE(resident.bind("127.0.0.1", 0U).ok);
+        runtime.test_forced_outbound_resolution[directory_server] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", directory.bound_port(), {"127.0.0.1"}, certificate.certificate_pem};
+        runtime.test_forced_outbound_resolution[resident_server] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", resident.bound_port(), {"127.0.0.1"}, certificate.certificate_pem};
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        runtime.federation.remote_key_resolver =
+            [](std::string_view server_name,
+               std::string_view key_id) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            if (server_name != resident_server || key_id != resident_key_id)
+            {
+                return std::nullopt;
+            }
+            return resident_remote_runtime();
+        };
+        auto const room_id = std::string{"!aliased:"} + resident_server;
+        auto const join_by_alias = [&](std::string const& answer) {
+            auto const response = json_http_response("200 OK", answer);
+            auto server = std::thread{[&] {
+                merovingian::tests::tls_mock::run_one_shot_tls_server(directory, *tls_context.context, response);
+            }};
+            auto result =
+                merovingian::homeserver::handle_client_server_request(
+                    client_runtime,
+                    {"POST", std::string{"/_matrix/client/v3/join/%23room%3A"} + directory_server, login.value, "{}"})
+                    .response;
+            server.join();
+            return result;
+        };
+
+        WHEN("the answer lists thirty entries that are no server name, this server, the resident and 5,000 others")
+        {
+            auto const creator = std::string{"@creator:"} + resident_server;
+            auto const policy = *merovingian::rooms::find_room_version_policy("10");
+            auto const chain = resident_room_chain(room_id, creator, policy);
+            auto const make_join_event =
+                naming_auth_events(std::string{R"({"type":"m.room.member","state_key":")"} + alice +
+                                       R"(","room_id":")" + room_id + R"(","sender":")" + alice +
+                                       R"(","depth":6,"origin_server_ts":1000,"prev_events":[],"auth_events":[],)"
+                                       R"("content":{"membership":"join"}})",
+                                   chain.member_auth());
+            auto state = chain.events();
+            state.push_back(sign_with_local_server_key(runtime, make_join_event, policy));
+            auto const make_join_response =
+                json_http_response("200 OK", R"({"room_version":"10","event":)" + make_join_event + "}");
+            auto const send_join_response = json_http_response(
+                "200 OK", R"({"state":)" + canonicaljson_array_to_string(state) + R"(,"auth_chain":)" +
+                              canonicaljson_array_to_string(chain.events()) + "}");
+
+            auto servers = std::string{"17"};
+            for (auto index = 0; index < 30; ++index)
+            {
+                servers += R"(,"no server name )" + std::to_string(index) + "\"";
+            }
+            servers += std::string{",\""} + local_server + "\"";
+            servers += std::string{",\""} + resident_server + "\",\"" + resident_server + "\"";
+            servers += real_length_names(5'000U);
+            auto const answer = directory_answer(room_id, servers);
+            REQUIRE(answer.size() > 64U * 1024U);
+            REQUIRE(answer.size() < merovingian::homeserver::max_remote_alias_answer_bytes);
+
+            auto requests = std::vector<std::string>{};
+            auto resident_thread = std::thread{[&] {
+                run_resident_server(resident, *tls_context.context, make_join_response, send_join_response, requests);
+            }};
+            auto const joined = join_by_alias(answer);
+            resident_thread.join();
+
+            THEN("the user joins through the resident, and no more servers are tried than a join may try")
+            {
+                CAPTURE(joined.body);
+                CHECK(joined.status == 200U);
+                CHECK(joined.body.find(room_id) != std::string::npos);
+                CHECK(requests.size() == 2U);
+                auto const tried = asked.names();
+                CHECK(tried.size() < runtime.federation.config.join_max_candidates);
+                CHECK(std::ranges::none_of(tried, [](std::string const& name) {
+                    return name.find(' ') != std::string::npos;
+                }));
+            }
+        }
+
+        WHEN("the answer is longer than 1 MiB")
+        {
+            auto const answer = directory_answer(room_id, R"("first.example.net")" + real_length_names(40'000U));
+            REQUIRE(answer.size() > merovingian::homeserver::max_remote_alias_answer_bytes);
+            auto const joined = join_by_alias(answer);
+
+            THEN("the join is a bad gateway and none of the servers it lists is asked for")
+            {
+                CHECK(joined.status == 502U);
+                CHECK(asked.names().empty());
+            }
+        }
+
+        WHEN("the answer's room ID has no sigil, another ID's sigil, or 256 bytes")
+        {
+            THEN("each is a bad gateway and none of the servers it lists is asked for")
+            {
+                for (auto const& bad : {std::string{}, std::string{"!"}, std::string{"aliased:resident.example.org"},
+                                        std::string{"#aliased:resident.example.org"}, "!" + std::string(255U, 'r')})
+                {
+                    CAPTURE(bad);
+                    auto const joined = join_by_alias(directory_answer(bad, R"("first.example.net")"));
+                    CHECK(joined.status == 502U);
+                    CHECK(joined.body.find("malformed room alias data") != std::string::npos);
+                    CHECK(asked.names().empty());
+                }
+            }
+        }
+
+        WHEN("the answer's room ID has 255 bytes, or is a version 12 ID, which has no domain")
+        {
+            THEN("each is taken as it is")
+            {
+                for (auto const& good :
+                     {"!" + std::string(254U, 'r'), std::string{"!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM"}})
+                {
+                    CAPTURE(good);
+                    auto const response =
+                        json_http_response("200 OK", directory_answer(good, R"("first.example.net")"));
+                    auto server = std::thread{[&] {
+                        merovingian::tests::tls_mock::run_one_shot_tls_server(directory, *tls_context.context,
+                                                                              response);
+                    }};
+                    auto guard = merovingian::homeserver::RuntimeLock{runtime.mutex};
+                    auto const alias = merovingian::homeserver::look_up_remote_alias(
+                        runtime, guard, directory_server, std::string{"#room:"} + directory_server, 10U);
+                    guard.unlock();
+                    server.join();
+                    CHECK(alias.failure.empty());
+                    CHECK(alias.room_id == good);
+                }
+            }
+        }
+
+        WHEN("the lookup is made by a thread that holds the runtime mutex twice")
+        {
+            auto const response = json_http_response(
+                "200 OK", directory_answer(room_id, R"("a.example.net","a.example.net","b.example.net")"));
+            auto server = std::thread{[&] {
+                merovingian::tests::tls_mock::run_one_shot_tls_server(directory, *tls_context.context, response);
+            }};
+            auto outer = merovingian::homeserver::RuntimeLock{runtime.mutex};
+            auto inner = merovingian::homeserver::RuntimeLock{runtime.mutex};
+            auto const alias = merovingian::homeserver::look_up_remote_alias(
+                runtime, inner, directory_server, std::string{"#room:"} + directory_server, 10U);
+            auto const held_after = runtime.mutex.held_by_current_thread();
+            inner.unlock();
+            outer.unlock();
+            server.join();
+
+            // look_up_remote_alias refuses to read an answer while its thread holds the mutex.
+            THEN("the answer is read with the mutex released, which is held again afterwards")
+            {
+                CHECK(alias.failure.empty());
+                CHECK(alias.room_id == room_id);
+                CHECK(alias.servers == std::vector<std::string>{"a.example.net", "b.example.net"});
+                CHECK(held_after);
+                CHECK_FALSE(runtime.mutex.held_by_current_thread());
+            }
+        }
+    }
+}
+
+// The server that creates a room chooses its ID, and "%" is allowed in it. The dispatcher hands the two events that close
+// an upgraded room to the local router as a new target, which that router decodes again (ADR-0913).
+SCENARIO("A room whose ID holds a percent sign is upgraded, and no other room is written to",
+         "[homeserver][federation][join][room-upgrade][security][integration]")
+{
+    GIVEN("a user with the power to upgrade a room of another server whose ID is !up%67rade")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto asked = AskedNames{};
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto started = merovingian::homeserver::start_client_server(registration_enabled_config());
+        REQUIRE(started.started);
+        auto& client_runtime = started.runtime;
+        auto& runtime = client_runtime.homeserver;
+        replaced_network =
+            std::exchange(runtime.discovery_network, std::make_unique<RecordingDiscoveryNetwork>(asked));
+        auto const reg = merovingian::homeserver::register_local_user(runtime, "alice", "CorrectHorse7!",
+                                                                      merovingian::tests::registration_token);
+        REQUIRE(reg.ok);
+        auto const login = merovingian::homeserver::login_local_user(runtime, reg.value, "CorrectHorse7!", "DEVICE1");
+        REQUIRE(login.ok);
+        auto const alice = reg.value;
+
+        auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                            certificate.private_key_file);
+        REQUIRE(tls_context.ok());
+        auto resident = merovingian::net::TcpAcceptor{};
+        REQUIRE(resident.bind("127.0.0.1", 0U).ok);
+        runtime.test_forced_outbound_resolution[resident_server] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", resident.bound_port(), {"127.0.0.1"}, certificate.certificate_pem};
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        runtime.federation.remote_key_resolver =
+            [](std::string_view server_name,
+               std::string_view key_id) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            if (server_name != resident_server || key_id != resident_key_id)
+            {
+                return std::nullopt;
+            }
+            return resident_remote_runtime();
+        };
+        auto const room_id = std::string{"!up%67rade:"} + resident_server;
+        auto const policy = *merovingian::rooms::find_room_version_policy("10");
+        auto const chain = resident_room_chain(room_id, std::string{"@creator:"} + resident_server, policy, alice);
+        auto const make_join_event = naming_auth_events(
+            std::string{R"({"type":"m.room.member","state_key":")"} + alice + R"(","room_id":")" + room_id +
+                R"(","sender":")" + alice +
+                R"(","depth":6,"origin_server_ts":1000,"prev_events":[],"auth_events":[],)"
+                R"("content":{"membership":"join"}})",
+            chain.member_auth());
+        auto state = chain.events();
+        state.push_back(sign_with_local_server_key(runtime, make_join_event, policy));
+        auto const make_join_response =
+            json_http_response("200 OK", R"({"room_version":"10","event":)" + make_join_event + "}");
+        auto const send_join_response =
+            json_http_response("200 OK", R"({"state":)" + canonicaljson_array_to_string(state) + R"(,"auth_chain":)" +
+                                             canonicaljson_array_to_string(chain.events()) + "}");
+        auto requests = std::vector<std::string>{};
+        auto resident_thread = std::thread{[&] {
+            run_resident_server(resident, *tls_context.context, make_join_response, send_join_response, requests);
+        }};
+        auto const joined =
+            merovingian::homeserver::join_room(runtime, login.value, room_id, {std::string{resident_server}});
+        resident_thread.join();
+        CAPTURE(joined.reason);
+        REQUIRE(joined.ok);
+
+        WHEN("the user upgrades it")
+        {
+            auto const upgraded = merovingian::homeserver::handle_client_server_request(
+                client_runtime, {"POST",
+                                 "/_matrix/client/v3/rooms/" +
+                                     merovingian::core::percent_encode_path_component(room_id) + "/upgrade",
+                                 login.value, R"({"new_version":"11"})"});
+
+            THEN("the tombstone and the raised power levels are in that room")
+            {
+                CAPTURE(upgraded.response.body);
+                CHECK(upgraded.response.status == 200U);
+                auto const& store = runtime.database.persistent_store;
+                auto const current = [&](std::string_view type) {
+                    auto const row = std::ranges::find_if(store.state, [&](auto const& entry) {
+                        return entry.room_id == room_id && entry.event_type == type && entry.state_key.empty();
+                    });
+                    auto const event = row == store.state.end() ? store.events.end() : store.events.find(row->event_id);
+                    return event == store.events.end() ? std::string{} : std::string{event->json};
+                };
+                CHECK(current("m.room.tombstone").find("replacement_room") != std::string::npos);
+                CHECK(current("m.room.power_levels").find(R"("events_default":50)") != std::string::npos);
             }
         }
     }

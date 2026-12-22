@@ -764,3 +764,8 @@
 * [0888 - Registration files are secret files, and every secret-file load is logged](0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)
 * [0889 - Push gateways are limited to an operator allowlist of host names](0889-push-gateways-are-limited-to-an-operator-allowlist.md)
 * [0902 - A hierarchy request parses 1 MiB, and its token names a place in the tree](0902-a-hierarchy-request-parses-1-mib-and-its-token-names-a-place-in-the-tree.md)
+* [0912 - A key query answers each named device once](0912-a-key-query-answers-each-named-device-once.md)
+* [0913 - Text in a client request target is UTF-8, and sync leaves out what it cannot serialise](0913-text-in-a-client-request-target-is-utf-8-and-sync-leaves-out-what-it-cannot-serialise.md)
+* [0914 - An ID a client chooses is at most 255 bytes before it is stored](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md)
+* [0915 - A join reads at most 1 MiB of a remote alias answer and keeps only the servers it may try](0915-a-join-reads-at-most-1-mib-of-a-remote-alias-answer-and-keeps-only-the-servers-it-may-try.md)
+* [0916 - A cross-signing upload without a JSON object is refused before its approval is taken](0916-a-cross-signing-upload-without-a-json-object-is-refused-before-its-approval-is-taken.md)

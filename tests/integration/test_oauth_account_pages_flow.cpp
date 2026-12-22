@@ -670,6 +670,60 @@ SCENARIO("An OAuth session replaces its cross-signing keys through the m.oauth s
     }
 }
 
+// Spec: client-server-api.md, POST /keys/device_signing/upload; "User-Interactive Authentication API": a request with
+// no auth data gets a 401 challenge. The approval completes the stage of an OAuth session with no `auth`, so a body
+// that is no JSON object must be refused before the approval is taken: it used to be read as one after it.
+SCENARIO("A cross-signing upload whose body is no JSON object is refused and leaves the approval unspent",
+         "[integration][oauth][oauth-account][oauth-uia][security]")
+{
+    GIVEN("alice signed in through OAuth and with a password, holding cross-signing keys, and an approved reset")
+    {
+        auto fixture = make_fixture();
+        auto& rt = fixture.started.runtime;
+        auto const oauth = oauth_sign_in(rt, fixture.client_id, "alice", alice_password);
+        REQUIRE(oauth.ok);
+        auto const legacy_token = password_login(rt, "alice", alice_password, "LEGACYDEV");
+        REQUIRE_FALSE(legacy_token.empty());
+        auto const upload = [&](std::string const& token, std::string const& body) {
+            return send(rt, "POST", std::string{upload_path}, token, body);
+        };
+        auto const object_of = [](std::string const& members) {
+            return "{" + members + "}";
+        };
+        REQUIRE(upload(oauth.access_token,
+                       object_of(make_cross_signing_set(std::string{alice_id}).selected_members(true, true, true)))
+                    .status == 200U);
+        auto const alice = account_sign_in(rt, "alice", alice_password);
+        REQUIRE(post_account(rt, session_form(alice, "approve_cross_signing_reset"), alice.browser).status == 200U);
+
+        // Nothing at all, JSON of another kind, and an object the strict parser refuses for its repeated key.
+        for (auto const& body : {std::string{}, std::string{"[]"}, std::string{R"({"a":1,"a":1})"}})
+        {
+            WHEN("the body \"" + body + "\" is uploaded, then valid replacement keys")
+            {
+                auto const refused = upload(oauth.access_token, body);
+                auto const held = approval_held(rt, alice_id);
+                auto const password_session = upload(legacy_token, body);
+                auto const replaced = upload(oauth.access_token,
+                                             object_of(make_cross_signing_set(std::string{alice_id}).master_member()));
+
+                THEN("it is 400 M_BAD_JSON, the approval is still there for the valid upload, and a password session "
+                     "gets its challenge")
+                {
+                    CHECK(refused.status == 400U);
+                    CHECK(member(refused, "errcode") == "M_BAD_JSON");
+                    CHECK(held);
+                    CHECK(password_session.status == 401U);
+                    CHECK(contains(password_session.body, "m.login.password"));
+                    CHECK(replaced.status == 200U);
+                    CHECK_FALSE(approval_held(rt, alice_id));
+                    CHECK(audit_count(rt, "cross_signing.reset_used") == 1U);
+                }
+            }
+        }
+    }
+}
+
 SCENARIO("A client polling the replacing upload with no auth holds one session and succeeds once after approval",
          "[integration][oauth][oauth-account][oauth-uia]")
 {

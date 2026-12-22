@@ -4,6 +4,10 @@
 * Deciders: James Chapman
 * Date: 2026-11-12
 
+Amended 2026-12-22: a room ID and a session ID are at most 255 bytes each. They were not counted, so the bound on a user's stored
+bytes given below was not true before that; see
+[ADR-0914](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md).
+
 Technical Story: run-3 audit finding C22, `key_backup_etag` rehashing every stored byte of a backup version per request
 
 ## Context and Problem Statement

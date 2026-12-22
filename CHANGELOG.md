@@ -71,6 +71,27 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* `POST /keys/device_signing/upload` from an OAuth session with a body that is no JSON object is `400 M_BAD_JSON` before
+  the user's approval is taken; after an approval it was read as an object that was not there (ADR-0916).
+* `POST /keys/query` answers each device once, however often the request repeats its ID, asks another server for it once,
+  and no longer searches every device of the server for each one (ADR-0912).
+* A path, or the query of a `/_matrix/` route, that does not decode to UTF-8 is `400 M_INVALID_PARAM` on every client,
+  media and admin route: a to-device type of the byte 0xFF made every later sync of its recipient empty (ADR-0913).
+* `GET /sync` leaves out a stored event it cannot serialise, logs how many and never what they hold, and never answers 200
+  with an empty body; a room ID escaped twice in a path no longer names another room (ADR-0913).
+* Room and session IDs of a key backup, user and key IDs of a signature upload and account data types are at most 255
+  bytes (`400 M_INVALID_PARAM`): each stored row repeats them, and their length was not limited (ADR-0914).
+* The event ID of `PUT /redact`, the room ID or alias of a join or knock, and the room ID, user ID or server name of an
+  administrator's policy rule or review are at most 255 bytes as well (ADR-0914).
+* `/upgrade` of a room whose ID holds a percent sign writes the tombstone and the power levels to that room, not to the
+  one its decoded ID names (ADR-0913).
+* A transaction ID that is not UTF-8, stored by an older version, no longer hides the sender's own event from `/sync` or
+  makes `GET /rooms/{roomId}/event/{eventId}` a 500 (ADR-0913).
+* With a federation worker, a federation path that does not decode to UTF-8 is `400 M_INVALID_PARAM` before it is
+  forwarded (ADR-0913).
+* `POST /join/{#alias}` reads at most 1 MiB of another server's answer, without the runtime lock, and keeps only the
+  `join_max_candidates` first valid server names of it. An answer whose room ID does not start with `!` or is over 255
+  bytes is malformed, 502 (ADR-0915).
 * `GET /hierarchy`, `GET /room_summary` and the federation hierarchy answer parse at most 1 MiB of stored events for a
   request and keep only the text of the answer; 200 large links took 470 MiB, and a few requests ended the server
   (ADR-0902).

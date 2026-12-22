@@ -115,6 +115,20 @@ SCENARIO("A viewer's unsigned fields are added to a client event", "[sync][unsig
             }
         }
 
+        WHEN("the stored transaction ID is not UTF-8, as a row of an older version can be")
+        {
+            store.client_txn_ids.front().txn_id = "txn-\xFF";
+            merovingian::database::rebuild_client_txn_index(store);
+            auto visibility = merovingian::sync::HistoryVisibility{store, bob};
+            auto viewer = merovingian::sync::ViewerEventUnsigned{store, visibility, bob, "D"};
+            auto const served = viewer.apply(message, value_of(R"({"type":"m.room.message"})"));
+
+            THEN("the sending device gets the event without the ID, and it can be serialised")
+            {
+                REQUIRE(text_of(served) == R"({"type":"m.room.message","unsigned":{"membership":"join"}})");
+            }
+        }
+
         WHEN("another device of the same user is served the event")
         {
             auto visibility = merovingian::sync::HistoryVisibility{store, bob};

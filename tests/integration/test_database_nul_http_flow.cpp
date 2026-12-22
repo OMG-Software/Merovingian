@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -12,6 +13,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/QueryParams.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
@@ -27,7 +29,10 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <optional>
 #include <stdexcept>
@@ -712,6 +717,267 @@ SCENARIO("Recognized join-server query parameters reject NUL without escaping ei
                         CHECK(response.status == 200U);
                     }
                 }
+            }
+        }
+    }
+}
+
+// Spec: appendices.md, "Canonical JSON" and RFC 8259 section 8.1: JSON is UTF-8. A handler stores what it decodes from
+// the request target and serves it back in JSON, so text that is not UTF-8 may not get past the dispatcher (ADR-0913).
+// The first case is the harmful one: a to-device type of the byte 0xFF made every sync of the recipient an empty body.
+SCENARIO("A request target that does not decode to UTF-8 is refused on every route that would store it",
+         "[database][homeserver][integration][security][utf8-http-admission]")
+{
+    GIVEN("a user with a room, a device and a running server")
+    {
+        namespace hs = merovingian::homeserver;
+        auto security = merovingian::config::SecurityConfig{};
+        security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
+        merovingian::tests::enable_token_registration(security);
+        auto started = hs::start_client_server(merovingian::config::Config{
+            merovingian::config::ServerConfig{}, merovingian::config::ListenersConfig{},
+            merovingian::tests::in_memory_database_config(), security, merovingian::config::ClientRateLimitsConfig{},
+            merovingian::config::LogModulesConfig{}});
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const owner = hs::register_local_user(runtime.homeserver, "utf8owner", "CorrectHorse7!",
+                                                   merovingian::tests::registration_token);
+        REQUIRE(owner.ok);
+        auto const session = hs::login_local_user_by_id(runtime.homeserver, owner.value, "UTF8DEV");
+        REQUIRE(session.ok);
+        auto const room = hs::create_room(runtime.homeserver, session.value);
+        REQUIRE(room.ok);
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const call = [&](std::string method, std::string target, std::string body) {
+            return hs::handle_client_server_request(
+                       runtime, {std::move(method), std::move(target), session.value, std::move(body)})
+                .response;
+        };
+        auto const client = std::string{"/_matrix/client/v3"};
+        auto const in_room = client + "/rooms/" + room.value;
+        auto const as_user = client + "/user/" + owner.value;
+        auto const to_device_body = R"({"messages":{")" + owner.value + R"(":{"UTF8DEV":{"k":"v"}}}})";
+
+        WHEN("each route that stores or compares a path component gets the byte 0xFF, a lone surrogate or a cut "
+             "sequence")
+        {
+            auto const before = nul_business_snapshot(store);
+            struct Route final
+            {
+                std::string method{};
+                std::string prefix{};
+                std::string suffix{};
+                std::string body{};
+            };
+            auto const routes = std::vector<Route>{
+                {"PUT",  client + "/sendToDevice/m.",                           "/txn",           to_device_body                          },
+                {"PUT",  client + "/sendToDevice/m.room_key/t",                 "",               to_device_body                          },
+                {"PUT",  in_room + "/send/m.",                                  "/txn",           R"({"body":"x"})"                       },
+                {"PUT",  in_room + "/send/m.room.message/t",                    "",               R"({"msgtype":"m.text","body":"x"})"    },
+                {"PUT",  in_room + "/state/org.example.",                       "/key",           "{}"                                    },
+                {"PUT",  in_room + "/state/org.example.type/k",                 "",               "{}"                                    },
+                {"PUT",  in_room + "/redact/$event/t",                          "",               "{}"                                    },
+                {"PUT",  as_user + "/account_data/org.example.",                "",               "{}"                                    },
+                {"PUT",  as_user + "/rooms/" + room.value + "/account_data/o.", "",               "{}"                                    },
+                {"PUT",  as_user + "/rooms/" + room.value + "/tags/u.",         "",               "{}"                                    },
+                {"PUT",  client + "/profile/" + owner.value + "/org.example.",  "",               R"({"org.example.":"x"})"               },
+                {"PUT",  client + "/directory/room/%23a",                       "%3Aexample.org", R"({"room_id":")" + room.value + R"("})"},
+                {"PUT",  client + "/room_keys/keys/!r",                         "/s?version=1",   "{}"                                    },
+                {"PUT",  client + "/devices/D",                                 "",               "{}"                                    },
+                {"PUT",  client + "/pushrules/global/room/!r",                  "",               R"({"actions":[]})"                     },
+                {"POST", client + "/join/!r",                                   "%3Aexample.org", "{}"                                    },
+                {"POST", client + "/knock/!r",                                  "%3Aexample.org", "{}"                                    },
+                {"GET",  "/_matrix/client/v1/media/download/example.org/m/f",   "",               {}                                      }
+            };
+
+            THEN("every one is 400 M_INVALID_PARAM and nothing is stored")
+            {
+                for (auto const& route : routes)
+                {
+                    for (auto const* bad : {"%FF", "%ED%A0%80", "%C3", "\xFF"})
+                    {
+                        auto const target = route.prefix + bad + route.suffix;
+                        CAPTURE(route.prefix, route.suffix);
+                        auto const response = call(route.method, target, route.body);
+                        CHECK(response.status == 400U);
+                        CHECK(response.body.find("M_INVALID_PARAM") != std::string::npos);
+                    }
+                }
+                CHECK((nul_business_snapshot(store) == before));
+                CHECK(store.to_device_messages.empty());
+                CHECK(store.account_data.empty());
+            }
+        }
+
+        WHEN("a query parameter of a Matrix route is not UTF-8")
+        {
+            auto const via = call("POST", client + "/join/!r%3Aexample.org?via=%FF", "{}");
+            auto const file_name = call("POST", "/_matrix/media/v3/upload?filename=%ED%A0%80", "bytes");
+
+            THEN("it is refused in the same way")
+            {
+                CHECK(via.status == 400U);
+                CHECK(via.body.find("M_INVALID_PARAM") != std::string::npos);
+                CHECK(file_name.status == 400U);
+                CHECK(file_name.body.find("M_INVALID_PARAM") != std::string::npos);
+            }
+        }
+
+        WHEN("the text is valid UTF-8 beyond ASCII")
+        {
+            auto const sent = call("PUT", client + "/sendToDevice/org.example.caf%C3%A9/%F0%9F%94%91", to_device_body);
+            auto const state = call("PUT", in_room + "/state/org.example.caf%C3%A9/%E2%82%AC", "{}");
+            auto const sync = call("GET", client + "/sync", {});
+
+            THEN("it is accepted, stored and served")
+            {
+                CHECK(sent.status == 200U);
+                CHECK(state.status == 200U);
+                CHECK(sync.status == 200U);
+                CHECK(sync.body.find("org.example.caf\xC3\xA9") != std::string::npos);
+            }
+        }
+
+        // The dispatcher hands these three to the local router as a new target, which that router decodes again.
+        WHEN("a room ID in the path is escaped twice, so that decoding it twice would name the user's room")
+        {
+            auto const twice = "%2521" + room.value.substr(1U);
+            auto const events_before = store.events.size();
+            auto const message = call("PUT", client + "/rooms/" + twice + "/send/m.room.message/twice-1",
+                                      R"({"msgtype":"m.text","body":"x"})");
+            auto const state = call("PUT", client + "/rooms/" + twice + "/state/org.example.type/k", "{}");
+            auto const join = call("POST", client + "/join/" + twice, "{}");
+
+            THEN("none of them reaches that room")
+            {
+                CHECK(message.status >= 400U);
+                CHECK(state.status >= 400U);
+                CHECK(join.status >= 400U);
+                CHECK(store.events.size() == events_before);
+            }
+        }
+    }
+}
+
+// Appendices, "Identifier Grammar", and Client-Server API, "Size limits": a user ID, a room ID, an event ID, a state
+// key and an event type are at most 255 bytes. Every stored row repeats the ID that names it, so each is judged before
+// anything is stored (ADR-0914). Key backup IDs and account data types are in test_key_backup_quota_flow.cpp.
+SCENARIO("A path component that is stored as part of a key is at most 255 bytes",
+         "[database][homeserver][integration][security][adr-0914]")
+{
+    GIVEN("an administrator with a room and a device, on a server with delayed events")
+    {
+        namespace hs = merovingian::homeserver;
+        auto security = merovingian::config::SecurityConfig{};
+        security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
+        merovingian::tests::enable_token_registration(security);
+        auto server = merovingian::config::ServerConfig{};
+        server.delayed_events.enabled = true;
+        auto started = hs::start_client_server(merovingian::config::Config{
+            server, merovingian::config::ListenersConfig{}, merovingian::tests::in_memory_database_config(), security,
+            merovingian::config::ClientRateLimitsConfig{}, merovingian::config::LogModulesConfig{}});
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const owner = hs::bootstrap_admin_user(runtime.homeserver, "keyowner", "CorrectHorse7!");
+        REQUIRE(owner.ok);
+        auto const session = hs::login_local_user_by_id(runtime.homeserver, owner.value, "KEYDEV");
+        REQUIRE(session.ok);
+        merovingian::tests::step_up_admin_token(runtime, session.value);
+        auto const room = hs::create_room(runtime.homeserver, session.value);
+        REQUIRE(room.ok);
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const call = [&](std::string method, std::string target, std::string body) {
+            return hs::handle_client_server_request(
+                       runtime, {std::move(method), std::move(target), session.value, std::move(body)})
+                .response;
+        };
+        // `lead` and `tail` are the fixed start and end of the part, for an ID that needs a grammar.
+        struct Part final
+        {
+            std::string method{};
+            std::string prefix{};
+            std::string lead{};
+            std::string tail{};
+            std::string suffix{};
+            std::string body{};
+            std::uint16_t refused{400U};
+            std::string errcode{"M_INVALID_PARAM"};
+            std::uint16_t accepted{200U};
+        };
+        auto const target_of = [](Part const& part, std::size_t length) {
+            return part.prefix +
+                   merovingian::core::percent_encode_path_component(
+                       part.lead + std::string(length - part.lead.size() - part.tail.size(), 'x') + part.tail) +
+                   part.suffix;
+        };
+        auto const client = std::string{"/_matrix/client/v3"};
+        auto const in_room = client + "/rooms/" + room.value;
+        auto const rules = client + "/admin/safety/policy_rules/";
+        auto const review = client + "/admin/safety/review/";
+        auto const to_device = R"({"messages":{")" + owner.value + R"(":{"KEYDEV":{"k":"v"}}}})";
+        auto const text = std::string{R"({"msgtype":"m.text","body":"x"})"};
+        auto const later = std::string{R"({"delay_ms":60000,"content":{}})"};
+        auto const deny = std::string{R"({"action":"deny","reason":"r"})"};
+
+        WHEN("each such part is 256 bytes long, then 255")
+        {
+            auto const parts = std::vector<Part>{
+                {"PUT", client + "/sendToDevice/", "m.", "", "/t1", to_device},
+                {"PUT", client + "/sendToDevice/m.x/", "t", "", "", to_device},
+                {"PUT", in_room + "/send/", "org.", "", "/t2", text, 413U, "M_TOO_LARGE"},
+                {"PUT", in_room + "/send/m.room.message/", "t", "", "", text},
+                {"PUT", in_room + "/redact/", "$", "", "/t3", "{}"},
+                {"PUT", in_room + "/redact/$event/", "t", "", "", "{}"},
+                {"PUT", in_room + "/state/", "org.", "", "/k", "{}", 413U, "M_TOO_LARGE"},
+                {"PUT", in_room + "/state/org.example.type/", "k", "", "", "{}", 413U, "M_TOO_LARGE"},
+                {"PUT", in_room + "/delayed_event/", "org.", "", "/t4", later, 413U, "M_TOO_LARGE"},
+                {"PUT", in_room + "/delayed_event/m.x/", "t", "", "", later},
+                {"POST", in_room + "/receipt/m.read/", "$", "", "", "{}"},
+                {"PUT", client + "/user/" + owner.value + "/rooms/" + room.value + "/tags/", "u.", "", "", "{}"},
+                {"PUT", client + "/pushrules/global/override/", "r", "", "", R"({"actions":[],"conditions":[]})"},
+                {"PUT", client + "/directory/room/", "#", ":example.org", "", R"({"room_id":")" + room.value + R"("})"},
+                {"POST", client + "/join/", "!", ":example.org", "", "{}", 400U, "M_INVALID_PARAM", 404U},
+                {"POST", client + "/join/", "#", ":example.org", "", "{}"},
+                {"POST", client + "/rooms/", "!", ":example.org", "/join", "{}", 400U, "M_INVALID_PARAM", 404U},
+                {"POST", client + "/knock/", "!", ":example.org", "", "{}", 400U, "M_INVALID_PARAM", 404U},
+                {"PUT", rules + "room/", "!", ":example.org", "", deny},
+                {"PUT", rules + "registration/", "@", ":example.org", "", deny},
+                {"PUT", rules + "federation/", "a", ".example.org", "", deny},
+                {"POST", review + "room/", "!r", ":example.org", "", R"({"reason":"r"})"},
+                {"POST", review + "federation_server/", "b", ".example.org", "", R"({"reason":"r"})"}
+            };
+
+            THEN("the longer is refused before anything is stored, and the shorter is not refused for its length")
+            {
+                for (auto const& part : parts)
+                {
+                    CAPTURE(part.prefix, part.suffix);
+                    auto const rows_before = nul_business_snapshot(store);
+                    auto const transactions_before = store.client_txn_ids.size();
+                    auto const rules_before = store.policy_rules.size();
+                    auto const refused = call(part.method, target_of(part, 256U), part.body);
+                    CHECK(refused.status == part.refused);
+                    CHECK(refused.body.find(part.errcode) != std::string::npos);
+                    CHECK((nul_business_snapshot(store) == rows_before));
+                    CHECK(store.client_txn_ids.size() == transactions_before);
+                    CHECK(store.policy_rules.size() == rules_before);
+
+                    auto const accepted = call(part.method, target_of(part, 255U), part.body);
+                    CHECK(accepted.status == part.accepted);
+                }
+            }
+        }
+
+        WHEN("an administrator blocks a media ID of 256 bytes, for which the specification has no limit")
+        {
+            auto const blocked = call("PUT", rules + "media/" + std::string(256U, 'm'), deny);
+            auto const reviewed = call("POST", review + "media/" + std::string(256U, 'n'), R"({"reason":"r"})");
+
+            THEN("both rules are stored, so no item is out of an administrator's reach")
+            {
+                CHECK(blocked.status == 200U);
+                CHECK(reviewed.status == 200U);
+                CHECK(store.policy_rules.size() == 2U);
             }
         }
     }

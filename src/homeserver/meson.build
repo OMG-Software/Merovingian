@@ -65,6 +65,7 @@ homeserver_sources = files(
   'PushRuleUnreadClassifier.cpp',
   'RemoteMediaFetchCoalescer.cpp',
   'RedactionService.cpp',
+  'RemoteAliasLookup.cpp',
   'RemoteTimestampEvent.cpp',
   'RoomPower.cpp',
   'RoomPowerJudge.cpp',

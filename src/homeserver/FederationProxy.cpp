@@ -4,6 +4,7 @@
 #include "merovingian/homeserver/FederationProxy.hpp"
 
 #include "merovingian/core/QueryParams.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
@@ -53,6 +54,15 @@ auto FederationProxy::handle(LocalHttpRequest const& request) -> LocalHttpRespon
         auto refused = LocalHttpResponse{};
         refused.status = 400U;
         refused.body = matrix_error("M_INVALID_PARAM", "request path must not contain NUL");
+        refused.errcode = "M_INVALID_PARAM";
+        return refused;
+    }
+    // The client dispatcher's rule (ADR-0913): text no JSON can carry is refused before a handler or worker decodes it.
+    if (!core::utf8_is_valid(core::percent_decode_path_component(encoded_path)))
+    {
+        auto refused = LocalHttpResponse{};
+        refused.status = 400U;
+        refused.body = matrix_error("M_INVALID_PARAM", "request path must be valid UTF-8");
         refused.errcode = "M_INVALID_PARAM";
         return refused;
     }

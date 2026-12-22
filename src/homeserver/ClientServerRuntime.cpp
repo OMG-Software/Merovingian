@@ -36,6 +36,7 @@
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/core/SyncRequest.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/crypto/Ed25519PublicKey.hpp"
@@ -67,6 +68,7 @@
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/events/EventSigner.hpp"
+#include "merovingian/events/Limits.hpp"
 #include "merovingian/events/StickyEvent.hpp"
 #include "merovingian/federation/DeviceDisplayNames.hpp"
 #include "merovingian/federation/EduIdempotenceWindow.hpp"
@@ -131,6 +133,8 @@
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
 #include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RegistrationValidationSession.hpp"
+#include "merovingian/homeserver/RemoteAlias.hpp"
+#include "merovingian/homeserver/RemoteAliasLookup.hpp"
 #include "merovingian/homeserver/RemoteDeviceListScope.hpp"
 #include "merovingian/homeserver/RemoteInviteResult.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchScope.hpp"
@@ -471,6 +475,8 @@ namespace
     {
         auto const& server_name = runtime.config.server().server_name;
         auto servers = std::vector<std::string>{};
+        // Views into the room's members, which do not change here.
+        auto seen = std::unordered_set<std::string_view>{};
         for (auto const& member : room.members)
         {
             auto const member_server = auth::user_id_server_name(member);
@@ -478,7 +484,7 @@ namespace
             {
                 continue;
             }
-            if (member_server != server_name && std::ranges::find(servers, member_server) == servers.end())
+            if (member_server != server_name && seen.insert(member_server).second)
             {
                 servers.emplace_back(member_server);
             }
@@ -924,6 +930,51 @@ namespace
             return std::nullopt;
         }
         return std::move(result.output);
+    }
+
+    // A copy of `value` in which every list named `events` lacks the entries the serialiser refuses, however deep the
+    // list is; `omitted` is raised by their number. For an answer that json_serialize_checked refused: one stored row
+    // the serialiser cannot write must cost the reader that row, not the whole answer (ADR-0913).
+    [[nodiscard]] auto without_unserialisable_events(canonicaljson::Value const& value,
+                                                     std::size_t& omitted) -> canonicaljson::Value
+    {
+        auto const* const object = std::get_if<canonicaljson::Object>(&value.storage());
+        if (object == nullptr)
+        {
+            return value;
+        }
+        auto kept = canonicaljson::Object{};
+        kept.reserve(object->size());
+        for (auto const& member : *object)
+        {
+            if (member.value == nullptr)
+            {
+                kept.push_back(member);
+                continue;
+            }
+            auto const* const events =
+                member.key == "events" ? std::get_if<canonicaljson::Array>(&member.value->storage()) : nullptr;
+            if (events == nullptr)
+            {
+                kept.push_back(json_member(member.key, without_unserialisable_events(*member.value, omitted)));
+                continue;
+            }
+            auto served = canonicaljson::Array{};
+            served.reserve(events->size());
+            for (auto const& event : *events)
+            {
+                if (json_serialize_checked(event).has_value())
+                {
+                    served.push_back(event);
+                }
+                else
+                {
+                    ++omitted;
+                }
+            }
+            kept.push_back(json_member(member.key, json_arr(std::move(served))));
+        }
+        return json_obj(std::move(kept));
     }
 
     // Spec (setProfileField): "the total profile MUST be under 64 KiB". A profile whose serialised
@@ -2072,9 +2123,23 @@ namespace
         return auth::identifier_server_name(room_alias);
     }
 
+    // Appends to `servers` each of `more` that is in neither yet, in order. One hashed look-up for each name.
+    auto append_new_servers(std::vector<std::string>& servers, std::vector<std::string> const& more) -> void
+    {
+        auto seen = std::unordered_set<std::string>{servers.begin(), servers.end()};
+        for (auto const& server : more)
+        {
+            if (seen.insert(server).second)
+            {
+                servers.push_back(server);
+            }
+        }
+    }
+
     [[nodiscard]] auto parse_join_servers_query(std::string_view query) -> std::optional<std::vector<std::string>>
     {
         auto servers = std::vector<std::string>{};
+        auto seen = std::unordered_set<std::string>{};
         while (!query.empty())
         {
             auto const amp = query.find('&');
@@ -2096,7 +2161,7 @@ namespace
                 return std::nullopt;
             }
             auto decoded = core::percent_decode_path_component(encoded_server);
-            if (!decoded.empty() && std::ranges::find(servers, decoded) == servers.end())
+            if (!decoded.empty() && seen.insert(decoded).second)
             {
                 servers.push_back(std::move(decoded));
             }
@@ -2108,8 +2173,10 @@ namespace
         -> std::vector<std::string>
     {
         auto servers = std::vector<std::string>{};
-        auto const add = [&servers](std::string_view server) {
-            if (!server.empty() && std::ranges::find(servers, server) == servers.end())
+        // Views into the configuration and the membership rows, which do not change here.
+        auto seen = std::unordered_set<std::string_view>{};
+        auto const add = [&servers, &seen](std::string_view server) {
+            if (!server.empty() && seen.insert(server).second)
             {
                 servers.emplace_back(server);
             }
@@ -2123,44 +2190,6 @@ namespace
             }
         }
         return servers;
-    }
-
-    struct DirectoryLookupResult final
-    {
-        bool ok{false};
-        std::string room_id{};
-        std::vector<std::string> servers{};
-    };
-
-    [[nodiscard]] auto parse_directory_lookup_response(std::string_view body) -> std::optional<DirectoryLookupResult>
-    {
-        auto const parsed = canonicaljson::parse_lossless(body);
-        auto const* object = parsed.error == canonicaljson::ParseError::none
-                                 ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
-                                 : nullptr;
-        if (object == nullptr)
-        {
-            return std::nullopt;
-        }
-        auto const* room_id = string_member(*object, "room_id");
-        auto const* servers_value = object_member(*object, "servers");
-        auto const* servers_array =
-            servers_value == nullptr ? nullptr : std::get_if<canonicaljson::Array>(&servers_value->storage());
-        if (room_id == nullptr || servers_array == nullptr)
-        {
-            return std::nullopt;
-        }
-        auto result = DirectoryLookupResult{};
-        result.ok = true;
-        result.room_id = *room_id;
-        for (auto const& entry : *servers_array)
-        {
-            if (auto const* server = std::get_if<std::string>(&entry.storage()); server != nullptr && !server->empty())
-            {
-                result.servers.push_back(*server);
-            }
-        }
-        return result;
     }
 
     [[nodiscard]] auto client_secret_is_valid(std::string_view client_secret) noexcept -> bool
@@ -4971,6 +5000,10 @@ namespace
                room_id.find('\0') == std::string_view::npos;
     }
 
+    // A join or knock through another server stores the room ID the client named, so its length is judged first
+    // (ADR-0914).
+    constexpr auto room_id_too_long_reason = std::string_view{"a room ID or alias is at most 255 bytes"};
+
     // Client Config, Server Behaviour: "Currently, this only includes m.fully_read and
     // m.push_rules." A client PUT of either is refused with 405 M_BAD_JSON.
     [[nodiscard]] auto account_data_type_is_server_managed(std::string_view type) noexcept -> bool
@@ -7661,7 +7694,7 @@ namespace
         auto const next_token =
             sync::StreamToken{sync_position, sync_position, advanced_sync_stream_id, store.stream_token_epoch};
 
-        auto const body = json_serialize(json_obj({
+        auto const answer = json_obj({
             json_member("next_batch", json_str(sync::encode_stream_token(next_token))),
             json_member("rooms", json_obj({
                                      json_member("join", json_obj(std::move(join_members))),
@@ -7678,11 +7711,33 @@ namespace
                                         })),
             json_member("device_one_time_keys_count", canonicaljson::Value{std::move(otk_counts)}),
             json_member("device_unused_fallback_key_types", json_arr(std::move(fallback_key_types))),
-        }));
+        });
+        // ADR-0913: a stored event the serialiser refuses is left out. The answer still carries `next_batch`, so the
+        // client acknowledges the event and a to-device one is deleted. The log says how many, never what they hold.
+        auto body = json_serialize_checked(answer);
+        if (!body.has_value())
+        {
+            auto omitted = std::size_t{0U};
+            body = json_serialize_checked(without_unserialisable_events(answer, omitted));
+            log_diagnostic("sync.response.events_omitted",
+                           {
+                               {"user",    std::string{user},                                       false},
+                               {"omitted", std::to_string(omitted),                                 false},
+                               {"served",  body.has_value() ? "true" : "false",                     false},
+                               {"reason",  "stored events that cannot be serialised were left out", false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        if (!body.has_value())
+        {
+            return DispatchResult{DispatchResult::Status::complete,
+                                  err(500U, "M_UNKNOWN", "the sync response could not be serialised"),
+                                  {}};
+        }
         // ADR-0450: only now, with the body built, are the members it carries recorded.
         lazy.record_sent(next_token);
         return DispatchResult{
-            DispatchResult::Status::complete, {200U, std::move(body)},
+            DispatchResult::Status::complete, {200U, *std::move(body)},
              {}
         };
     }
@@ -7943,9 +7998,13 @@ namespace
         if (ext.to_device.has_value())
         {
             auto events = canonicaljson::Array{};
-            for (auto& json : ext.to_device->events_json)
+            for (auto const& json : ext.to_device->events_json)
             {
-                events.push_back(parse_json(json));
+                // A stored message that is not JSON is left out, as GET /sync does: `{}` is no event (ADR-0913).
+                if (auto parsed = canonicaljson::parse_json(json); parsed.error == canonicaljson::ParseError::none)
+                {
+                    events.push_back(std::move(parsed.value));
+                }
             }
             auto td = canonicaljson::Object{};
             td.push_back(json_member("events", json_arr(std::move(events))));
@@ -9895,8 +9954,10 @@ namespace
         return existing == rt.devices.end() ? std::string{} : existing->display_name;
     }
 
-    auto normalize_device_key_object_for_client(ClientServerRuntime const& rt, canonicaljson::Object& device_object,
-                                                std::string_view user_id, std::string_view device_id) -> void
+    // `display_name` is the device's name when it has one. A caller with many devices reads the names once
+    // (`federation::DeviceDisplayNames`): this function never searches a device table.
+    auto normalize_device_key_object_for_client(canonicaljson::Object& device_object, std::string_view user_id,
+                                                std::string_view device_id, std::string_view display_name) -> void
     {
         set_object_member(device_object, "user_id", json_str(user_id));
         set_object_member(device_object, "device_id", json_str(device_id));
@@ -9946,7 +10007,6 @@ namespace
         {
             unsigned_object = *existing_unsigned;
         }
-        auto const display_name = runtime_device_display_name(rt, user_id, device_id);
         if (!display_name.empty() && string_member(unsigned_object, "device_display_name") == nullptr)
         {
             set_object_member(unsigned_object, "device_display_name", json_str(display_name));
@@ -10661,7 +10721,8 @@ namespace
         if (device_keys_object != nullptr)
         {
             auto normalized_device_keys = *device_keys_object;
-            normalize_device_key_object_for_client(rt, normalized_device_keys, user, device_id);
+            normalize_device_key_object_for_client(normalized_device_keys, user, device_id,
+                                                   runtime_device_display_name(rt, user, device_id));
             auto const serialized =
                 canonicaljson::serialize_canonical(canonicaljson::Value{std::move(normalized_device_keys)});
             if (serialized.error == canonicaljson::CanonicalJsonError::none &&
@@ -10858,6 +10919,10 @@ namespace
                 return err(400U, "M_BAD_JSON", "device_keys values must be device ID arrays");
             }
 
+            // Each device a list names is answered, or asked of its server, once however often the list repeats it: a
+            // device's keys are a document of up to 16 KiB, and the entry cap counts entries (ADR-0912).
+            auto seen_devices = std::unordered_set<std::string_view>{};
+
             // Remote users are proxied via federation key query.
             auto const user_server = std::string{auth::user_id_server_name(user_request.key)};
             if (!user_server.empty() && user_server != local_server)
@@ -10870,7 +10935,10 @@ namespace
                     {
                         return err(400U, "M_BAD_JSON", "device_keys entries must be device IDs");
                     }
-                    remote_device_ids.push_back(*requested_device_id);
+                    if (seen_devices.insert(*requested_device_id).second)
+                    {
+                        remote_device_ids.push_back(*requested_device_id);
+                    }
                 }
                 remote_by_server[user_server].emplace_back(user_request.key, std::move(remote_device_ids));
                 continue;
@@ -10888,7 +10956,9 @@ namespace
                             federation::published_device_keys(store, key, requesting_user, display_names);
                         if (device_object.has_value())
                         {
-                            normalize_device_key_object_for_client(rt, *device_object, user_request.key, key.device_id);
+                            normalize_device_key_object_for_client(
+                                *device_object, user_request.key, key.device_id,
+                                display_names.find(user_request.key, key.device_id).value_or(std::string_view{}));
                             devices.push_back(json_member(key.device_id, json_obj(std::move(*device_object))));
                         }
                         return true;
@@ -10903,6 +10973,10 @@ namespace
                     {
                         return err(400U, "M_BAD_JSON", "device_keys entries must be device IDs");
                     }
+                    if (!seen_devices.insert(*requested_device_id).second)
+                    {
+                        continue;
+                    }
                     auto const key = database::find_device_key(store, user_request.key, *requested_device_id);
                     if (!key.has_value())
                     {
@@ -10913,7 +10987,9 @@ namespace
                     {
                         continue;
                     }
-                    normalize_device_key_object_for_client(rt, *device_object, user_request.key, *requested_device_id);
+                    normalize_device_key_object_for_client(
+                        *device_object, user_request.key, *requested_device_id,
+                        display_names.find(user_request.key, *requested_device_id).value_or(std::string_view{}));
                     devices.push_back(json_member(*requested_device_id, json_obj(std::move(*device_object))));
                 }
             }
@@ -14871,6 +14947,16 @@ namespace
         return scope == "registration" || scope == "federation" || scope == "media" || scope == "room";
     }
 
+    // A room ID, a user ID and a server name are at most 255 bytes (ADR-0914). The specification gives a media ID no
+    // limit, and an administrator must be able to block every item, so only the request line limits that one.
+    [[nodiscard]] auto policy_entity_is_too_long(std::string_view entity, bool is_media) noexcept -> bool
+    {
+        return !is_media && entity.size() > events::max_id_length_bytes;
+    }
+
+    constexpr auto policy_entity_too_long_reason =
+        std::string_view{"a room ID, user ID or server name is at most 255 bytes"};
+
     [[nodiscard]] auto is_valid_policy_rule_action(std::string_view action) noexcept -> bool
     {
         return action == "allow" || action == "deny" || action == "quarantine" || action == "lock_account" ||
@@ -14926,6 +15012,21 @@ namespace
             }
         }
         return false;
+    }
+
+    // ADR-0914: true when a /keys/signatures/upload body names a target user or a key by more than
+    // `max_uploaded_key_id_bytes`. Every row of the upload repeats the user ID, and memory holds each ID three times.
+    [[nodiscard]] auto signature_upload_has_overlong_id(std::string_view body) -> bool
+    {
+        auto const too_long = [](canonicaljson::ObjectMember const& member) {
+            return member.key.size() > max_uploaded_key_id_bytes;
+        };
+        auto const parsed = parsed_json_object(body);
+        return parsed.has_value() && std::ranges::any_of(*parsed, [&too_long](canonicaljson::ObjectMember const& user) {
+                   auto const* const keys =
+                       user.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&user.value->storage());
+                   return too_long(user) || (keys != nullptr && std::ranges::any_of(*keys, too_long));
+               });
     }
 
     // CSAZ-10: true when storing the signatures in a /keys/signatures/upload
@@ -15818,6 +15919,13 @@ namespace
         {
             if (auto const refusal = oauth_session_uia_refusal(rt, req.access_token); refusal.has_value())
             {
+                // Before the approval is taken: this stage can complete with no `auth` in the body (ADR-0799), so a
+                // body that is no JSON object would pass it and be read as one below. The password stage cannot be
+                // completed without a body, and answers such a request with its challenge.
+                if (!cs_body.has_value())
+                {
+                    return err(400U, "M_BAD_JSON", "the request body must be a JSON object");
+                }
                 auto const stage = oauth_cross_signing_reset_stage(rt, req, user, device_id, cs_body);
                 if (!stage.has_value())
                 {
@@ -16024,6 +16132,49 @@ namespace
         }
     }
 
+    // ADR-0914: true when a PUT of backup sessions names a room or a session by more than `max_uploaded_key_id_bytes`,
+    // in the path or in the body. Every row of a room repeats the room ID.
+    [[nodiscard]] auto key_backup_put_has_overlong_id(auth::KeyApiEndpoint endpoint,
+                                                      LocalHttpRequest const& req) -> bool
+    {
+        auto const too_long = [](std::string_view id) {
+            return id.size() > max_uploaded_key_id_bytes;
+        };
+        auto const names_too_long_session = [&too_long](canonicaljson::Object const& holder) {
+            auto const* const sessions = object_member_as_object(holder, "sessions");
+            return sessions != nullptr &&
+                   std::ranges::any_of(*sessions, [&too_long](canonicaljson::ObjectMember const& session) {
+                       return too_long(session.key);
+                   });
+        };
+        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup ||
+            endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
+        {
+            auto const path = room_key_backup_path_parts(req.target);
+            if (path.has_value() &&
+                (too_long(path->room_id) || (path->session_id.has_value() && too_long(*path->session_id))))
+            {
+                return true;
+            }
+        }
+        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
+        {
+            auto const body = parsed_json_object(req.body);
+            return body.has_value() && names_too_long_session(*body);
+        }
+        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_batch)
+        {
+            auto const body = parsed_json_object(req.body);
+            auto const* const rooms = body.has_value() ? object_member_as_object(*body, "rooms") : nullptr;
+            return rooms != nullptr && std::ranges::any_of(*rooms, [&](canonicaljson::ObjectMember const& room) {
+                       auto const* const holder =
+                           room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
+                       return too_long(room.key) || (holder != nullptr && names_too_long_session(*holder));
+                   });
+        }
+        return false;
+    }
+
     // ADR-0606: true when a PUT of sessions would leave the user holding more than
     // `max_key_backup_sessions_per_user`. Counts only the sessions the request would ADD: one already held in this
     // version is replaced (or kept) in place, so re-uploading a backup is never refused. Each offered session costs
@@ -16129,6 +16280,12 @@ namespace
         if (current_version == nullptr || current_version->version != session_ver)
         {
             return wrong_room_keys_version_response(rt.homeserver.database.persistent_store, user);
+        }
+        if (key_backup_put_has_overlong_id(route.endpoint, req))
+        {
+            return err(400U, "M_INVALID_PARAM",
+                       "a room ID and a session ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
+                           " bytes each");
         }
         if (key_backup_put_has_oversized_session(route.endpoint, req))
         {
@@ -16241,6 +16398,12 @@ namespace
         case auth::KeyApiEndpoint::upload_cross_signing_keys:
             return handle_upload_cross_signing_keys(rt, route, user, device_id, req);
         case auth::KeyApiEndpoint::upload_signatures:
+            if (signature_upload_has_overlong_id(req.body))
+            {
+                return err(400U, "M_INVALID_PARAM",
+                           "a user ID and a key ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
+                               " bytes each");
+            }
             if (signature_upload_has_oversized_key(req.body))
             {
                 return err(400U, "M_TOO_LARGE",
@@ -16457,6 +16620,10 @@ namespace
                 return err(400U, "M_INVALID_PARAM",
                            "policy rule scope must be registration, federation, media, or room");
             }
+            if (policy_entity_is_too_long(path->entity, path->scope == "media"))
+            {
+                return err(400U, "M_INVALID_PARAM", policy_entity_too_long_reason);
+            }
             auto const rule = database::PersistentPolicyRule{
                 path->scope + ':' + path->entity, path->scope, path->entity, body->action, body->reason,
             };
@@ -16506,6 +16673,10 @@ namespace
         if (!review.has_value())
         {
             return err(400U, "M_BAD_JSON", "admin review body must be Matrix JSON");
+        }
+        if (policy_entity_is_too_long(review->target_id, review->target == trust_safety::ReviewTarget::media))
+        {
+            return err(400U, "M_INVALID_PARAM", policy_entity_too_long_reason);
         }
         auto const outcome = apply_admin_review(rt.homeserver, admin_user, review->target, review->target_id, req.body);
         if (outcome.status == 200U)
@@ -22612,6 +22783,11 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 // The transaction ID is scoped to this endpoint and target, so the same txnId used
                 // on /send, or to redact another event, is a different request.
                 auto const txn_scope = std::string{"redact/"} + redact->event_id;
+                // Both are stored in the idempotency record (ADR-0914).
+                if (client_txn_part_is_too_long(redact->event_id))
+                {
+                    return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "the event ID is at most 255 bytes");
+                }
                 if (client_txn_part_is_too_long(redact->txn_id))
                 {
                     return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "the transaction ID is at most 255 bytes");
@@ -22648,7 +22824,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 }
                 auto rewritten = req;
                 rewritten.method = "POST";
-                rewritten.target = "/_matrix/client/v3/rooms/" + redact->room_id + "/send";
+                rewritten.target =
+                    "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(redact->room_id) + "/send";
                 rewritten.body = json_serialize(json_obj({
                     json_member("type", json_str("m.room.redaction")),
                     json_member("content", *content),
@@ -22743,7 +22920,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                                                {"event_type", path->event_type, false}
                 });
                 rewritten.method = "POST";
-                rewritten.target = "/_matrix/client/v3/rooms/" + path->room_id + "/send";
+                rewritten.target =
+                    "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(path->room_id) + "/send";
                 rewritten.body = *event_body;
                 rewritten.origin_server_ts = massaged.value;
                 if (sticky.duration_ms.has_value())
@@ -22828,7 +23006,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                                                 {"state_key",  path->state_key,  false}
                 });
                 rewritten.method = "POST";
-                rewritten.target = "/_matrix/client/v3/rooms/" + path->room_id + "/send";
+                rewritten.target =
+                    "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(path->room_id) + "/send";
                 rewritten.body = *event_body;
                 rewritten.origin_server_ts = massaged.value;
                 auto const result = wrap(call_local(rewritten), "event_id");
@@ -22847,6 +23026,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             suffix.substr(suffix.size() - join_s.size()) == join_s)
         {
             auto const room_id = core::percent_decode_path_component(suffix.substr(0U, suffix.size() - join_s.size()));
+            if (room_id.size() > events::max_id_length_bytes)
+            {
+                return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", room_id_too_long_reason);
+            }
             log_diagnostic("room.join.dispatch",
                            {
                                {"actor",   *user,                                            false},
@@ -24195,7 +24378,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             }
             auto tombstone_req = req;
             tombstone_req.method = "POST";
-            tombstone_req.target = "/_matrix/client/v3/rooms/" + room_id + "/send";
+            // Encoded, because the local router decodes the path again (ADR-0913).
+            tombstone_req.target = "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(room_id) + "/send";
             tombstone_req.body = *tombstone_body;
             // The power check above can be overtaken by a power-levels change while create_room
             // ran unlocked; the upgrade is reported as failed then, not as a success that left
@@ -24251,7 +24435,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             {
                 auto closing_req = req;
                 closing_req.method = "POST";
-                closing_req.target = "/_matrix/client/v3/rooms/" + room_id + "/send";
+                closing_req.target =
+                    "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(room_id) + "/send";
                 closing_req.body =
                     event_body_from_content("m.room.power_levels", *closed, std::string{""}).value_or("");
                 if (auto const closing = call_local(closing_req); closing.status != 200U)
@@ -24520,6 +24705,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "room id or alias must not be empty");
         }
         auto const decoded_room_segment = core::percent_decode_path_component(room_segment);
+        if (decoded_room_segment.size() > events::max_id_length_bytes)
+        {
+            return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", room_id_too_long_reason);
+        }
         auto resolved_room_id = decoded_room_segment;
         auto parsed_via_servers = parse_join_servers_query(join_query);
         if (!parsed_via_servers.has_value())
@@ -24540,13 +24729,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                     return dispatch_err(req, rt, 404U, "M_NOT_FOUND", "room alias not found");
                 }
                 resolved_room_id = found->room_id;
-                for (auto const& server : room_servers_for_alias(rt, found->room_id))
-                {
-                    if (std::ranges::find(resolved_via_servers, server) == resolved_via_servers.end())
-                    {
-                        resolved_via_servers.push_back(server);
-                    }
-                }
+                append_new_servers(resolved_via_servers, room_servers_for_alias(rt, found->room_id));
             }
             else if (!alias_server.empty())
             {
@@ -24560,42 +24743,20 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 }
                 auto const proxy_deadline = effective_client_outbound_deadline(
                     rt.homeserver, rt.homeserver.client_outbound_proxy_policy.directory_deadline_seconds);
-                wire_federation_callbacks(rt.homeserver);
-                auto const signing_key = ensure_runtime_server_signing_key(rt.homeserver);
-                auto const key_id = signing_key.has_value() ? signing_key->key_id : std::string{};
-                auto secret = core::SecretBuffer{rt.homeserver.database.signing_secret_key.bytes()};
-                auto const target = std::string{"/_matrix/federation/v1/query/directory?room_alias="} +
-                                    core::percent_encode_path_component(decoded_room_segment);
-                auto const tx =
-                    federation::make_outbound_transaction(std::string{alias_server}, "GET", target, our_server, {});
-                auto const [ok, body] = [&] {
-                    auto const released = merovingian::homeserver::RuntimeLockRelease{guard};
-                    // Unverified (ADR-0349): the room ID and via servers are the remote server's word.
-                    return perform_bounded_outbound_call(rt.homeserver, OutboundAnswerTrust::unverified, {}, tx, key_id,
-                                                         std::move(secret), "room.join.alias_lookup_failed",
-                                                         proxy_deadline);
-                }();
-                if (!ok)
+                auto const directory =
+                    look_up_remote_alias(rt.homeserver, guard, alias_server, decoded_room_segment, proxy_deadline);
+                if (!directory.failure.empty())
                 {
-                    return dispatch_err(req, rt, 502U, "M_UNKNOWN", "Failed to resolve room alias on remote server");
+                    return dispatch_err(req, rt, 502U, "M_UNKNOWN", directory.failure);
                 }
-                auto const directory = parse_directory_lookup_response(body);
-                if (!directory.has_value() || !directory->ok || directory->room_id.empty())
-                {
-                    return dispatch_err(req, rt, 502U, "M_UNKNOWN", "Remote server returned malformed room alias data");
-                }
-                resolved_room_id = directory->room_id;
-                for (auto const& server : directory->servers)
-                {
-                    if (std::ranges::find(resolved_via_servers, server) == resolved_via_servers.end())
-                    {
-                        resolved_via_servers.push_back(server);
-                    }
-                }
+                resolved_room_id = directory.room_id;
+                append_new_servers(resolved_via_servers, directory.servers);
             }
         }
         auto rewritten = req;
-        rewritten.target = std::string{"/_matrix/client/v3/rooms/"} + resolved_room_id + "/join";
+        // Encoded, because the local router decodes the path again: an ID holding `%FF` or `?` must stay that ID.
+        rewritten.target =
+            "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(resolved_room_id) + "/join";
         if (!resolved_via_servers.empty())
         {
             auto first = true;
@@ -24641,6 +24802,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (room_id.empty())
         {
             return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "room id or alias must not be empty");
+        }
+        if (room_id.size() > events::max_id_length_bytes)
+        {
+            return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", room_id_too_long_reason);
         }
         // The servers to knock through: `via`, and the pre-v1.12 `server_name`, as
         // /join takes them (ADR-0243).
@@ -24863,6 +25028,12 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                     {
                         return dispatch_err(req, rt, 405U, "M_BAD_JSON",
                                             "cannot set " + type + " through the account data API");
+                    }
+                    if (type.size() > max_account_data_type_bytes)
+                    {
+                        return dispatch_err(req, rt, 400U, "M_INVALID_PARAM",
+                                            "an account data type may be at most " +
+                                                std::to_string(max_account_data_type_bytes) + " bytes");
                     }
                     // Spec: 400 "The request body is not a JSON object", M_NOT_JSON when it
                     // is not JSON at all, M_BAD_JSON when it is JSON of another kind (R11).
@@ -25330,6 +25501,33 @@ namespace
         });
     }
 
+    // Why no handler may decode `target`, or empty. The one check of the text a client puts in a request target, for
+    // every route the client-server dispatcher serves: a handler stores and compares what it decodes, and all of it
+    // ends up in JSON, whose strings are UTF-8 (ADR-0913).
+    //
+    // The path must hold no NUL (DB-6) and decode to valid UTF-8. So must the query of a Matrix route; the server's own
+    // pages (`/_merovingian/`) read theirs strictly and answer with a page. Judging the whole path, or the whole query,
+    // judges each component: `/`, `&` and `=` are ASCII, so no UTF-8 sequence and no escape reaches across one.
+    [[nodiscard]] auto undecodable_target_reason(std::string_view target) -> std::string_view
+    {
+        auto const query_start = target.find('?');
+        auto const path = target.substr(0U, query_start);
+        if (core::path_component_contains_nul(path))
+        {
+            return "request path must not contain NUL";
+        }
+        if (!core::utf8_is_valid(core::percent_decode_path_component(path)))
+        {
+            return "request path must be valid UTF-8";
+        }
+        if (query_start != std::string_view::npos && path.starts_with("/_matrix/") &&
+            !core::utf8_is_valid(core::percent_decode(target.substr(query_start + 1U))))
+        {
+            return "query parameters must be valid UTF-8";
+        }
+        return {};
+    }
+
     auto dispatch_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
                                         ClientServerDispatchOptions const& options) -> DispatchResult;
 
@@ -25353,12 +25551,12 @@ namespace
                                         ClientServerDispatchOptions const& options) -> DispatchResult
     {
         auto const path = std::string_view{req.target}.substr(0U, req.target.find('?'));
-        if (core::path_component_contains_nul(path))
+        if (auto const reason = undecodable_target_reason(req.target); !reason.empty())
         {
             // Refuse before any decoder or handler runs, without catching unrelated
             // invalid_argument failures or reflecting the untrusted target (DB-6).
             auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-            auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
+            auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", reason);
             apply_cors_headers(req, result.response, rt.cors);
             return result;
         }

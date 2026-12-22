@@ -52,6 +52,10 @@ struct ClientServerStartResult;
 inline constexpr std::size_t max_tag_name_bytes{255U};
 inline constexpr std::size_t max_tags_per_room{100U};
 inline constexpr std::size_t max_tag_value_bytes{1024U};
+// The longest `type` PUT .../account_data/{type} stores; a longer one is 400 M_INVALID_PARAM. The row's byte limit does
+// not count the type, and the type is repeated in every sync that carries the row. The spec sets no limit; 255 bytes is
+// the one it sets for an event's `type` and for a tag's name (ADR-0914).
+inline constexpr std::size_t max_account_data_type_bytes{255U};
 
 struct ClientServerRuntime final
 {
