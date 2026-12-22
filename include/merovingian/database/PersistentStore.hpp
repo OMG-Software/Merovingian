@@ -21,6 +21,7 @@
 #include "merovingian/database/MigrationValidationResult.hpp"
 #include "merovingian/database/MissingEventReferences.hpp"
 #include "merovingian/database/OAuthTables.hpp"
+#include "merovingian/database/OneTimeKeyClaim.hpp"
 #include "merovingian/database/PersistentAccessToken.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentAdminAction.hpp"
@@ -530,6 +531,9 @@ struct PersistentStore final
     // record_device_list_changes, rebuilt after hydration. A replaced pair's row is erased by moving the last row into
     // its place, so the vector has no order.
     RowGroupIndex device_list_observer_index{};
+    // Positions of the row of each (observer, subject) pair (ADR-0898), kept beside the observer index, same trust
+    // rule: record_device_list_changes finds the row it replaces here.
+    RowGroupIndex device_list_pair_index{};
     ExaminedRows device_list_rows_examined{};
     std::vector<PersistentPresence> presence_states{};
     // Position in `presence_states` of each user's row (ADR-0659), same trust rule. Rows are only appended or edited in
@@ -1301,8 +1305,19 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 [[nodiscard]] auto find_device_key(PersistentStore const& store, std::string_view user_id, std::string_view device_id)
     -> std::optional<PersistentDeviceKey>;
 [[nodiscard]] auto store_one_time_key(PersistentStore& store, PersistentOneTimeKey key) -> bool;
+// Stores every one-time and fallback key of one `POST /keys/upload` in ONE backend transaction (ADR-0901): either all
+// are durable and mirrored in memory, or none are. A one-time key replaces the row with its key ID; a fallback key
+// replaces every fallback key of its algorithm the device holds, and of two in the batch for one algorithm the later is
+// kept. False, with nothing written, when a key has no ID or an invalid payload. Empty lists write nothing.
+[[nodiscard]] auto store_uploaded_keys(PersistentStore& store, std::vector<PersistentOneTimeKey> one_time_keys,
+                                       std::vector<PersistentFallbackKey> fallback_keys) -> bool;
 [[nodiscard]] auto claim_one_time_key(PersistentStore& store, std::string_view user_id, std::string_view device_id,
                                       std::string_view algorithm = {}) -> std::optional<PersistentOneTimeKey>;
+// Claims one one-time key for each entry of one `POST /keys/claim`, in ONE backend transaction (ADR-0901). The result
+// has one element for each claim, in order: the key, or nullopt when the device has no key of that algorithm left. Two
+// claims never get the same key. When the commit fails every element is nullopt and every key is still stored.
+[[nodiscard]] auto claim_one_time_keys(PersistentStore& store, std::vector<OneTimeKeyClaim> const& claims)
+    -> std::vector<std::optional<PersistentOneTimeKey>>;
 // The algorithm part of a fallback key ID: up to and including its first ':', or the whole ID when it has none. A
 // device holds one fallback key per value of this; store_fallback_key replaces by it and the upload cap counts it
 // (GHSA-3p9g-gpvx-2cx9, ADR-0594), so both must use this one function.
@@ -1608,8 +1623,9 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
 [[nodiscard]] auto record_device_list_change(PersistentStore& store, PersistentDeviceListChange change) -> bool;
 // Records many changes as one unit: every change is validated first (any invalid
 // one rejects the whole batch), the rows share ONE newly allocated stream
-// position, and all writes go to the backend in a single transaction. An empty
-// batch succeeds without touching the sync stream.
+// position, and all writes, the position's watermark included, go to the backend
+// in a single transaction. An empty batch succeeds without touching the sync
+// stream.
 [[nodiscard]] auto record_device_list_changes(PersistentStore& store, std::vector<PersistentDeviceListChange> changes)
     -> bool;
 // Calls `visit` with every device-list change row `observer` holds, in no particular order, through the observer

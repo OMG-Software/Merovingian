@@ -30,6 +30,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `RegistrationTokenStore.cpp` | `store_registration_token` (deletes dead rows and inserts one in one transaction, `full` at the cap, never evicts a live row), `set_registration_token_uses` and `delete_registration_token`; each takes an optional audit row committed in the same transaction |
 | `RegistrationTokenRowText.cpp` | `parse_registration_token_row`, the strict reading both loaders use; a bad row is skipped and counted (`registration_token_rows_skipped_at_load`), never repaired |
 | `StrictDecimal.cpp` | `parse_strict_u64`: one or more decimal digits that fit 64 bits, nothing else. Shared by the row readers of delayed events, LiveKit delegations and registration tokens |
+| `StoredRowRepair.cpp` | `stored_row_repairs`: the rules (a count and a DELETE each) both backends apply at every start, before a table is read, for rows of earlier versions that do harm once loaded (ADR-0899) |
 | `StickyEventRowText.cpp` | `parse_sticky_event_row` and `parse_sticky_duration_ms`, the strict readings both loaders use; a bad row is skipped and counted (`sticky_event_rows_skipped_at_load`), never repaired |
 | `OAuthStore.cpp` | The OAuth 2.0 store functions and their caps (`max_oauth_client_metadata_bytes` 16 KiB, `max_oauth_scope_bytes` 2048, `max_oauth_client_id_bytes` 128): insert-or-keep clients, the once-a-day touch, delete a set of clients, sessionless clients oldest first, and the session row's prepare/remember pair |
 | `EventTable.cpp` | `EventTable`, the in-memory mirror of the `events` table with its indexes by event ID, stream order, room and stream order, room and time, and relation target (ADR-0215, ADR-0300, ADR-0430, ADR-0435) |
@@ -151,7 +152,9 @@ change to what a reload rewrites goes in both the snapshot and the swap, and the
 state.size()` and the row a position names still matches. Every code path that appends to or erases from `state`
 calls `note_state_row_appended` or `rebuild_state_index` (the two writers in `PersistentStore.cpp`, `reload_room`,
 and both hydration paths) or, for a deletion, goes through `remove_current_state_rows` (ADR-0615); a new one must too. Do not scan `state` for one key or one room in a handler.
-Both readers add the rows they look at to `state_rows_examined`; tests prove a handler's state reads with it.
+Both readers add the rows they look at to `state_rows_examined`; tests prove a handler's state reads with it. The writers
+find the row they replace through `current_state_row`, which counts there too: never with a scan of `state`, because a
+join stores one event for each member of the room.
 
 ## The state change log (ADR-0827)
 
@@ -422,3 +425,34 @@ current row count, rebuilt by their writer when found out of step and by `rebuil
 for a change in place: never turn the const accessor's pointer back into a position), never by looping the vector in a request. `record_device_list_changes` replaces a pair's row by erasing it (the last row moves into the gap, so the
 vector has no order) and appending the new one. Tests prove cost with `device_list_rows_examined`, `filter_rows_examined`
 and `presence_rows_examined`.
+
+`device_list_pair_index` (ADR-0898) finds the row a change replaces. The DELETE names the whole primary key
+(`stream_id, observer_user_id, subject_user_id`): the table has no other index, so a statement that names the pair alone
+reads every row.
+
+## What an event's graph rows hold (ADR-0897)
+
+`prev_event_ids`, `auth_event_ids` and `signatures` are text a peer chose, and only the sender's signature is verified.
+Every writer of an event calls `keep_storable_event_relations` before it builds a statement: entries a row cannot hold and
+repeated ones are left out, and the event is stored. Never refuse an event for them. `events.json` keeps them all.
+
+## Harmful rows of earlier versions (ADR-0899)
+
+`StoredRowRepair.cpp` holds the rules that each `open_*_persistent_store` applies in the main process after the
+migrations and before the first table is read: it counts first and writes only when a rule matches. Add a rule there when
+a writer begins to refuse something that does harm once it is loaded. A rule must never match a row a current writer
+stores, measures bytes, binds its values, and logs a count only.
+
+## One request, one transaction (ADR-0652, ADR-0901)
+
+A handler collects the rows of its request and calls the batch function once: `store_uploaded_keys`, `claim_one_time_keys`,
+`enqueue_to_device_messages`, `record_device_list_changes`, `store_receipts`. Tests count commits with `committed_transaction_count`.
+
+A batch takes its stream positions from one `SyncPositions` and commits through it. That object writes the counter in the
+batch, and writes it alone when the batch is refused: a client may already hold a token at those positions, and a restart
+must not give them out again (ADR-0315). Never change `next_sync_stream_id` in another way, and add a new batch function to
+`tests/support/RefusedSyncBatch.hpp`. `allocate_sync_stream_id` is a commit of its own; do not call it for each row.
+
+## The database's encoding (ADR-0900)
+
+`open_postgresql_connection` refuses a database whose `server_encoding` is not `UTF8`. Open every connection through it.

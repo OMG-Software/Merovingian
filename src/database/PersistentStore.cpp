@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/GenericHash.hpp"
 #include "merovingian/database/AdminTotpRowText.hpp"
@@ -17,6 +18,7 @@
 #include "merovingian/database/Migration.hpp"
 #include "merovingian/database/MissingEventReferences.hpp"
 #include "merovingian/database/OAuthStore.hpp"
+#include "merovingian/database/OneTimeKeyClaim.hpp"
 #include "merovingian/database/PersistentAccessToken.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentAdminAction.hpp"
@@ -100,6 +102,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <ranges>
 #include <set>
 #include <span>
 #include <stdexcept>
@@ -160,6 +163,18 @@ namespace
             return false;
         }
         return true;
+    }
+
+    // The write of the sync counter's high-water mark. A batch that takes positions carries one, so the positions and
+    // the rows that use them commit together (ADR-0652).
+    [[nodiscard]] auto sync_stream_watermark_statement(std::uint64_t watermark) -> PreparedStatement
+    {
+        return record_statement("upsert_sync_stream_watermark",
+                                "INSERT INTO sync_stream_watermark (singleton, watermark) VALUES (1, $1) "
+                                "ON CONFLICT (singleton) DO UPDATE SET watermark = excluded.watermark",
+                                {
+                                    {std::to_string(watermark), false}
+        });
     }
 
     [[nodiscard]] auto token_is_hash(std::string_view token_hash) noexcept -> bool
@@ -374,6 +389,52 @@ namespace
     [[nodiscard]] auto public_value(std::string_view value) -> BoundValue
     {
         return {std::string{value}, false};
+    }
+
+    // The longest name, key ID, signature or event ID a graph row holds. The spec bounds server names, key IDs and
+    // event IDs at 255 bytes (appendices, "Identifier Grammar"), and an Ed25519 signature is 86 base64 characters.
+    constexpr auto max_graph_value_bytes = std::size_t{255U};
+
+    // Printable ASCII without a space, 1 to 255 bytes: every server name, key ID and base64 signature is, and both
+    // backends take any such text whatever the database's encoding.
+    [[nodiscard]] auto signature_value_is_storable(std::string_view value) noexcept -> bool
+    {
+        return !value.empty() && value.size() <= max_graph_value_bytes &&
+               std::ranges::all_of(value, [](char character) {
+                   return character > ' ' && character <= '~';
+               });
+    }
+
+    [[nodiscard]] auto referenced_event_id_is_storable(std::string_view event_id) noexcept -> bool
+    {
+        return !event_id.empty() && event_id.size() <= max_graph_value_bytes &&
+               event_id.find('\0') == std::string_view::npos && core::utf8_is_valid(event_id);
+    }
+
+    auto keep_storable_event_ids(std::vector<std::string>& event_ids) -> void
+    {
+        auto seen = std::set<std::string>{};
+        std::erase_if(event_ids, [&seen](std::string const& event_id) {
+            return !referenced_event_id_is_storable(event_id) || !seen.insert(event_id).second;
+        });
+    }
+
+    // Leaves in the event's relations only what its graph rows can hold (ADR-0897). A peer writes these lists: of the
+    // signatures only the sending server's is verified, so any other entry is junk its author chose, and an ID may be
+    // repeated. A row the backend refuses would fail the whole transaction, and with it an event that is valid. What is
+    // dropped names no key and no event this server can hold; `event.json` keeps every entry. Both writers call this
+    // before they build a statement, so the statements, the rows in memory and the event in memory agree.
+    auto keep_storable_event_relations(PersistentEvent& event) -> void
+    {
+        keep_storable_event_ids(event.prev_event_ids);
+        keep_storable_event_ids(event.auth_event_ids);
+        auto seen = std::set<std::pair<std::string, std::string>>{};
+        std::erase_if(event.signatures, [&seen](events::EventSignature const& signature) {
+            return !signature_value_is_storable(signature.server_name) ||
+                   !signature_value_is_storable(signature.key_id) ||
+                   !signature_value_is_storable(signature.signature) ||
+                   !seen.emplace(signature.server_name, signature.key_id).second;
+        });
     }
 
     auto append_event_graph_statements(std::vector<PreparedStatement>& statements, PersistentEvent const& event) -> void
@@ -910,11 +971,19 @@ namespace
     {
         return row.user_id;
     }
-    auto sync_device_list_index(PersistentStore& store) -> void
+    [[nodiscard]] auto device_list_pair_group_of(PersistentDeviceListChange const& row) -> std::string
+    {
+        return composite_key({row.observer_user_id, row.subject_user_id});
+    }
+    auto sync_device_list_indexes(PersistentStore& store) -> void
     {
         if (!store.device_list_observer_index.in_step(store.device_list_changes.size()))
         {
             store.device_list_observer_index.rebuild(store.device_list_changes, device_list_observer_group_of);
+        }
+        if (!store.device_list_pair_index.in_step(store.device_list_changes.size()))
+        {
+            store.device_list_pair_index.rebuild(store.device_list_changes, device_list_pair_group_of);
         }
     }
     auto sync_filter_index(PersistentStore& store) -> void
@@ -1049,6 +1118,28 @@ namespace
             rows.pop_back();
             store.to_device_recipient_index.erase_swap(position, erased_recipient, last_recipient, old_count);
             store.to_device_user_index.erase_swap(position, erased_user, last_user, old_count);
+        }
+    }
+
+    // The same for `device_list_changes` and its two indexes (ADR-0898).
+    auto erase_device_list_positions(PersistentStore& store, std::vector<std::size_t> positions) -> void
+    {
+        auto& rows = store.device_list_changes;
+        std::ranges::sort(positions, std::greater<>{});
+        for (auto const position : positions)
+        {
+            auto const old_count = rows.size();
+            auto const erased_observer = device_list_observer_group_of(rows[position]);
+            auto const last_observer = device_list_observer_group_of(rows.back());
+            auto const erased_pair = device_list_pair_group_of(rows[position]);
+            auto const last_pair = device_list_pair_group_of(rows.back());
+            if (position + 1U != old_count)
+            {
+                rows[position] = std::move(rows.back());
+            }
+            rows.pop_back();
+            store.device_list_observer_index.erase_swap(position, erased_observer, last_observer, old_count);
+            store.device_list_pair_index.erase_swap(position, erased_pair, last_pair, old_count);
         }
     }
 
@@ -1473,6 +1564,7 @@ auto rebuild_key_indexes(PersistentStore& store) -> void
     store.receipt_user_room_index.rebuild(store.receipts, receipt_user_room_group_of);
     rebuild_receipt_remote_index(store);
     store.device_list_observer_index.rebuild(store.device_list_changes, device_list_observer_group_of);
+    store.device_list_pair_index.rebuild(store.device_list_changes, device_list_pair_group_of);
     store.filter_user_index.rebuild(store.filters, filter_user_group_of);
     store.presence_user_index.rebuild(store.presence_states, presence_user_key_of);
     rebuild_invite_indexes(store);
@@ -3365,6 +3457,75 @@ namespace
     // ADR-0315: the largest value a BIGINT row holds.
     constexpr auto max_sync_stream_id = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
 
+    // The only way to take a sync position (ADR-0901). A position a client may hold in a token is never given out
+    // again (ADR-0315), and the token follows the counter in memory, so the database must learn of every position
+    // taken, also of one whose rows were refused. `commit` writes the counter in the transaction of the rows. When that
+    // transaction fails, or none is made, the destructor writes the counter alone.
+    class SyncPositions final
+    {
+    public:
+        explicit SyncPositions(PersistentStore& store) noexcept
+            : store_{store}
+        {
+        }
+
+        SyncPositions(SyncPositions const&) = delete;
+        auto operator=(SyncPositions const&) -> SyncPositions& = delete;
+        SyncPositions(SyncPositions&&) = delete;
+        auto operator=(SyncPositions&&) -> SyncPositions& = delete;
+
+        // A failed write is logged and healed by the next one that succeeds, because each writes the counter's current
+        // value; only a restart before that can give the positions out again (ADR-0540).
+        ~SyncPositions() noexcept
+        {
+            if (!unrecorded_)
+            {
+                return;
+            }
+            try
+            {
+                if (!record_and_persist(store_, sync_stream_watermark_statement(store_.next_sync_stream_id)))
+                {
+                    log_diagnostic("sync_stream.watermark_persist_failed",
+                                   {
+                                       {"watermark", std::to_string(store_.next_sync_stream_id), false}
+                    },
+                                   observability::LogEventSeverity::error);
+                }
+            }
+            catch (std::exception const&)
+            {
+                // Out of memory: a write that failed, with no memory for its log line. The next write heals it too.
+            }
+        }
+
+        [[nodiscard]] auto take() -> std::uint64_t
+        {
+            if (store_.next_sync_stream_id >= max_sync_stream_id)
+            {
+                throw std::overflow_error{"the sync stream counter is at its ceiling"};
+            }
+            unrecorded_ = true;
+            return ++store_.next_sync_stream_id;
+        }
+
+        // Commits `statements` as one transaction, with the counter when a position was taken.
+        [[nodiscard]] auto commit(std::vector<PreparedStatement> statements) -> bool
+        {
+            if (unrecorded_)
+            {
+                statements.insert(statements.begin(), sync_stream_watermark_statement(store_.next_sync_stream_id));
+            }
+            auto const committed = commit_persistent_transaction(store_, statements);
+            unrecorded_ = unrecorded_ && !committed;
+            return committed;
+        }
+
+    private:
+        PersistentStore& store_;
+        bool unrecorded_{false};
+    };
+
 } // namespace
 
 // Requests take sync positions after they store an event or a membership, some of them inside helpers
@@ -4288,6 +4449,32 @@ namespace
         store.state_indexed_rows = store.state.size();
     }
 
+    // The row that holds the key of `wanted`, or the end: through the index while it is in step, else by a scan
+    // (ADR-0344). Every writer looks its row up here, once for each stored event.
+    [[nodiscard]] auto current_state_row(PersistentStore& store, PersistentStateEvent const& wanted)
+        -> std::vector<PersistentStateEvent>::iterator
+    {
+        if (store.state_indexed_rows == store.state.size())
+        {
+            store.state_rows_examined.add(1U);
+            auto const entry = store.state_position_index.find(
+                state_position_key(wanted.room_id, wanted.event_type, wanted.state_key));
+            if (entry == store.state_position_index.end())
+            {
+                return store.state.end();
+            }
+            if (entry->second < store.state.size() &&
+                state_row_is(store.state[entry->second], wanted.room_id, wanted.event_type, wanted.state_key))
+            {
+                return store.state.begin() + static_cast<std::ptrdiff_t>(entry->second);
+            }
+        }
+        store.state_rows_examined.add(store.state.size());
+        return std::ranges::find_if(store.state, [&wanted](PersistentStateEvent const& row) {
+            return state_row_is(row, wanted.room_id, wanted.event_type, wanted.state_key);
+        });
+    }
+
     // Takes `keys` out of `state`, filling each gap from the end, and leaves the indexes in step (ADR-0615). Only the
     // rooms that lost or moved a row have their position lists rewritten.
     auto remove_state_rows_from_mirror(PersistentStore& store, std::string_view room_id,
@@ -4667,6 +4854,7 @@ namespace
     {
         return false;
     }
+    keep_storable_event_relations(event);
     auto statements = std::vector<PreparedStatement>{
         record_statement("insert_event",
                          "INSERT INTO events (event_id, room_id, sender_user_id, json, depth, stream_ordering, status) "
@@ -4700,10 +4888,7 @@ namespace
     {
         return false;
     }
-    auto const existing = std::ranges::find_if(store.state, [&state](PersistentStateEvent const& current) {
-        return current.room_id == state.room_id && current.event_type == state.event_type &&
-               current.state_key == state.state_key;
-    });
+    auto const existing = current_state_row(store, state);
     // State resolution and repair paths can re-apply a state event that is
     // already current. Treat that as an idempotent no-op.
     if (existing != store.state.end() && existing->event_id == state.event_id)
@@ -4782,10 +4967,7 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
     auto const& state = prepared.state;
     note_room_state_changed(store, state.room_id);
     auto const& previous_event_id = prepared.previous_event_id;
-    auto const existing = std::ranges::find_if(store.state, [&state](PersistentStateEvent const& current) {
-        return current.room_id == state.room_id && current.event_type == state.event_type &&
-               current.state_key == state.state_key;
-    });
+    auto const existing = current_state_row(store, state);
     // The value the mirror held, not the one the statement was prepared against: the log chains what clients saw.
     store.state_change_log.record(state.room_id, state.event_type, state.state_key,
                                   existing != store.state.end() ? std::string_view{existing->event_id}
@@ -4865,6 +5047,7 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 
     auto update = PreparedStateUpdate{};
     update.event = std::move(event);
+    keep_storable_event_relations(update.event);
     update.state = std::move(state);
     update.statements.push_back(record_statement("insert_event",
                                                  "INSERT INTO events (event_id, room_id, sender_user_id, json, depth, "
@@ -4883,10 +5066,7 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
     if (update.state.has_value())
     {
         note_room_state_changed(store, update.state->room_id);
-        auto const existing = std::ranges::find_if(store.state, [&update](PersistentStateEvent const& current) {
-            return current.room_id == update.state->room_id && current.event_type == update.state->event_type &&
-                   current.state_key == update.state->state_key;
-        });
+        auto const existing = current_state_row(store, *update.state);
         update.state_already_existed = existing != store.state.end();
         // Derive the predecessor from the event's own graph rather than assuming the
         // local arrival-time current_state was the previous event. On forks the two
@@ -4966,10 +5146,7 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
     note_event_for_redactions(store, update.event);
     if (update.state.has_value())
     {
-        auto const existing = std::ranges::find_if(store.state, [&update](PersistentStateEvent const& current) {
-            return current.room_id == update.state->room_id && current.event_type == update.state->event_type &&
-                   current.state_key == update.state->state_key;
-        });
+        auto const existing = current_state_row(store, *update.state);
         store.state_change_log.record(update.state->room_id, update.state->event_type, update.state->state_key,
                                       existing != store.state.end() ? std::string_view{existing->event_id}
                                                                     : std::string_view{},
@@ -5598,67 +5775,174 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
     return existing.has_value() ? std::optional<PersistentDeviceKey>{store.device_keys[*existing]} : std::nullopt;
 }
 
-[[nodiscard]] auto store_one_time_key(PersistentStore& store, PersistentOneTimeKey key) -> bool
+[[nodiscard]] auto store_uploaded_keys(PersistentStore& store, std::vector<PersistentOneTimeKey> one_time_keys,
+                                       std::vector<PersistentFallbackKey> fallback_keys) -> bool
 {
-    if (!key_payload_is_valid(key.json) || key.key_id.empty())
-    {
-        return false;
-    }
-    if (!record_and_persist(store,
-                            record_statement("upsert_one_time_key",
-                                             "INSERT INTO one_time_keys VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, "
-                                             "device_id, key_id) DO UPDATE SET json = $4",
-                                             {public_value(key.user_id), public_value(key.device_id),
-                                              public_value(key.key_id), sensitive_value(key.json)})))
+    auto const is_storable = [](auto const& key) {
+        return key_payload_is_valid(key.json) && !key.key_id.empty();
+    };
+    if (!std::ranges::all_of(one_time_keys, is_storable) || !std::ranges::all_of(fallback_keys, is_storable))
     {
         return false;
     }
     sync_one_time_key_index(store);
-    if (auto const existing = find_in_group(
-            store.one_time_key_device_index, store.one_time_keys, one_time_key_group_of(key), one_time_key_group_of,
-            [&key](PersistentOneTimeKey const& current) {
+    sync_fallback_key_index(store);
+    // Spec v1.19 (POST /keys/upload, `fallback_keys`): "There can only be at
+    // most one key per algorithm uploaded, and the server will only persist
+    // one key per algorithm." A fallback key of algorithm A therefore replaces
+    // every other fallback key of A held for the same user and device (the
+    // algorithm is the key id up to and including its first ':'). Of two in one
+    // batch the later one is kept.
+    auto const algorithm_group_of = [](PersistentFallbackKey const& key) {
+        return composite_key({key.user_id, key.device_id, fallback_key_algorithm(key.key_id)});
+    };
+    auto kept_algorithms = std::set<std::string>{};
+    auto kept_fallback_keys = std::vector<PersistentFallbackKey>{};
+    for (auto& key : std::views::reverse(fallback_keys))
+    {
+        if (kept_algorithms.insert(algorithm_group_of(key)).second)
+        {
+            kept_fallback_keys.push_back(std::move(key));
+        }
+    }
+    std::ranges::reverse(kept_fallback_keys);
+
+    // The deletes and the inserts commit as one transaction, so a failure leaves every earlier key in place, and the
+    // in-memory mirror changes only afterwards (ADR-0901).
+    auto statements = std::vector<PreparedStatement>{};
+    for (auto const& key : one_time_keys)
+    {
+        statements.push_back(record_statement("upsert_one_time_key",
+                                              "INSERT INTO one_time_keys VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, "
+                                              "device_id, key_id) DO UPDATE SET json = $4",
+                                              {public_value(key.user_id), public_value(key.device_id),
+                                               public_value(key.key_id), sensitive_value(key.json)}));
+    }
+    auto const is_superseded_by = [&algorithm_group_of](PersistentFallbackKey const& current,
+                                                        PersistentFallbackKey const& key) {
+        return current.key_id != key.key_id && algorithm_group_of(current) == algorithm_group_of(key);
+    };
+    for (auto const& key : kept_fallback_keys)
+    {
+        for (auto const position :
+             positions_in_group(store.fallback_key_device_index, store.fallback_keys, fallback_key_group_of(key),
+                                fallback_key_group_of, store.key_rows_examined))
+        {
+            auto const& current = store.fallback_keys[position];
+            if (is_superseded_by(current, key))
+            {
+                statements.push_back(record_statement(
+                    "delete_superseded_fallback_key",
+                    "DELETE FROM fallback_keys WHERE user_id = $1 AND device_id = $2 "
+                    "AND key_id = $3",
+                    {public_value(current.user_id), public_value(current.device_id), public_value(current.key_id)}));
+            }
+        }
+        statements.push_back(record_statement("upsert_fallback_key",
+                                              "INSERT INTO fallback_keys VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, "
+                                              "device_id, key_id) DO UPDATE SET json = $4",
+                                              {public_value(key.user_id), public_value(key.device_id),
+                                               public_value(key.key_id), sensitive_value(key.json)}));
+    }
+    if (!commit_persistent_transaction(store, statements))
+    {
+        return false;
+    }
+
+    // Replaces the row that has the key's ID, or appends it.
+    auto const mirror = [&store](auto& rows, RowGroupIndex& index, auto key, auto group_of) {
+        auto const existing = find_in_group(
+            index, rows, group_of(key), group_of,
+            [&key](auto const& current) {
                 return current.key_id == key.key_id;
             },
             store.key_rows_examined);
-        existing.has_value())
+        if (existing.has_value())
+        {
+            rows[*existing].json = std::move(key.json);
+            return;
+        }
+        rows.push_back(std::move(key));
+        index.note_appended(rows.size(), group_of(rows.back()));
+    };
+    for (auto& key : one_time_keys)
     {
-        store.one_time_keys[*existing].json = std::move(key.json);
-        return true;
+        mirror(store.one_time_keys, store.one_time_key_device_index, std::move(key), one_time_key_group_of);
     }
-    store.one_time_keys.push_back(std::move(key));
-    store.one_time_key_device_index.note_appended(store.one_time_keys.size(),
-                                                  one_time_key_group_of(store.one_time_keys.back()));
+    for (auto& key : kept_fallback_keys)
+    {
+        erase_from_group(
+            store.fallback_keys, store.fallback_key_device_index, fallback_key_group_of(key), fallback_key_group_of,
+            [&](PersistentFallbackKey const& current) {
+                return is_superseded_by(current, key);
+            },
+            store.key_rows_examined);
+        mirror(store.fallback_keys, store.fallback_key_device_index, std::move(key), fallback_key_group_of);
+    }
     return true;
+}
+
+[[nodiscard]] auto store_one_time_key(PersistentStore& store, PersistentOneTimeKey key) -> bool
+{
+    auto keys = std::vector<PersistentOneTimeKey>{};
+    keys.push_back(std::move(key));
+    return store_uploaded_keys(store, std::move(keys), {});
+}
+
+[[nodiscard]] auto claim_one_time_keys(PersistentStore& store, std::vector<OneTimeKeyClaim> const& claims)
+    -> std::vector<std::optional<PersistentOneTimeKey>>
+{
+    sync_one_time_key_index(store);
+    auto claimed = std::vector<std::optional<PersistentOneTimeKey>>(claims.size());
+    auto statements = std::vector<PreparedStatement>{};
+    auto taken = std::set<std::size_t>{};
+    for (auto index = std::size_t{0U}; index < claims.size(); ++index)
+    {
+        auto const& claim = claims[index];
+        auto const prefix = claim.algorithm + ':';
+        auto const position = find_in_group(
+            store.one_time_key_device_index, store.one_time_keys, composite_key({claim.user_id, claim.device_id}),
+            one_time_key_group_of,
+            [&](PersistentOneTimeKey const& key) {
+                // `key` is a row of the vector. No two claims of one batch may be given the same row.
+                return (claim.algorithm.empty() || key.key_id.starts_with(prefix)) &&
+                       !taken.contains(static_cast<std::size_t>(&key - store.one_time_keys.data()));
+            },
+            store.key_rows_examined);
+        if (!position.has_value())
+        {
+            continue;
+        }
+        taken.insert(*position);
+        auto const& key = store.one_time_keys[*position];
+        statements.push_back(
+            record_statement("delete_one_time_key",
+                             "DELETE FROM one_time_keys WHERE user_id = $1 AND device_id = $2 "
+                             "AND key_id = $3",
+                             {public_value(key.user_id), public_value(key.device_id), public_value(key.key_id)}));
+        claimed[index] = key;
+    }
+    if (!commit_persistent_transaction(store, statements))
+    {
+        // A key handed out while its row stays stored could be handed out again, so none is.
+        return std::vector<std::optional<PersistentOneTimeKey>>(claims.size());
+    }
+    // The last row moves into the gap, so a claim costs the device's own keys however many the server holds. Highest
+    // position first, so the row that moves is never one still to be erased.
+    for (auto const position : std::views::reverse(taken))
+    {
+        erase_row_swap(store.one_time_keys, store.one_time_key_device_index, position, one_time_key_group_of);
+    }
+    return claimed;
 }
 
 [[nodiscard]] auto claim_one_time_key(PersistentStore& store, std::string_view user_id, std::string_view device_id,
                                       std::string_view algorithm) -> std::optional<PersistentOneTimeKey>
 {
-    auto const prefix = std::string{algorithm} + ':';
-    sync_one_time_key_index(store);
-    auto const position = find_in_group(
-        store.one_time_key_device_index, store.one_time_keys, composite_key({user_id, device_id}),
-        one_time_key_group_of,
-        [algorithm, &prefix](PersistentOneTimeKey const& key) {
-            return algorithm.empty() || key.key_id.starts_with(prefix);
-        },
-        store.key_rows_examined);
-    if (!position.has_value())
-    {
-        return std::nullopt;
-    }
-    auto claimed = store.one_time_keys[*position];
-    if (!record_and_persist(store, record_statement("delete_one_time_key",
-                                                    "DELETE FROM one_time_keys WHERE user_id = $1 AND device_id = $2 "
-                                                    "AND key_id = $3",
-                                                    {public_value(claimed.user_id), public_value(claimed.device_id),
-                                                     public_value(claimed.key_id)})))
-    {
-        return std::nullopt;
-    }
-    // The last row moves into the gap, so a claim costs the device's own keys however many the server holds.
-    erase_row_swap(store.one_time_keys, store.one_time_key_device_index, *position, one_time_key_group_of);
-    return claimed;
+    auto claims = std::vector<OneTimeKeyClaim>{};
+    claims.push_back({std::string{user_id}, std::string{device_id}, std::string{algorithm}});
+    auto claimed = claim_one_time_keys(store, claims);
+    return std::move(claimed.front());
 }
 
 [[nodiscard]] auto fallback_key_algorithm(std::string_view key_id) noexcept -> std::string_view
@@ -5669,68 +5953,9 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
 
 [[nodiscard]] auto store_fallback_key(PersistentStore& store, PersistentFallbackKey key) -> bool
 {
-    if (!key_payload_is_valid(key.json) || key.key_id.empty())
-    {
-        return false;
-    }
-    // Spec v1.19 (POST /keys/upload, `fallback_keys`): "There can only be at
-    // most one key per algorithm uploaded, and the server will only persist
-    // one key per algorithm." A fallback key of algorithm A therefore replaces
-    // every other fallback key of A held for the same user and device (the
-    // algorithm is the key id up to and including its first ':'). The deletes
-    // and the insert commit as one transaction so a failure leaves the
-    // previous key in place, and the in-memory mirror changes only afterwards.
-    auto const algorithm_prefix = std::string{fallback_key_algorithm(key.key_id)};
-    auto const same_algorithm = [&key, &algorithm_prefix](PersistentFallbackKey const& current) {
-        return current.user_id == key.user_id && current.device_id == key.device_id &&
-               fallback_key_algorithm(current.key_id) == algorithm_prefix;
-    };
-    auto statements = std::vector<PreparedStatement>{};
-    sync_fallback_key_index(store);
-    auto const device_group = composite_key({key.user_id, key.device_id});
-    for (auto const position : positions_in_group(store.fallback_key_device_index, store.fallback_keys, device_group,
-                                                  fallback_key_group_of, store.key_rows_examined))
-    {
-        auto const& current = store.fallback_keys[position];
-        if (same_algorithm(current) && current.key_id != key.key_id)
-        {
-            statements.push_back(record_statement(
-                "delete_superseded_fallback_key",
-                "DELETE FROM fallback_keys WHERE user_id = $1 AND device_id = $2 "
-                "AND key_id = $3",
-                {public_value(current.user_id), public_value(current.device_id), public_value(current.key_id)}));
-        }
-    }
-    statements.push_back(record_statement(
-        "upsert_fallback_key",
-        "INSERT INTO fallback_keys VALUES ($1, $2, $3, $4) ON CONFLICT (user_id, "
-        "device_id, key_id) DO UPDATE SET json = $4",
-        {public_value(key.user_id), public_value(key.device_id), public_value(key.key_id), sensitive_value(key.json)}));
-    if (!commit_persistent_transaction(store, statements))
-    {
-        return false;
-    }
-    erase_from_group(
-        store.fallback_keys, store.fallback_key_device_index, device_group, fallback_key_group_of,
-        [&](PersistentFallbackKey const& current) {
-            return same_algorithm(current) && current.key_id != key.key_id;
-        },
-        store.key_rows_examined);
-    if (auto const existing = find_in_group(
-            store.fallback_key_device_index, store.fallback_keys, device_group, fallback_key_group_of,
-            [&key](PersistentFallbackKey const& current) {
-                return current.key_id == key.key_id;
-            },
-            store.key_rows_examined);
-        existing.has_value())
-    {
-        store.fallback_keys[*existing].json = std::move(key.json);
-        return true;
-    }
-    store.fallback_keys.push_back(std::move(key));
-    store.fallback_key_device_index.note_appended(store.fallback_keys.size(),
-                                                  fallback_key_group_of(store.fallback_keys.back()));
-    return true;
+    auto keys = std::vector<PersistentFallbackKey>{};
+    keys.push_back(std::move(key));
+    return store_uploaded_keys(store, {}, std::move(keys));
 }
 
 [[nodiscard]] auto find_fallback_key(PersistentStore const& store, std::string_view user_id, std::string_view device_id,
@@ -7842,7 +8067,8 @@ namespace
             statements.push_back(receipt_delete_statement(*evicted));
         }
         // The batch takes its sync stream positions together and persists the counter once, inside its own
-        // transaction, instead of one commit per position (ADR-0652). The ceiling check is allocate_sync_stream_id's.
+        // transaction, instead of one commit per position (ADR-0652). None is taken when the ceiling is too near.
+        auto positions = SyncPositions{store};
         if (store.next_sync_stream_id + incoming.size() >=
             static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
         {
@@ -7850,7 +8076,7 @@ namespace
         }
         for (auto& receipt : incoming)
         {
-            receipt.stream_id = ++store.next_sync_stream_id;
+            receipt.stream_id = positions.take();
             auto& plan = plan_for(receipt);
             auto const existing = std::ranges::find_if(plan.rows, [&](PersistentReceipt const& row) {
                 return same_receipt_key(row, receipt);
@@ -7893,12 +8119,6 @@ namespace
                  public_value(receipt.thread_id), public_value(receipt.event_id),
                  public_value(std::to_string(receipt.ts)), public_value(std::to_string(receipt.stream_id))}));
         }
-        statements.push_back(record_statement("upsert_sync_stream_watermark",
-                                              "INSERT INTO sync_stream_watermark (singleton, watermark) VALUES (1, $1) "
-                                              "ON CONFLICT (singleton) DO UPDATE SET watermark = excluded.watermark",
-                                              {
-                                                  {std::to_string(store.next_sync_stream_id), false}
-        }));
         // Past `max_rows` the oldest remote rows go: read from the ordered index, so the cost is the number evicted,
         // not the table (a local user's receipts are their unread state; a peer must not be able to erase them).
         auto victims = std::vector<PersistentReceipt>{};
@@ -7932,16 +8152,16 @@ namespace
                 }
             }
         }
-        if (!commit_persistent_transaction(store, statements))
+        if (!positions.commit(std::move(statements)))
         {
             return false;
         }
         for (auto& [group, plan] : plans)
         {
-            auto positions = positions_in_group(store.receipt_user_room_index, store.receipts, group,
-                                                receipt_user_room_group_of, store.receipt_rows_examined);
-            std::ranges::sort(positions, std::greater<>{});
-            for (auto const position : positions)
+            auto rows = positions_in_group(store.receipt_user_room_index, store.receipts, group,
+                                           receipt_user_room_group_of, store.receipt_rows_examined);
+            std::ranges::sort(rows, std::greater<>{});
+            for (auto const position : rows)
             {
                 erase_receipt_position(store, position);
             }
@@ -8321,17 +8541,17 @@ namespace
     // statements to `batch`. Rows already added or evicted by `batch` count, so
     // two messages for one recipient in a single batch are bounded together.
     // Needs `index_to_device_recipients` to have run for the batch.
-    // The stream id is consumed even if the batch is never committed; ids are
-    // only ever skipped, never reused.
+    // The stream id is consumed even if the batch is never committed: `positions` then records it on its own, so
+    // that ids are only ever skipped, also across a restart.
     //
     // Run-3 C12 (ADR-0674): no sender can stop another sender's message from being queued. At each bound (the device's
     // queue, then the user's queues) a sender may hold at most half; a message from a sender at its share evicts that
     // sender's own oldest row, and a message that finds the bound full evicts the oldest row of the sender holding the
     // most, which is never the incoming sender's message itself. Nothing is dropped.
-    auto prepare_to_device_enqueue(PersistentStore& store, PersistentToDeviceMessage message, ToDeviceBatch& batch)
-        -> void
+    auto prepare_to_device_enqueue(PersistentStore& store, SyncPositions& positions, PersistentToDeviceMessage message,
+                                   ToDeviceBatch& batch) -> void
     {
-        message.stream_id = allocate_sync_stream_id(store);
+        message.stream_id = positions.take();
         message.created_at_ms = current_epoch_ms();
 
         auto const ttl_ms = static_cast<std::uint64_t>(store.to_device_message_ttl_seconds) * 1000ULL;
@@ -8538,11 +8758,12 @@ namespace
     }
     auto batch = ToDeviceBatch{};
     index_to_device_recipients(store, messages, batch);
+    auto positions = SyncPositions{store};
     for (auto& message : messages)
     {
-        prepare_to_device_enqueue(store, std::move(message), batch);
+        prepare_to_device_enqueue(store, positions, std::move(message), batch);
     }
-    if (!commit_persistent_transaction(store, batch.statements))
+    if (!positions.commit(std::move(batch.statements)))
     {
         return false;
     }
@@ -8581,12 +8802,13 @@ namespace
 
     auto batch = ToDeviceBatch{};
     index_to_device_recipients(store, messages, batch);
+    auto positions = SyncPositions{store};
     for (auto& message : messages)
     {
-        prepare_to_device_enqueue(store, std::move(message), batch);
+        prepare_to_device_enqueue(store, positions, std::move(message), batch);
     }
     batch.statements.push_back(insert_client_txn_statement(record));
-    if (!commit_persistent_transaction(store, batch.statements))
+    if (!positions.commit(std::move(batch.statements)))
     {
         return false;
     }
@@ -8740,56 +8962,39 @@ namespace
         std::ranges::reverse(kept);
         changes = std::move(kept);
     }
-    // The pairs the batch touches, and which of them already have a row: one
-    // pass over the table rather than one scan per change.
-    auto batch_pairs = std::set<std::pair<std::string_view, std::string_view>>{};
+    // The rows the batch replaces, found by pair: an observer may hold a row for every user of the federation, chosen
+    // by the servers of those users, so neither the rows of the observer nor the table is read (ADR-0898).
+    sync_device_list_indexes(store);
+    auto stale_positions = std::vector<std::size_t>{};
     for (auto const& change : changes)
     {
-        batch_pairs.emplace(change.observer_user_id, change.subject_user_id);
-    }
-    // Found through the observer index: the rows of the observers the batch names, not the table (ADR-0659).
-    sync_device_list_index(store);
-    auto existing_pairs = std::set<std::pair<std::string_view, std::string_view>>{};
-    auto stale_positions = std::vector<std::size_t>{};
-    {
-        auto observers = std::set<std::string_view>{};
-        for (auto const& change : changes)
-        {
-            if (!observers.insert(change.observer_user_id).second)
-            {
-                continue;
-            }
-            for (auto const position : positions_in_group(store.device_list_observer_index, store.device_list_changes,
-                                                          change.observer_user_id, device_list_observer_group_of,
-                                                          store.device_list_rows_examined))
-            {
-                auto const& existing = store.device_list_changes[position];
-                if (batch_pairs.contains({existing.observer_user_id, existing.subject_user_id}))
-                {
-                    existing_pairs.emplace(existing.observer_user_id, existing.subject_user_id);
-                    stale_positions.push_back(position);
-                }
-            }
-        }
+        std::ranges::copy(positions_in_group(store.device_list_pair_index, store.device_list_changes,
+                                             device_list_pair_group_of(change), device_list_pair_group_of,
+                                             store.device_list_rows_examined),
+                          std::back_inserter(stale_positions));
     }
     // One stream position for the whole batch: the primary key is
     // (stream_id, observer, subject), so rows for distinct pairs coexist.
-    auto const stream_id = allocate_sync_stream_id(store);
+    auto positions = SyncPositions{store};
+    auto const stream_id = positions.take();
     auto statements = std::vector<PreparedStatement>{};
-    statements.reserve(changes.size() * 2U);
+    statements.reserve(stale_positions.size() + changes.size() + 1U);
+    // Replace, do not accumulate: drop each pair's earlier row in the same transaction. The DELETE names the whole
+    // primary key, because the key starts with stream_id and nothing else indexes the table: by the pair alone it reads
+    // every row (ADR-0898).
+    for (auto const position : stale_positions)
+    {
+        auto const& stale = store.device_list_changes[position];
+        statements.push_back(
+            record_statement("delete_device_list_change",
+                             "DELETE FROM device_list_changes WHERE stream_id = $1 AND observer_user_id = $2 AND "
+                             "subject_user_id = $3",
+                             {public_value(std::to_string(stale.stream_id)), public_value(stale.observer_user_id),
+                              public_value(stale.subject_user_id)}));
+    }
     for (auto& change : changes)
     {
         change.stream_id = stream_id;
-        // Replace, do not accumulate: drop the pair's earlier row (if we hold
-        // one) before inserting the new one, in the same transaction.
-        if (existing_pairs.contains({change.observer_user_id, change.subject_user_id}))
-        {
-            statements.push_back(
-                record_statement("delete_device_list_change",
-                                 "DELETE FROM device_list_changes WHERE observer_user_id = $1 AND "
-                                 "subject_user_id = $2",
-                                 {public_value(change.observer_user_id), public_value(change.subject_user_id)}));
-        }
         statements.push_back(
             record_statement("insert_device_list_change",
                              "INSERT INTO device_list_changes (stream_id, observer_user_id, subject_user_id, "
@@ -8797,19 +9002,18 @@ namespace
                              {public_value(std::to_string(change.stream_id)), public_value(change.observer_user_id),
                               public_value(change.subject_user_id), public_value(change.change_type)}));
     }
-    if (!commit_persistent_transaction(store, statements))
+    if (!positions.commit(std::move(statements)))
     {
         return false;
     }
-    // The views above point into `changes` and `store.device_list_changes`;
-    // they are done with before either is modified.
-    erase_rows_swap(store.device_list_changes, store.device_list_observer_index, std::move(stale_positions),
-                    device_list_observer_group_of);
+    erase_device_list_positions(store, std::move(stale_positions));
     for (auto& change : changes)
     {
         store.device_list_changes.push_back(std::move(change));
-        store.device_list_observer_index.note_appended(store.device_list_changes.size(),
+        auto const rows = store.device_list_changes.size();
+        store.device_list_observer_index.note_appended(rows,
                                                        device_list_observer_group_of(store.device_list_changes.back()));
+        store.device_list_pair_index.note_appended(rows, device_list_pair_group_of(store.device_list_changes.back()));
     }
     return true;
 }
@@ -8967,13 +9171,7 @@ namespace
 
 [[nodiscard]] auto persist_sync_stream_watermark(PersistentStore& store, std::uint64_t watermark) -> bool
 {
-    return record_and_persist(
-        store, record_statement("upsert_sync_stream_watermark",
-                                "INSERT INTO sync_stream_watermark (singleton, watermark) VALUES (1, $1) "
-                                "ON CONFLICT (singleton) DO UPDATE SET watermark = excluded.watermark",
-                                {
-                                    {std::to_string(watermark), false}
-    }));
+    return record_and_persist(store, sync_stream_watermark_statement(watermark));
 }
 
 auto persist_stream_token_epoch(PersistentStore& store, std::uint64_t epoch) -> bool
@@ -9046,27 +9244,11 @@ auto restore_sync_stream_id(PersistentStore& store) -> void
 [[nodiscard]] auto allocate_sync_stream_id(PersistentStore& store) -> std::uint64_t
 {
     // ADR-0315: an id is never reused, because a row below a client's since token is not delivered and
-    // a to-device row there is deleted as acknowledged.
-    if (store.next_sync_stream_id >= max_sync_stream_id)
-    {
-        throw std::overflow_error{"the sync stream counter is at its ceiling"};
-    }
-    store.next_sync_stream_id += 1U;
-    auto const new_id = store.next_sync_stream_id;
-    // Persist the new high-water mark immediately so ephemeral sync surfaces
-    // (typing, receipts) cannot roll the counter backward across a restart. A failed write is logged and the
-    // id is still issued (ADR-0540): most callers allocate after their own commit, so refusing here would answer
-    // an error for work that is done. Every allocation writes the counter's current value, so the next write
-    // that succeeds covers this id too; only a restart before any write succeeds can reissue it.
-    if (!persist_sync_stream_watermark(store, new_id))
-    {
-        log_diagnostic("sync_stream.watermark_persist_failed",
-                       {
-                           {"watermark", std::to_string(new_id), false}
-        },
-                       observability::LogEventSeverity::error);
-    }
-    return new_id;
+    // a to-device row there is deleted as acknowledged. Without a transaction of its own, `SyncPositions` persists
+    // the new high-water mark at once, so ephemeral sync surfaces (typing) cannot roll the counter backward across a
+    // restart. A failed write is logged and the id is still issued (ADR-0540): most callers allocate after their own
+    // commit, so refusing here would answer an error for work that is done.
+    return SyncPositions{store}.take();
 }
 
 [[nodiscard]] auto persist_event_stream_watermark(PersistentStore& store, std::uint64_t watermark) -> bool

@@ -55,6 +55,10 @@ Chosen option: "positions beside the vector", following `key_signature_target_in
   index: a hit is checked against the row, but an absent key is believed. Production code does not edit the vector
   outside the writers above. Any new writer must call `note_state_row_appended` or `rebuild_state_index`.
 * `store_state` and `store_event_with_state` still find the existing row with a scan before they write.
+  Corrected 2026-12-22: they use the index. A joining server stores one event for each entry of a `send_join` answer, so
+  the scan cost the answer's size times the state of every room, under `runtime.mutex` (security audit run-1). The four
+  lookups of the writers now go through `current_state_row`, which reads the index while it is in step and scans
+  otherwise, and adds what it read to `state_rows_examined`.
 
 ## Pros and Cons of the Options
 

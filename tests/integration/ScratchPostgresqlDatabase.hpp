@@ -104,11 +104,12 @@ namespace merovingian::tests
 class ScratchPostgresqlDatabase final
 {
 public:
-    // `admin_conninfo` must be allowed to CREATE and DROP DATABASE.
-    explicit ScratchPostgresqlDatabase(std::string admin_conninfo)
+    // `admin_conninfo` must be allowed to CREATE and DROP DATABASE. `options` is the rest of the CREATE DATABASE
+    // statement, a literal of the test, such as an encoding.
+    explicit ScratchPostgresqlDatabase(std::string admin_conninfo, std::string const& options = {})
         : admin_conninfo_{std::move(admin_conninfo)}
         , name_{"merovingian_scratch_" + std::to_string(std::chrono::system_clock::now().time_since_epoch().count())}
-        , created_{execute(admin_conninfo_, "CREATE DATABASE " + name_)}
+        , created_{execute(admin_conninfo_, "CREATE DATABASE " + name_ + " " + options)}
     {
     }
     ScratchPostgresqlDatabase(ScratchPostgresqlDatabase const& other) = delete;

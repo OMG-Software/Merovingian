@@ -43,6 +43,7 @@ database_sources = files(
   'SqliteConnectionDeleter.cpp',
   'StateGroupEntryTable.cpp',
   'StateGroupTable.cpp',
+  'StoredRowRepair.cpp',
   'PreparedStatement.cpp',
 )
 

@@ -2437,6 +2437,64 @@ is missing, unreadable, or empty; the server never falls back to an ephemeral
 in-memory database. The programmatic-only in-memory backend exists for tests
 and cannot be selected in the config file.
 
+### PostgreSQL database encoding
+
+The database's encoding must be `UTF8`. The server refuses to start on any other, because PostgreSQL then stores text
+that is not valid, or refuses text that is. Create the database with its encoding named:
+
+    sudo -u postgres createdb --encoding=UTF8 --template=template0 --owner=merovingian merovingian
+
+Check an existing one:
+
+    sudo -u postgres psql -d merovingian -Atc 'SHOW server_encoding'
+
+`initdb` in the locale `C` or `POSIX` makes `SQL_ASCII` databases. An encoding cannot be changed in place. To move the
+data of such a database:
+
+1. Stop the server, and make a backup as in "Backup and restore".
+2. Dump the database as UTF-8. **Keep `--encoding=UTF8`**: without it PostgreSQL copies text that is not valid into the
+   new database without an error.
+
+       sudo -u postgres pg_dump --encoding=UTF8 --format=custom merovingian > merovingian-utf8.dump
+
+3. If the dump stops with "invalid byte sequence", some stored text is not UTF-8. Save this as `find-invalid-text.sql`
+   and run it with `sudo -u postgres psql -d merovingian -f find-invalid-text.sql`. It prints each column with such
+   text and the number of its rows:
+
+       CREATE FUNCTION pg_temp.is_utf8(value text) RETURNS boolean LANGUAGE plpgsql AS $$
+       BEGIN
+         PERFORM convert_from(textsend(value), 'UTF8');
+         RETURN true;
+       EXCEPTION WHEN character_not_in_repertoire OR untranslatable_character THEN
+         RETURN false;
+       END $$;
+       SELECT format('SELECT %L AS table_name, %L AS column_name, count(*) AS rows FROM %I '
+                     'WHERE NOT pg_temp.is_utf8(%I) HAVING count(*) > 0',
+                     table_name, column_name, table_name, column_name)
+       FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'text' \gexec
+
+   Rows of `to_device_messages.message_type` are safe to delete: they came from a client that sent a broken event type,
+   and no client can read them. The function lives as long as its session, so do it in one `psql` session:
+
+       \i find-invalid-text.sql
+       DELETE FROM to_device_messages WHERE NOT pg_temp.is_utf8(message_type);
+
+   Do the same for `account_data.event_type`, `room_account_data.event_type` and `client_txn_ids.txn_id`. For any other
+   column look at the rows before you change them. Then dump again.
+4. Create the new database and restore into it:
+
+       sudo -u postgres createdb --encoding=UTF8 --template=template0 --owner=merovingian merovingian_utf8
+       sudo -u postgres pg_restore --exit-on-error --single-transaction --dbname=merovingian_utf8 < merovingian-utf8.dump
+
+5. Rename the databases, so that the connection URI stays as it is:
+
+       sudo -u postgres psql -d postgres -c 'ALTER DATABASE merovingian RENAME TO merovingian_old'
+       sudo -u postgres psql -d postgres -c 'ALTER DATABASE merovingian_utf8 RENAME TO merovingian'
+
+   Settings and grants made on the database itself (`ALTER DATABASE ... SET`, `GRANT ... ON DATABASE`) are not in the
+   dump: make them again as in the provisioning script.
+6. Start the server, check it, and drop `merovingian_old` when you no longer need it.
+
 ### Offline migration planning
 
 `merovingian-db-migrate` plans schema migrations without starting the runtime:
@@ -3864,7 +3922,7 @@ until that failure is resolved.
    owner is `merovingian`):
 
    ```bash
-   sudo -u postgres createdb --owner=merovingian merovingian
+   sudo -u postgres createdb --encoding=UTF8 --template=template0 --owner=merovingian merovingian
    sudo -u postgres pg_restore --exit-on-error --single-transaction --dbname=merovingian < "$backup/database.dump"
    ```
 

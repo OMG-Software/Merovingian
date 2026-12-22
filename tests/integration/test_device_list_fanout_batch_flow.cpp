@@ -29,7 +29,7 @@
 // Audit run-2 F-04. Spec: Matrix Client-Server API v1.19, "Tracking the device list for a user":
 // `device_lists.changed` is how a client learns of a change, so only a local user has anything to be
 // told; a remote user's server learns through m.device_list_update. One request records one batch:
-// one stream position and two commits (the watermark, then the rows), however large a remote server
+// one stream position and one commit (the watermark with the rows), however large a remote server
 // has made the room's roster.
 
 namespace

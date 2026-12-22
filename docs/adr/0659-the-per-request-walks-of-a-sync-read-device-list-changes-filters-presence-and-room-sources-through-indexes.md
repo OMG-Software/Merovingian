@@ -40,6 +40,8 @@ Chosen option: the first.
 * `PushRuleUnreadClassifier::ensure_room_sources` reads the user's membership rows, each of those rooms' membership rows
   for the joined count, and `find_current_state_event_id` for the power levels, the create event and the user's own member
   event.
+* Amended 2026-12-22 by ADR-0898: `record_device_list_changes` finds the row it replaces through a second index, by
+  (observer, subject) pair, and no longer reads the observer's other rows.
 * All three indexes are rebuilt by `rebuild_key_indexes` after hydration and rebuilt by their writer when found out of
   step. `device_list_rows_examined`, `filter_rows_examined` and `presence_rows_examined` count what the readers read.
 

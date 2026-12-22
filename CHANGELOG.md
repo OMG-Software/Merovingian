@@ -71,6 +71,19 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Storing a state event finds the row it replaces through the state index, no longer by reading the state of every room,
+  so a large `send_join` answer cannot hold the server for minutes (ADR-0344).
+* An event is stored without the unverified signature entries and repeated references its rows cannot hold; one such
+  entry used to refuse the event, or a whole join, on SQLite and PostgreSQL (ADR-0897).
+* A device-list change reads and deletes its own row by the whole primary key, in one transaction with its stream
+  position; each change used to read the whole table and every row of the observer (ADR-0898).
+* A refused batch of receipts still records the sync positions it took. After a restart they were given out again, and a
+  client whose token was past them could lose a later message (ADR-0901).
+* The start deletes, before it loads them, rows of earlier versions with a server name, key ID, backup session ID or
+  account-data type over 255 bytes, message types that are not UTF-8, and unused delivery records of servers that never
+  answered; it logs the number of rows (ADR-0899).
+* A PostgreSQL database whose encoding is not UTF8 is refused at start; see the release notes (ADR-0900).
+* The rows of one `PUT /sendToDevice` are one database transaction, not one for each device (ADR-0901).
 * `POST /keys/device_signing/upload` from an OAuth session with a body that is no JSON object is `400 M_BAD_JSON` before
   the user's approval is taken; after an approval it was read as an object that was not there (ADR-0916).
 * `POST /keys/query` answers each device once, however often the request repeats its ID, asks another server for it once,
@@ -314,6 +327,24 @@ or symlinked one, an empty one or one over 256 KiB stops `--check-config` and st
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
 `security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
 which is no longer read.
+
+* **PostgreSQL: check the database's encoding before you update.** The server no longer starts on a database whose
+  encoding is not UTF8. Run `sudo -u postgres psql -d merovingian -Atc 'SHOW server_encoding'`. If it prints `UTF8` there
+  is nothing to do. If it prints `SQL_ASCII` (what `initdb` chooses in the locale `C` or `POSIX`) or anything else, move
+  the data to a UTF8 database first: follow "PostgreSQL database encoding" in the user manual. The old version goes on
+  working until you do. An affected server that was updated first stops at start-up with "the PostgreSQL database
+  encoding must be UTF8, but it is SQL_ASCII", and its data is unchanged.
+* The first start deletes stored rows that earlier versions took and that can stop the server or a user's sync. The log
+  names each statement and its number of rows as `store.rows_repaired`. **Make a backup of the database before you
+  update**: deleted rows cannot be brought back in another way. It deletes:
+  * queued federation transactions and delivery records whose server name is over 255 bytes;
+  * delivery records of servers that never answered, with nothing queued and a next retry more than a day past;
+  * key signatures, key backup sessions and account data with a user, device, room or session ID or a type over 255 bytes. A
+    client that used such IDs loses these entries and must upload them again under shorter ones;
+  * on SQLite, to-device messages, account data and transaction records whose type or transaction ID is not UTF-8.
+
+  On SQLite, stop every other program that uses the database first. If one is writing while there are rows to delete,
+  the start is refused and changes nothing; start the server again.
 
 # Version 1.1.2
 

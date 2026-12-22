@@ -163,6 +163,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1682,16 +1683,6 @@ namespace
             // for any event type per the Matrix spec.
         });
         return event_ids;
-    }
-
-    auto append_unique_member(std::vector<std::string>& members, std::string_view user_id) -> void
-    {
-        if (!std::ranges::any_of(members, [&](std::string const& member) {
-                return member == user_id;
-            }))
-        {
-            members.emplace_back(user_id);
-        }
     }
 
     [[nodiscard]] auto is_local_user(LocalDatabase const& database, std::string_view user_id) noexcept -> bool
@@ -4984,7 +4975,8 @@ namespace
     {
         if (!member.empty())
         {
-            append_unique_member(joined_members, member);
+            // One entry for each state key (`recorded_keys`), so no member is here twice.
+            joined_members.push_back(member);
         }
     }
     return result;
@@ -6438,10 +6430,8 @@ namespace
                            observability::LogEventSeverity::warning);
             return make_operation_result(false, {}, "initial join state persistence failed", 500U);
         }
-        for (auto const& m : send_join_state.joined_members)
-        {
-            append_unique_member(joined_members, m);
-        }
+        // The answer names each member once; only the joining user is in the list already.
+        std::ranges::remove_copy(send_join_state.joined_members, std::back_inserter(joined_members), *user_id);
         // Persist auth chain events for auth-rule resolution. Signatures were
         // already verified inside perform_federated_join, with runtime.mutex
         // released.
