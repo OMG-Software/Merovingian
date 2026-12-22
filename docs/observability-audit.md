@@ -700,6 +700,24 @@ because static credentials are one configured pair shared by every user, and so 
 text. With a shared secret the username can be rebuilt from `user_id`, `ttl_seconds` and the line's timestamp, which is
 accepted: without the password it grants nothing (ADR-0871).
 
+## Secret file loads (CASA 6.7.1, ADR-0888)
+
+Every read of a secret file goes through `platform::read_secure_secret_file` or `read_secure_secret_line`, which log
+`secret_file.loaded` under the `secret_files` module on success, with three fields: `name`, the configuration key or flag
+that names the file (for example `appservice.registration_files` or `--bootstrap-admin-password-file`); `path`, the
+file's path; and `change`. `change` is `new` for the first read of that path under that name in the process and
+`changed` when the file's identity (device, inode, size, modification and change times) differs from the last read
+under that name and path: both at info. Two keys that name one file (two listeners sharing a TLS key) each log their
+own `new`. It is
+`unchanged` otherwise, at debug, because the SMTP password, the TURN secret and the LiveKit secret are read per use. The
+process remembers at most 256 name and path pairs; past that the oldest is forgotten and its next read logs at info
+again. A load that cannot be logged, because memory ran out while recording it, is refused like any other allocation
+failure in the reader. The content
+of the file is never logged, and neither is a value derived from it. A refused read logs no `secret_file.loaded` line;
+the feature that needed the file reports the refusal (for example `registration.token_file_unusable`,
+`master_key.load_failed` or `start.appservice_registration_rejected`). These lines are diagnostics, not durable audit
+rows: they go to the console and the log file, never to `audit_log`.
+
 ## Registration token file diagnostics
 
 When `security.registration.token_file` is set but yields no token hash, every `POST /register` that needs the token

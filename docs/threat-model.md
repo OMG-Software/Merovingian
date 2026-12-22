@@ -1680,6 +1680,15 @@ threat it closes; the controls above are the standing defences these reinforce.
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
 
+- **A readable or swapped application-service registration file (CASA 6.7.1, gap G7, ADR-0888).** A
+  registration file holds `as_token`, which lets its holder act as any user in the appservice's namespaces, and
+  `hs_token`. It was read with `std::ifstream` and no owner, mode or symlink check, so a group- or world-readable
+  copy handed both tokens to any local account, and a symlink let whoever controlled the link choose the file.
+  Mitigated: the file is read through the secret-file reader (`O_NOFOLLOW`, a regular file owned by the service
+  user with mode `0400`, a size bound, locked memory), and `--check-config` and start refuse an insecure one with
+  exit 79. Each load is logged by name and path. This also keeps the trust boundary above: a lower-privilege
+  process cannot edit a file only the service account may read and no one may write.
+
 - **Unbounded appservice queues, ephemeral fan-out under the lock, and appservice-chosen directory
   listings (conformance wave 3, ADR-0190 to ADR-0192).** The outbox of a bridge that never returned grew
   without bound; it is now capped per appservice (`appservice.max_queued_events`), with the refusal

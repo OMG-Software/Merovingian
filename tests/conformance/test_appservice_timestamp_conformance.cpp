@@ -16,6 +16,7 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
@@ -75,6 +76,7 @@ constexpr auto frozen_now_ms = std::int64_t{1'760'000'000'000};
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
+    merovingian::tests::make_owner_read_only(registration_path);
     config.appservice().registration_files = {registration_path.string()};
     return merovingian::homeserver::start_client_server(config);
 }

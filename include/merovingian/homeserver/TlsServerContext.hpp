@@ -3,6 +3,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 struct ssl_ctx_st;
 
@@ -31,8 +32,8 @@ private:
     ssl_ctx_st* m_context;
 
     friend struct TlsServerContextResult;
-    friend auto make_tls_server_context(std::string const& certificate_file, std::string const& private_key_file)
-        -> TlsServerContextResult;
+    friend auto make_tls_server_context(std::string const& certificate_file, std::string const& private_key_file,
+                                        std::string_view private_key_name) -> TlsServerContextResult;
 };
 
 } // namespace merovingian::homeserver

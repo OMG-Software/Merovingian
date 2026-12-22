@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../support/InMemoryDatabaseConfig.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
 //
 // +-------------------------------------------------------------------------+
@@ -85,6 +86,7 @@ using namespace merovingian::tests;
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
+    merovingian::tests::make_owner_read_only(registration_path);
     config.appservice().registration_files = {registration_path.string()};
     return config;
 }

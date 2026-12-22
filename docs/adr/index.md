@@ -760,4 +760,5 @@
 * [0884 - Only a test executable can leave its process unhardened](0884-only-a-test-executable-can-leave-its-process-unhardened.md)
 * [0885 - Shipped docs keep links to files the archive holds and pin the rest to the build commit](0885-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)
 * [0887 - Administrator authority needs a TOTP step-up, and the operator routes a private listener](0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)
+* [0888 - Registration files are secret files, and every secret-file load is logged](0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)
 * [0889 - Push gateways are limited to an operator allowlist of host names](0889-push-gateways-are-limited-to-an-operator-allowlist.md)

@@ -132,6 +132,15 @@ directory network (appservice, protocol) it names without asking the appservice 
   never contains a token) and again by `AppserviceClient` before any lookup (defence in depth; the client takes
   the list from `config::AppserviceConfig`). `AppserviceClient.cpp` holds no `http://`/`https://` literal: it
   rebuilds the request URL from `http::parse_outbound_url` parts.
+- **A registration file is a secret file (CASA 6.7.1, ADR-0888).** `load_registration_file` reads it only through
+  `platform::read_secure_secret_file` with the name `appservice.registration_files`: no symbolic link, a regular file
+  owned by the server's user, mode `0400`, at most `max_registration_file_bytes`, locked memory, the load logged. The
+  bytes go to the parsers as a view (`secret_view`), not first copied into a `std::string`. `main.cpp` also refuses
+  an insecure, empty or oversized file at `--check-config` and start (exit 79) through `check_registration_file`,
+  which reads one `lstat` for kind, mode and size, so a world-readable token never runs and a refused file never
+  silently drops its appservice; a missing file stays a per-file finding. The refusal message names the path and the
+  rule, never the content. Never go back to `std::ifstream`, and never offer group access (`0440`): the bridge keeps
+  its own copy.
 - **A listed cleartext host is a local backend, and is announced (ADR-0881).** `appservice.allow_cleartext_hosts`
   stays only under CASA 4.1.1's exemption for local backends: a host whose connection never leaves the machine or a
   private network the operator controls. `start_runtime` logs `appservice.cleartext_host_allowed` at CRITICAL, with

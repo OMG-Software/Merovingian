@@ -118,12 +118,25 @@ POSIX metadata:
 * `src/platform/FileMetadataSupport.cpp` reads file kind and mode with `lstat`.
 * Configuration and TLS certificate files must be regular files without group
   or other write or any execute bit (`is_secure_config_file`).
-* Secret files (master key, TLS private key, registration token) must be
+* Secret files (master key, TLS private keys, database URI file, registration
+  token, SMTP password, TURN and LiveKit secrets, application-service
+  registration files) must be
   regular owner-read-only, non-executable files with no group/other access
   (`is_secure_secret_file`). Until 0.12.5 the predicate did not actually check
   `owner_write`, so `0600` was accepted despite this line; it now enforces what
   it documents, and operators upgrading from an earlier release need a one-time
   `chmod 0400` on each secret file (see `docs/user-manual.md`).
+* Every `appservice.registration_files` entry, which holds the appservice's
+  `as_token` and `hs_token`, was added to the startup metadata check in 1.1.3,
+  and `load_registration_file` reads it through the descriptor-bound secret
+  reader (no symbolic link, owner, mode `0400`, 256 KiB bound, locked memory).
+  Before then it was read with a plain `std::ifstream` and no check (CASA G7,
+  [ADR-0888](adr/0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)).
+  A missing registration file is still allowed; that appservice is left out.
+* Every secret-file read is logged as `secret_file.loaded` under the
+  `secret_files` module, with the configuration key and path and never the
+  content: at info when the file is new or changed, at debug when unchanged
+  (ADR-0888).
 * `security.secrets.master_key_file` was added to the startup metadata check in
   0.12.13. Before then the file was opened with a plain `std::ifstream` without
   an ownership, symlink, or file-kind check, so a group/world-readable or

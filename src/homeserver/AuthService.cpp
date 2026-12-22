@@ -676,7 +676,7 @@ namespace
 
     [[nodiscard]] auto read_registration_token_file(std::string const& path) -> std::optional<core::SecretBuffer>
     {
-        return platform::read_secure_secret_file(path, 4096U);
+        return platform::read_secure_secret_file("security.registration.token_file", path, 4096U);
     }
 
     // AUTH-4: the answer when the Argon2id admission budget has no free slot.

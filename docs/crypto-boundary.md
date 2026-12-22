@@ -105,6 +105,15 @@ implementing custom cryptographic primitives.
   component must not be a symlink. Inputs outside 32–4096 bytes, and all-zero
   roots, are rejected. These checks are not an entropy test: operators must
   provision cryptographically random material.
+- Every secret file, the master key included, is read through
+  `platform::read_secure_secret_file` or `read_secure_secret_line`, which take
+  the configuration key that names the file. A successful read logs
+  `secret_file.loaded` under the `secret_files` module with `name`, `path` and
+  `change` (`new` or `changed` at info, `unchanged` at debug), never the
+  content or anything derived from it (CASA 6.7.1, ADR-0888). Application
+  service registration files, which hold `as_token` and `hs_token`, go through
+  the same reader since 1.1.3: they were read with `std::ifstream` and no
+  owner, mode or symlink check before.
 - `SecretBoxKey`, `TokenHmacKey` and `IpcAuthKey` store their 32-byte values in
   `crypto::SecureKeyBytes`. Each copy owns its own locked sodium allocation;
   moves transfer ownership. Derivation and cache return paths fail closed

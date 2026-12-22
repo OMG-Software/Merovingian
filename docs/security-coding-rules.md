@@ -1771,6 +1771,17 @@ media-fetch-pool task.
   hardening regression in the build pipeline go unnoticed indefinitely.
   Source: `src/platform/AGENTS.md`.
 
+- **Every secret file is read through `platform::read_secure_secret_file` or `read_secure_secret_line`, with the
+  configuration key that names it, and that reader logs each load by name and path, never content.** The reader opens
+  with `O_NOFOLLOW` and requires, on the opened descriptor, a regular file owned by the effective UID with mode `0400`
+  and a size bound, then reads into a locked `SecretBuffer`. An application-service registration file is a secret
+  file. A new secret file is also checked by `validate_existing_secret_files` and listed in the user manual's access
+  policy.
+  Why: a registration file holding `as_token` and `hs_token` was read with `std::ifstream` and no checks, so a
+  world-readable or symlinked one was used (CASA 6.7.1, gap G7). One reader means one set of checks and one log line
+  per read, which is the record of secret access CASA asks for (ADR-0888).
+  Source: `src/platform/AGENTS.md`, `src/appservice/AGENTS.md`.
+
 - **The federation worker's Landlock ruleset opt-out (`allow_without_landlock`) covers only
   "this kernel has no Landlock" — never "Landlock is present but broken".** A ruleset-create,
   add-rule, or `landlock_restrict_self` failure on a kernel that does support Landlock is

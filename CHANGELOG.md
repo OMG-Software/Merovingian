@@ -127,6 +127,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 * Pushers may name only gateway hosts on `server.push.allowed_gateway_hosts` (default `matrix.org`): others are refused
   with `400 M_INVALID_PARAM` and never sent to, closing CASA gap G8 (7.1.2, ADR-0889).
+* Application-service registration files (`as_token`, `hs_token`) are read as secret files: owner-only mode `0400`, no
+  symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
+* Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
+  when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
 
 ## Bug fixes
 
@@ -264,7 +268,9 @@ before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` 
 `server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
 upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
 TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
-migration 006 is added (see the user manual, "Admin API").
+migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
+the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
+or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79.
 
 # Version 1.1.2
 

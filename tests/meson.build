@@ -745,7 +745,9 @@ shell = find_program('sh')
     ),
     include_directories: inc,
     dependencies: [catch2_dep, thread_dep, libsodium_dep],
-    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib],
+    # crypto_lib's master key reader needs platform_lib (the secret-file reader) and observability_lib (its log
+    # line, ADR-0888). Neither links the cheap hash, so the cost this test sees is still the shipped one.
+    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib, observability_lib, platform_lib],
   )
 
   test('password-cost-tests', password_cost_tests)

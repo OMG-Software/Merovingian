@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "merovingian/appservice/Registration.hpp"
 #include "merovingian/bootstrap/ExitCode.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ConfigParseResult.hpp"
@@ -9,6 +10,8 @@
 #include "merovingian/config/ListenerConfig.hpp"
 #include "merovingian/config/ReloadPlan.hpp"
 #include "merovingian/config/ReloadPolicy.hpp"
+#include "merovingian/core/Error.hpp"
+#include "merovingian/core/ErrorCode.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/LibraryVersion.hpp"
 #include "merovingian/database/RuntimeDatabaseConfig.hpp"
@@ -321,6 +324,21 @@ struct BootstrapConfigResult final
             {
                 return token_validation;
             }
+        }
+    }
+
+    // Each appservice.registration_files entry holds that appservice's as_token and hs_token: owner-only like every
+    // other secret (CASA 6.7.1, ADR-0888). A missing file keeps its earlier answer, so start leaves that appservice
+    // out with a warning; an insecure, empty or oversized one stops here with exit 79.
+    for (auto const& registration_file : config.appservice().registration_files)
+    {
+        auto const check = merovingian::appservice::check_registration_file(registration_file);
+        if (check.code() != merovingian::core::ErrorCode::none)
+        {
+            return reject_config(check.code() == merovingian::core::ErrorCode::io_failure
+                                     ? merovingian::bootstrap::ExitCode::config_io_error
+                                     : merovingian::bootstrap::ExitCode::config_validation_error,
+                                 "appservice.registration_files", check.message());
         }
     }
 
@@ -675,7 +693,7 @@ auto configure_logging(ParsedArgs const& args) -> void
 [[nodiscard]] auto read_bootstrap_admin_password(std::string const& path)
     -> std::optional<merovingian::core::SecretBuffer>
 {
-    return merovingian::platform::read_secure_secret_line(path, 4096U);
+    return merovingian::platform::read_secure_secret_line("--bootstrap-admin-password-file", path, 4096U);
 }
 
 auto print_version() -> void
@@ -895,8 +913,9 @@ struct ListenerBinding final
         auto tls_context = std::optional<merovingian::homeserver::TlsServerContext>{};
         if (plan.tls)
         {
-            auto context_result =
-                merovingian::homeserver::make_tls_server_context(plan.tls_certificate_file, plan.tls_private_key_file);
+            auto context_result = merovingian::homeserver::make_tls_server_context(
+                plan.tls_certificate_file, plan.tls_private_key_file,
+                "listeners." + std::string{merovingian::net::listener_role_name(plan.role)} + ".tls_private_key_file");
             if (!context_result.ok())
             {
                 error = "Listener " + std::string{merovingian::net::listener_role_name(plan.role)} +

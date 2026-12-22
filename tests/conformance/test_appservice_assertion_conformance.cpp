@@ -14,6 +14,7 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -102,6 +103,8 @@ auto write_overlapping_registrations(std::filesystem::path const& path_a, std::f
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
+    merovingian::tests::make_owner_read_only(path_a);
+    merovingian::tests::make_owner_read_only(path_b);
     config.appservice().registration_files = {path_a.string(), path_b.string()};
     return config;
 }

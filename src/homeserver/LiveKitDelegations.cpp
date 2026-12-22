@@ -492,7 +492,8 @@ auto run_livekit_delegations(ClientServerRuntime& rt, std::uint64_t const now_ms
     // The calls, with the lock released. One read of the secret serves this run's tokens.
     if (runtime.outbound_client != nullptr && runtime.cached_discovery != nullptr)
     {
-        auto const secret = platform::read_secure_secret_line(service.api_secret_file, max_secret_file_bytes);
+        auto const secret = platform::read_secure_secret_line("server.rtc.livekit.api_secret_file",
+                                                              service.api_secret_file, max_secret_file_bytes);
         for (auto& check : checks)
         {
             if (stop.stop_requested() || !secret.has_value())
@@ -618,7 +619,8 @@ auto receive_livekit_webhook(ClientServerRuntime& rt, LocalHttpRequest const& re
     {
         return unauthorised("malformed token");
     }
-    auto const secret = platform::read_secure_secret_line(service.api_secret_file, max_secret_file_bytes);
+    auto const secret = platform::read_secure_secret_line("server.rtc.livekit.api_secret_file", service.api_secret_file,
+                                                          max_secret_file_bytes);
     if (!secret.has_value())
     {
         log_delegation("livekit.secret_unavailable", {}, {}, "the API secret file is unreadable or too short",
