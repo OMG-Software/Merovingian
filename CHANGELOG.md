@@ -259,6 +259,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0885).
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
+* The database docs give the schema as seven steps at version 7, as migration 007 made it, and the capability
+  tracker lists the CASA security minimum as `production-gated`, since no gap is open and releases are gated on it.
 
 ## Release notes
 
