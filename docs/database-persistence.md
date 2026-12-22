@@ -25,7 +25,7 @@ value. Test fixtures that do not exercise persistence select it through
   migration statements (`INSERT`/`UPDATE`/`DELETE`) are accepted as no-op
   schema-state transitions, enabling backfill and corrective migrations
   should a later migration need one.
-- The schema has six steps. `schema::current_schema_version()` is `6`, and
+- The schema has seven steps. `schema::current_schema_version()` is `7`, and
   `migrations/` holds `001_initial_schema.sql`, `002_oauth_tables.sql`, `003_delayed_events.sql`,
   `004_livekit_delegations.sql`, `005_sticky_events.sql`, `006_admin_totp_secrets.sql` and
   `007_registration_tokens.sql`.
