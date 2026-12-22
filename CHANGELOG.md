@@ -79,19 +79,18 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   position; each change used to read the whole table and every row of the observer (ADR-0898).
 * A refused batch of receipts still records the sync positions it took. After a restart they were given out again, and a
   client whose token was past them could lose a later message (ADR-0901).
-* The start deletes, before it loads them, rows of earlier versions with a server name, key ID, backup session ID or
-  account-data type over 255 bytes, message types that are not UTF-8, and unused delivery records of servers that never
-  answered; it logs the number of rows (ADR-0899).
+* The start deletes rows of earlier versions with an ID or type over 255 bytes or a type that is not UTF-8, and unused
+  delivery records of servers that never answered, before it loads them; it logs how many (ADR-0899).
 * A PostgreSQL database whose encoding is not UTF8 is refused at start; see the release notes (ADR-0900).
 * The rows of one `PUT /sendToDevice` are one database transaction, not one for each device (ADR-0901).
 * `POST /keys/device_signing/upload` from an OAuth session with a body that is no JSON object is `400 M_BAD_JSON` before
   the user's approval is taken; after an approval it was read as an object that was not there (ADR-0916).
-* `POST /keys/query` answers each device once, however often the request repeats its ID, asks another server for it once,
-  and no longer searches every device of the server for each one (ADR-0912).
+* `POST /keys/query` answers each device once, however often the request repeats its ID, asks another server for it
+  once, and no longer searches every device of the server for each one (ADR-0912).
 * A path, or the query of a `/_matrix/` route, that does not decode to UTF-8 is `400 M_INVALID_PARAM` on every client,
   media and admin route: a to-device type of the byte 0xFF made every later sync of its recipient empty (ADR-0913).
-* `GET /sync` leaves out a stored event it cannot serialise, logs how many and never what they hold, and never answers 200
-  with an empty body; a room ID escaped twice in a path no longer names another room (ADR-0913).
+* `GET /sync` leaves out a stored event it cannot serialise, logs how many and never what they hold, and never answers
+  200 with an empty body; a room ID escaped twice in a path no longer names another room (ADR-0913).
 * Room and session IDs of a key backup, user and key IDs of a signature upload and account data types are at most 255
   bytes (`400 M_INVALID_PARAM`): each stored row repeats them, and their length was not limited (ADR-0914).
 * The event ID of `PUT /redact`, the room ID or alias of a join or knock, and the room ID, user ID or server name of an
@@ -103,11 +102,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * With a federation worker, a federation path that does not decode to UTF-8 is `400 M_INVALID_PARAM` before it is
   forwarded (ADR-0913).
 * `POST /join/{#alias}` reads at most 1 MiB of another server's answer, without the runtime lock, and keeps only the
-  `join_max_candidates` first valid server names of it. An answer whose room ID does not start with `!` or is over 255
-  bytes is malformed, 502 (ADR-0915).
+  `join_max_candidates` first valid server names of it (ADR-0915).
+* An answer to it whose room ID does not start with `!`, or is over 255 bytes, is malformed: 502 (ADR-0915).
 * `GET /hierarchy`, `GET /room_summary` and the federation hierarchy answer parse at most 1 MiB of stored events for a
-  request and keep only the text of the answer; 200 large links took 470 MiB, and a few requests ended the server
-  (ADR-0902).
+  request and keep only its text; 200 large links took 470 MiB, and a few requests ended the server (ADR-0902).
 * A `/hierarchy` page ends when that budget is used up, or when it may ask other servers for no more rooms; its
   `next_batch` names a place in the space tree, so no page reads the ones before it again (ADR-0902).
 * A restricted room in a space or a room summary is judged by the first 32 entries of its join rule, as a join is, and
@@ -326,25 +324,11 @@ the service user with mode `0400` (`chown merovingian` and `chmod 0400` each fil
 or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
 `security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
-which is no longer read.
-
-* **PostgreSQL: check the database's encoding before you update.** The server no longer starts on a database whose
-  encoding is not UTF8. Run `sudo -u postgres psql -d merovingian -Atc 'SHOW server_encoding'`. If it prints `UTF8` there
-  is nothing to do. If it prints `SQL_ASCII` (what `initdb` chooses in the locale `C` or `POSIX`) or anything else, move
-  the data to a UTF8 database first: follow "PostgreSQL database encoding" in the user manual. The old version goes on
-  working until you do. An affected server that was updated first stops at start-up with "the PostgreSQL database
-  encoding must be UTF8, but it is SQL_ASCII", and its data is unchanged.
-* The first start deletes stored rows that earlier versions took and that can stop the server or a user's sync. The log
-  names each statement and its number of rows as `store.rows_repaired`. **Make a backup of the database before you
-  update**: deleted rows cannot be brought back in another way. It deletes:
-  * queued federation transactions and delivery records whose server name is over 255 bytes;
-  * delivery records of servers that never answered, with nothing queued and a next retry more than a day past;
-  * key signatures, key backup sessions and account data with a user, device, room or session ID or a type over 255 bytes. A
-    client that used such IDs loses these entries and must upload them again under shorter ones;
-  * on SQLite, to-device messages, account data and transaction records whose type or transaction ID is not UTF-8.
-
-  On SQLite, stop every other program that uses the database first. If one is writing while there are rows to delete,
-  the start is refused and changes nothing; start the server again.
+which is no longer read. The server no longer starts on a PostgreSQL database whose encoding is not UTF8: check yours
+with `SHOW server_encoding` before the update, and move the data first if it is anything else (user manual, "PostgreSQL
+database encoding"). The first start deletes stored rows of earlier versions that can stop the server or a user's sync,
+so make a backup of the database before the update; on SQLite, stop every other program that uses the database first
+(user manual, "Rows the first start deletes").
 
 # Version 1.1.2
 

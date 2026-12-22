@@ -2495,6 +2495,21 @@ data of such a database:
    dump: make them again as in the provisioning script.
 6. Start the server, check it, and drop `merovingian_old` when you no longer need it.
 
+### Rows the first start deletes
+
+Earlier versions stored some rows that can stop the server or a user's sync. The server deletes them at every start,
+before it loads the tables. The log names each statement and its number of rows as `store.rows_repaired`.
+**Make a backup of the database before you update.** Deleted rows can only come back from a backup. The server deletes:
+
+- queued federation transactions and delivery records whose server name is over 255 bytes;
+- delivery records of servers that never answered, with nothing queued and a next retry more than a day past;
+- key signatures, key backup sessions and account data with a user, device, room or session ID or a type over 255 bytes
+  (a client that used such IDs must upload these entries again under shorter ones);
+- on SQLite, to-device messages, account data and transaction records whose type or transaction ID is not UTF-8.
+
+On SQLite, stop every other program that uses the database first. If one is writing while there are rows to delete, the
+server refuses to start and changes nothing. Start the server again.
+
 ### Offline migration planning
 
 `merovingian-db-migrate` plans schema migrations without starting the runtime:
