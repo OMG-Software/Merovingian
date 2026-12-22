@@ -20,7 +20,8 @@ local or loopback; this one goes to any public host. Is it a gap, or does it sta
 ## Decision Drivers
 
 * The server cannot make a third-party site offer TLS. Many links users post are still `http`.
-* The request carries no credential: only `Accept`, a fixed `User-Agent` and the URL.
+* The server adds no credential to the request: it sends only `Accept`, a fixed `User-Agent` and the URL. The URL
+  itself is the user's, and may carry a secret in its path or query, such as a signed link.
 * The response is hostile either way. The SSRF gate, the address pin, the size and time limits and the HTML scanner
   apply to `http` exactly as to `https`, and a fetched image is stored like the user's own upload.
 * The CASA minimum forbids widening a cleartext path without the owner's agreement (ADR-0879).
@@ -52,6 +53,8 @@ Chosen option: "keep `http` previews and record them as an owner-agreed exceptio
   change the page or the image. A forged title, description or image is then shown to the user who asked, and the
   image is stored as that user's media, after the MIME policy, scanner and quarantine.
 * An `https` page that redirects to `http` is followed, so the downgrade happens without the user knowing.
+* A secret in the URL, in its path or query (a signed or shared link, say), crosses the network in cleartext, on the
+  first hop or after a redirect to `http`. The server cannot tell such a URL from any other.
 
 ## Pros and Cons of the Options
 
