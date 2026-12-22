@@ -10,9 +10,14 @@ OMG-Software/Merovingian#614 changed. Amends
 
 ## Context and Problem Statement
 
-`federation.worker.apply_hardening=false` makes the federation worker skip `apply_worker_hardening()`: its seccomp
-filter, capability-bounding drop, core-dump policy and `PR_SET_NO_NEW_PRIVS` step. The worker still applies Landlock
-first, and refuses to start without it unless `federation.worker.allow_without_landlock=true` is also set. ADR-0041
+`federation.worker.apply_hardening=false` makes the federation worker skip `apply_worker_hardening()`, the worker's
+own sandbox step. On Linux, the step applies the core-dump policy, `PR_SET_NO_NEW_PRIVS`, the capability-bounding
+drop and the worker's seccomp filter. Without it, `start_runtime()` still applies the platform's runtime controls,
+fail-closed, as it does in the main process: on Linux the same core-dump policy, `PR_SET_NO_NEW_PRIVS` and
+capability-bounding drop. So on Linux the key removes only the worker's seccomp filter, which no other step installs.
+On the platforms with no worker sandbox, the step refuses to start the worker, and the key lets it start. The worker
+still applies Landlock first, and refuses to start without it unless `federation.worker.allow_without_landlock=true`
+is also set. ADR-0041
 keeps the key for the platforms with no in-process worker sandbox, where an operator who has confined the worker
 another way (a jail, for example) needs it. The key works on Linux too, in a release build, and until now the worker
 logged it only at WARNING. That contradicts ADR-0884, which says that nothing an operator can set skips a release
@@ -59,9 +64,11 @@ default, and the owner accepts its risk rather than a platform-dependent rule.
 
 ### Negative Consequences
 
-* On Linux, an operator who sets the key runs a worker that parses untrusted federation traffic without its seccomp
-  filter or capability drop. Landlock still limits its filesystem access, and the worker still holds no signing
-  secret (ADR-0062, ADR-0078). The CRITICAL lines are the control.
+* On Linux, an operator who sets the key runs a worker that parses untrusted federation traffic with no seccomp
+  filter, so it is not stopped from calling `execve`, `kill` or `setrlimit`. The capability-bounding drop,
+  `PR_SET_NO_NEW_PRIVS`, the core-dump policy and Landlock (unless the kernel lacks it and
+  `federation.worker.allow_without_landlock=true`) still apply, and the worker still holds no signing secret
+  (ADR-0062, ADR-0078). The CRITICAL lines are the control.
 * An assessor may read CASA 6.2.1 strictly and count any production switch that turns hardening off as a failure.
 
 ## Links

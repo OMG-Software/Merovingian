@@ -99,6 +99,15 @@ LIST_NAMES = {GAPS_HEADING: "gap list", EXCEPTIONS_HEADING: "exception list"}
 ENTRY_KINDS = {GAPS_HEADING: "gap", EXCEPTIONS_HEADING: "exception"}
 
 
+def is_list_header(row: list[str], heading: str) -> bool:
+    """Whether row is the list's own header: its status word, then `CASA`.
+
+    Only the first two cells are compared, so a header's wording may change. A row with a requirement number in
+    its second cell is never a header, so a stale entry written with the header's first word cannot pass unseen.
+    """
+    return len(row) > 1 and row[0] == LISTS[heading][1] and row[1] == "CASA"
+
+
 def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
     """Read one line of the gap or exception list into listed; return a problem when it cannot be read.
 
@@ -117,7 +126,7 @@ def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
     if TABLE_SEPARATOR.match(stripped):
         return None
     first = cells(stripped)[0]
-    if first in ("Gap", "Exception"):
+    if is_list_header(cells(stripped), heading):
         return None
     match = LIST_ENTRY_START.match(stripped)
     if match is None or match.group(1) != letter:
@@ -445,6 +454,26 @@ class CasaShapeCheckTests(unittest.TestCase):
                 # THEN the entry is reported rather than read as prose, so the stale exception cannot pass unseen.
                 self.assertTrue(any(problem.startswith("the exception list has an entry") for problem in problems),
                                 problems)
+
+    def test_a_list_entry_that_starts_like_the_header_is_reported(self) -> None:
+        # GIVEN an Exception row for CASA 4.1.1 listed as E1, a Met 7.1.1, and a stale entry for 7.1.1 whose first
+        # cell is a header word; and a gap list with an entry written the same way.
+        cases = (
+            (sample(full_rows({"4.1.1": "Exception"}), [],
+                    ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |",
+                     "| Exception | 7.1.1 | case | ADR-0881 | risk |"]), "the exception list has an entry"),
+            (sample(full_rows({"4.1.1": "Exception"}), [],
+                    ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |",
+                     "| Gap | 7.1.1 | case | ADR-0881 | risk |"]), "the exception list has an entry"),
+            (sample(full_rows(), ["| Gap | 6.2.1 | missing | plan |"]), "the gap list has an entry"),
+        )
+        for text, expected in cases:
+            with self.subTest(expected=expected, text=text.splitlines()[-1]):
+                # WHEN its shape is checked.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the entry is reported rather than skipped as the header, so the stale entry cannot pass.
+                self.assertTrue(any(problem.startswith(expected) for problem in problems), problems)
 
     def test_a_listed_exception_with_its_adr_passes(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 and an exception-list row that names it and an ADR.

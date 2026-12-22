@@ -67,7 +67,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A CASA requirement met but for one case the owner agreed to has the status Exception and an entry in the new
   exception list; 4.1.1 and 7.1.1 are Exceptions E1 and E2, and adding or widening one needs the owner (ADR-0892).
 * `casa-requirements-tooling` holds the exception list to the Exception rows, needs an ADR in each entry, and
-  reports any gap- or exception-list entry it cannot read, such as a list item (ADR-0892).
+  reports any entry it cannot read, such as a list item or a row that starts with the header's word (ADR-0892).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke

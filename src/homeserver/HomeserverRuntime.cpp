@@ -1215,8 +1215,8 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
             "federation.worker_hardening_disabled",
             {
                 {"reason",
-                 "federation.worker.apply_hardening=false: the federation worker runs without its seccomp filter, "
-                 "capability drop and core-dump policy",
+                 "federation.worker.apply_hardening=false: the federation worker skips its own sandbox step and "
+                 "runs without its seccomp filter",
                  false}
         },
             observability::LogEventSeverity::critical);
