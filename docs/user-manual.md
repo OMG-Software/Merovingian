@@ -1574,7 +1574,7 @@ This is the access policy for every secret the server reads from a file (CASA
 | Secret | Key or flag (`name`) | Size bound | Read |
 |---|---|---|---|
 | Master key | `security.secrets.master_key_file` | 32 to 4096 bytes | At start; when the federation worker starts; when a derived key is needed and the file changed; at each OAuth client registration |
-| TLS private key | `listeners.client.tls_private_key_file`, `listeners.federation.tls_private_key_file` | 64 KiB | When the listener's TLS context is built |
+| TLS private key | `listeners.client.tls_private_key_file`, `listeners.federation.tls_private_key_file`, `listeners.admin.tls_private_key_file` | 64 KiB | When the listener's TLS context is built |
 | Database URI | `database.uri_file` (may be missing) | 4096 bytes, first line | At start |
 | Registration token | `security.registration.token_file` (may be missing unless registration requires a token) | 4096 bytes | At each registration that checks a token |
 | SMTP password | `server.email.password_file` | 4096 bytes | At each email sent |
@@ -1582,6 +1582,7 @@ This is the access policy for every secret the server reads from a file (CASA
 | LiveKit API secret | `server.rtc.livekit.api_secret_file` | 4096 bytes, first line | At each token, room-service call and webhook |
 | Bootstrap administrator password | `--bootstrap-admin-password-file` | 4096 bytes, first line | Once, at start |
 | Application-service registration | `appservice.registration_files` (each entry; may be missing) | 256 KiB | At start |
+| Admin scrape token | `listeners.admin.metrics_token_file` (may be empty) | 256 bytes, first line | At start |
 
 A missing registration file leaves that application service out, with the
 `start.appservice_registration_rejected` warning; an insecure or empty one, or one

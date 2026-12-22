@@ -369,7 +369,8 @@ auto load_admin_scrape_token(HomeserverRuntime& runtime) -> bool
     {
         return true;
     }
-    auto const line = platform::read_secure_secret_line(path, max_scrape_token_bytes + 2U);
+    auto const line =
+        platform::read_secure_secret_line("listeners.admin.metrics_token_file", path, max_scrape_token_bytes + 2U);
     if (!line.has_value())
     {
         log_diagnostic("admin.scrape_token.unreadable", {}, observability::LogEventSeverity::error);

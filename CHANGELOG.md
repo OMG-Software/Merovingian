@@ -130,7 +130,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * Application-service registration files (`as_token`, `hs_token`) are read as secret files: owner-only mode `0400`, no
   symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
-  when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
+  when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888). This
+  includes the admin listener's TLS key and scrape token (`listeners.admin.metrics_token_file`).
 
 ## Bug fixes
 
