@@ -357,6 +357,11 @@ need an administrator's access token whose session stepped up with a TOTP code t
 (ADR-0887; see the user manual's "Admin API").
 
 ```sh
+# Step the token up first, with the current code from the administrator's authenticator.
+# The same token then holds the step-up for 15 minutes.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"code":"123456"}' 'http://127.0.0.1:8010/_merovingian/admin/mfa'
+
 # All rate-limit hits in the last 24h, by category
 curl -H "Authorization: Bearer $ADMIN_TOKEN" \
   'http://127.0.0.1:8010/_merovingian/admin/audit?category=policy&event_type=rate_limit.exceeded'

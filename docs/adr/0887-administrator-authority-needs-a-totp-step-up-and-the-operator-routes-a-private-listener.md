@@ -75,8 +75,9 @@ Chosen option: "(c) both", with a session step-up and a separate scrape token, c
    `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>`. It writes the `otpauth://` URI to
    a new owner-only (`0400`) file that must not exist, records an audit row, and exits without serving. The file is
    created first, and the URI is written, synced and closed before the new secret is committed, so a refused path or
-   a failed write leaves the earlier secret in place. Running it again replaces
-   the secret. No route enrols a second factor: a route that could would let a stolen token enrol one.
+   a failed write leaves the earlier secret in place. Running it again, with a new `--admin-totp-uri-file` path,
+   replaces the secret; the old URI file is the old secret, so the operator deletes it. No route enrols a second
+   factor: a route that could would let a stolen token enrol one.
 6. **The operator routes are served only on `listeners.admin`** (on by default, `127.0.0.1:8010`). The client
    listener answers them `404`, and the admin listener answers every other path `404`. Config validation enforces
    `admin_surface_is_safe`: the bind is a loopback address, or a private address (RFC 1918 or IPv6 ULA) with TLS;

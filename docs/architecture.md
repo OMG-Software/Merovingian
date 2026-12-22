@@ -25,14 +25,16 @@ flowchart TB
 
     subgraph host["Merovingian host"]
         server["merovingian-server<br/>(loopback listeners)"]
+        adminlistener["admin listener<br/>(loopback or private address, ADR-0887)"]
         fedworker["merovingian-fed-worker x N<br/>(IPC children, sharded by room ID)"]
         thumbnail["merovingian-thumbnail-worker<br/>(sandboxed, short-lived)"]
         db[("PostgreSQL / SQLite")]
     end
 
     client -->|HTTPS| proxy
-    admin -->|HTTPS| proxy
     proxy -->|HTTP loopback| server
+    admin -->|"HTTP on loopback, or TLS on a private address"| adminlistener
+    adminlistener --- server
     remote <-->|HTTPS + X-Matrix| server
     server -->|encrypted AF_UNIX IPC| fedworker
     server -->|spawn + pipe| thumbnail
@@ -43,7 +45,9 @@ flowchart TB
 
 Trust boundaries are explicit: every arrow crossing into `merovingian-server`
 from `client`, `remote`, or `admin` carries untrusted input and is authenticated
-and validated before it reaches state. See [threat-model.md](threat-model.md).
+and validated before it reaches state. The operator routes are served only on the
+admin listener, never through the reverse proxy: the client listener answers them
+`404` ([ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). See [threat-model.md](threat-model.md).
 
 ## Source tree
 

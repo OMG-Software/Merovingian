@@ -735,8 +735,9 @@ An asserted identity (an application service) never holds it, and a delayed even
 - **Enrolment.** `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>` with the server
   stopped. It creates a new `0400` file first (a path that exists or is a symbolic link is refused and changes nothing),
   writes and syncs the `otpauth://` URI to it, and only then commits the new secret, so a failed write changes
-  nothing; then it exits. Running it again replaces the secret and ends
-  the account's step-ups. There is no enrolment route. Without a master key there is no enrolment and no step-up.
+  nothing; then it exits. Running it again, with a new `--admin-totp-uri-file` path, replaces the secret and ends
+  the account's step-ups; delete the old URI file, which holds the old secret. There is no enrolment route. Without a
+  master key there is no enrolment and no step-up.
   Deactivating the account deletes its secret, in the same transaction as the deactivation.
 - **Audit.** `admin.totp_enrolled`, `admin.mfa_verified`, `admin.mfa_failed` (see `docs/observability-audit.md`).
 

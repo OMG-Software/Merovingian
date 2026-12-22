@@ -3512,7 +3512,8 @@ client listener, as the Matrix specification places them.
 
 Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA256, six digits,
 30-second steps). It is enrolled offline with `--enrol-admin-totp`, stored sealed
-under a key derived from the master key, and replaced by enrolling again.
+under a key derived from the master key, and replaced by enrolling again with a
+new `--admin-totp-uri-file` path (delete the old file: it holds the old secret).
 Deactivating the account deletes it. An administrator who has never enrolled
 cannot step up and so cannot act as an administrator.
 

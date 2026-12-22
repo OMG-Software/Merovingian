@@ -1034,8 +1034,9 @@ value. Test fixtures that do not exercise persistence select it through
   access tokens, rooms, events, media, account data, pusher and device keys the manifest lists, then send a new
   event signed with the old release's key. Opening the 1.0.3 database applies migration 002 (the OAuth 2.0 tables), so
   the scenarios first assert the v1 to v6 steps ran: the schema version is `current_schema_version()`, the ledger gained the
-  `oauth_tables`, `delayed_events`, `livekit_delegations` and `sticky_events` rows, and `oauth_clients`, `oauth_sessions`,
-  `delayed_events`, `livekit_delegations`, `sticky_events` and `delayed_event_sticky_durations` exist and take a row (the fixture held none of them before). They then assert everything the manifest lists is still served.
+  `oauth_tables`, `delayed_events`, `livekit_delegations`, `sticky_events` and `admin_totp_secrets` rows, and
+  `oauth_clients`, `oauth_sessions`, `delayed_events`, `livekit_delegations`, `sticky_events`,
+  `delayed_event_sticky_durations` and `admin_totp_secrets` exist and take a row (the fixture held none of them before). They then assert everything the manifest lists is still served.
   The PostgreSQL scenario needs `MEROVINGIAN_TEST_POSTGRESQL_URI` and reports itself skipped without it.
 - Both stores read the migration ledger in numeric order
   (`ORDER BY CAST(version AS INTEGER)`): `schema_migrations.version` is `TEXT`, and
