@@ -247,7 +247,8 @@ production-gated.
   expired, used-up or revoked token is the same `403 M_FORBIDDEN`. The
   `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint
   (`registration_token_is_valid`) answers whether a token would register an account now and spends
-  no use. The retired `security.registration.token_file` key is a startup error.
+  no use. The retired `security.registration.token_file` key is accepted but ignored: its file is never read, and
+  `start_runtime` logs `registration.token_file_ignored` at CRITICAL on every start (ADR-0891).
 - `POST /register` without `username` gets a generated localpart, as the spec requires: 16
   lowercase hex characters from the CSPRNG, redrawn if reserved, already registered or inside an
   application service's namespace, then checked like a chosen name (0.12.38, conformance audit R12,

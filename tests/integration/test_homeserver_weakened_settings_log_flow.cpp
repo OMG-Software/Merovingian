@@ -4,7 +4,8 @@
 // A setting that weakens the server is announced at CRITICAL every time the
 // server starts (ADR-0232, ADR-0236, ADR-0880): open registration, a password
 // policy weaker than the default, and each host application-service traffic may
-// reach in cleartext. A server at its defaults announces none of them.
+// reach in cleartext, and the retired registration token-file key (ADR-0891). A server
+// at its defaults announces none of them.
 
 #include "../support/ConsoleLogCapture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
@@ -28,6 +29,7 @@
 #include <cstddef>
 #include <functional>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -176,6 +178,51 @@ SCENARIO("Each host listed in appservice.allow_cleartext_hosts is logged at CRIT
             {
                 REQUIRE(started.started);
                 REQUIRE_FALSE(capture.has_line("CRITICAL", "appservice.cleartext_host_allowed"));
+            }
+        }
+    }
+}
+
+// ADR-0891: the retired security.registration.token_file key no longer stops the server, so a package upgrade that
+// keeps it does not take the server down. Its file is never read, and the key is announced at CRITICAL, with the path,
+// on every start until the operator removes it.
+SCENARIO("The retired registration token file key is logged at CRITICAL on start, and its file is never read",
+         "[homeserver][startup][security][registration][casa]")
+{
+    GIVEN("a server whose configuration still names a token file that does not exist")
+    {
+        auto registration = merovingian::config::RegistrationSecurityConfig{};
+        registration.enabled = true;
+        registration.retired_token_file = std::string{"/nonexistent/merovingian/registration-token"};
+        auto const config = config_with(std::move(registration), {});
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("it starts without reading the file, and announces the key once at CRITICAL with its path")
+            {
+                REQUIRE(started.started);
+                REQUIRE(lines_with(capture.text(), "CRITICAL", "registration.token_file_ignored",
+                                   "/nonexistent/merovingian/registration-token") == 1U);
+            }
+        }
+    }
+
+    GIVEN("a server at its defaults, which names no token file")
+    {
+        auto const config = config_with({}, {});
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("no retired token file is announced")
+            {
+                REQUIRE(started.started);
+                REQUIRE_FALSE(capture.has_line("CRITICAL", "registration.token_file_ignored"));
             }
         }
     }

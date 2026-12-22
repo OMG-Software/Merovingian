@@ -1561,13 +1561,11 @@ namespace
         }
         // ADR-0886: the token file held one registration token that never expired and could be used without limit
         // (CASA 1.1.2). An administrator now mints expiring tokens through /_merovingian/admin/registration_tokens.
-        // The key is refused, not ignored, so no long-lived token survives an upgrade unnoticed.
+        // ADR-0891: the key is accepted so a package upgrade does not stop the server, but its file is never read;
+        // only the path is kept, for the CRITICAL announcement at every start.
         else if (key == "security.registration.token_file")
         {
-            add_parse_finding(findings, std::string{key},
-                              "retired in 1.1.3: registration tokens now expire and are minted with POST "
-                              "/_merovingian/admin/registration_tokens on the admin listener; remove this line and "
-                              "delete the token file (ADR-0886)");
+            security.registration.retired_token_file = std::string{value};
         }
         // Presence switch.
         else if (key == "presence.enabled")

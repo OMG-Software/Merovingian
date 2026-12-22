@@ -83,8 +83,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
   48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
-* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
-  refused at startup (ADR-0886).
+* The packages no longer write a registration token that never expires; `security.registration.token_file` is
+  ignored, its file never read, and logged at CRITICAL on every start (ADR-0886, ADR-0891).
 * A registration token revoked or expired during the password hash creates no account: it is judged again just before
   the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
@@ -286,8 +286,8 @@ migration 006 is added (see the user manual, "Admin API"). Application-service r
 the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
 or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
-`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
-which is no longer read.
+`security.registration.token_file` and delete the old token file, which is no longer read; until then the server logs
+`registration.token_file_ignored` at CRITICAL on every start (ADR-0891).
 
 # Version 1.1.2
 

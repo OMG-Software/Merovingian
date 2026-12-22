@@ -1,6 +1,6 @@
 # Registration tokens are minted by an administrator, expire within 48 hours and live in the database
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0891](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md) (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-12-21
 
@@ -56,6 +56,8 @@ The rules the code depends on:
    the new count before it continues. If the account is not created, the use is given back. A failed give-back
    leaves the use counted, which errs towards fewer registrations. `/validity` spends no use.
 5. **Upgrade.** `security.registration.token_file` is a startup error with a message that names the admin route.
+   Amended by [ADR-0891](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md): the key is
+   accepted and ignored, and announced at CRITICAL on every start.
    The packages write no token any more, and print a notice when a token file from an older package is left.
 6. **Tests.** `RegistrationSecurityConfig::test_seed_token` is set only by test code (`enable_token_registration` in
    `tests/support/RegistrationToken.hpp`). The config parser has no key for it. `start_runtime` stores it as an

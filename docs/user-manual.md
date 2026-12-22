@@ -469,8 +469,6 @@ Rejected cases include:
 - a TLS listener without certificate/private-key paths, or a missing/unsafe
   configured certificate or private-key file
 - open registration without a token requirement
-- the retired key `security.registration.token_file` (1.1.3, ADR-0886): remove
-  it, delete the token file and mint tokens through the admin route
 - disabled default encryption for new rooms, or disabled direct-message
   encryption requirement
 - invalid federation default policy, or deny-by-default federation without
@@ -1483,10 +1481,12 @@ registration always creates a normal user; admin accounts can only be created
 through `--bootstrap-admin`.
 
 **Upgrade from 1.1.2 or earlier.** The key `security.registration.token_file`
-is retired. While the config names it, the server refuses to start with a
-message that names the admin route. Remove the line, delete the old token file
-(for example `/etc/merovingian/registration-token`), start the server, and mint
-a new token on the admin listener. Migration 007 adds the `registration_tokens` table. The packages
+is retired. The server still starts while the config names it, but never reads
+the file, so its token registers no one, and it logs
+`registration.token_file_ignored` at `CRITICAL`, with the path, on every start
+(ADR-0891). Remove the line, delete the old token file (for example
+`/etc/merovingian/registration-token`), and mint a new token on the admin
+listener. Migration 007 adds the `registration_tokens` table. The packages
 no longer write a token file; on upgrade they print a notice if an old one is
 still there.
 
@@ -1588,7 +1588,6 @@ This is the access policy for every secret the server reads from a file (CASA
 | Master key | `security.secrets.master_key_file` | 32 to 4096 bytes | At start; when the federation worker starts; when a derived key is needed and the file changed; at each OAuth client registration |
 | TLS private key | `listeners.client.tls_private_key_file`, `listeners.federation.tls_private_key_file`, `listeners.admin.tls_private_key_file` | 64 KiB | When the listener's TLS context is built |
 | Database URI | `database.uri_file` (may be missing) | 4096 bytes, first line | At start |
-| Registration token | `security.registration.token_file` (may be missing unless registration requires a token) | 4096 bytes | At each registration that checks a token |
 | SMTP password | `server.email.password_file` | 4096 bytes | At each email sent |
 | TURN shared secret | `server.turn.shared_secret_file` | 4096 bytes, first line | At each `GET /voip/turnServer` |
 | LiveKit API secret | `server.rtc.livekit.api_secret_file` | 4096 bytes, first line | At each token, room-service call and webhook |

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace merovingian::config
@@ -19,6 +20,10 @@ struct RegistrationSecurityConfig final
     // unless this is set. Open registration still uses UIA, with the single
     // stage m.login.dummy.
     bool allow_open_registration{false};
+    // ADR-0891: the path a configuration still gives for the retired `security.registration.token_file` key. The
+    // server never reads the file; `start_runtime` announces the key at CRITICAL on every start so the operator
+    // removes it. Empty optional when the key is absent.
+    std::optional<std::string> retired_token_file{};
 };
 
 } // namespace merovingian::config

@@ -1192,6 +1192,21 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         },
             observability::LogEventSeverity::critical);
     }
+    if (auto const& retired = runtime.config.security().registration.retired_token_file; retired.has_value())
+    {
+        // ADR-0891: the retired token-file key is accepted so an upgrade does not stop the server, but the file is
+        // never read and its token registers no one. The key is announced on every start until it is removed.
+        log_diagnostic(
+            "registration.token_file_ignored",
+            {
+                {"path",   *retired,                                                                         false},
+                {"reason",
+                 "security.registration.token_file is retired and ignored: remove it, delete the file and mint tokens "
+                 "with POST /_merovingian/admin/registration_tokens",
+                 false}
+        },
+            observability::LogEventSeverity::critical);
+    }
     if (auto const& password_policy = runtime.config.security().password_policy;
         password_policy.min_length < config::PasswordPolicyConfig{}.min_length ||
         !password_policy.require_character_classes)
