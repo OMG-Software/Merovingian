@@ -258,10 +258,6 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
     {
         add_change(plan, "security.password_hashing.max_concurrent");
     }
-    if (current.security().registration.token_file != next.security().registration.token_file)
-    {
-        add_change(plan, "security.registration.token_file");
-    }
 
     // Room encryption policy keys.
     if (current.security().encryption.default_for_new_rooms != next.security().encryption.default_for_new_rooms)

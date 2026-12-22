@@ -719,18 +719,26 @@ process remembers at most 256 name and path pairs; past that the oldest is forgo
 again. A load that cannot be logged, because memory ran out while recording it, is refused like any other allocation
 failure in the reader. The content
 of the file is never logged, and neither is a value derived from it. A refused read logs no `secret_file.loaded` line;
-the feature that needed the file reports the refusal (for example `registration.token_file_unusable`,
+the feature that needed the file reports the refusal (for example
 `master_key.load_failed` or `start.appservice_registration_rejected`). These lines are diagnostics, not durable audit
 rows: they go to the console and the log file, never to `audit_log`.
 
-## Registration token file diagnostics
+## Registration token diagnostics and audit (ADR-0886)
 
-When `security.registration.token_file` is set but yields no token hash, every `POST /register` that needs the token
-is refused `403 M_FORBIDDEN` ("registration token rejected"), which a client cannot tell from a wrong token. The `auth`
-module logs `registration.token_file_unusable` (warning) once per outage, not once per request, with one field,
-`reason`: the file could not be read into locked memory (unreadable, insecure, over 4096 bytes, or no locked memory
-left under `RLIMIT_MEMLOCK`), or the token was empty or could not be hashed. The next hash produced re-arms it. The
-token, the file's contents and the hash are never logged.
+Registration tokens are minted by an administrator and kept in the database. The token file and its diagnostic
+`registration.token_file_unusable` were removed in 1.1.3. A token that is unknown, expired, used up or revoked makes
+`POST /register` answer `403 M_FORBIDDEN` ("registration token rejected"), the same for each reason.
+
+| Event | Kind | Fields | When |
+|---|---|---|---|
+| `admin.registration_token.minted` | durable audit row (`admin` category) | actor: the administrator; target: the token ID; reason: `expires_ms=<ms> uses_allowed=<n>` | An administrator mints a token. Written in the same transaction as the token. |
+| `admin.registration_token.revoked` | durable audit row (`admin` category) | actor: the administrator; target: the token ID | An administrator revokes a token. Written in the same transaction as the deletion. |
+| `registration.token_use_not_recorded` | `auth` log, warning | `token_id` | The commit that counts a use failed; the registration is refused. |
+| `registration.token_lapsed_during_hash` | `auth` log, warning | `token_id` | The token was revoked or expired while the new account's password was hashed; no account is created and the use is given back. |
+| `registration.token_use_not_released` | `auth` log, warning | `token_id` | A registration failed after it took a use, and the commit that gives the use back failed; the use stays counted. |
+
+The token ID is public (16 hex digits, returned by the list route). The token and its keyed hash are never in a log
+line, an audit row or a list answer.
 
 ## Outbound client request diagnostics (F-76, ADR-0418)
 

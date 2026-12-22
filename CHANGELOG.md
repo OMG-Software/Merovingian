@@ -66,6 +66,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
+* Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
 
 ## Security Fixes
 
@@ -77,6 +79,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
 * A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
   written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
+* Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
+  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
+* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
+  refused at startup (ADR-0886).
+* A registration token revoked or expired during the password hash creates no account: it is judged again just before
+  the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only
@@ -272,7 +280,10 @@ upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0
 TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
 migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
 the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
-or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79.
+or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
+now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
+`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
+which is no longer read.
 
 # Version 1.1.2
 

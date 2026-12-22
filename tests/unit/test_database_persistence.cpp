@@ -1332,7 +1332,7 @@ SCENARIO("Database migration plans are contiguous and direction-aware", "[databa
     }
 }
 
-SCENARIO("Database migration runner applies the v1 to v5 schema steps and their explicit downgrades",
+SCENARIO("Database migration runner applies the v1 to v7 schema steps and their explicit downgrades",
          "[database][migration]")
 {
     GIVEN("an empty schema state")
@@ -1348,13 +1348,13 @@ SCENARIO("Database migration runner applies the v1 to v5 schema steps and their 
             auto const downgrade_plan = merovingian::database::migration_plan_between(upgraded.state.version, 0U);
             auto const downgraded = merovingian::database::apply_migration_plan(upgraded.state, downgrade_plan);
 
-            THEN("v1 to v6 build the whole current schema, and six steps take it away newest first")
+            THEN("v1 to v7 build the whole current schema, and seven steps take it away newest first")
             {
-                REQUIRE(merovingian::database::current_schema_version() == 6U);
+                REQUIRE(merovingian::database::current_schema_version() == 7U);
                 REQUIRE(upgrade_plan.direction == merovingian::database::MigrationDirection::upgrade);
                 REQUIRE(upgrade_plan.current_version == 0U);
-                REQUIRE(upgrade_plan.target_version == 6U);
-                REQUIRE(upgrade_plan.steps.size() == 6U);
+                REQUIRE(upgrade_plan.target_version == 7U);
+                REQUIRE(upgrade_plan.steps.size() == 7U);
                 REQUIRE(upgrade_plan.steps[0].version == 1U);
                 REQUIRE(upgrade_plan.steps[0].name == "initial_schema");
                 REQUIRE(upgrade_plan.steps[1].version == 2U);
@@ -1367,27 +1367,31 @@ SCENARIO("Database migration runner applies the v1 to v5 schema steps and their 
                 REQUIRE(upgrade_plan.steps[4].name == "sticky_events");
                 REQUIRE(upgrade_plan.steps[5].version == 6U);
                 REQUIRE(upgrade_plan.steps[5].name == "admin_totp_secrets");
+                REQUIRE(upgrade_plan.steps[6].version == 7U);
+                REQUIRE(upgrade_plan.steps[6].name == "registration_tokens");
                 REQUIRE(upgraded.ok);
-                REQUIRE(upgraded.state.version == 6U);
-                REQUIRE(upgraded.state.applied_migrations.size() == 6U);
+                REQUIRE(upgraded.state.version == 7U);
+                REQUIRE(upgraded.state.applied_migrations.size() == 7U);
                 REQUIRE(upgraded.state.applied_migrations.front().name == "initial_schema");
-                REQUIRE(upgraded.state.applied_migrations.back().name == "admin_totp_secrets");
+                REQUIRE(upgraded.state.applied_migrations.back().name == "registration_tokens");
                 REQUIRE(upgraded.state.tables.size() == merovingian::database::current_schema_tables().size());
                 REQUIRE(compatible.valid);
                 REQUIRE(second_plan.steps.empty());
                 REQUIRE(downgrade_plan.direction == merovingian::database::MigrationDirection::downgrade);
-                REQUIRE(downgrade_plan.steps.size() == 6U);
-                REQUIRE(downgrade_plan.steps[0].name == "drop_admin_totp_secrets");
-                REQUIRE(downgrade_plan.steps[0].version == 5U);
-                REQUIRE(downgrade_plan.steps[1].name == "drop_sticky_events");
-                REQUIRE(downgrade_plan.steps[1].version == 4U);
-                REQUIRE(downgrade_plan.steps[2].name == "drop_livekit_delegations");
-                REQUIRE(downgrade_plan.steps[2].version == 3U);
-                REQUIRE(downgrade_plan.steps[3].name == "drop_delayed_events");
-                REQUIRE(downgrade_plan.steps[3].version == 2U);
-                REQUIRE(downgrade_plan.steps[4].name == "drop_oauth_tables");
-                REQUIRE(downgrade_plan.steps[4].version == 1U);
-                REQUIRE(downgrade_plan.steps[5].name == "drop_initial_schema");
+                REQUIRE(downgrade_plan.steps.size() == 7U);
+                REQUIRE(downgrade_plan.steps[0].name == "drop_registration_tokens");
+                REQUIRE(downgrade_plan.steps[0].version == 6U);
+                REQUIRE(downgrade_plan.steps[1].name == "drop_admin_totp_secrets");
+                REQUIRE(downgrade_plan.steps[1].version == 5U);
+                REQUIRE(downgrade_plan.steps[2].name == "drop_sticky_events");
+                REQUIRE(downgrade_plan.steps[2].version == 4U);
+                REQUIRE(downgrade_plan.steps[3].name == "drop_livekit_delegations");
+                REQUIRE(downgrade_plan.steps[3].version == 3U);
+                REQUIRE(downgrade_plan.steps[4].name == "drop_delayed_events");
+                REQUIRE(downgrade_plan.steps[4].version == 2U);
+                REQUIRE(downgrade_plan.steps[5].name == "drop_oauth_tables");
+                REQUIRE(downgrade_plan.steps[5].version == 1U);
+                REQUIRE(downgrade_plan.steps[6].name == "drop_initial_schema");
                 REQUIRE(downgraded.ok);
                 REQUIRE(downgraded.state.version == 0U);
                 REQUIRE(downgraded.state.tables.empty());
@@ -1414,8 +1418,8 @@ SCENARIO("The v1 schema step creates every table in its final shape and every in
 
             THEN("each v1 table is created whole, by exactly the DDL the registry describes")
             {
-                REQUIRE(merovingian::database::upgrade_migration_catalog().size() == 6U);
-                REQUIRE(merovingian::database::downgrade_migration_catalog().size() == 6U);
+                REQUIRE(merovingian::database::upgrade_migration_catalog().size() == 7U);
+                REQUIRE(merovingian::database::downgrade_migration_catalog().size() == 7U);
                 for (auto const& table : tables)
                 {
                     INFO("table " << table.name);
@@ -1433,6 +1437,7 @@ SCENARIO("The v1 schema step creates every table in its final shape and every in
                 REQUIRE(statement_sql("create_sticky_events").empty());
                 REQUIRE(statement_sql("create_delayed_event_sticky_durations").empty());
                 REQUIRE(statement_sql("create_admin_totp_secrets").empty());
+                REQUIRE(statement_sql("create_registration_tokens").empty());
             }
 
             AND_THEN("every column the pre-1.0 chain ALTERed on is part of its table's CREATE")
@@ -1531,8 +1536,8 @@ SCENARIO("The v2 schema step adds only the OAuth 2.0 tables and their index", "[
                         "device_id))");
                 REQUIRE(step.statements[2].sql ==
                         "CREATE INDEX idx_oauth_sessions_client_id ON oauth_sessions (client_id)");
-                // Version 2 adds two tables; versions 3, 4 and 6 add one each; version 5 adds two.
-                REQUIRE(current.size() == initial.size() + 7U);
+                // Version 2 adds two tables; versions 3, 4, 6 and 7 add one each; version 5 adds two.
+                REQUIRE(current.size() == initial.size() + 8U);
                 REQUIRE(std::ranges::find(initial, std::string_view{"oauth_clients"}) == initial.end());
                 REQUIRE(std::ranges::find(current, std::string_view{"oauth_clients"}) != current.end());
                 REQUIRE(std::ranges::find(current, std::string_view{"oauth_sessions"}) != current.end());
@@ -1587,7 +1592,7 @@ SCENARIO("The v3 schema step adds only the delayed-events table and its user ind
                         "TEXT NOT NULL)");
                 REQUIRE(step.statements[1].sql ==
                         "CREATE INDEX idx_delayed_events_user_id ON delayed_events (user_id)");
-                REQUIRE(current.size() == initial.size() + 7U);
+                REQUIRE(current.size() == initial.size() + 8U);
                 REQUIRE(std::ranges::find(initial, std::string_view{"delayed_events"}) == initial.end());
                 REQUIRE(std::ranges::find(current, std::string_view{"delayed_events"}) != current.end());
                 REQUIRE(merovingian::database::schema_definitions_added_by(2U).size() == 2U);
@@ -1750,6 +1755,46 @@ SCENARIO("The v6 schema step adds only the administrators' TOTP secrets table", 
                 REQUIRE(downgrade.version == 5U);
                 REQUIRE(downgrade.name == "drop_admin_totp_secrets");
                 REQUIRE(downgrade.statements.size() == 1U);
+            }
+        }
+    }
+}
+
+SCENARIO("The v7 schema step adds only the registration-tokens table", "[database][migration][registration-tokens]")
+{
+    GIVEN("the v7 schema step, its downgrade and the current table inventory")
+    {
+        auto const step = merovingian::database::registration_tokens_migration();
+        auto const downgrade = merovingian::database::downgrade_registration_tokens_migration();
+        auto const initial = merovingian::database::initial_schema_tables();
+        auto const current = merovingian::database::current_schema_tables();
+
+        WHEN("its statements are inspected")
+        {
+            THEN("it creates registration_tokens with TEXT columns and no index")
+            {
+                REQUIRE(step.version == 7U);
+                REQUIRE(step.name == "registration_tokens");
+                REQUIRE(step.direction == merovingian::database::MigrationDirection::upgrade);
+                REQUIRE(step.statements.size() == 1U);
+                REQUIRE(step.statements[0].name == "create_registration_tokens");
+                REQUIRE(step.statements[0].sql ==
+                        "CREATE TABLE \"registration_tokens\" (token_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, "
+                        "created_by TEXT NOT NULL, created_ms TEXT NOT NULL, expires_ms TEXT NOT NULL, uses_allowed "
+                        "TEXT NOT NULL, uses_completed TEXT NOT NULL)");
+                REQUIRE(std::ranges::find(initial, std::string_view{"registration_tokens"}) == initial.end());
+                REQUIRE(std::ranges::find(current, std::string_view{"registration_tokens"}) != current.end());
+                REQUIRE(merovingian::database::schema_definitions_added_by(7U).size() == 1U);
+                REQUIRE(merovingian::database::schema_indexes_added_by(7U).empty());
+                REQUIRE(merovingian::database::schema_table_definition("registration_tokens").has_value());
+            }
+
+            AND_THEN("its downgrade drops the table, back to version 6")
+            {
+                REQUIRE(downgrade.version == 6U);
+                REQUIRE(downgrade.name == "drop_registration_tokens");
+                REQUIRE(downgrade.statements.size() == 1U);
+                REQUIRE(downgrade.statements[0].sql.find("registration_tokens") != std::string::npos);
             }
         }
     }
@@ -2649,7 +2694,8 @@ SCENARIO("Checked-in migrations hold exactly the steps this build runs", "[datab
 }
 
 SCENARIO("An offline plan takes only the migration files between its two versions",
-         "[database][migration][files][oauth][delayed-events][livekit-delegations][sticky-events][admin-totp]")
+         "[database][migration][files][oauth][delayed-events][livekit-delegations][sticky-events][admin-totp]"
+         "[registration-tokens]")
 {
     GIVEN("the repository migration directory and the migration role")
     {
@@ -2660,10 +2706,10 @@ SCENARIO("An offline plan takes only the migration files between its two version
         auto migration_config = merovingian::config::DatabaseConfig{};
         migration_config.role = merovingian::config::DatabaseRole::migration;
 
-        WHEN("plans from v1 to v5 and from nothing to v6 are built from the files")
+        WHEN("plans from v1 to v6 and from nothing to v7 are built from the files")
         {
             auto const plan_from = [&](std::uint32_t version) {
-                return merovingian::database::build_offline_migration_plan(migration_config, version, 6U,
+                return merovingian::database::build_offline_migration_plan(migration_config, version, 7U,
                                                                            loaded.steps);
             };
             auto const from_v1 = plan_from(1U);
@@ -2671,30 +2717,34 @@ SCENARIO("An offline plan takes only the migration files between its two version
             auto const from_v3 = plan_from(3U);
             auto const from_v4 = plan_from(4U);
             auto const from_v5 = plan_from(5U);
+            auto const from_v6 = plan_from(6U);
             auto const from_empty = plan_from(0U);
-            auto const no_op = plan_from(6U);
+            auto const no_op = plan_from(7U);
 
-            THEN("a v1 database gets 002 to 006, a v2 one 003 to 006, a v3 one 004 to 006, a v4 one 005 and 006, a "
-                 "v5 one 006 alone, an empty one all six, a v6 one nothing")
+            THEN("a v1 database gets 002 to 007, a v2 one 003 to 007, a v3 one 004 to 007, a v4 one 005 to 007, a "
+                 "v5 one 006 and 007, a v6 one 007 alone, an empty one all seven, a v7 one nothing")
             {
                 REQUIRE(from_v1.ok);
-                REQUIRE(from_v1.plan.steps.size() == 5U);
+                REQUIRE(from_v1.plan.steps.size() == 6U);
                 REQUIRE(from_v1.plan.steps.front().name == "oauth_tables");
-                REQUIRE(from_v1.plan.steps.back().name == "admin_totp_secrets");
+                REQUIRE(from_v1.plan.steps.back().name == "registration_tokens");
                 REQUIRE(from_v2.ok);
-                REQUIRE(from_v2.plan.steps.size() == 4U);
+                REQUIRE(from_v2.plan.steps.size() == 5U);
                 REQUIRE(from_v2.plan.steps.front().name == "delayed_events");
                 REQUIRE(from_v3.ok);
-                REQUIRE(from_v3.plan.steps.size() == 3U);
+                REQUIRE(from_v3.plan.steps.size() == 4U);
                 REQUIRE(from_v3.plan.steps.front().name == "livekit_delegations");
                 REQUIRE(from_v4.ok);
-                REQUIRE(from_v4.plan.steps.size() == 2U);
+                REQUIRE(from_v4.plan.steps.size() == 3U);
                 REQUIRE(from_v4.plan.steps.front().name == "sticky_events");
                 REQUIRE(from_v5.ok);
-                REQUIRE(from_v5.plan.steps.size() == 1U);
+                REQUIRE(from_v5.plan.steps.size() == 2U);
                 REQUIRE(from_v5.plan.steps.front().name == "admin_totp_secrets");
+                REQUIRE(from_v6.ok);
+                REQUIRE(from_v6.plan.steps.size() == 1U);
+                REQUIRE(from_v6.plan.steps.front().name == "registration_tokens");
                 REQUIRE(from_empty.ok);
-                REQUIRE(from_empty.plan.steps.size() == 6U);
+                REQUIRE(from_empty.plan.steps.size() == 7U);
                 REQUIRE(from_empty.plan.steps.front().name == "initial_schema");
                 REQUIRE(no_op.ok);
                 REQUIRE(no_op.plan.steps.empty());
@@ -2751,11 +2801,11 @@ SCENARIO("Database schema inventory covers the core Matrix tables", "[database][
             {
                 // The pre-1.0 migration chain collapsed into v1's 64 tables; migration 002 (1.1.0) adds the two
                 // OAuth 2.0 tables, migration 003 (1.1.2) the delayed-events table and migration 004 the LiveKit
-                // delegations table, migration 005 the two sticky-events tables and migration 006 the administrators'
-                // TOTP secrets table.
+                // delegations table, migration 005 the two sticky-events tables, migration 006 the administrators'
+                // TOTP secrets table and migration 007 the registration-tokens table.
                 REQUIRE(tables.size() == 64U);
-                REQUIRE(merovingian::database::current_schema_version() == 6U);
-                REQUIRE(merovingian::database::current_schema_tables().size() == 71U);
+                REQUIRE(merovingian::database::current_schema_version() == 7U);
+                REQUIRE(merovingian::database::current_schema_tables().size() == 72U);
                 REQUIRE(users_definition.has_value());
                 REQUIRE(current_state_definition.has_value());
                 REQUIRE(room_aliases_definition.has_value());

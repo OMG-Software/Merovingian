@@ -709,3 +709,23 @@ test(
     + '" | grep -q "current_version=0 target_version=6 steps=6"',
   ],
 )
+
+test(
+  'db-migrate-plans-v6-to-v7-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 6 7 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=6 target_version=7 steps=1"',
+  ],
+)
+
+test(
+  'db-migrate-plans-empty-to-v7-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 0 7 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=0 target_version=7 steps=7"',
+  ],
+)

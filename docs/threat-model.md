@@ -2560,6 +2560,22 @@ that offers only TLS 1.2 can no longer be reached, by design; TLS 1.3's suites f
 the application-service cleartext hosts stay for local backends, limited by documentation and a CRITICAL log line,
 not a check (ADR-0881).
 
+### A registration token that never expired (1.1.3, CASA 1.1.2 and G1, ADR-0886)
+
+- **Threat:** the one registration token in `security.registration.token_file`, written by the packages at install
+  time, never expired and had no use limit. Anyone who once saw it (a leaked message, a backup, a former operator)
+  could register accounts for as long as registration stayed on. CASA 1.1.2 requires an activation code to expire
+  within 48 hours.
+- **Mitigation:** an administrator mints each token through `POST /_merovingian/admin/registration_tokens`. Every token
+  expires (24 hours by default, 48 hours at most, with no setting that removes the cap) and may carry a use limit. A use
+  is counted in the database before the account is created, so concurrent registrations cannot overspend a token, and
+  the token is judged again under the lock just before the account commits, so a revoke or the expiry during the
+  password hash wins. The
+  database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is a
+  startup error and the packages write no token.
+- **Residual risk:** an administrator who holds a live second-factor step-up on the admin listener can mint tokens
+  (ADR-0887). A token is a bearer secret for its lifetime: send it over a private channel and use a use limit.
+
 ## Security principles
 
 - Fail closed.

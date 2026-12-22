@@ -83,6 +83,7 @@
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/PreparedStatement.hpp"
 #include "merovingian/database/RedactionState.hpp"
+#include "merovingian/database/RegistrationTokenTable.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
 #include "merovingian/database/RoomAliasTable.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
@@ -617,6 +618,14 @@ struct PersistentStore final
     // How many `admin_totp_secrets` rows the last hydration skipped because they were not read exactly. The rows stay
     // in the database; such an administrator cannot step up until enrolled again. Logged once at start-up.
     std::size_t admin_totp_rows_skipped_at_load{0U};
+    // Migration 007 (ADR-0886): `registration_tokens`, the registration tokens an administrator minted. Read and write
+    // through RegistrationTokenStore.hpp; it has no lock of its own, so in main `runtime.mutex` serialises it. The
+    // federation worker never holds it.
+    RegistrationTokenTable registration_tokens{};
+    // How many `registration_tokens` rows the last hydration skipped because they were not read exactly (a field that
+    // is empty, over its cap or not of its form, a number that is not digits, a duplicate token ID or hash). The rows
+    // stay in the database and register nothing. The homeserver warns once at start-up when this is not zero.
+    std::size_t registration_token_rows_skipped_at_load{0U};
     std::vector<PersistentAppserviceTxnCursor> appservice_txn_cursors{};
     // Events queued for appservices, kept sorted by (appservice_id, stream_ordering). See
     // PersistentAppserviceOutboxEntry.
@@ -1461,6 +1470,12 @@ inline constexpr std::size_t max_pending_media_deleted_per_commit{256U};
 // append_audit_event after the durable write and by the backends when they
 // hydrate the window from the audit_log table.
 auto remember_audit_event(PersistentStore& store, PersistentAuditEvent event) -> void;
+
+// For a writer in another file that commits an audit row with its state change (ADR-0629): the row bounded as
+// `append_audit_event` bounds it and stamped with the time when it has none, and the INSERT of that row with bound
+// parameters only. Commit the statement in the change's transaction, then `remember_audit_event` the row.
+[[nodiscard]] auto stamped_audit_row(PersistentAuditEvent audit) -> PersistentAuditEvent;
+[[nodiscard]] auto audit_row_insert_statement(std::string name, PersistentAuditEvent const& audit) -> PreparedStatement;
 // The most rows `load_audit_events_by_type_prefix` will return, however large a
 // limit is requested.
 inline constexpr auto max_audit_query_rows = std::size_t{10000U};

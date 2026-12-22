@@ -935,7 +935,7 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
     {
         auto world = make_world(make_config());
         auto const concrete = [](std::string path_template, std::string_view value) {
-            for (auto const* name : {"{userId}", "{targetType}", "{targetId}", "{mediaId}"})
+            for (auto const* name : {"{userId}", "{targetType}", "{targetId}", "{mediaId}", "{tokenId}"})
             {
                 auto const at = path_template.find(name);
                 if (at != std::string::npos)
@@ -958,11 +958,15 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
                     auto const path = concrete(route.path_template, "abc");
                     INFO(route.method << ' ' << path);
                     auto const response = send(world.runtime(), route.method, path, world.admin);
-                    // A media identifier that is unknown is a 404 from the media handler, which names the
-                    // media; a path the router did not recognise says "route not found".
+                    // A media identifier or registration token ID that is unknown is a 404 from its handler,
+                    // which names what is missing; a path the router did not recognise says "route not found".
                     REQUIRE(response.body.find("route not found") == std::string::npos);
-                    if (route.path_template.find("/media/") == std::string::npos ||
-                        route.path_template.find("metrics") != std::string::npos)
+                    if (route.path_template.find("{tokenId}") != std::string::npos)
+                    {
+                        REQUIRE(response.body == "registration token not found");
+                    }
+                    else if (route.path_template.find("/media/") == std::string::npos ||
+                             route.path_template.find("metrics") != std::string::npos)
                     {
                         REQUIRE(response.status != 404U);
                     }

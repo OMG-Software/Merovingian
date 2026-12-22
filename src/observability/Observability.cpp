@@ -364,6 +364,12 @@ auto admin_operation_name(AdminOperation operation) noexcept -> char const*
         return "media_release";
     case AdminOperation::media_remove:
         return "media_remove";
+    case AdminOperation::registration_token_list:
+        return "registration_token_list";
+    case AdminOperation::registration_token_mint:
+        return "registration_token_mint";
+    case AdminOperation::registration_token_revoke:
+        return "registration_token_revoke";
     case AdminOperation::mfa_step_up:
         return "mfa_step_up";
     }
@@ -483,6 +489,9 @@ auto admin_routes() -> std::vector<AdminRoute> const&
         route("POST", "/_merovingian/admin/media/quarantine/{mediaId}", AdminOperation::media_quarantine),
         route("POST", "/_merovingian/admin/media/release/{mediaId}", AdminOperation::media_release),
         route("POST", "/_merovingian/admin/media/remove/{mediaId}", AdminOperation::media_remove),
+        route("GET", "/_merovingian/admin/registration_tokens", AdminOperation::registration_token_list),
+        route("POST", "/_merovingian/admin/registration_tokens", AdminOperation::registration_token_mint),
+        route("DELETE", "/_merovingian/admin/registration_tokens/{tokenId}", AdminOperation::registration_token_revoke),
         route("POST", "/_merovingian/admin/mfa", AdminOperation::mfa_step_up),
     };
     return routes;

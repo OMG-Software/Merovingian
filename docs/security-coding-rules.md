@@ -30,8 +30,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 - **Secret files must be owner-read-only (`0400`), not merely owner-only.**
   `platform::is_secure_secret_file()` rejects group and other access, execute bits, and
-  owner-write. Applies to `security.secrets.master_key_file`, `database.uri_file`,
-  `security.registration.token_file`, and every listener `tls_private_key_file`; a file
+  owner-write. Applies to `security.secrets.master_key_file`, `database.uri_file`
+  and every listener `tls_private_key_file`; a file
   failing the check aborts startup.
   Why: the service account is also the account a compromised worker process runs as. A
   writable master key lets an attacker who reaches code execution substitute a key of their

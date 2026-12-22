@@ -61,18 +61,6 @@ SCENARIO("The test binaries hash passwords at minimum cost through the productio
                 REQUIRE_FALSE(merovingian::auth::password_matches(*stored, "wrong horse"));
             }
         }
-
-        WHEN("the production code hashes a registration token")
-        {
-            auto const token = std::array<std::uint8_t, 4U>{1U, 2U, 3U, 4U};
-            auto const stored = merovingian::auth::hash_registration_token(token);
-
-            THEN("the hash has the minimum cost")
-            {
-                REQUIRE(stored.has_value());
-                REQUIRE(has_minimum_cost(*stored));
-            }
-        }
     }
 }
 

@@ -503,7 +503,7 @@ SCENARIO("Config validation rejects unsafe registration policy", "[config][valid
 
 SCENARIO("Config validation rejects token-protected registration without token file", "[config][validation][security]")
 {
-    GIVEN("registration enabled with token protection but no token file")
+    GIVEN("registration enabled with token protection")
     {
         auto security = merovingian::config::SecurityConfig{};
         security.registration.enabled = true;
@@ -518,11 +518,10 @@ SCENARIO("Config validation rejects token-protected registration without token f
             };
             auto const findings = merovingian::config::validate(config);
 
-            THEN("validation fails with a registration token-file finding")
+            THEN("no finding asks for a token file: tokens are minted by an administrator and expire (ADR-0886)")
             {
-                REQUIRE_FALSE(findings.empty());
-                REQUIRE(std::ranges::any_of(findings, [](auto const& finding) {
-                    return finding.field == "security.registration.token_file";
+                REQUIRE(std::ranges::none_of(findings, [](auto const& finding) {
+                    return finding.field.starts_with("security.registration");
                 }));
             }
         }

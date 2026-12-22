@@ -19,6 +19,7 @@
 #include "merovingian/database/PostgresqlConnectionPolicyResult.hpp"
 #include "merovingian/database/PostgresqlExecution.hpp"
 #include "merovingian/database/PostgresqlWritePool.hpp"
+#include "merovingian/database/RegistrationTokenRowText.hpp"
 #include "merovingian/database/Schema.hpp"
 #include "merovingian/database/SchemaTableDefinition.hpp"
 #include "merovingian/database/SnapshotReaderConnections.hpp"
@@ -1526,6 +1527,27 @@ namespace
                 if (!store.admin_totp_secrets.try_emplace(std::move(user_id), std::move(*parsed)).second)
                 {
                     ++store.admin_totp_rows_skipped_at_load;
+                }
+            }
+        }
+
+        // Migration 007 (ADR-0886): registration tokens, main only. A row that is not read exactly is skipped and
+        // counted, never repaired; it registers nothing.
+        if (table_load_profile_includes("registration_tokens", profile))
+        {
+            auto tokens = query_rows(connection, "postgresql_load_registration_tokens",
+                                     "SELECT token_id, token_hash, created_by, created_ms, expires_ms, uses_allowed, "
+                                     "uses_completed FROM registration_tokens ORDER BY token_id");
+            if (!tokens.ok)
+            {
+                return false;
+            }
+            for (auto const& row : tokens.rows)
+            {
+                auto parsed = parse_registration_token_row(row);
+                if (!parsed.has_value() || !store.registration_tokens.insert(std::move(*parsed)))
+                {
+                    ++store.registration_token_rows_skipped_at_load;
                 }
             }
         }

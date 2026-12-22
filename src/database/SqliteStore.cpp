@@ -31,6 +31,7 @@
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
 #include "merovingian/database/PersistentThreePidBinding.hpp"
 #include "merovingian/database/PersistentToDeviceMessage.hpp"
+#include "merovingian/database/RegistrationTokenRowText.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
 #include "merovingian/database/Schema.hpp"
 #include "merovingian/database/SchemaTableDefinition.hpp"
@@ -859,6 +860,34 @@ namespace
                          });
     }
 
+    // Migration 007 (ADR-0886): registration tokens. A row that is not read exactly (a field empty, over its cap or not
+    // of its form, a number that is not digits, a duplicate token ID or hash) is skipped and counted, never repaired;
+    // it registers nothing. Skipped for a profile that does not include the table, as PostgreSQL does.
+    [[nodiscard]] auto load_registration_token_rows(sqlite3& connection, PersistentStore& store,
+                                                    TableLoadProfile profile) -> bool
+    {
+        if (!table_load_profile_includes("registration_tokens", profile))
+        {
+            return true;
+        }
+        return load_rows(
+            connection,
+            "SELECT token_id, token_hash, created_by, created_ms, expires_ms, uses_allowed, uses_completed "
+            "FROM registration_tokens ORDER BY token_id",
+            [&store](sqlite3_stmt& row) {
+                auto columns = std::array<std::string, registration_token_row_columns>{};
+                for (auto index = std::size_t{0U}; index < columns.size(); ++index)
+                {
+                    columns[index] = column_text(row, static_cast<int>(index));
+                }
+                auto parsed = parse_registration_token_row(columns);
+                if (!parsed.has_value() || !store.registration_tokens.insert(std::move(*parsed)))
+                {
+                    ++store.registration_token_rows_skipped_at_load;
+                }
+            });
+    }
+
     // Migration 005 (ADR-0854): sticky events. A row that is not read exactly is skipped and counted, never repaired;
     // a row that had already expired is not loaded and not counted. The delayed-event sticky durations follow, after
     // `load_delayed_event_rows`: a duration attaches to a scheduled row, and one whose delayed event is missing or
@@ -935,6 +964,12 @@ namespace
         // Migration 004 (ADR-0832): LiveKit delegations, loaded the same way and for the same reason: the table depends
         // on no other table and none depends on it.
         if (!load_livekit_delegation_rows(connection, store, profile))
+        {
+            return false;
+        }
+        // Migration 007 (ADR-0886): registration tokens, loaded the same way: the table depends on no other table and
+        // none depends on it.
+        if (!load_registration_token_rows(connection, store, profile))
         {
             return false;
         }

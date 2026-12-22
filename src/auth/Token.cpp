@@ -3,10 +3,10 @@
 
 #include "merovingian/auth/Token.hpp"
 
-#include "merovingian/crypto/TokenHmacKey.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/crypto/GenericHash.hpp"
+#include "merovingian/crypto/TokenHmacKey.hpp"
 
 #include <sodium.h>
 
@@ -106,6 +106,28 @@ auto hash_access_token_v4(std::string_view token, merovingian::crypto::TokenHmac
         return std::nullopt;
     }
     return "token-hash:v4:" + *digest;
+}
+
+static_assert(registration_token_hash_digest_hex_size == std::size_t{crypto_generichash_BYTES} * 2U,
+              "a stored registration-token hash holds the hex of one generic-hash digest");
+
+auto hash_registration_token(std::string_view token, merovingian::crypto::TokenHmacKey const& key)
+    -> std::optional<std::string>
+{
+    if (token.empty())
+    {
+        return std::nullopt;
+    }
+    // The domain label ends in a NUL, which no token holds, so label and token cannot run together.
+    auto labelled = std::string{"merovingian.registration_token"};
+    labelled.push_back('\0');
+    labelled.append(token);
+    auto const digest = keyed_hash_to_hex(labelled, key);
+    if (!digest.has_value())
+    {
+        return std::nullopt;
+    }
+    return std::string{registration_token_hash_prefix} + *digest;
 }
 
 } // namespace merovingian::auth

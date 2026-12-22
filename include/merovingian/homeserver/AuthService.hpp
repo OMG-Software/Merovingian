@@ -3,7 +3,6 @@
 #pragma once
 
 #include "merovingian/auth/AccountState.hpp"
-#include "merovingian/config/RegistrationSecurityConfig.hpp"
 #include "merovingian/config/SsoConfig.hpp"
 #include "merovingian/homeserver/AccountCreationRequest.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
@@ -212,14 +211,6 @@ namespace merovingian::homeserver
 // include soft_logout=true in the 401 body so clients use /refresh rather than
 // clearing their session entirely (spec §5.7.2).
 [[nodiscard]] auto access_token_is_soft_logout(HomeserverRuntime& runtime, std::string_view access_token) -> bool;
-
-// Load the configured registration token from disk, Argon2id-hash it, and cache
-// only the hash keyed by the file path. The plaintext token is zeroised after
-// hashing. Returns std::nullopt when no token file is configured or it cannot be
-// read/hashed. Exposed so the registration-token validity endpoint compares via
-// the hash rather than holding the plaintext token on the request path.
-[[nodiscard]] auto load_hashed_registration_token(config::RegistrationSecurityConfig const& registration)
-    -> std::optional<std::string>;
 
 // Mints a short-lived OpenID token for `user_id`. The token is stored in the
 // dedicated `openid_tokens` table -- NEVER the access-token store -- so it

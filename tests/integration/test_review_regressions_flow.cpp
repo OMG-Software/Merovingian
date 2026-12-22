@@ -82,7 +82,7 @@ namespace
     };
 }
 
-[[nodiscard]] auto token_required_registration_config(std::filesystem::path const& token_file)
+[[nodiscard]] auto token_required_registration_config(std::string_view registration_token)
     -> merovingian::config::Config
 {
     auto security = merovingian::config::SecurityConfig{};
@@ -91,7 +91,8 @@ namespace
     security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
     security.registration.enabled = true;
     security.registration.require_token = true;
-    security.registration.token_file = token_file.string();
+    // Registration tokens are minted, not read from a file (ADR-0886); the test seed stores this one.
+    security.registration.test_seed_token = std::string{registration_token};
     return {
         merovingian::config::ServerConfig{},
         merovingian::config::ListenersConfig{},
@@ -100,12 +101,6 @@ namespace
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
-}
-
-[[nodiscard]] auto unique_secret_path(std::string const& suffix) -> std::filesystem::path
-{
-    auto const now = std::chrono::steady_clock::now().time_since_epoch().count();
-    return merovingian::tests::temporary_directory() / ("merovingian-secret-" + suffix + "-" + std::to_string(now));
 }
 
 [[nodiscard]] auto extract_json_string(std::string const& body, std::string_view key) -> std::string
@@ -200,15 +195,8 @@ SCENARIO("Public registration enforces configured token policy and never bootstr
 {
     GIVEN("a runtime with token-protected registration")
     {
-        auto const token_file = unique_secret_path("registration-token");
-        {
-            auto output = std::ofstream{token_file};
-            output << "register-alpha-token\n";
-        }
-        // Production secret readers require owner-read-only files, not the
-        // process umask's default mode for an ofstream fixture.
-        std::filesystem::permissions(token_file, std::filesystem::perms::owner_read);
-        auto started = merovingian::homeserver::start_client_server(token_required_registration_config(token_file));
+        auto started =
+            merovingian::homeserver::start_client_server(token_required_registration_config("register-alpha-token"));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
 
@@ -245,8 +233,6 @@ SCENARIO("Public registration enforces configured token policy and never bootstr
                 REQUIRE_FALSE(runtime.homeserver.database.users.front().admin);
             }
         }
-
-        std::filesystem::remove(token_file);
     }
 }
 

@@ -22,7 +22,7 @@ namespace
     // never an edit to core_tables that changes what v1 creates. Each later
     // version's tables and indexes are an array of their own, below core_indexes
     // (ADR-0778).
-    constexpr auto schema_version = std::uint32_t{6U};
+    constexpr auto schema_version = std::uint32_t{7U};
 
     constexpr auto core_tables = std::array{
         SchemaTableDefinition{"schema_migrations",
@@ -337,6 +337,17 @@ namespace
                               "enrolled_at_ms TEXT NOT NULL"},
     };
 
+    // Migration 007 (ADR-0886): registration tokens an administrator mints (CASA 1.1.2). One row per token, keyed by
+    // its public `token_id`; the token itself is never stored, only its keyed hash. Every number is decimal text like
+    // the rest of the schema; `uses_allowed` 0 means no use limit. No index: the store answers every lookup from
+    // memory and deletes by the primary key.
+    constexpr auto registration_token_tables = std::array{
+        SchemaTableDefinition{"registration_tokens",
+                              "token_id TEXT PRIMARY KEY, token_hash TEXT NOT NULL, created_by TEXT NOT NULL, "
+                              "created_ms TEXT NOT NULL, expires_ms TEXT NOT NULL, uses_allowed TEXT NOT NULL, "
+                              "uses_completed TEXT NOT NULL"},
+    };
+
     template <typename Definition, std::size_t Size>
     auto append_all(std::vector<Definition>& into, std::array<Definition, Size> const& from) -> void
     {
@@ -408,6 +419,10 @@ auto schema_definitions_added_by(std::uint32_t version) -> std::vector<SchemaTab
     else if (version == 6U)
     {
         append_all(tables, admin_totp_tables);
+    }
+    else if (version == 7U)
+    {
+        append_all(tables, registration_token_tables);
     }
     return tables;
 }
@@ -519,6 +534,11 @@ auto schema_table_definition(std::string_view table_name) noexcept -> std::optio
     if (auto const totp = std::ranges::find_if(admin_totp_tables, named); totp != admin_totp_tables.end())
     {
         return *totp;
+    }
+    if (auto const tokens = std::ranges::find_if(registration_token_tables, named);
+        tokens != registration_token_tables.end())
+    {
+        return *tokens;
     }
     return std::nullopt;
 }

@@ -48,6 +48,7 @@ homeserver_sources = files(
   'OAuthClientCredentials.cpp',
   'OAuthClientRegistration.cpp',
   'OAuthClock.cpp',
+  'RegistrationTokens.cpp',
   'OAuthDeviceAuthorization.cpp',
   'OAuthJsonResponse.cpp',
   'OAuthPageResponse.cpp',
