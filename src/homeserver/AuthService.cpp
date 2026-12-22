@@ -18,9 +18,7 @@
 #include "merovingian/config/RegistrationSecurityConfig.hpp"
 #include "merovingian/config/SsoConfig.hpp"
 #include "merovingian/config/SsoIdentityProvider.hpp"
-#include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/QueryParams.hpp"
-#include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/Random.hpp"
 #include "merovingian/crypto/TokenHmacKey.hpp"
@@ -33,12 +31,14 @@
 #include "merovingian/federation/KeySignatures.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
 #include "merovingian/homeserver/AdminAuthResult.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/DeactivationAudit.hpp"
 #include "merovingian/homeserver/DeviceLimits.hpp"
 #include "merovingian/homeserver/LocalServices.hpp"
 #include "merovingian/homeserver/OAuthSecret.hpp"
 #include "merovingian/homeserver/OpenidTokenIssueResult.hpp"
 #include "merovingian/homeserver/PasswordVerificationResult.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/SsoRedirectResult.hpp"
 #include "merovingian/oauth/AccessTokenLifetime.hpp"
@@ -48,13 +48,8 @@
 #include "merovingian/observability/Observability.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
-#include "merovingian/platform/FileMetadataSupport.hpp"
 #include "merovingian/trust_safety/PolicyEngine.hpp"
 #include "merovingian/trust_safety/PolicySurface.hpp"
-
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -664,20 +659,6 @@ namespace
         std::ignore = database::store_access_token(runtime.database.persistent_store, new_row);
     }
 
-    auto trim_line_ending(std::span<std::uint8_t>& token) -> void
-    {
-        while (!token.empty() &&
-               (token.back() == static_cast<std::uint8_t>('\n') || token.back() == static_cast<std::uint8_t>('\r')))
-        {
-            token = token.subspan(0U, token.size() - 1U);
-        }
-    }
-
-    [[nodiscard]] auto read_registration_token_file(std::string const& path) -> std::optional<core::SecretBuffer>
-    {
-        return platform::read_secure_secret_file(path, 4096U);
-    }
-
     // AUTH-4: the answer when the Argon2id admission budget has no free slot.
     // 429 M_LIMIT_EXCEEDED with a delay to retry after, given before any hash work
     // starts. It changes nothing and is never a failed attempt: it must not be
@@ -707,9 +688,11 @@ namespace
         return refused;
     }
 
+    // `claimed_registration_token_id`, when not empty, names the registration token whose use `register_password_account`
+    // claimed for this account: the account commits only if that token still holds once the password is hashed.
     [[nodiscard]] auto make_user(HomeserverRuntime& runtime, std::string_view localpart, std::string_view password,
-                                 bool admin, std::string_view audit_outcome, bool enforce_password_policy = true)
-        -> OperationResult
+                                 bool admin, std::string_view audit_outcome, bool enforce_password_policy = true,
+                                 std::string_view claimed_registration_token_id = {}) -> OperationResult
     {
         auto const user_id = user_id_from_localpart(runtime.config.server().server_name, localpart);
         if (!auth::user_id_is_valid(user_id))
@@ -750,6 +733,10 @@ namespace
         }
         auto const password_hash = [&]() {
             auto const released = merovingian::homeserver::RuntimeLockRelease{};
+            if (runtime.test_registration_password_hash_hook)
+            {
+                runtime.test_registration_password_hash_hook();
+            }
             return auth::hash_password(password);
         }();
         if (!password_hash.has_value())
@@ -763,6 +750,19 @@ namespace
         if (find_user(runtime.database, user_id) != nullptr)
         {
             return make_operation_result(false, {}, "user already exists");
+        }
+        // The claimed registration token was judged before the lock was released. An administrator may have revoked
+        // it, or it may have expired, while the password was hashed: judge it again now, with the lock held until the
+        // account commits, so a revoked or expired token never creates an account (ADR-0886).
+        if (!claimed_registration_token_id.empty() &&
+            !registration_token_use_still_holds(runtime, claimed_registration_token_id))
+        {
+            log_diagnostic("registration.token_lapsed_during_hash",
+                           {
+                               {"token_id", std::string{claimed_registration_token_id}, false}
+            },
+                           observability::LogEventSeverity::warning);
+            return make_operation_result(false, {}, "registration token rejected", 403U);
         }
         // The account and its empty profile (so GET /profile returns real data from first login) commit together.
         if (!database::store_user_with_profile(runtime.database.persistent_store,
@@ -1132,143 +1132,10 @@ namespace
 namespace
 {
 
-    // Identifies a particular *version* of a file on disk. The registration
-    // token hash is cached because Argon2id on every registration would be a
-    // self-inflicted DoS, but caching by path alone made the cache outlive the
-    // secret it summarised: an operator who rotated the token kept serving the
-    // old one until the next restart, which is precisely the failure that
-    // credential rotation exists to prevent.
-    //
-    // Sub-second mtime and size are both included because a rotation is
-    // typically a same-second rewrite, which an mtime-seconds check alone would
-    // miss; device and inode catch an atomic replace-by-rename.
-    struct RegistrationTokenFileIdentity final
-    {
-        std::uint64_t device{0U};
-        std::uint64_t inode{0U};
-        std::int64_t modified_seconds{0};
-        std::int64_t modified_nanoseconds{0};
-        std::uint64_t size{0U};
-
-        [[nodiscard]] auto operator==(RegistrationTokenFileIdentity const&) const noexcept -> bool = default;
-    };
-
-    [[nodiscard]] auto registration_token_file_identity(std::string const& path)
-        -> std::optional<RegistrationTokenFileIdentity>
-    {
-        auto const file = platform::open_secure_secret_file(path);
-        struct ::stat info{};
-        if (!file || ::fstat(file->get(), &info) != 0)
-        {
-            return std::nullopt;
-        }
-        return RegistrationTokenFileIdentity{
-            static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino),
-            static_cast<std::int64_t>(info.st_mtim.tv_sec), static_cast<std::int64_t>(info.st_mtim.tv_nsec),
-            static_cast<std::uint64_t>(info.st_size)};
-    }
-
-    struct CachedRegistrationToken final
-    {
-        RegistrationTokenFileIdentity identity{};
-        std::string hash{};
-    };
-
-} // namespace
-
-// Load the registration token from disk, hash it with Argon2id, and cache the
-// hash against the identity of the file version it was derived from.  The
-// plaintext token is zeroised after hashing so it does not remain in server
-// memory.  Exposed in AuthService.hpp so the registration-token validity
-// endpoint compares via the hash rather than holding the plaintext token on the
-// request path.
-//
-// A stat() per call is the price of honouring rotation; the Argon2id hash is
-// what the cache is actually protecting.
-[[nodiscard]] auto load_hashed_registration_token(config::RegistrationSecurityConfig const& registration)
-    -> std::optional<std::string>
-{
-    if (registration.token_file.empty())
-    {
-        return std::nullopt;
-    }
-
-    // The cache and the report flag below are function-local statics read by every registration thread: every read
-    // and write of either holds `mutex`.
-    static auto mutex = std::mutex{};
-    static auto cache = std::unordered_map<std::string, CachedRegistrationToken>{};
-    // A configured token file that yields no hash refuses every registration with "registration token rejected",
-    // which a client cannot tell from a wrong token. Say so once per outage, not once per request (the pattern of
-    // crypto::cached_token_hmac_keys); a hash produced again re-arms it.
-    static auto unusable_reported = false;
-
-    auto const identity_before = registration_token_file_identity(registration.token_file);
-
-    auto lock = std::lock_guard<std::mutex>{mutex};
-    auto const it = cache.find(registration.token_file);
-    if (it != cache.end() && identity_before.has_value() && it->second.identity == *identity_before)
-    {
-        return it->second.hash;
-    }
-
-    // Never the token, the path's contents or the hash: the event and the class of failure only.
-    auto const report_unusable = [](std::string_view reason) {
-        if (unusable_reported)
-        {
-            return;
-        }
-        unusable_reported = true;
-        log_diagnostic("registration.token_file_unusable",
-                       {
-                           {"reason", std::string{reason}, false}
-        },
-                       observability::LogEventSeverity::warning);
-    };
-
-    auto secret = read_registration_token_file(registration.token_file);
-    if (!secret.has_value())
-    {
-        report_unusable("token file unreadable, insecure, over 4096 bytes, or not lockable into memory");
-        return std::nullopt;
-    }
-
-    auto token = secret->bytes();
-    trim_line_ending(token);
-    auto hash = auth::hash_registration_token(token);
-
-    // The SecretBuffer destructor zeroises the plaintext token and releases the
-    // mlock when `secret` goes out of scope.  We never keep the plaintext in an
-    // unpinned std::string.
-
-    if (!hash.has_value())
-    {
-        report_unusable("token empty or could not be hashed");
-        return std::nullopt;
-    }
-    unusable_reported = false;
-
-    // Only cache when the file did not change under us between the two stats.
-    // Caching a hash against an identity it was not derived from would pin a
-    // stale token permanently — worse than not caching at all.
-    auto const identity_after = registration_token_file_identity(registration.token_file);
-    if (identity_before.has_value() && identity_after.has_value() && *identity_before == *identity_after)
-    {
-        cache.insert_or_assign(registration.token_file, CachedRegistrationToken{*identity_after, *hash});
-    }
-    else
-    {
-        cache.erase(registration.token_file);
-    }
-    return hash;
-}
-
-namespace
-{
-
     // The registration gates every password account passes (ADR-0783), in this order: the registration switch and
-    // token requirement, the trust-and-safety registration policy for `client_key`, the registration token (Argon2id
-    // inside an admission slot, runtime.mutex released), then make_user (user ID, password policy, reserved, exists,
-    // hash, store). Shared by register_local_user and create_local_account.
+    // token requirement, the trust-and-safety registration policy for `client_key`, one use of a live registration
+    // token (claimed under runtime.mutex, released again if make_user fails; ADR-0886), then make_user (user ID,
+    // password policy, reserved, exists, hash, store). Shared by register_local_user and create_local_account.
     [[nodiscard]] auto register_password_account(HomeserverRuntime& runtime, std::string_view localpart,
                                                  std::string_view password, std::string_view registration_token,
                                                  std::string_view client_key) -> OperationResult;
@@ -1341,30 +1208,31 @@ namespace
             return make_operation_result(false, {}, decision.reason.code, 403U);
         }
 
+        // ADR-0886: a token is valid only while it is unexpired and not used up. Its use is counted before the
+        // account is made (make_user releases runtime.mutex to hash the password, so two registrations could
+        // otherwise both pass a one-use token), and given back if the account is not made. make_user judges the token
+        // again, under the lock, just before the account commits, so a revoke or the expiry during the hash wins.
+        auto claimed = std::optional<std::string>{};
         if (registration.require_token)
         {
-            // AUTH-4: registration-token verification is Argon2id and must respect
-            // the same admission cap as /login. Shed load with 429 before doing any
-            // hash work.
-            auto const argon_slot = runtime.argon2id_admission->try_acquire();
-            if (!argon_slot)
-            {
-                return argon2id_admission_refusal();
-            }
-            auto const expected_hash = load_hashed_registration_token(registration);
-            auto const token_ok = [expected_hash = expected_hash.value_or(std::string{}), registration_token]() {
-                // AUTH-4: registration-token verification is also Argon2id; release
-                // the runtime mutex while it runs.
-                auto const released = merovingian::homeserver::RuntimeLockRelease{};
-                return !expected_hash.empty() && auth::registration_token_matches(expected_hash, registration_token);
+            claimed = [&runtime, registration_token]() {
+                auto const guard = std::lock_guard{runtime.mutex};
+                return claim_registration_token_use(runtime, registration_token);
             }();
-            if (!token_ok)
+            if (!claimed.has_value())
             {
                 return make_operation_result(false, {}, "registration token rejected", 403U);
             }
         }
 
-        return make_user(runtime, localpart, password, false, "created");
+        auto const claimed_id = claimed.has_value() ? std::string_view{*claimed} : std::string_view{};
+        auto made = make_user(runtime, localpart, password, false, "created", true, claimed_id);
+        if (!made.ok && claimed.has_value())
+        {
+            auto const guard = std::lock_guard{runtime.mutex};
+            release_registration_token_use(runtime, *claimed);
+        }
+        return made;
     }
 
 } // namespace
@@ -2235,8 +2103,16 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
     // admin lookup.
     auto const user_id = authenticated_user(const_cast<HomeserverRuntime&>(runtime), access_token);
     auto const* user = user_id.has_value() ? find_user(runtime.database, *user_id) : nullptr;
-    // ADR-0611: an application service asserting a user never holds that user's administrator authority.
-    if (user == nullptr || !user->admin || appservice::decode_masquerade_token(access_token).has_value())
+    // ADR-0611: an application service asserting a user never holds that user's administrator authority. A locked or
+    // suspended administrator holds none either, as `require_admin_identity` judges (G3, ADR-0887): a step-up taken
+    // before the account was locked does not outlive the lock.
+    if (user == nullptr || !user->admin || user->locked || user->suspended ||
+        appservice::decode_masquerade_token(access_token).has_value())
+    {
+        return std::nullopt;
+    }
+    // G3 (ADR-0887): administrator authority needs a live step-up of this session.
+    if (!admin_session_is_stepped_up(runtime, access_token, user->user_id))
     {
         return std::nullopt;
     }
@@ -2244,6 +2120,17 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
 }
 
 auto require_admin(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult
+{
+    auto admin = require_admin_identity(runtime, access_token);
+    // G3 (ADR-0887): the token alone is not enough; the session must have stepped up with the second factor.
+    if (admin.user_id.has_value() && !admin_session_is_stepped_up(runtime, access_token, *admin.user_id))
+    {
+        return {std::nullopt, AdminAuthResult::Denial::second_factor_required};
+    }
+    return admin;
+}
+
+auto require_admin_identity(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult
 {
     // Two-step gate so /_merovingian/admin/* routes return 401 for a
     // missing/expired/unknown token and 403 for a valid token whose user is
@@ -2615,6 +2502,19 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
     if (!database::delete_sticky_events_of_user(runtime.database.persistent_store, user_id))
     {
         log_diagnostic("account.deactivated.sticky_events_removal_failed",
+                       {
+                           {"user_id", std::string{user_id}, false}
+        },
+                       observability::LogEventSeverity::warning);
+    }
+    // An administrator's TOTP secret goes too (G3, ADR-0887): a deactivated account holds no authority, and a later
+    // account of the same name must enrol its own. The first deactivation deletes it in its own transaction
+    // (`commit_user_deactivation_with_audit`); this delete covers an account deactivated before that, and runs on
+    // every repeat. A failure is logged and deactivation goes on: the deactivated account cannot authenticate, so the
+    // secret alone grants nothing.
+    if (!database::delete_admin_totp_secret(runtime.database.persistent_store, user_id))
+    {
+        log_diagnostic("account.deactivated.admin_totp_removal_failed",
                        {
                            {"user_id", std::string{user_id}, false}
         },

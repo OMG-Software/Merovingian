@@ -135,9 +135,10 @@ def project_version() -> str:
     return match.group(1)
 
 
-def read_wrap(filename: str) -> tuple[str, str, str]:
-    """The pinned version, source URL and source SHA-256 of a wrap file."""
-    path = SUBPROJECTS / filename
+def read_wrap(filename: str, subprojects: Path | None = None) -> tuple[str, str, str]:
+    """The pinned version, source URL and source SHA-256 of a wrap file in subprojects
+    (default: this checkout's subprojects/)."""
+    path = (SUBPROJECTS if subprojects is None else subprojects) / filename
     if not path.is_file():
         raise Refused(f"{path} is missing")
     parser = configparser.ConfigParser(interpolation=None)

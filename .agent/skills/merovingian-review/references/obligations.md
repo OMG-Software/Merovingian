@@ -1,8 +1,8 @@
 # Change obligations
 
 What every branch must carry besides code. Sources: root `AGENTS.md`,
-[docs/AGENTS.md](../../../../docs/AGENTS.md), [docs/versioning.md](../../../../docs/versioning.md) and
-ADR-0000/0001/0543/0740/0741. Only the formats are checked by tooling (`test_changelog_format.py`,
+[docs/AGENTS.md](../../../../docs/AGENTS.md), [docs/versioning.md](../../../../docs/versioning.md),
+[docs/casa-requirements.md](../../../../docs/casa-requirements.md) and ADR-0000/0001/0543/0740/0741/0879. Only the formats are checked by tooling (`test_changelog_format.py`,
 `test_packages_workflow.py`). Whether each obligation was met is for the reviewer.
 
 ## CHANGELOG.md
@@ -60,6 +60,7 @@ per-feature notes. Table (from `docs/AGENTS.md`):
 | New module | module `AGENTS.md`, its `CLAUDE.md` with `@AGENTS.md`, and rows in the root `AGENTS.md` tables |
 | Doc added, removed or renamed under `docs/` | `mkdocs.yml` nav |
 | Something the review skill cites changed | `.agent/skills/merovingian-review/` |
+| A CASA requirement's status, evidence or gap | `docs/casa-requirements.md` |
 
 The usual miss: the user manual and CHANGELOG are updated, but the owning guide is not. Also check for comments
 or docs that the change makes false.
@@ -82,11 +83,32 @@ git diff <base>...<head> | grep -oE 'ADR-[0-9]{4}' | sort -u | sed 's/ADR-//' | 
   ls docs/adr/$n-*.md >/dev/null 2>&1 || echo "cited but missing: ADR-$n"; done
 ```
 
+## CASA minimum
+
+The binding text is `docs/casa-requirements.md#the-casa-minimum` (ADR-0879). The author checks the change before
+raising the PR; the reviewer checks again.
+
+- The PR names each CASA requirement the change touches and how it still holds, or says why it touches none. A PR
+  without this is sent back, whatever kind of change it is.
+- No erosion: no requirement's status is lowered (correcting a wrong status to Gap records a found gap and is not
+  erosion), no code or test named as evidence is removed or weakened, no "Not applicable" reason is widened or made
+  untrue, no switch, build option or environment variable turns a control off or loosens it, and no project security
+  rule is loosened. Any of these without the owner's recorded agreement is a Blocker.
+- Each affected row of `docs/casa-requirements.md` is updated in the same PR, and a newly found gap is in its gap
+  list.
+
+```bash
+git diff <base>...<head> -- docs/casa-requirements.md
+git diff <base>...<head> | grep -nE '^\+.*(getenv|MEROVINGIAN_[A-Z_]+|option\()'
+```
+
 ## Pull request description
 
-Headings: **Summary**, **What changed** (bullets), **Why it changed**, **CI tests** (bullets of modified tests,
-then bullets of new tests). Check that the CI tests list matches the test files in the diff, and that every claim
-in the description is supported (see SKILL.md Step 1).
+Headings: **Summary**, **What changed** (bullets), **Why it changed**, **CASA requirements this touches**, **CI
+tests** (bullets of modified tests, then bullets of new tests). `.github/pull_request_template.md` carries them and
+the author's CASA check. Check that the CI tests list matches the test files in the diff, that the CASA section
+matches the requirements the diff touches, and that every claim in the description is supported (see SKILL.md
+Step 1).
 
 ## Branch
 

@@ -54,6 +54,10 @@ Push retries (R14, ADR-0206) log under the `rooms` logger, never with a gateway 
 `retry_abandoned` carries `reason`, and the other three `attempts` (attempts made so far).
 `push.delivery.circuit_open` (warning) carries `gateway_host` and `recipient` when a delivery or
 retry is skipped because the gateway's circuit is open; the skipped notification is retried.
+`push.delivery.gateway_not_allowed` (warning, `gateway_host` and `recipient`) marks a delivery to a stored
+pusher whose gateway host is not on `server.push.allowed_gateway_hosts`, logged when the delivery is left out of its
+batch or reaches `attempt_push_delivery`; nothing is sent and it is not retried
+(CASA 7.1.2, ADR-0889).
 `push.delivery.slow_gateway` (warning, `gateway_host` and `elapsed_ms`) marks an answer slower than
 half the total timeout, counted against the circuit (ADR-0409); `push.delivery.deferred` (warning,
 `recipient`) marks a pusher a batch queued unattempted after its deadline;
@@ -266,6 +270,9 @@ event families" below for the rest of what `append_local_audit` records.
 | Suspended-user request rejected | `auth` | `auth` | `request.user_suspended` |
 | Registration policy denied | `auth` | `policy` | `registration_policy.denied` |
 | Federation ACL rejected | `federation` | `policy` | `federation.acl_rejected` |
+| Administrator TOTP secret enrolled (`--enrol-admin-totp`) | `admin_mfa` | `auth` | `admin.totp_enrolled` |
+| Administrator step-up granted | `admin_mfa` | `auth` | `admin.mfa_verified` |
+| Administrator step-up code refused (wrong or used) | `admin_mfa` | `auth` | `admin.mfa_failed` |
 
 `rate_limit.exceeded`, `access_token.rejected`, `request.rejected`,
 `login.rejected` and `login.throttled` are rate-capped per kind (10 durable rows
@@ -345,15 +352,25 @@ and sync HTTP pools before they start dequeuing work.
 
 ### Operator recipe
 
+The operator routes are served only on the admin listener (`listeners.admin.bind`, `127.0.0.1:8010` by default), and
+need an administrator's access token whose session stepped up with a TOTP code through `POST /_merovingian/admin/mfa`
+(ADR-0887; see the user manual's "Admin API").
+
 ```sh
+# Step the token up first, with the current code from the administrator's authenticator.
+# The same token then holds the step-up for 15 minutes.
+curl -X POST -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+  -d '{"code":"123456"}' 'http://127.0.0.1:8010/_merovingian/admin/mfa'
+
 # All rate-limit hits in the last 24h, by category
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit?category=policy&event_type=rate_limit.exceeded'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" \
+  'http://127.0.0.1:8010/_merovingian/admin/audit?category=policy&event_type=rate_limit.exceeded'
 
 # All login rejections for a specific user (filter by event_type only)
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit?event_type=login.rejected'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" 'http://127.0.0.1:8010/_merovingian/admin/audit?event_type=login.rejected'
 
 # All audit rows
-curl 'http://127.0.0.1:8008/_merovingian/admin/audit'
+curl -H "Authorization: Bearer $ADMIN_TOKEN" 'http://127.0.0.1:8010/_merovingian/admin/audit'
 ```
 
 A malformed `category=` value returns 400 with a clear
@@ -651,6 +668,17 @@ template, no ID and no query) and `type` (the exception's mangled type name, `un
 The exception's message is never logged: it can quote request data. A `std::overflow_error` from the sync stream
 counter keeps its own answer and is not logged this way.
 
+## Administrator second factor diagnostics (G3, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+
+The step-up route, the enrolment command and the scrape token log under the `admin_mfa` module, with `user_id` only:
+`admin.totp.enrolled`, `admin.totp.enrolment_failed`, `admin.mfa.verified`, `admin.mfa.failed` and
+`admin.mfa.secret_unavailable`, and at start-up `admin.scrape_token.unreadable` and `admin.scrape_token.malformed`.
+The three audit rows above are durable. `admin.totp_enrolled` and `admin.mfa_verified` are written in the same
+transaction as the state they record (the enrolment, and the used step); `admin.mfa_failed` changes no state and is
+appended on its own. They are not rate-capped: only an administrator's own token can reach the step-up
+route, and the per-account throttle (5 wrong codes in 15 minutes) bounds `admin.mfa_failed`. Neither a log line nor an
+audit row holds a code, a secret, the otpauth URI or a token.
+
 ## Delayed event diagnostics (ADR-0823 to ADR-0826)
 
 The delayed-events handlers and the `delayed-events` job log under the `delayed_events` module, each with the fields
@@ -677,14 +705,40 @@ because static credentials are one configured pair shared by every user, and so 
 text. With a shared secret the username can be rebuilt from `user_id`, `ttl_seconds` and the line's timestamp, which is
 accepted: without the password it grants nothing (ADR-0871).
 
-## Registration token file diagnostics
+## Secret file loads (CASA 6.7.1, ADR-0888)
 
-When `security.registration.token_file` is set but yields no token hash, every `POST /register` that needs the token
-is refused `403 M_FORBIDDEN` ("registration token rejected"), which a client cannot tell from a wrong token. The `auth`
-module logs `registration.token_file_unusable` (warning) once per outage, not once per request, with one field,
-`reason`: the file could not be read into locked memory (unreadable, insecure, over 4096 bytes, or no locked memory
-left under `RLIMIT_MEMLOCK`), or the token was empty or could not be hashed. The next hash produced re-arms it. The
-token, the file's contents and the hash are never logged.
+Every read of a secret file goes through `platform::read_secure_secret_file` or `read_secure_secret_line`, which log
+`secret_file.loaded` under the `secret_files` module on success, with three fields: `name`, the configuration key or flag
+that names the file (for example `appservice.registration_files` or `--bootstrap-admin-password-file`); `path`, the
+file's path; and `change`. `change` is `new` for the first read of that path under that name in the process and
+`changed` when the file's identity (device, inode, size, modification and change times) differs from the last read
+under that name and path: both at info. Two keys that name one file (two listeners sharing a TLS key) each log their
+own `new`. It is
+`unchanged` otherwise, at debug, because the SMTP password, the TURN secret and the LiveKit secret are read per use. The
+process remembers at most 256 name and path pairs; past that the oldest is forgotten and its next read logs at info
+again. A load that cannot be logged, because memory ran out while recording it, is refused like any other allocation
+failure in the reader. The content
+of the file is never logged, and neither is a value derived from it. A refused read logs no `secret_file.loaded` line;
+the feature that needed the file reports the refusal (for example
+`master_key.load_failed` or `start.appservice_registration_rejected`). These lines are diagnostics, not durable audit
+rows: they go to the console and the log file, never to `audit_log`.
+
+## Registration token diagnostics and audit (ADR-0886)
+
+Registration tokens are minted by an administrator and kept in the database. The token file and its diagnostic
+`registration.token_file_unusable` were removed in 1.1.3. A token that is unknown, expired, used up or revoked makes
+`POST /register` answer `403 M_FORBIDDEN` ("registration token rejected"), the same for each reason.
+
+| Event | Kind | Fields | When |
+|---|---|---|---|
+| `admin.registration_token.minted` | durable audit row (`admin` category) | actor: the administrator; target: the token ID; reason: `expires_ms=<ms> uses_allowed=<n>` | An administrator mints a token. Written in the same transaction as the token. |
+| `admin.registration_token.revoked` | durable audit row (`admin` category) | actor: the administrator; target: the token ID | An administrator revokes a token. Written in the same transaction as the deletion. |
+| `registration.token_use_not_recorded` | `auth` log, warning | `token_id` | The commit that counts a use failed; the registration is refused. |
+| `registration.token_lapsed_during_hash` | `auth` log, warning | `token_id` | The token was revoked or expired while the new account's password was hashed; no account is created and the use is given back. |
+| `registration.token_use_not_released` | `auth` log, warning | `token_id` | A registration failed after it took a use, and the commit that gives the use back failed; the use stays counted. |
+
+The token ID is public (16 hex digits, returned by the list route). The token and its keyed hash are never in a log
+line, an audit row or a list answer.
 
 ## Outbound client request diagnostics (F-76, ADR-0418)
 

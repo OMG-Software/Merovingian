@@ -1,8 +1,9 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
-#include "../support/TestAppservice.hpp"
 #include "../support/AppserviceTestConfig.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
+#include "../support/TestAppservice.hpp"
 //
 // +-------------------------------------------------------------------------+
 // |        APPLICATION SERVICE TRANSACTION QUEUE (AUDIT R01)                |
@@ -246,6 +247,9 @@ private:
     }
     out << R"(, "as_token": "as-token-)" << id << R"(", "hs_token": "hs-token-)" << id << R"(", "sender_localpart": "_)"
         << id << R"(_bot", "namespaces": )" << namespaces_json << R"(, "protocols": []})";
+    out.close();
+    REQUIRE(out.good());
+    merovingian::tests::make_owner_read_only(path);
     return path;
 }
 

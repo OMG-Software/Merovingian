@@ -34,7 +34,7 @@ auto RuntimeListeners::empty() const noexcept -> bool
 auto make_runtime_listeners(config::Config const& config) -> RuntimeListeners
 {
     auto plans = std::vector<ListenerPlan>{};
-    plans.reserve(2U);
+    plans.reserve(3U);
 
     plans.push_back({ListenerRole::client, config.listeners().client.bind, config.listeners().client.tls,
                      config.listeners().client.reverse_proxy, config.listeners().client.tls_certificate_file,
@@ -48,6 +48,13 @@ auto make_runtime_listeners(config::Config const& config) -> RuntimeListeners
                          config.listeners().federation.tls_private_key_file});
     }
 
+    // G3 (ADR-0887): the operator routes are served here and nowhere else. A local reverse proxy is never assumed.
+    if (auto const& admin = config.listeners().admin; admin.enabled)
+    {
+        plans.push_back({ListenerRole::admin, admin.bind, admin.tls, false, admin.tls_certificate_file,
+                         admin.tls_private_key_file});
+    }
+
     return RuntimeListeners{std::move(plans)};
 }
 
@@ -59,6 +66,8 @@ auto listener_role_name(ListenerRole role) noexcept -> char const*
         return "client";
     case ListenerRole::federation:
         return "federation";
+    case ListenerRole::admin:
+        return "admin";
     }
 
     return "unknown";

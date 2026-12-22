@@ -139,10 +139,12 @@ sources.
 | `media_repository` | Local media repository upload, download and admin quarantine, release and removal |
 | `media_security` | MIME and quarantine rejections, thumbnail decoder rejections, remote fetch rejections |
 | `key_query` | Key query and one-time-key claim, local and remote, accepted or rejected |
+| `secret_files` | Each secret-file load: `secret_file.loaded` with `name`, `path` and `change`, at info when new or changed and debug when unchanged (ADR-0888) |
 | `server_discovery` | Federation server discovery: well-known, SRV and direct, and rejections |
 | `sync_notifier` | Sync stream publish, change wake-up and long-poll timeout |
 | `stream_token_epoch` | The database's sync token epoch: created at first start, replaced by `--after-restore`, or refused |
 | `tls` | TLS context set-up and handshake accept or reject |
+| `admin_mfa` | The administrator second factor (ADR-0887): an enrolment (`admin.totp.enrolled`, `admin.totp.enrolment_failed`), a step-up granted or refused (`admin.mfa.verified`, `admin.mfa.failed`, `admin.mfa.secret_unavailable`, with `user_id` only), and an unreadable or malformed scrape token at start-up (`admin.scrape_token.unreadable`, `admin.scrape_token.malformed`). The audit rows are `admin.totp_enrolled`, `admin.mfa_verified` and `admin.mfa_failed`. Never a code, a secret, an otpauth URI or a token |
 | `oauth` | OAuth 2.0 client registration, eviction at the cap, and stored metadata that no longer validates |
 | `turn` | `GET /voip/turnServer` (ADR-0871): `turn.credentials_issued` (info, with `credential` `static` or `shared_secret`, `ttl_seconds` and `uri_count`), `turn.credentials_unavailable` (error: the shared secret file is unreadable or empty) and `turn.not_configured` (debug: the answer was `{}`). Each names the user; never the username, the password or the shared secret |
 | `delayed_events` | Delayed events: scheduled, restarted, cancelled, sent, failed, a failed outcome write and a failed prune; never event content or a state key. The count of rows skipped at load is a start-up warning from the process entry point, not this module |

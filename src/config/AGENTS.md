@@ -9,9 +9,9 @@ Parses and validates the server configuration and plans (but does not yet apply)
 | `Config.cpp` | `Config` class (its section structs, such as `ServerConfig`, `ListenersConfig`, `DatabaseConfig` and `SecurityConfig`, each have their own `<TypeName>.hpp`) — typed representation of every config option; `validate_config()`, `parse_size_limit()` |
 | `ConfigParser.cpp` | Parses the key-value `.conf` file into `Config`; validates ranges and required fields |
 | `RuntimeConfigSnapshot.cpp` | `RuntimeConfigSnapshot`: holds a `Config` and can swap it for a reload-only candidate. Only the unit tests construct it today; the server does not |
-| `RtcConfig.hpp`; TURN and RTC rules in `Config.cpp` | The `server.turn.uris` list rules (`turn:`/`turns:` entries, 512 bytes, 16 entries, no repeats, never both with `server.turn.server`; ADR-0821) and the `server.rtc.livekit.service_url` rule (an `oauth::ParsedUri` with scheme `https` and a host; ADR-0822). `RtcConfig.hpp` is that section's struct. |
+| `RtcConfig.hpp`; TURN and RTC rules in `Config.cpp` | The `server.turn.uris` list rules (`turn:`/`turns:` entries, 512 bytes, 16 entries, no repeats, never both with `server.turn.server`; ADR-0821), the `server.turn.ttl_seconds` range (1 to `max_turn_credential_ttl_seconds`, 86400, in every TURN mode; never raise it: a shared-secret credential cannot be revoked, and CASA 2.2.3 requires it to expire within 24 hours) and the `server.rtc.livekit.service_url` rule (an `oauth::ParsedUri` with scheme `https` and a host; ADR-0822). `RtcConfig.hpp` is that section's struct. |
 | `ReloadPlan.cpp` | Diffs old vs new config and classifies each change; used by `--plan-config-reload`. No live reload path (SIGHUP/admin socket) exists yet |
-| `ReloadPolicy.cpp` | `reload_policy_for_key()`: which keys need a restart. Keys are reloadable by default. Restart is required for `server.name`, the `database.*` URI and role keys, listener TLS certificate/key and `reverse_proxy` keys, `security.registration.token_file`, `database.pool_size`, `security.media.thumbnail_cache_size`, `security.media.thumbnail_max_concurrent_per_user`, `security.secrets.master_key_file`, `security.federation.key_resolution_*`, `security.federation.join_response_max_size`, `client_rate_limits.*`, `log_modules.*`, `federation.worker.*`, `server.cors.*`, `server.http.*`, `server.identity_server.*`, `server.push.*`, `server.oauth.*`, `server.delayed_events.*`, `server.sticky_events.*`, `appservice.*` and `presence.*`. The rate-limit engine and per-module log map are built once at start-up, so they are not hot-reloadable. |
+| `ReloadPolicy.cpp` | `reload_policy_for_key()`: which keys need a restart. Keys are reloadable by default. Restart is required for `server.name`, the `database.*` URI and role keys, listener TLS certificate/key and `reverse_proxy` keys, `database.pool_size`, `security.media.thumbnail_cache_size`, `security.media.thumbnail_max_concurrent_per_user`, `security.secrets.master_key_file`, `security.federation.key_resolution_*`, `security.federation.join_response_max_size`, `client_rate_limits.*`, `log_modules.*`, `federation.worker.*`, `server.cors.*`, `server.http.*`, `server.identity_server.*`, `server.push.*`, `server.oauth.*`, `server.delayed_events.*`, `server.sticky_events.*`, `appservice.*` and `presence.*`. The rate-limit engine and per-module log map are built once at start-up, so they are not hot-reloadable. |
 
 ## Rules
 
@@ -20,6 +20,15 @@ Parses and validates the server configuration and plans (but does not yet apply)
   read under concurrent requests.
 - **Validate at parse time, not at use time.** If a value is out of range or missing, reject it
   in `ConfigParser.cpp` and return an error — do not let bad config reach the runtime.
+- **The admin listener bind is judged by `observability::admin_surface_is_safe`** (`validate_admin_listener` in
+  `Config.cpp`, G3, ADR-0887). With `listeners.admin.tls=false` the bind is `127.0.0.1` or `[::1]`
+  (`AdminSurface::loopback_http`). With `tls=true` it is a loopback or private (RFC 1918, IPv6 ULA) address literal
+  (`AdminSurface::private_https`). Never a wildcard, a public address or a host name, and it never shares a bind with
+  the client or federation listener: compared as parsed addresses (`same_socket_as`), so another spelling of the
+  same address, or a wildcard or host name on the same port, is a conflict too. Do not add a key, option or environment variable that allows another bind:
+  the check is a CASA control (3.3.1) and may not be loosened. The config library therefore depends on
+  `observability_lib`, and `src/meson.build` builds `observability` before `config`. Every `listeners.admin.*` key
+  is restart-required in `ReloadPolicy.cpp`.
 - **Log the effective config at startup** (INFO level) excluding secrets. Never log TLS private
   key paths or secret values.
 - **Reload planning** is handled by `ReloadPlan.cpp`; nothing applies a reload at runtime yet, so

@@ -16,6 +16,7 @@ new documents.
 |---|---|
 | `coding-rules.md` | A project-wide coding rule is added, changed, or removed. Maintain the rule here; the root `AGENTS.md` requires this document rather than copying its rules. |
 | `security-coding-rules.md` | A security-relevant rule is added, changed, or removed in any module `AGENTS.md` file |
+| `casa-requirements.md` | A change touches a CASA requirement: its status, the code or test named as its evidence, a "Not applicable" reason, or the code-area table. A newly found gap goes in its gap list. Erosion needs the owner's agreement first ([the CASA minimum](casa-requirements.md#the-casa-minimum), [ADR-0879](adr/0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)) |
 | `testing-standards.md` | A new testing convention is adopted |
 | `versioning.md` | Version scheme or bump policy changes; see also its table of version locations |
 | `auth-identity.md` | Auth, session token, or identity changes |

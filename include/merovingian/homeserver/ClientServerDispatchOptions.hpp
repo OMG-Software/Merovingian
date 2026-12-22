@@ -21,6 +21,9 @@ struct ClientServerDispatchOptions final
     // `set_presence` was applied on its first run and is not applied again, so a change the window dropped stays
     // dropped (ADR-0876).
     bool sync_rerun{false};
+    // The request came in on the admin listener (G3, ADR-0887). Only the operator routes (`/_merovingian/admin/*`)
+    // are served there, and they are served nowhere else: each listener answers the other's paths 404.
+    bool admin_listener{false};
 };
 
 } // namespace merovingian::homeserver

@@ -118,6 +118,8 @@ server.http.ipv6_client_prefix_length=64
 # server.turn.username=merovingian
 # server.turn.password=set-in-owner-only-secret-file
 # server.turn.shared_secret_file=/etc/merovingian/turn-secret
+# Credential lifetime in seconds, 1..86400. A larger value is refused: a shared-secret credential cannot be revoked,
+# so it must expire within 24 hours (CASA 2.2.3).
 # server.turn.ttl_seconds=86400
 
 # MatrixRTC group calls (optional). Choose one of the two ways below; setting both is refused.
@@ -179,6 +181,19 @@ listeners.federation.tls=false
 listeners.federation.reverse_proxy=true
 listeners.federation.tls_certificate_file=
 listeners.federation.tls_private_key_file=
+# The admin listener (ADR-0887) is the only place the operator routes
+# (/_merovingian/admin/*) are served. Cleartext only on 127.0.0.1 or [::1]; any
+# other private address needs listeners.admin.tls=true with a certificate and
+# key. A public or wildcard bind is refused. Every admin action also needs a
+# TOTP step-up: enrol each administrator with --enrol-admin-totp.
+listeners.admin.enabled=true
+listeners.admin.bind=127.0.0.1:8010
+listeners.admin.tls=false
+listeners.admin.tls_certificate_file=
+listeners.admin.tls_private_key_file=
+# Optional owner-only (0400) file holding the scrape token, which reads only the
+# health and metrics routes on this listener (for Prometheus).
+listeners.admin.metrics_token_file=
 # Maximum accepted connections waiting for their first request. 0 disables
 # this cap; changes are classified as reloadable, but currently need restart
 # because the live reload control path is not yet wired.
@@ -236,8 +251,12 @@ listeners.max_queued_connections=1024
 
 # Public registration
 # Registration is disabled by default. To let people sign up, set enabled=true
-# and keep require_token=true: only someone holding the token in token_file
-# (an owner-only file outside web roots) can create an account.
+# and keep require_token=true: only someone holding a registration token can
+# create an account. An administrator mints each token with
+# POST /_merovingian/admin/registration_tokens; it expires within 48 hours
+# (24 by default) and may carry a use limit. Only its keyed hash is stored.
+# The security.registration.token_file key of earlier releases is retired: the
+# server refuses to start while it is set (ADR-0886).
 #
 # WEAKENING: enabled=true with require_token=false is OPEN registration.
 # Anyone who can reach the client API can create as many accounts as they like,
@@ -248,7 +267,6 @@ listeners.max_queued_connections=1024
 # The server logs registration.open at CRITICAL on every start while it is open.
 security.registration.enabled=false
 security.registration.require_token=true
-security.registration.token_file=/etc/merovingian/registration-token
 security.registration.allow_open_registration=false
 
 # Password policy, for passwords a person chooses: registration, the bootstrap
@@ -590,6 +608,15 @@ security.media.decode_in_sandbox=true
 # server.push.enabled=true
 # server.push.connect_timeout_seconds=10
 # server.push.total_timeout_seconds=30
+# The push gateway hosts a pusher may name (comma-separated, lowercase host names,
+# not IP addresses, no port). The Push Gateway API gives a gateway no way to show it wants this
+# server's notifications, so POST /pushers/set refuses any other host and nothing
+# is sent to one. matrix.org is the default gateway of Element X on iOS and on
+# Android with Firebase. Element X with UnifiedPush defaults to
+# matrix.gateway.unifiedpush.org, and a UnifiedPush distributor such as ntfy may
+# name its own server: add the gateway of each client your users run. An empty
+# value refuses every http pusher.
+# server.push.allowed_gateway_hosts=matrix.org
 
 # Presence (CS API "Presence", SS API m.presence)
 # On by default: a user's online/unavailable/offline state and status message are
@@ -675,16 +702,22 @@ security.media.decode_in_sandbox=true
 # hs_token, sender_localpart and the user/alias/room namespaces it owns. With
 # no registration files the entire Application Service surface is inert.
 # These are high-privilege credentials -- an appservice can act as any user in
-# its own namespaces -- so the files must be owner-only and kept out of this
-# config. Namespace ownership is enforced on every AS-authenticated request,
+# its own namespaces -- so each file is a secret file: owned by the service
+# user, mode 0400, not a symbolic link, and kept out of this config. An
+# insecure file stops --check-config and start (exit 79); a missing one leaves
+# that appservice out with a warning. Each load is logged by path under the
+# secret_files module, never its content. Namespace ownership is enforced on every AS-authenticated request,
 # so an appservice cannot masquerade outside what its registration declares.
 # appservice.registration_files=/etc/merovingian/appservices/bridge.yaml
 # A registration url may use plain http only to a loopback IP literal
 # (127.0.0.0/8 or ::1; the name "localhost" does not count) or to a host named
 # here. The homeserver sends its hs_token to the appservice in every request, so
-# a listed host receives that token in cleartext: list only hosts on a network
-# you trust. Comma-separated bare host names or IP literals, matched exactly and
-# ignoring ASCII case. https urls need no entry. Restart required.
+# a listed host receives that token in cleartext: list only a host whose
+# connection never leaves this machine or a private network you control (a
+# container host alias, a container on this host's bridge network). A bridge on
+# another machine must use https. Each listed host is logged at CRITICAL on
+# every start. Comma-separated bare host names or IP literals, matched exactly
+# and ignoring ASCII case. https urls need no entry. Restart required.
 # appservice.allow_cleartext_hosts=host.docker.internal
 
 # Logging redaction
@@ -887,6 +920,7 @@ appservice.max_queued_events=100000
 # Every module a structured logger call names. The legacy LOG_* lines log
 # under the calling function's name instead (for example `main`), and a
 # function name is a valid key that this list leaves out:
+# log_modules.admin_mfa=info
 # log_modules.appservice=info
 # log_modules.auth=info
 # log_modules.client_server=info
@@ -928,6 +962,7 @@ appservice.max_queued_events=100000
 # log_modules.rooms=info
 # log_modules.runtime=info
 # log_modules.runtime_hardening=info
+# log_modules.secret_files=info
 # log_modules.server_discovery=info
 # log_modules.session=info
 # log_modules.signing_service=info

@@ -30,8 +30,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 - **Secret files must be owner-read-only (`0400`), not merely owner-only.**
   `platform::is_secure_secret_file()` rejects group and other access, execute bits, and
-  owner-write. Applies to `security.secrets.master_key_file`, `database.uri_file`,
-  `security.registration.token_file`, and every listener `tls_private_key_file`; a file
+  owner-write. Applies to `security.secrets.master_key_file`, `database.uri_file`
+  and every listener `tls_private_key_file`; a file
   failing the check aborts startup.
   Why: the service account is also the account a compromised worker process runs as. A
   writable master key lets an attacker who reaches code execution substitute a key of their
@@ -349,6 +349,15 @@ quickly finding everything a given `AGENTS.md` file contributed.
   and is the current best-practice choice for password storage.
   Source: `src/auth/AGENTS.md`.
 
+- **The administrator TOTP uses HMAC-SHA256, never SHA-1, and its secret is sealed under a derived key** (ADR-0887,
+  ADR-0480). `totp_code` and `verify_totp_code` (`Totp.cpp`) use libsodium's HMAC-SHA256, 6 digits, a 30-second step
+  and a window of one step either side; a step is accepted only after the last used one; codes are compared in
+  constant time. The secret is a 32-byte random value in a `SecretBuffer`, stored sealed (`totp-secretbox:v1:`) under
+  a key derived from the master key with the label `merovingian:admin-totp-secretbox:1`, derived per call and never
+  cached.
+  Why: ADR-0480 forbids a new use of SHA-1; a cached key would take a locked page for the life of the process.
+  Source: `src/crypto/AGENTS.md`.
+
 ## Authentication and authorization
 
 - **Always check the UIAA stage list from config before accepting an auth attempt.**
@@ -464,6 +473,43 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `:` addressed members on ported servers to the port, so they never received events (security
   audit run-1).
   Source: `src/auth/AGENTS.md`.
+
+- **Every use of server-administrator authority needs a live TOTP step-up** (G3, CASA 3.3.1, ADR-0887).
+  Every use of `LocalUser::admin` goes through `authenticated_admin_user` or `require_admin`, and both refuse
+  (`Denial::second_factor_required`, 403) a token that has not stepped up in the last 15 minutes. Only
+  `require_admin_identity`, called by `POST /_merovingian/admin/mfa` alone, skips the step-up. The redaction override
+  reaches `send_event_as_user` as `sender_holds_admin_authority`, computed by `authenticated_admin_user`; a delayed
+  event never holds it.
+  Why: a stolen administrator token or password must not be enough for administrator authority.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **The step-up is judged in constant time, throttled before the code is judged, and used once.** The step-up table
+  is in memory, bounded (256) and keyed by the session's stored token hash; it scans every entry. Five wrong codes per
+  account in 15 minutes answer 429 before any code is checked. A step is committed to the database before authority is
+  granted, so a code cannot be replayed, also across a restart. No route enrols a second factor: enrolment is the
+  `--enrol-admin-totp` command with the server stopped, and it writes the otpauth URI to a new `0400` file
+  (`O_CREAT|O_EXCL|O_NOFOLLOW`).
+  Why: a guessable 6-digit code survives only if guesses are capped; a route that could enrol a factor would let a
+  stolen token enrol one.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **The operator routes are served only on `listeners.admin`, and its bind is validated by
+  `observability::admin_surface_is_safe`.** Loopback without TLS; loopback or private (RFC 1918, IPv6 ULA) with TLS;
+  never a wildcard, a public address or a host name. The client listener answers `/_merovingian/admin/*` with 404, and
+  the admin listener answers every other path with 404. No config key, option or environment variable relaxes the
+  bind rule, and `listeners.admin.*` needs a restart. A scrape token (`metrics_token_file`, owner-only, hashed at
+  start) is accepted only for `GET` `health`, `metrics` and `media/metrics`.
+  Why: the operator surface must not be reachable from the public client API or the reverse proxy.
+  Source: `src/config/AGENTS.md`, `src/homeserver/AGENTS.md`, `src/observability/AGENTS.md`, `src/net/AGENTS.md`.
+
+- **Never let `server.turn.ttl_seconds` exceed 86400 (`max_turn_credential_ttl_seconds`), and
+  never raise that cap.** `validate()` refuses a larger value in every TURN mode, and with no
+  TURN server set.
+  Why: a shared-secret TURN credential is a stateless HMAC the server cannot revoke, so its
+  lifetime is the only limit on a leaked one. CASA v2.1.1 requirement 2.2.3 (ASVS 3.3.2)
+  requires such a token to expire within 24 hours of being issued
+  ([CASA requirements](casa-requirements.md)).
+  Source: `src/config/AGENTS.md`.
 
 ## Federation (the highest-risk surface — all input comes from untrusted remote servers)
 
@@ -1179,6 +1225,36 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## HTTP and network boundary
 
+- **Every TLS connection, inbound or outbound, requires TLS 1.3 or later** (ADR-0880). That covers
+  the listeners, federation, push gateways, identity servers, application services, LiveKit, URL
+  previews, SMTP and PostgreSQL. No setting may lower the floor for a host or a connection.
+  The rule sets the version of every connection that uses TLS; it neither adds nor removes a
+  cleartext path. The cleartext paths are:
+  - a loopback client or federation listener that declares `reverse_proxy`, so a local proxy owns
+    TLS (`is_safe_cleartext_listener`);
+  - SMTP to a loopback IP literal when `server.email.require_tls` is false (ADR-0220);
+  - application services at a loopback IP literal, or on the hosts in
+    `appservice.allow_cleartext_hosts` (ADR-0515), a switch the CASA document lists as loosening a
+    control, kept by the owner for local backends only, with each listed host logged at CRITICAL
+    on start (ADR-0881);
+  - LiveKit's room service at a loopback IP literal (`server.rtc.livekit.api_url`, ADR-0830);
+  - URL previews of `http` pages, which carry no credential (ADR-0213);
+  - PostgreSQL on a local socket or loopback address, since remote PostgreSQL needs
+    `sslmode=verify-full`.
+
+  None of these paths may be widened, and no new one may be added without the owner.
+  Why: TLS 1.3 removes the legacy key exchanges, static RSA, renegotiation and CBC suites that every
+  TLS 1.2 downgrade and padding attack has relied on, and encrypts the certificate. A per-host
+  exception would be exactly the downgrade the rule prevents (CWE-326, CWE-757).
+  How: each client pins the floor in its own code and a failure to pin it stops the connection
+  (ADR-0882): `SSL_CTX_set_min_proto_version(TLS1_3_VERSION)` in `make_tls_server_context`,
+  `CURLOPT_SSLVERSION` = `CURL_SSLVERSION_TLSv1_3` in `configure_security_options` and SMTP's
+  `configure_session`, and `ssl_min_protocol_version=TLSv1.3` on every PostgreSQL connection
+  (`postgresql_connection_parameters`), whose connection string may not set another floor or ceiling
+  (`validate_postgresql_conninfo`). TLS 1.3's suites are the library's defaults. A new TLS
+  connection pins the floor the same way, with a test against a TLS 1.2-only peer.
+  Source: ADR-0880, ADR-0882, `src/http/AGENTS.md`, `src/email/AGENTS.md`.
+
 - **Rate limiting is applied before any auth check.** Do not move it after auth.
   Why: if rate limiting runs after authentication, an unauthenticated attacker can send
   unlimited requests that all fail auth cheaply but still consume server resources —
@@ -1235,6 +1311,10 @@ quickly finding everything a given `AGENTS.md` file contributed.
   address in 127.0.0.0/8, `::1` (`net::is_loopback_ip_literal`, the same
   definition SMTP uses), or an exact ASCII-case-insensitive entry of
   `appservice.allow_cleartext_hosts`. `localhost` is a name, not a literal. A
+  listed host must be a local backend: on the same machine or a private
+  container network the operator controls, never a host reached over a shared
+  or public network. `start_runtime` logs each listed host at CRITICAL on every
+  start (`appservice.cleartext_host_allowed`, ADR-0881); never remove that line. A
   `url` with userinfo or a query is refused. The check runs in
   `load_registrations` and again in `AppserviceClient` before any lookup; never
   remove the second as redundant, and never add an `http://` or `https://`
@@ -1627,6 +1707,16 @@ media-fetch-pool task.
   (PR #510 OpenBSD CI, ADR-0162).
   Source: `src/platform/AGENTS.md`.
 
+- **Nothing read at run time turns the runtime hardening plan off; only a test executable can
+  leave its own process unhardened.** No environment variable, config key or argument skips the
+  hardening plan or the seccomp filter in a shipped executable. The test executables call
+  `homeserver::test_only_leave_process_unhardened()` from `tests/support/UnhardenedTestProcess.cpp`;
+  nothing under `src/` calls it, and `merovingian-server` refuses to start if it is on.
+  Why: the server used to honour `MEROVINGIAN_TEST_DISABLE_HARDENING`, a test-only environment variable,
+  so anyone who could set the service's environment could run it unsandboxed (CASA 6.2.1, gap G6,
+  ADR-0884).
+  Source: `src/platform/AGENTS.md`.
+
 - **Hardening is applied at startup, before any network socket is opened.**
   Why: this ordering closes the window during which the server would otherwise be reachable
   without seccomp/ASLR/other OS-level protections active — hardening that gets applied after
@@ -1680,6 +1770,17 @@ media-fetch-pool task.
   fixed by aborting a running process — but silently swallowing the warning would let a
   hardening regression in the build pipeline go unnoticed indefinitely.
   Source: `src/platform/AGENTS.md`.
+
+- **Every secret file is read through `platform::read_secure_secret_file` or `read_secure_secret_line`, with the
+  configuration key that names it, and that reader logs each load by name and path, never content.** The reader opens
+  with `O_NOFOLLOW` and requires, on the opened descriptor, a regular file owned by the effective UID with mode `0400`
+  and a size bound, then reads into a locked `SecretBuffer`. An application-service registration file is a secret
+  file. A new secret file is also checked by `validate_existing_secret_files` and listed in the user manual's access
+  policy.
+  Why: a registration file holding `as_token` and `hs_token` was read with `std::ifstream` and no checks, so a
+  world-readable or symlinked one was used (CASA 6.7.1, gap G7). One reader means one set of checks and one log line
+  per read, which is the record of secret access CASA asks for (ADR-0888).
+  Source: `src/platform/AGENTS.md`, `src/appservice/AGENTS.md`.
 
 - **The federation worker's Landlock ruleset opt-out (`allow_without_landlock`) covers only
   "this kernel has no Landlock" — never "Landlock is present but broken".** A ruleset-create,
@@ -1814,6 +1915,17 @@ media-fetch-pool task.
 
 ## Push notifications
 
+- **A pusher may name only a gateway host the operator lists.** `server.push.allowed_gateway_hosts`
+  (default `matrix.org`) is compared by `push::push_gateway_host_is_allowed` alone: exact, case-folded
+  host names, port ignored, never a wildcard or suffix. `POST /pushers/set` refuses any other host and
+  delivery checks again before batch admission, before the circuit breaker and in
+  `PushGatewayClient::notify` before any lookup. An entry is a host name, never an address. The list is in addition to the SSRF gate,
+  never instead of it.
+  Why: the Push Gateway API gives a gateway no way to show that it wants this server's notifications,
+  so without the list any user could make the server send traffic to any public host (CASA 7.1.2,
+  CWE-918 in its non-private form, ADR-0889). A suffix match would admit hosts below a listed domain
+  that someone else controls.
+  Source: `src/push/AGENTS.md`.
 - **Glob matching for push rules is linear and never uses `std::regex`.** A pattern without
   wildcards is compared exactly; whole-value matching backtracks only to the last `*`;
   `content.body` matching is one pass over the body.
@@ -1864,8 +1976,9 @@ media-fetch-pool task.
   before it reaches libcurl or a header.** Why: a CR, LF, NUL or `>` in an address is SMTP command
   or header injection, and a repaired address may belong to someone else (CWE-93, CWE-147).
   Source: `src/email/AGENTS.md`.
-- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.2 minimum) except to a loopback IP
-  literal with `require_tls=false`, and credentials are never sent without it.** Why:
+- **SMTP requires TLS (`CURLUSESSL_ALL`, verification on, TLS 1.3 minimum pinned by
+  `CURL_SSLVERSION_TLSv1_3`, ADR-0880) except to a loopback IP literal with
+  `require_tls=false`, and credentials are never sent without it.** Why:
   opportunistic STARTTLS can be stripped by anyone on the path, exposing the recipient and the
   password (CWE-319, ADR-0220).
   Source: `src/email/AGENTS.md`.
@@ -2024,6 +2137,17 @@ media-fetch-pool task.
   evaluate for continued relevance.
   Source: `security/AGENTS.md`.
 
+- **CASA v2.1.1 is the security minimum, and a rule that goes beyond it is still binding:
+  a change must not loosen it without the owner's agreement, asked for before the PR is
+  raised.** [`casa-requirements.md`](casa-requirements.md) gives each CASA requirement's
+  status and evidence; [its CASA minimum](casa-requirements.md#the-casa-minimum) is the
+  binding text (ADR-0879).
+  Why: many rules in this document are stricter than CASA, such as the TLS 1.3 minimum
+  (ADR-0880). Without this rule, "CASA still holds" could be read as leave to relax one of
+  them, and the project's security would drift down to the external minimum one change at a
+  time.
+  Source: `security/AGENTS.md`.
+
 - **Changes to the security rule set require a security review comment in the PR.**
   Why: this is the gate that prevents an unreviewed weakening of a security rule from
   merging quietly alongside an unrelated change.
@@ -2082,14 +2206,14 @@ For finding everything a specific file contributed, without re-reading the whole
 | `src/appservice/AGENTS.md` | Application Service API |
 | `src/identity/AGENTS.md` | Identity Service client |
 | `src/http/AGENTS.md` | HTTP and network boundary |
-| `src/net/AGENTS.md` | Memory safety; HTTP and network boundary |
+| `src/net/AGENTS.md` | Memory safety; HTTP and network boundary; Authentication and authorization |
 | `src/oauth/AGENTS.md` | OAuth 2.0 API |
 | `src/homeserver/AGENTS.md` | Secrets and logging; Authentication and authorization; OAuth 2.0 API; HTTP and network boundary; Federation; Media; Sync; Delayed events |
 | `src/media/AGENTS.md` | HTTP and network boundary; Media |
 | `src/database/AGENTS.md` | OAuth 2.0 API; Database; Delayed events |
 | `migrations/AGENTS.md` | Database |
-| `src/config/AGENTS.md` | Secrets and logging |
-| `src/observability/AGENTS.md` | Secrets and logging |
+| `src/config/AGENTS.md` | Secrets and logging; Authentication and authorization |
+| `src/observability/AGENTS.md` | Secrets and logging; Authentication and authorization |
 | `src/platform/AGENTS.md` | Platform hardening |
 | `src/federation_worker/AGENTS.md` | Platform hardening |
 | `src/ipc/AGENTS.md` | Federation |

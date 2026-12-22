@@ -248,7 +248,7 @@ class BsdExampleConfigTests(unittest.TestCase):
 
         # THEN every placeholder is replaced with FreeBSD's configuration directory.
         self.assertNotIn(SYSCONFDIR_PLACEHOLDER, filled)
-        self.assertIn("security.registration.token_file=/usr/local/etc/merovingian/registration-token", filled)
+        self.assertIn("security.secrets.master_key_file=/usr/local/etc/merovingian/master-key", filled)
 
 
 # The logger module is the first argument of the qualified free functions, or of a

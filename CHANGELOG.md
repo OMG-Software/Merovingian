@@ -56,9 +56,35 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   file; the security coding rules state the TURN logging rule and why the username is withheld.
 * The documentation site uses OMG Software's outlined-toggle brand: switch orange and charcoal, the G knob,
   and Merovingian's project icon, copied from the brand package with only line endings changed (ADR-0878).
+* CASA v2.1.1 (OWASP ASVS 4.0.3) is the security minimum: `docs/casa-requirements.md` gives each requirement's status,
+  evidence and gaps; `casa-requirements-tooling` needs a repository file as evidence in each row (ADR-0879).
+* `casa-requirements-tooling` also reports a gap-list row with no requirement numbers, a missing `security/` path and
+  a root-level evidence file whose extension is misspelt, such as `.ymll`, but not one whose case differs (ADR-0879).
+* The user manual's Cloudflare example routes to nginx on `:443` and `:8448` and requires Always Use HTTPS; its proxy
+  smoke test checks each public port refuses TLS 1.2, fails a port silent for 10 seconds and exits non-zero on failure.
+* A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
+  one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
+  documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
+* Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
 
 ## Security Fixes
 
+* Administrator authority needs a TOTP step-up of the session, at `POST /_merovingian/admin/mfa`, for 15 minutes;
+  secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
+* The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
+  `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
+* No answer of the admin listener carries a CORS header, for any origin: with `server.cors.allowed_origins` at its `*`
+  default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
+* A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
+  written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
+* Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
+  48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
+* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
+  refused at startup (ADR-0886).
+* A registration token revoked or expired during the password hash creates no account: it is judged again just before
+  the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only
@@ -81,12 +107,40 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   visibility only (ADR-0862).
 * A sticky event that expires a sender's row in another room refreshes the federation worker's snapshot of that room,
   so the worker stops serving the removed event (ADR-0862).
+* `server.turn.ttl_seconds` above 86400 is refused: a shared-secret TURN credential cannot be revoked, so it now
+  expires within 24 hours as CASA 2.2.3 requires (closes CASA gap G2).
 * A sliding sync `pos` is bound to the user and device it was issued to; any other is `M_UNKNOWN_POS`, so one user can
   no longer continue another's connection (ADR-0866).
 * An account's presence changes at most once every 5 s (a later sync's change is dropped, `PUT /presence` is 429), so a
   flip loop no longer fills the federation queue; a prune visits only expired accounts (ADR-0875, ADR-0876).
 * A full presence tracker's refused changes and evicted accounts are logged at warning level as
   `presence.tracker.full`, at most once a minute with how many of each, so an operator sees it saturate (ADR-0876).
+* The shipped wraps (curl, SQLite, yyjson) and the static tarball's Alpine libraries are checked against OSV and fail at
+  CVSS 7.0, unscored advisories included, unless a dated exception covers them (CASA 6.1.1, ADR-0883).
+* The weekly dependency scan now fails: Grype fails on a fixed high advisory, and a failed scheduled run opens an issue
+  (ADR-0883).
+* An advisory exception past its review date fails the check even when its advisory is gone, never excepts a finding,
+  and a recorded date after the day of the run is refused (ADR-0883).
+* A failed scheduled scan reads every page of open issues before it opens one, and the advisory check's message names
+  the fix for each kind of failure: a fixed release, an exception for an unfixed wrap, or a review (ADR-0883).
+* The advisory check refuses a malformed OSV answer or record, and an Alpine record with no range for the queried
+  package, rather than skipping it, reading it as unfixed or crashing (ADR-0883).
+* An Alpine advisory bounded only by `last_affected` or a finite `limit` fails closed as one with no known fix, not
+  as a fixed one, and its message names no release to move to (ADR-0883).
+* `merovingian-server` ignores `MEROVINGIAN_TEST_DISABLE_HARDENING` and always applies its runtime hardening; only a
+  test executable can leave its own process unhardened (CASA 6.2.1, gap G6, ADR-0884).
+* Every TLS connection requires TLS 1.3: the listeners, outbound requests and SMTP pin it in code and fail closed,
+  and PostgreSQL connections carry `ssl_min_protocol_version=TLSv1.3` (CASA G4 closed, ADR-0880, ADR-0882).
+* A PostgreSQL connection string that sets `ssl_min_protocol_version` or `ssl_max_protocol_version` to anything but
+  `TLSv1.3`, empty included, is refused, and `PGSSLMINPROTOCOLVERSION` no longer applies (ADR-0882).
+* Each host in `appservice.allow_cleartext_hosts` is logged at CRITICAL on every start; the list is for local
+  backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
+* Pushers may name only gateway hosts on `server.push.allowed_gateway_hosts` (default `matrix.org`): others are refused
+  with `400 M_INVALID_PARAM` and never sent to, closing CASA gap G8 (7.1.2, ADR-0889).
+* Application-service registration files (`as_token`, `hs_token`) are read as secret files: owner-only mode `0400`, no
+  symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
+* Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
+  when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
 
 ## Bug fixes
 
@@ -201,6 +255,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   can reach; the testing standards say when such a marker is allowed (ADR-0874).
 * A CI failure report shows each failed test's Catch2 output, however early it ran, within a 4000-line cap that it
   reports; a tail of the log lost it behind later tests. The `tsan` job gets a report too (ADR-0877).
+* Links in the docs the static tarball and CI artifacts ship now resolve: a shipped target stays relative, any other
+  opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0885).
+* Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
+  `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
 
 ## Release notes
 
@@ -211,7 +269,21 @@ carries its whole state once. A SQLite server no longer refuses writes under sus
 `database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
 is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
 with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone.
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
+`server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
+86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
+hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
+application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
+before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
+`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
+upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
+TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
+migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
+the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
+or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
+now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
+`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
+which is no longer read.
 
 # Version 1.1.2
 

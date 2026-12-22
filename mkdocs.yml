@@ -92,6 +92,7 @@ nav:
       - Threat model: threat-model.md
       - Runtime hardening: hardening.md
       - Cryptographic boundary: crypto-boundary.md
+      - CASA requirements: casa-requirements.md
       - Security coding rules: security-coding-rules.md
       - Security review checklist: security-review-checklist.md
   - Operations:

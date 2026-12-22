@@ -10,6 +10,7 @@
 // |  Covers POST /_matrix/client/v3/users/{userId}/report.                   |
 // +-------------------------------------------------------------------------+
 
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
@@ -84,6 +85,8 @@ using namespace merovingian::tests;
     auto const* token = string_member(body, "access_token");
     // Fixture: the login response must carry the token.
     REQUIRE(token != nullptr);
+    // The administrator steps up with the second factor (ADR-0887) before acting.
+    merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }
 

@@ -100,15 +100,18 @@ SCENARIO("register_local_user sheds load when Argon2id admission is full", "[hom
 
         runtime.argon2id_admission = std::make_unique<merovingian::auth::Argon2idAdmission>(0U);
 
-        WHEN("a registration that requires token verification is submitted while no hash slot is available")
+        WHEN("a registration whose password must be hashed is submitted while no hash slot is available")
         {
+            // The registration token is checked with a keyed hash, not Argon2id (ADR-0886): the password hash is the
+            // Argon2id work this registration needs.
             auto const result = merovingian::homeserver::register_local_user(
-                runtime, "bob", "BobPass99!", std::string{merovingian::tests::registration_token});
+                runtime, "bob", "BobPass99!Battery", std::string{merovingian::tests::registration_token});
 
-            THEN("the request is rejected with HTTP 429 before any Argon2id work runs")
+            THEN("the request is rejected with HTTP 429 before any Argon2id work runs, and no account is made")
             {
                 REQUIRE_FALSE(result.ok);
                 REQUIRE(result.status == 429U);
+                REQUIRE(runtime.database.users.empty());
             }
         }
     }

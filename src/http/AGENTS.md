@@ -30,6 +30,9 @@ implementation and no users. The listening server lives in `homeserver/HttpServe
   (`homeserver/RequestHeaders.hpp`, over `LocalHttpRequest`) is the lookup to use; never compare
   header names with a case-sensitive match. `request_header_values` returns every value, for a check that must
   refuse a header sent twice (the OAuth 2.0 pages' `Origin`, `Sec-Fetch-Site` and `Cookie`, ADR-0788).
+- **Every TLS connection requires TLS 1.3 or later, inbound and outbound (ADR-0880).** No config key,
+  host list or fallback may lower it. The listener (`homeserver/Tls.cpp`) sets
+  `SSL_CTX_set_min_proto_version(TLS1_3_VERSION)`; its TLS 1.2 cipher list stays only as a second line (ADR-0882).
 - **`outbound_client` does not resolve hosts.** `perform()` requires `pinned_addresses` and binds
   them with `CURLOPT_RESOLVE`, so the SSRF policy in `federation::security` stays the single
   source of truth. Resolve server names through `federation/ServerDiscovery.cpp` first, then
@@ -39,6 +42,12 @@ implementation and no users. The listening server lives in `homeserver/HttpServe
   `OutboundError::invalid_header`. Header values carry client input (an identity server access
   token), and libcurl writes header lines verbatim. Keep the check in both
   `validate_outbound_request` and `perform`.
+- **`outbound_client` pins TLS 1.3 (ADR-0880, ADR-0882).** `configure_security_options` sets
+  `CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_3` with the verification options; a failed setopt fails the request
+  before a byte is sent. Never drop the option, never make it a setting, and never set TLS 1.3 suites
+  (`CURLOPT_TLS13_CIPHERS` is missing from some TLS backends, and failing closed there would stop every request).
+  `tests/integration/test_federation_outbound_flow.cpp` holds the TLS 1.1-only, TLS 1.2-only and TLS 1.3-only
+  peers that prove it.
 - **`outbound_client` logs a URL without its query (F-76, ADR-0418).** The `url` field of
   `request.success`, `request.error` and `request.redirect_rejected` is `loggable_url`: scheme, host,
   port and path. A query can hold an identity server's `client_secret` or a user's URL. A new log site

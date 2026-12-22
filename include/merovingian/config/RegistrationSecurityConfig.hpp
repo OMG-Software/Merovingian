@@ -11,7 +11,10 @@ struct RegistrationSecurityConfig final
 {
     bool enabled{false};
     bool require_token{true};
-    std::string token_file{};
+    // Tests only (ADR-0886): a registration token `start_runtime` stores as an ordinary one (24-hour lifetime, no use
+    // limit) unless the store already holds it, so a test can register with a known token. Config parsing has no key
+    // that sets it: a server started from a configuration file never seeds a token. Production code never sets it.
+    std::string test_seed_token{};
     // ADR-0232: `require_token=false` with `enabled=true` is a startup error
     // unless this is set. Open registration still uses UIA, with the single
     // stage m.login.dummy.

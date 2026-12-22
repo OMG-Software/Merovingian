@@ -4,6 +4,7 @@
 #include "merovingian/config/Config.hpp"
 
 #include "merovingian/auth/Identity.hpp"
+#include "merovingian/config/AdminListenerConfig.hpp"
 #include "merovingian/config/AppserviceConfig.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/ConfigParser.hpp"
@@ -32,6 +33,9 @@
 #include "merovingian/oauth/HandOffAllowlist.hpp"
 #include "merovingian/oauth/OAuthBaseUrl.hpp"
 #include "merovingian/oauth/ParsedUri.hpp"
+#include "merovingian/observability/AdminControlSurface.hpp"
+#include "merovingian/observability/AdminSurface.hpp"
+#include "merovingian/observability/Observability.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -45,6 +49,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -78,6 +83,125 @@ namespace
             findings.push_back(
                 {std::string{prefix} + ".tls_private_key_file", "TLS listener requires a private key file"});
         }
+    }
+
+    // A bind's host (brackets removed) and port, split at the last ':'. The port is 0 when it does not read.
+    struct BindParts final
+    {
+        std::string_view host;
+        std::uint32_t port = 0U;
+    };
+
+    [[nodiscard]] auto split_bind(std::string_view bind) noexcept -> BindParts
+    {
+        auto const separator = bind.rfind(':');
+        if (separator == std::string_view::npos)
+        {
+            return {};
+        }
+        auto host = bind.substr(0U, separator);
+        if (host.size() >= 2U && host.front() == '[' && host.back() == ']')
+        {
+            host = host.substr(1U, host.size() - 2U);
+        }
+        return {host, parse_port(bind.substr(separator + 1U))};
+    }
+
+    // An IP literal as the socket layer reads it. An IPv4-mapped IPv6 address is read as the IPv4 address it maps.
+    struct BindAddress final
+    {
+        bool ipv6 = false;
+        bool unspecified = false;
+        std::array<unsigned char, 16U> bytes{};
+    };
+
+    [[nodiscard]] auto read_bind_address(std::string_view host) -> std::optional<BindAddress>
+    {
+        auto const text = std::string{host};
+        auto address = BindAddress{};
+        if (::inet_pton(AF_INET, text.c_str(), address.bytes.data()) == 1)
+        {
+            address.unspecified = std::ranges::all_of(address.bytes, [](unsigned char byte) { return byte == 0U; });
+            return address;
+        }
+        if (::inet_pton(AF_INET6, text.c_str(), address.bytes.data()) != 1)
+        {
+            return std::nullopt;
+        }
+        constexpr auto mapped_prefix =
+            std::array<unsigned char, 12U>{0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0xffU, 0xffU};
+        if (std::ranges::equal(std::span{address.bytes}.first(12U), mapped_prefix))
+        {
+            auto mapped = BindAddress{};
+            std::ranges::copy(std::span{address.bytes}.subspan(12U), mapped.bytes.begin());
+            mapped.unspecified = std::ranges::all_of(mapped.bytes, [](unsigned char byte) { return byte == 0U; });
+            return mapped;
+        }
+        address.ipv6 = true;
+        address.unspecified = std::ranges::all_of(address.bytes, [](unsigned char byte) { return byte == 0U; });
+        return address;
+    }
+
+    // G3 (ADR-0887): whether the admin listener's bind (a validated IP literal and port) needs the socket another
+    // listener's bind takes. Judged on parsed addresses, never on the text, and on the safe side: a host name may
+    // resolve to the admin address, `::` takes IPv4 too on a dual-stack system, and `0.0.0.0` takes every IPv4
+    // address. An `other` whose port does not read is judged by that listener's own validation.
+    [[nodiscard]] auto same_socket_as(std::string_view admin_bind, std::string_view other_bind) -> bool
+    {
+        auto const admin = split_bind(admin_bind);
+        auto const other = split_bind(other_bind);
+        if (other.port == 0U || other.port != admin.port)
+        {
+            return false;
+        }
+        auto const admin_address = read_bind_address(admin.host);
+        auto const other_address = read_bind_address(other.host);
+        if (!admin_address.has_value() || !other_address.has_value())
+        {
+            return true;
+        }
+        if (other_address->unspecified)
+        {
+            return other_address->ipv6 || !admin_address->ipv6;
+        }
+        return admin_address->ipv6 == other_address->ipv6 && admin_address->bytes == other_address->bytes;
+    }
+
+    // G3 (ADR-0887): the admin listener must be a surface `observability::admin_surface_is_safe` accepts, an IP
+    // literal with a port, and never a bind another listener uses. A disabled one is not judged.
+    auto validate_admin_listener(std::vector<ConfigValidationFinding>& findings,
+                                 ListenersConfig const& listeners) -> void
+    {
+        auto const& admin = listeners.admin;
+        if (!admin.enabled)
+        {
+            return;
+        }
+        auto const [host, port] = split_bind(admin.bind);
+        auto surface = observability::AdminControlSurface{};
+        surface.surface =
+            admin.tls ? observability::AdminSurface::private_https : observability::AdminSurface::loopback_http;
+        surface.bind_address = std::string{host};
+        surface.enabled = true;
+        surface.local_only = true;
+        surface.requires_admin_token = true;
+        surface.tls_required = admin.tls;
+        if (port == 0U || host.empty() || !observability::admin_surface_is_safe(surface))
+        {
+            findings.push_back({"listeners.admin.bind",
+                                admin.tls ? "admin listener must bind a loopback or private IP address and a port"
+                                          : "a cleartext admin listener must bind 127.0.0.1 or [::1] and a port; "
+                                            "any other private address needs listeners.admin.tls=true"});
+        }
+        else if (same_socket_as(admin.bind, listeners.client.bind) ||
+                 same_socket_as(admin.bind, listeners.federation.bind))
+        {
+            findings.push_back({"listeners.admin.bind", "admin listener must not share a bind with another listener"});
+        }
+        validate_listener_tls_files(
+            findings,
+            ListenerConfig{admin.bind, admin.tls, false, admin.tls_certificate_file, admin.tls_private_key_file},
+            "listeners.admin");
     }
 
     // Which LiveKit address a URL names: the SFU clients connect to, or the room service this server calls.
@@ -467,6 +591,81 @@ namespace
             }
         }
         return true;
+    }
+
+    // The most entries server.push.allowed_gateway_hosts holds (ADR-0889): delivery compares every pusher's host
+    // with each of them.
+    constexpr auto max_push_gateway_hosts = std::size_t{64U};
+
+    // Whether `host` is a DNS host name written as delivery compares it: lowercase letters, digits and hyphens in
+    // dot-separated labels of 1 to 63 bytes that neither start nor end with a hyphen, at most 253 bytes, with no
+    // trailing dot, port, scheme, wildcard or bracketed address. The last label starts with a letter, as every
+    // top-level domain does (RFC 3696 section 2), so no IPv4 literal in any form a resolver reads ("127.0.0.1",
+    // "127.1", "2130706433", "0x7f.0.0.1") is taken for a host name.
+    [[nodiscard]] auto is_lowercase_host_name(std::string_view host) noexcept -> bool
+    {
+        if (host.empty() || host.size() > 253U)
+        {
+            return false;
+        }
+        auto label_length = std::size_t{0U};
+        auto previous = '.';
+        auto last_label_first = '\0';
+        for (auto const character : host)
+        {
+            if (character == '.')
+            {
+                if (label_length == 0U || previous == '-')
+                {
+                    return false;
+                }
+                label_length = 0U;
+            }
+            else
+            {
+                auto const letter_or_digit =
+                    (character >= 'a' && character <= 'z') || (character >= '0' && character <= '9');
+                if (!letter_or_digit && (character != '-' || label_length == 0U))
+                {
+                    return false;
+                }
+                if (label_length == 0U)
+                {
+                    last_label_first = character;
+                }
+                if (++label_length > 63U)
+                {
+                    return false;
+                }
+            }
+            previous = character;
+        }
+        return label_length != 0U && previous != '-' && last_label_first >= 'a' && last_label_first <= 'z';
+    }
+
+    // Why `hosts` is not an acceptable server.push.allowed_gateway_hosts list, or nullopt. Refused, never repaired,
+    // so the list the operator reads is the list delivery compares with. Fixed text, never the input.
+    [[nodiscard]] auto push_gateway_hosts_error(std::vector<std::string> const& hosts)
+        -> std::optional<std::string_view>
+    {
+        if (hosts.size() > max_push_gateway_hosts)
+        {
+            return "at most 64 push gateway hosts may be listed";
+        }
+        for (auto index = std::size_t{0U}; index < hosts.size(); ++index)
+        {
+            if (!is_lowercase_host_name(hosts[index]))
+            {
+                return "each entry must be a lowercase host name, not an address, with no scheme, port, path, wildcard "
+                       "or trailing dot";
+            }
+            auto const earlier = hosts.begin() + static_cast<std::ptrdiff_t>(index);
+            if (std::ranges::find(hosts.begin(), earlier, hosts[index]) != earlier)
+            {
+                return "a push gateway host is listed twice";
+            }
+        }
+        return std::nullopt;
     }
 
     // Why `uris` is not an acceptable server.turn.uris list, or nullopt. Fixed text, never the input.
@@ -1365,6 +1564,10 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
     {
         findings.push_back({"server.turn.server", "TURN credentials supplied but no server URI is configured"});
     }
+    // A shared-secret TURN credential is a stateless HMAC that cannot be revoked, so CASA v2.1.1 requirement 2.2.3
+    // caps its lifetime at 24 hours (docs/casa-requirements.md). The cap holds in every TURN mode and with no TURN
+    // server set, so changing the credential mode or adding a server later cannot keep a longer lifetime.
+    validate_count("server.turn.ttl_seconds", turn.ttl_seconds, max_turn_credential_ttl_seconds);
 
     // MatrixRTC transport discovery (ADR-0822): the service URL is sent to every authenticated client and, in the
     // well-known document, to anyone, so it is refused unless it is an absolute https URL with a host. oauth::ParsedUri
@@ -1519,6 +1722,10 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
     if (push.total_timeout_seconds < push.connect_timeout_seconds)
     {
         findings.push_back({"server.push.total_timeout_seconds", "total timeout must be >= connect timeout"});
+    }
+    if (auto const hosts_error = push_gateway_hosts_error(push.allowed_gateway_hosts); hosts_error.has_value())
+    {
+        findings.push_back({"server.push.allowed_gateway_hosts", std::string{*hosts_error}});
     }
 
     // Email pushers. The ranges and the timeout ordering are checked whether or not smtp_url is
@@ -1703,6 +1910,7 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
         }
     }
     validate_listener_tls_files(findings, config.listeners().federation, "listeners.federation");
+    validate_admin_listener(findings, config.listeners());
 
     if (config.database().backend == DatabaseBackend::postgresql && config.database().uri_file.empty())
     {
@@ -1744,12 +1952,6 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
         findings.push_back({"security.registration.require_token",
                             "open registration requires token protection, or an explicit "
                             "security.registration.allow_open_registration=true"});
-    }
-
-    if (config.security().registration.enabled && config.security().registration.require_token &&
-        config.security().registration.token_file.empty())
-    {
-        findings.push_back({"security.registration.token_file", "token-protected registration requires a token file"});
     }
 
     if (!config.security().encryption.default_for_new_rooms)

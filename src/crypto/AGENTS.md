@@ -20,7 +20,9 @@ or `src/core/SecretBuffer.cpp`.** `scripts/reject-unsafe.sh` enforces this for b
 | `Random.cpp` | Bounded random byte generation (wraps `randombytes_buf`) |
 | `GenericHash.cpp` | Domain-separated BLAKE2b hashing helpers |
 | `Sha256.cpp` | `sha256`: SHA-256 for protocols that name it (PKCE `S256`, the page policy's style hash); a hash of the project's own choosing uses `GenericHash` |
-| `Encoding.cpp` | Hex and base64 (URL-safe and original) encoding wrappers |
+| `Encoding.cpp` | Hex, base64 (URL-safe and original) and unpadded base32 (`base32_encode_unpadded`, RFC 4648, for the otpauth secret) encoding wrappers |
+| `Totp.cpp` | `totp_code`, `verify_totp_code`: RFC 6238 TOTP with HMAC-SHA256 (libsodium `crypto_auth_hmacsha256`; no SHA-1, ADR-0480), 6 digits, 30 s step, steps -1 to +1 accepted, a step is accepted only after `last_used_step` (replay), codes compared in constant time (ADR-0887) |
+| `AdminTotpSecret.cpp` | `generate_admin_totp_secret` (32 random bytes into a `SecretBuffer`), `seal_admin_totp_secret`, `open_admin_totp_secret`: secret box (stored prefix `totp-secretbox:v1:`) under a key derived from the master key with label `merovingian:admin-totp-secretbox:1`, derived per call and never cached (ADR-0887) |
 | `MasterKey.cpp` | Loads and validates the operator master key into locked memory; fails closed if it cannot be locked |
 | `SecretBox.cpp` | `SecretBoxKey` — encrypts server signing secrets at rest (`secretbox:v1:` format) |
 | `TokenKey.cpp` | `TokenHmacKey` — master-key-derived keys for `v3`/`v4` access-token hashing, cached together (`cached_token_hmac_keys`), and the OAuth client ID key (own label, ADR-0779), derived per registration by `derive_oauth_client_id_key_from_file` and never cached: every cached key is a locked page held for the life of the process, from a per-process budget (`RLIMIT_MEMLOCK`, 64 KiB by default on FreeBSD) the other secrets need too, so `TokenHmacKeys` holds the two access-token keys only (ADR-0779, amended) |

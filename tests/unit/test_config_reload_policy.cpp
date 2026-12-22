@@ -93,7 +93,6 @@ SCENARIO("Identity and secret source config keys require restart", "[config][rel
         auto constexpr tls_private_key = "listeners.client.tls_private_key_file";
         auto constexpr client_reverse_proxy_key = "listeners.client.reverse_proxy";
         auto constexpr federation_reverse_proxy_key = "listeners.federation.reverse_proxy";
-        auto constexpr registration_token_file_key = "security.registration.token_file";
 
         WHEN("their reload policies are requested")
         {
@@ -105,8 +104,6 @@ SCENARIO("Identity and secret source config keys require restart", "[config][rel
                 merovingian::config::reload_policy_for_key(client_reverse_proxy_key);
             auto const federation_reverse_proxy_policy =
                 merovingian::config::reload_policy_for_key(federation_reverse_proxy_key);
-            auto const registration_token_file_policy =
-                merovingian::config::reload_policy_for_key(registration_token_file_key);
 
             THEN("both policies require restart")
             {
@@ -116,7 +113,6 @@ SCENARIO("Identity and secret source config keys require restart", "[config][rel
                 REQUIRE(tls_private_key_policy == merovingian::config::ReloadPolicy::restart_required);
                 REQUIRE(client_reverse_proxy_policy == merovingian::config::ReloadPolicy::restart_required);
                 REQUIRE(federation_reverse_proxy_policy == merovingian::config::ReloadPolicy::restart_required);
-                REQUIRE(registration_token_file_policy == merovingian::config::ReloadPolicy::restart_required);
             }
         }
     }

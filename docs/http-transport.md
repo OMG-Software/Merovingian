@@ -370,8 +370,11 @@ Setting it to `true` additionally permits `http://` for that one request.
 There are exactly two sanctioned callers, matching the comment on the field
 in `include/merovingian/http/OutboundRequest.hpp`:
 
-1. `appservice::AppserviceClient` (`src/appservice/AppserviceClient.cpp`):
-   an appservice registration file's `url` is operator-configured — a local
+1. `appservice::AppserviceClient` (`src/appservice/AppserviceClient.cpp`),
+   only for a loopback IP literal or a host in `appservice.allow_cleartext_hosts`
+   (ADR-0515). A listed host must be a local backend, on the same machine or a
+   private container network, and `start_runtime` logs each one at CRITICAL on
+   every start (ADR-0881). An appservice registration file's `url` is operator-configured — a local
    filesystem artifact the operator wrote, not something a network peer can
    influence — and the Application Service API's own canonical registration
    example (and most real-world bridges) gives a plain
@@ -405,6 +408,9 @@ posture:
 
 - `CURLOPT_SSL_VERIFYPEER = 1` — reject untrusted certificate chains
 - `CURLOPT_SSL_VERIFYHOST = 2` — require the certificate to match the URL host
+- `CURLOPT_SSLVERSION = CURL_SSLVERSION_TLSv1_3` — never older than TLS 1.3
+  (ADR-0880, ADR-0882); TLS 1.3's suites are the TLS library's defaults, every
+  one AEAD with forward secrecy
 - `CURLOPT_FOLLOWLOCATION = 0` — redirects are refused by the client. A caller that must follow one does it itself, one
   pinned request per hop: the URL preview gate (ADR-0213) and the `.well-known/matrix/server` fetch (ADR-0483)
 - `CURLOPT_PROTOCOLS_STR = "https"` — no cleartext fallback, unless the
@@ -416,6 +422,14 @@ posture:
   fields
 - `CURLOPT_RESOLVE` populated from `pinned_addresses` so the connection
   is locked to addresses validated by the federation security policy
+
+A setopt that fails, the TLS 1.3 pin included, fails the request before any
+connection is made: a TLS backend that cannot pin the floor sends nothing.
+`tests/integration/test_federation_outbound_flow.cpp` proves the floor against
+peers that speak only TLS 1.1, only TLS 1.2 (with a forward-secret AEAD suite
+the listener's own TLS 1.2 list names) and only TLS 1.3. SMTP pins the same
+floor (`src/email/SmtpClient.cpp`), and every PostgreSQL connection is opened
+with `ssl_min_protocol_version=TLSv1.3`.
 
 Transport and media redirects use libcurl's URL API with path normalization
 disabled. Credentials, fragments, authority escapes, controls, backslashes and
@@ -509,8 +523,13 @@ behind a local reverse proxy (`reverse_proxy=true`). Public listeners must set
 TLS startup fails closed when OpenSSL cannot initialise, load the certificate
 chain, load the private key, or verify that the private key matches the
 certificate. Handshakes use a bounded timeout aligned with the current
-per-connection read deadline. The server currently enforces TLS 1.2 or newer and
-keeps TLS connections alive across requests (see keep-alive above).
+per-connection read deadline. The listener refuses anything older than TLS 1.3
+(`SSL_CTX_set_min_proto_version(TLS1_3_VERSION)`) and keeps TLS connections alive
+across requests (see keep-alive above). TLS 1.3 is the minimum on every connection,
+inbound and outbound ([ADR-0880](adr/0880-tls-1-3-is-the-minimum-on-every-connection.md),
+[ADR-0882](adr/0882-the-tls-1-3-floor-is-pinned-in-code-and-tls-1-3-suites-are-the-librarys.md));
+no setting lowers it. `tests/unit/test_http_connection_guard.cpp` proves that a
+TLS 1.0, 1.1 or 1.2 handshake is refused and a TLS 1.3 one completes.
 
 **The client socket stays non-blocking for the life of the connection**, not
 just for the handshake (fixed in 0.12.7 — previously `accept_tls_connection`
@@ -534,9 +553,10 @@ authenticated ephemeral (ECDHE/DHE) AEAD suites:
 `ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1`. The
 previous `HIGH:!aNULL:!MD5:!RC4:!3DES` still permitted plain-RSA key exchange,
 so an attacker who recorded traffic and later obtained the server's private key
-could decrypt it retrospectively. This list governs TLS 1.2 and below only;
-TLS 1.3 ciphersuites are negotiated separately from OpenSSL's compiled-in
-defaults, which this code never overrides.
+could decrypt it retrospectively. This list governs TLS 1.2 and below only, so
+with the TLS 1.3 floor it is never used; it stays as a second line in case the
+floor is ever lowered by mistake (ADR-0882). TLS 1.3 ciphersuites are negotiated
+separately from OpenSSL's compiled-in defaults, which this code never overrides.
 
 ### Plain-HTTP sockets obey the same rule
 
@@ -1029,12 +1049,21 @@ as absent. A cookie that names no live session is deleted (`Max-Age=0`).
 
 ### Admin routes
 
-`/_merovingian/admin/*` (health, metrics, audit, accounts, review, media moderation) is served on
-the public client listener. The client-server dispatcher routes the
-`/_merovingian/admin/` prefix to the local router **before** the general
+`/_merovingian/admin/*` (health, metrics, audit, accounts, review, media moderation, and the step-up
+`POST /_merovingian/admin/mfa`) is served only on the admin listener (`listeners.admin`, default
+`127.0.0.1:8010`; [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). That listener dispatches in `HttpDispatchMode::admin`
+(`ClientServerDispatchOptions::admin_listener`): the client listener answers these paths `404 route not found`, and
+the admin listener answers every other path `404`. The bind is a loopback address (cleartext allowed) or a private
+address with TLS, validated at config start (`observability::admin_surface_is_safe`), and the keys need a restart.
+Operator responses carry no CORS header, whatever `server.cors.*` allows: `handle_client_server_request` removes every
+`Access-Control-*` header and `Vary: Origin` from each admin-listener answer, the 500s included, in the one place
+every answer passes, since the handlers and error paths add CORS headers where they answer. The client-server
+dispatcher routes the `/_merovingian/admin/` prefix to the local router **before** the general
 user-token gate, so `require_admin()` owns the auth outcome: 401
 `M_MISSING_TOKEN`/`M_UNKNOWN_TOKEN` for a missing or invalid token, 403
-`M_FORBIDDEN` for a valid token belonging to a non-admin user. The routes
+`M_FORBIDDEN` for a valid token belonging to a non-admin user, and 403 `admin second factor required` for an
+administrator whose token has not stepped up (`POST /_merovingian/admin/mfa`, 15 minutes). A scrape token
+(`listeners.admin.metrics_token_file`) is accepted instead only for `GET` `health`, `metrics` and `media/metrics`. The routes
 inherit the same `allow()` rate-limit gate as every other client-server
 request — throttled exactly once per request, no double-count — under the
 admin-tier default (30/60s, operator-tunable via

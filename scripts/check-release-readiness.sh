@@ -45,7 +45,10 @@ require_file docs/dependencies/yyjson.md
 require_file docs/dependencies/licenses.md
 require_file scripts/generate-license-summary.py
 require_file scripts/generate_sbom.py
+require_file scripts/check_dependency_advisories.py
 require_file scripts/stage-release-tarball.sh
+require_file scripts/stage_release_docs.py
+require_file scripts/markdown_links.py
 require_file scripts/verify-wrap-pins.sh
 require_file scripts/build-linux.sh
 require_file scripts/build-static-linux.sh
@@ -57,6 +60,7 @@ require_file .github/workflows/release.yml
 require_file .github/workflows/secret-scan.yml
 require_file .github/workflows/dependency-vulnerability-triage.yml
 require_file .github/dependency-review-config.yml
+require_file .github/dependency-advisory-exceptions.json
 require_file .gitleaks.toml
 require_file subprojects/curl.wrap
 require_file subprojects/sqlite3.wrap

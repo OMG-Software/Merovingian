@@ -18,6 +18,7 @@
 // +-------------------------------------------------------------------------+
 
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TempDirectory.hpp"
@@ -120,6 +121,7 @@ auto run_one_shot_appservice_server(merovingian::net::TcpAcceptor& acceptor, std
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
+    merovingian::tests::make_owner_read_only(registration_path);
     config.appservice().registration_files = {registration_path.string()};
     return config;
 }

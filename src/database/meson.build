@@ -1,4 +1,5 @@
 database_sources = files(
+  'AdminTotpRowText.cpp',
   'Connection.cpp',
   'DelayedEventRowText.cpp',
   'DelayedEventStatusText.cpp',
@@ -7,7 +8,11 @@ database_sources = files(
   'LiveKitDelegationRowText.cpp',
   'LiveKitDelegationStore.cpp',
   'LiveKitDelegationTable.cpp',
+  'RegistrationTokenRowText.cpp',
+  'RegistrationTokenStore.cpp',
+  'RegistrationTokenTable.cpp',
   'StickyEventRowText.cpp',
+  'StrictDecimal.cpp',
   'StickyEventStore.cpp',
   'StickyEventView.cpp',
   'StickyEventTable.cpp',

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -81,7 +82,7 @@ namespace
     };
 }
 
-[[nodiscard]] auto token_required_registration_config(std::filesystem::path const& token_file)
+[[nodiscard]] auto token_required_registration_config(std::string_view registration_token)
     -> merovingian::config::Config
 {
     auto security = merovingian::config::SecurityConfig{};
@@ -90,7 +91,8 @@ namespace
     security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
     security.registration.enabled = true;
     security.registration.require_token = true;
-    security.registration.token_file = token_file.string();
+    // Registration tokens are minted, not read from a file (ADR-0886); the test seed stores this one.
+    security.registration.test_seed_token = std::string{registration_token};
     return {
         merovingian::config::ServerConfig{},
         merovingian::config::ListenersConfig{},
@@ -99,12 +101,6 @@ namespace
         merovingian::config::ClientRateLimitsConfig{},
         merovingian::config::LogModulesConfig{},
     };
-}
-
-[[nodiscard]] auto unique_secret_path(std::string const& suffix) -> std::filesystem::path
-{
-    auto const now = std::chrono::steady_clock::now().time_since_epoch().count();
-    return merovingian::tests::temporary_directory() / ("merovingian-secret-" + suffix + "-" + std::to_string(now));
 }
 
 [[nodiscard]] auto extract_json_string(std::string const& body, std::string_view key) -> std::string
@@ -199,15 +195,8 @@ SCENARIO("Public registration enforces configured token policy and never bootstr
 {
     GIVEN("a runtime with token-protected registration")
     {
-        auto const token_file = unique_secret_path("registration-token");
-        {
-            auto output = std::ofstream{token_file};
-            output << "register-alpha-token\n";
-        }
-        // Production secret readers require owner-read-only files, not the
-        // process umask's default mode for an ofstream fixture.
-        std::filesystem::permissions(token_file, std::filesystem::perms::owner_read);
-        auto started = merovingian::homeserver::start_client_server(token_required_registration_config(token_file));
+        auto started =
+            merovingian::homeserver::start_client_server(token_required_registration_config("register-alpha-token"));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
 
@@ -244,8 +233,6 @@ SCENARIO("Public registration enforces configured token policy and never bootstr
                 REQUIRE_FALSE(runtime.homeserver.database.users.front().admin);
             }
         }
-
-        std::filesystem::remove(token_file);
     }
 }
 
@@ -578,6 +565,10 @@ SCENARIO("Admin routes split missing-token 401 from non-admin 403", "[homeserver
 
         WHEN("admin, non-admin, and missing-token callers hit the admin health route")
         {
+            // Before the second factor (ADR-0887) the administrator is refused too.
+            auto const before_step_up = merovingian::homeserver::handle_local_http_request(
+                runtime, {"GET", "/_merovingian/admin/health", admin_login.value, {}});
+            merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.value);
             auto const admin_response = merovingian::homeserver::handle_local_http_request(
                 runtime, {"GET", "/_merovingian/admin/health", admin_login.value, {}});
             auto const normal_response = merovingian::homeserver::handle_local_http_request(
@@ -585,8 +576,10 @@ SCENARIO("Admin routes split missing-token 401 from non-admin 403", "[homeserver
             auto const missing_response = merovingian::homeserver::handle_local_http_request(
                 runtime, {"GET", "/_merovingian/admin/health", {}, {}});
 
-            THEN("admin gets 200, non-admin gets 403, missing token gets 401")
+            THEN("admin gets 200 once stepped up, non-admin gets 403, missing token gets 401")
             {
+                REQUIRE(before_step_up.status == 403U);
+                REQUIRE(before_step_up.body == "admin second factor required");
                 REQUIRE(admin_response.status == 200U);
                 REQUIRE(normal_response.status == 403U);
                 REQUIRE(normal_response.body == "admin privileges required");

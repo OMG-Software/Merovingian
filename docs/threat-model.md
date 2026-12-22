@@ -26,7 +26,7 @@
 - Token handling
 - The OAuth 2.0 API (1.1.0): the server's own HTML pages, unauthenticated client registration, the authorization,
   token, revocation and device endpoints, and the account pages (see "OAuth 2.0 API" below)
-- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505)
+- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505); it is served only on its own loopback or private listener, and every use of administrator authority needs a TOTP step-up of the session (ADR-0887)
 - Server signing-key persistence
 - Media handling
 - Image decoding (thumbnail generation; isolated in a sandboxed worker)
@@ -35,7 +35,7 @@
 - Application Service API (outbound transaction delivery, deliberately not
   SSRF-filtered; namespace matching; masquerading)
 - Identity Service client (outbound `store-invite`/`bind`/`unbind`/`requestToken`)
-- Push gateway delivery (outbound, client-supplied URL, no operator allowlist)
+- Push gateway delivery (outbound, client-supplied URL, limited to an operator allowlist of gateway hosts)
 - The built-in LiveKit token service (1.1.3): the LiveKit API secret, tokens handed to clients, the `CreateRoom` and
   `GetParticipant` calls to the operator's LiveKit, the federation `rtc/livekit/get_token` route in both directions, the
   delegated delayed leave and the LiveKit webhook (see below)
@@ -88,7 +88,7 @@ flowchart TB
 | Malicious federated server | Federation worker IPC channel | Frames are valid UTF-8 by construction and request bytes cross losslessly (ADR-0321); a frame whose payload does not parse fails one request, not the channel (ADR-0322); identifiers are grammar-checked before they are looked up or relayed; the supervisor replaces a worker whose main-side channel died (ADR-0323) (F-35, F-09, F-08) |
 | DB exfiltration attacker | Persistence | Prepared statements only, runtime/migration role separation, audit redaction; at-rest encryption for the server signing secret when a master key is configured; Argon2id hashing for registration tokens |
 | Supply-chain attacker | Dependencies, release | Vendored/pinned subprojects, secret scanning, SBOM; signing/provenance tracked in production milestone |
-| Compromised administrator | Admin surface | Audited admin actions; richer admin authZ tracked as a gap |
+| Compromised administrator | Admin surface | Audited admin actions; a stolen administrator token or password alone holds no administrator authority, which needs a TOTP step-up of that session (ADR-0887); the operator routes are reachable only on the admin listener; richer admin authZ tracked as a gap |
 
 ## Mitigations applied
 
@@ -307,6 +307,13 @@ threat it closes; the controls above are the standing defences these reinforce.
   server now clamps `RLIMIT_CORE` to zero, sets `PR_SET_NO_NEW_PRIVS`, and drops
   the capability bounding set before serving traffic; the self-check reports the
   resulting status instead of a placeholder.
+
+- **Runtime hardening could be turned off from the environment (CASA 6.2.1, gap G6):**
+  `merovingian-server` and `start_runtime()` skipped the whole runtime hardening plan
+  when `MEROVINGIAN_TEST_DISABLE_HARDENING` was set, so anyone who could set the
+  service's environment could run it unsandboxed. Fixed by ADR-0884: no production
+  source reads an opt-out, only a test executable can leave its own process
+  unhardened, and the packaged-binary gate boots the server with the variable set.
 
 - **Signing secret material in ordinary process memory (#10):** the Ed25519 server
   signing secret was kept in a plain `std::vector` while loaded for signing and
@@ -1107,7 +1114,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   reach libcurl or a header. (3) **disclosure** — an email carries only the
   unread count and the server name, never room, sender or message content.
   (4) **cleartext interception and STARTTLS stripping** — `smtp://` requires
-  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.2 minimum; cleartext
+  STARTTLS (`CURLUSESSL_ALL`), verification is on, TLS 1.3 minimum in code
+  (`CURL_SSLVERSION_TLSv1_3`, ADR-0880, ADR-0882); cleartext
   is allowed only to a loopback IP literal by explicit `require_tls=false`, and
   never with credentials. (5) **credential exposure** — the SMTP password is in
   an owner-only secret file read for each send; it never enters the config
@@ -1121,11 +1129,29 @@ threat it closes; the controls above are the standing defences these reinforce.
 
 - **Outbound Push Gateway `notify` SSRF surface (v0.11.11, routed):** a
   pusher's gateway URL (`data.url` on `POST /_matrix/client/v3/pushers/set`)
-  is supplied entirely by the registering client — unlike the identity-server
-  URL above, there is no operator allowlist for push gateways; any Matrix
-  client can point a pusher at any host. `merovingian::push::PushGatewayClient::notify()`
+  is supplied entirely by the registering client.
+  `merovingian::push::PushGatewayClient::notify()`
   is therefore treated as hostile input from construction and fails closed the
-  same way the identity-server and federation outbound paths do: (1) **SSRF**
+  same way the identity-server and federation outbound paths do: (0) **Operator
+  allowlist (CASA 7.1.2, ADR-0889)** — the Push Gateway API gives a gateway no
+  way to show that it wants this server's notifications, so the URL's host must
+  be one of `server.push.allowed_gateway_hosts` (default `matrix.org`; exact,
+  case-folded host names, no port, no subdomain or parent-domain match).
+  `POST /pushers/set` refuses any other host with `400 M_INVALID_PARAM`, and
+  delivery checks again before batch admission, before the circuit breaker and
+  in `notify()` before the in-flight limiter or any lookup, so a pusher stored
+  before its host left the list never holds a delivery slot and is never
+  resolved, sent to, retried or counted against a circuit
+  (`push.delivery.gateway_not_allowed`). An entry may not be an IP address.
+  The list comes before the SSRF filter and never replaces it. Residual: the
+  control trusts the operator's list, not the gateway. A user still chooses the
+  pushkey, and a listed gateway such as matrix.org's routes it to whatever
+  device holds it. A user who registers someone else's pushkey sends that
+  device their own notifications (spam, and their own notification content
+  reaching that device); this is how Matrix push works and is not something the
+  homeserver can check. A notification carries the sender's room and event IDs,
+  and the event content unless the pusher asks for `event_id_only`, to a host
+  the operator chose. (1) **SSRF**
   — the gateway host is resolved through `federation::CachedServerDiscovery`
   (`ServerDiscoveryNetwork::lookup_addresses`), which applies the operator's
   `deny_ip_ranges` (private/loopback ranges rejected) before returning pinned
@@ -1644,11 +1670,24 @@ threat it closes; the controls above are the standing defences these reinforce.
   (ADR-0515): `http://` is accepted only to a loopback IP literal
   (127.0.0.0/8, `::1`) or an exact host named in
   `appservice.allow_cleartext_hosts`, checked at registration load and again
-  before each call; a URL with userinfo or a query is refused. A bridge on
-  another machine therefore needs `https://` or a deliberate opt-in. If this trust boundary is ever
+  before each call; a URL with userinfo or a query is refused. A listed host
+  must be a local backend, on the same machine or a private container network
+  the operator controls, and each listed host is logged at CRITICAL on every
+  start (ADR-0881); the server cannot verify that limit from a host name, so
+  the log line is the control. A bridge on another machine needs `https://`,
+  which takes the TLS 1.3 floor. If this trust boundary is ever
   weakened — e.g. registration files become editable by a lower-privilege
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
+
+- **A readable or swapped application-service registration file (CASA 6.7.1, gap G7, ADR-0888).** A
+  registration file holds `as_token`, which lets its holder act as any user in the appservice's namespaces, and
+  `hs_token`. It was read with `std::ifstream` and no owner, mode or symlink check, so a group- or world-readable
+  copy handed both tokens to any local account, and a symlink let whoever controlled the link choose the file.
+  Mitigated: the file is read through the secret-file reader (`O_NOFOLLOW`, a regular file owned by the service
+  user with mode `0400`, a size bound, locked memory), and `--check-config` and start refuse an insecure one with
+  exit 79. Each load is logged by name and path. This also keeps the trust boundary above: a lower-privilege
+  process cannot edit a file only the service account may read and no one may write.
 
 - **Unbounded appservice queues, ephemeral fan-out under the lock, and appservice-chosen directory
   listings (conformance wave 3, ADR-0190 to ADR-0192).** The outbox of a bridge that never returned grew
@@ -2507,6 +2546,35 @@ choose guessable passwords. Mitigations: the defaults are the rule enforced befo
 classes); an empty password never passes and validation refuses a zero minimum; a weaker policy is logged at
 CRITICAL on every start and needs a restart, so a reload cannot loosen it unannounced; the failed-login throttle
 (AUTH-2) still bounds guessing. Residual risk: a deliberately weakened policy is the operator's choice.
+
+### Every TLS connection takes the TLS 1.3 floor (CASA G4, ADR-0880 to ADR-0882)
+
+Threat: the shared outbound client (federation, push, identity, application services, LiveKit, URL previews) set no
+TLS version, so it took whatever libcurl and OpenSSL allowed; the listener and SMTP accepted TLS 1.2; PostgreSQL took
+libpq's TLS 1.2 default, or a lower floor from the connection string or `PGSSLMINPROTOCOLVERSION`. A peer or a path
+attacker could then hold a connection to an older protocol. Mitigations: the listener, the outbound client and SMTP
+pin TLS 1.3 in code and stop the connection if the pin fails; every PostgreSQL connection is opened with
+`ssl_min_protocol_version=TLSv1.3`, and a connection string that sets another floor or ceiling is refused; tests
+prove each floor against a TLS 1.2-only peer. No setting lowers it. Residual risk: a peer, relay, gateway or database
+that offers only TLS 1.2 can no longer be reached, by design; TLS 1.3's suites follow the TLS library's defaults; and
+the application-service cleartext hosts stay for local backends, limited by documentation and a CRITICAL log line,
+not a check (ADR-0881).
+
+### A registration token that never expired (1.1.3, CASA 1.1.2 and G1, ADR-0886)
+
+- **Threat:** the one registration token in `security.registration.token_file`, written by the packages at install
+  time, never expired and had no use limit. Anyone who once saw it (a leaked message, a backup, a former operator)
+  could register accounts for as long as registration stayed on. CASA 1.1.2 requires an activation code to expire
+  within 48 hours.
+- **Mitigation:** an administrator mints each token through `POST /_merovingian/admin/registration_tokens`. Every token
+  expires (24 hours by default, 48 hours at most, with no setting that removes the cap) and may carry a use limit. A use
+  is counted in the database before the account is created, so concurrent registrations cannot overspend a token, and
+  the token is judged again under the lock just before the account commits, so a revoke or the expiry during the
+  password hash wins. The
+  database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is a
+  startup error and the packages write no token.
+- **Residual risk:** an administrator who holds a live second-factor step-up on the admin listener can mint tokens
+  (ADR-0887). A token is a bearer secret for its lifetime: send it over a private channel and use a use limit.
 
 ## Security principles
 
@@ -3514,3 +3582,35 @@ does not build or review; the packages trust whatever binary is at `/usr/local/b
 operator installs and updates; a compromised SFU holds the API secret, so it can mint any LiveKit token and forge
 webhooks (which only prompt checks, above); the unit has been checked only against itself, not run against a real
 `livekit-server` in CI.
+
+### Administrator second factor and the admin listener (1.1.3, ADR-0887, CASA 3.3.1)
+
+Before this change an administrator's ordinary access token, on the public client listener, held every
+administrator power. A token leaked from a client, a log or a proxy, or a guessed password, was enough.
+
+- **A stolen token or password.** Administrator authority (`require_admin`, `authenticated_admin_user`) needs a live
+  step-up of the very session that acts: `POST /_merovingian/admin/mfa` with a TOTP code. The step-up is keyed by the
+  session's token hash, so another device of the same user, a new login on the same device ID, or the token after a
+  restart has none. It lasts 15 minutes, fixed. **Residual risk:** an attacker who holds the token while its step-up is
+  live acts as the administrator until it ends; nothing binds the step-up to a client address.
+- **Guessing codes.** Six digits, three steps accepted, so one guess in about 333,000 succeeds. Five wrong codes in
+  15 minutes per account answer 429 before any code is judged (even a right one), so an attacker gets at most about
+  480 guesses a day per account, and every wrong code is a durable `admin.mfa_failed` audit row. The throttle table is
+  bounded (`auth::FailureWindowTable`).
+- **Replaying a code.** Each step is used once: the step is committed to the database before authority is granted, so
+  a code seen on the wire, or used in a race, is refused, also across a restart. A write that fails grants nothing.
+- **Reading the secret.** The TOTP secret is stored only sealed (secretbox) under a key derived from the master key
+  with its own label, never cached; the database alone does not reveal it, and the federation worker never loads the
+  table. The otpauth URI goes only to a new mode-0400 file named by the operator, never to a log. **Residual risk:**
+  whoever holds the master key and the database can derive every code; the secret lives in the authenticator too.
+- **Weak or missing enrolment.** Enrolment is an offline operator command; there is no route that enrols, so a stolen
+  administrator token cannot enrol a factor of the attacker's own. An administrator without a secret cannot step up.
+- **Reaching the operator routes.** They are served only on `listeners.admin`, which config validation holds to
+  `admin_surface_is_safe`: cleartext only on `127.0.0.1` or `::1`, TLS on any other private address, never a public,
+  wildcard, link-local or named bind, never another listener's bind. Each listener answers the other's paths 404.
+- **The scrape token.** A long-lived bearer secret for unattended metrics. It is no user, reads only health and
+  metrics, only on the admin listener, is compared as a keyed hash in constant time, and must be an owner-only file.
+  **Residual risk:** a leaked scrape token reveals the metrics, which include row counts and health.
+- **What is not covered.** Matrix clients cannot send a code on the spec admin routes; an administrator steps up on
+  the admin listener first, so those routes need local or private-network access to the admin listener as well as the
+  client API. WebAuthn and recovery codes do not exist; a lost authenticator is replaced by enrolling again offline.

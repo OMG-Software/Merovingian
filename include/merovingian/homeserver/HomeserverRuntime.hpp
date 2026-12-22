@@ -19,6 +19,7 @@
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AccountSessionStore.hpp"
+#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
 #include "merovingian/homeserver/AppserviceDeliveryBackoff.hpp"
 #include "merovingian/homeserver/AppserviceEphemeralQueue.hpp"
@@ -262,6 +263,14 @@ struct HomeserverRuntime final
     // Test-only: added to the wall clock by `oauth_device_clock_ms`, so a test moves the device grant's time (expiry,
     // polling interval, the wrong-code window) without sleeping. Always 0 in production.
     std::uint64_t test_device_grant_clock_advance_ms{0U};
+    // Test-only: when set, `registration_token_clock_ms` reads this instead of the wall clock, so a test pins the
+    // registration token clock and moves a token to its expiry exactly, without sleeping (ADR-0886). Always empty in
+    // production.
+    std::optional<std::uint64_t> test_registration_token_clock_ms{};
+    // Test-only: called by account creation while the password is hashed, with runtime.mutex released, so a test can
+    // revoke or expire a claimed registration token as a concurrent request would (ADR-0886). Always empty in
+    // production.
+    std::function<void()> test_registration_password_hash_hook{};
     // What each local account's devices last asked of its presence, and when its presence last changed (ADR-0875,
     // ADR-0876). In memory only, bounded. Guarded by `mutex`. Takes its time from `presence_limit_clock_ms`.
     AccountPresenceTracker presence_tracker{};
@@ -273,6 +282,21 @@ struct HomeserverRuntime final
     // password change, a password reset and a deactivation (`AuthService.cpp`) end them. Guarded by `mutex`.
     AccountSessionStore account_sessions{};
     CrossSigningResetApprovals cross_signing_reset_approvals{};
+    // G3 (ADR-0887): the administrator sessions that stepped up with a TOTP code, and the wrong codes counted per
+    // administrator account. In memory only, bounded. Guarded by `mutex`. Here, not on `ClientServerRuntime`, because
+    // the admin gates in `AuthService.cpp` read them.
+    AdminStepUpTable admin_step_ups{};
+    auth::FailureWindowTable admin_mfa_failures{};
+    // Test-only: added to the clocks of the second factor (the TOTP time, the step-up expiry and the wrong-code
+    // window), so a test moves time without sleeping. Always 0 in production.
+    std::int64_t test_admin_second_factor_clock_advance_ms{0};
+    // Test-only: when set, the TOTP clock (`admin_second_factor_now`) reads this Unix time in ms instead of the
+    // system clock, so a test chooses the exact TOTP step and real time does not move it. The advance above is still
+    // added. Always empty in production.
+    std::optional<std::int64_t> test_admin_second_factor_frozen_clock_ms{};
+    // The keyed hash of the scrape token read from `listeners.admin.metrics_token_file` at start; empty when none is
+    // configured. The token itself is not kept.
+    std::string admin_scrape_token_hash{};
     // Application Service API registry (Matrix v1.19). Built once at
     // start_runtime() time from config.appservice().registration_files and
     // never mutated afterward — every request reads it as an immutable,

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../support/InMemoryDatabaseConfig.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
 //
 // +-------------------------------------------------------------------------+
@@ -164,6 +165,7 @@ auto run_one_shot_appservice_server(merovingian::net::TcpAcceptor& acceptor, std
         REQUIRE(out.good());
     }
     auto config = thirdparty_test_config();
+    merovingian::tests::make_owner_read_only(registration_path);
     config.appservice().registration_files = {registration_path.string()};
     return config;
 }
@@ -456,6 +458,8 @@ SCENARIO("one appservice being unreachable does not suppress another appservice'
             REQUIRE(out.good());
         }
         auto config = thirdparty_test_config();
+        merovingian::tests::make_owner_read_only(unreachable_path);
+        merovingian::tests::make_owner_read_only(reachable_path);
         config.appservice().registration_files = {unreachable_path.string(), reachable_path.string()};
         auto started = merovingian::homeserver::start_client_server(config);
         REQUIRE(started.started);

@@ -62,8 +62,10 @@ auto load_master_key_material(std::string_view path) -> std::optional<core::Secr
 auto load_master_key_material(OpenedMasterKeyFile const& opened) -> std::optional<core::SecretBuffer>
 {
     // From the start of the file however often the same descriptor is read.
-    auto loaded = ::lseek(opened.file.get(), 0, SEEK_SET) == 0 ? platform::read_secure_secret_file(opened.file, 4096U)
-                                                               : std::optional<core::SecretBuffer>{};
+    auto loaded =
+        ::lseek(opened.file.get(), 0, SEEK_SET) == 0
+            ? platform::read_secure_secret_file(opened.file, "security.secrets.master_key_file", opened.path, 4096U)
+            : std::optional<core::SecretBuffer>{};
     if (!loaded)
     {
         log_unreadable_master_key();
@@ -129,7 +131,7 @@ auto open_master_key_file(std::string_view path) -> std::optional<OpenedMasterKe
                     + '\0' + field(info.st_mtim.tv_nsec) + '\0' + field(info.st_ctim.tv_nsec)
 #endif
         ;
-    return OpenedMasterKeyFile{std::move(*file), std::move(identity)};
+    return OpenedMasterKeyFile{std::move(*file), std::move(identity), std::string{path}};
 }
 
 auto master_key_file_identity(std::string_view path) -> std::string

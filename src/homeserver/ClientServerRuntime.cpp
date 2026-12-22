@@ -81,6 +81,7 @@
 #include "merovingian/federation/Security.hpp"
 #include "merovingian/homeserver/AccountPage.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
+#include "merovingian/homeserver/AdminSecondFactor.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -128,6 +129,7 @@
 #include "merovingian/homeserver/PublicRooms.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RegistrationValidationSession.hpp"
 #include "merovingian/homeserver/RemoteDeviceListScope.hpp"
 #include "merovingian/homeserver/RemoteInviteResult.hpp"
@@ -175,6 +177,7 @@
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
+#include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushRuleEditOutcome.hpp"
 #include "merovingian/push/PushRulePlacement.hpp"
 #include "merovingian/push/UserPushRules.hpp"
@@ -230,7 +233,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <limits>
@@ -3101,21 +3103,15 @@ namespace
         return "M_UNKNOWN";
     }
 
+    // The smoke flow registers with the token a test seeded (ADR-0886); a server started from a configuration file
+    // has none, so the flow then registers without one and is refused while a token is required.
     [[nodiscard]] auto configured_registration_token(config::Config const& config) -> std::string
     {
-        if (!config.security().registration.require_token || config.security().registration.token_file.empty())
+        if (!config.security().registration.require_token)
         {
             return {};
         }
-        auto input = std::ifstream{config.security().registration.token_file};
-        auto token = std::string{};
-        std::getline(input, token);
-        // Trim trailing CR so CRLF token files compare equal to LF token files.
-        if (!token.empty() && token.back() == '\r')
-        {
-            token.pop_back();
-        }
-        return token;
+        return config.security().registration.test_seed_token;
     }
 
     [[nodiscard]] auto registration_request_body(config::Config const& config, std::string_view username,
@@ -16826,6 +16822,14 @@ auto start_client_server(config::Config const& config, ClientServerStartOptions 
     }
     auto rt = ClientServerRuntime{};
     rt.homeserver = std::move(started.runtime);
+    // G3 (ADR-0887): a configured scrape token that cannot be read is a start-up failure, never a scrape route
+    // left open or silently closed.
+    if (!load_admin_scrape_token(rt.homeserver))
+    {
+        return {false, "listeners.admin.metrics_token_file must be an owner-only file holding one line of 32 to 256 "
+                       "printable characters",
+                {}};
+    }
     rt.sliding_sync_debug_diagnostics_enabled = options.debug_startup_enabled;
     auto const& client_api = config.server().client_api;
     auto const configured_body_limit = config::parse_size_limit(client_api.max_body_size);
@@ -17305,7 +17309,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
     }
     // /_merovingian/admin/* — operational admin surface (health, metrics,
-    // audit, media moderation). Dispatched to the local router BEFORE the
+    // audit, media moderation). Reached only from the admin listener (G3,
+    // ADR-0887: `handle_client_server_request` answers 404 elsewhere, and the
+    // local router asks for the administrator's second-factor step-up).
+    // Dispatched to the local router BEFORE the
     // general user-token gate so require_admin() owns the 401/403 split
     // (missing/invalid token -> 401, valid non-admin -> 403), matching how
     // /_matrix/client/v3/logout is dispatched. Rate limiting is inherited
@@ -17319,7 +17326,6 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (!observability::match_admin_route(req.method, request_path).matched)
         {
             auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
-            apply_cors_headers(req, missing, rt.cors);
             return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
         }
         auto local = call_local(req);
@@ -17327,7 +17333,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             erase_login_tokens_of_deactivated_target(rt, request_path);
         }
-        apply_cors_headers(req, local, rt.cors);
+        // No CORS header: the admin listener serves no browser origin (ADR-0887).
         return DispatchResult{DispatchResult::Status::complete, std::move(local), {}};
     }
     // Spec: GET /_matrix/client/v3/publicRooms
@@ -17563,30 +17569,15 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return dispatch_err(req, rt, 400U, "M_MISSING_PARAM", "token is required");
         }
         // Spec: this endpoint must refuse to compare tokens when registration is
-        // disabled, otherwise it leaks whether a configured token exists and burns
-        // Argon2id work for unauthenticated callers (AUTH-4).
+        // disabled, otherwise it leaks whether a live token exists.
         if (!rt.homeserver.config.security().registration.enabled)
         {
             return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "registration is disabled");
         }
-        // Compare via the Argon2id hash rather than holding the plaintext token on
-        // the request path (matches /register).  Only the hash is consulted; a missing
-        // or unreadable token file means no token is configured -> valid:false.
-        // AUTH-4: route is now auth_sensitive, and verification runs without the
-        // runtime mutex so Argon2id work cannot block other requests. Admission is
-        // checked first so an unauthenticated endpoint cannot be used to pile on
-        // memory-hard work.
-        auto const argon_slot = rt.homeserver.argon2id_admission->try_acquire();
-        if (!argon_slot)
-        {
-            return dispatch_err(req, rt, 429U, "M_LIMIT_EXCEEDED", "too many concurrent authentication attempts",
-                                1000U);
-        }
-        auto const expected_hash = load_hashed_registration_token(rt.homeserver.config.security().registration);
-        auto const valid = [expected_hash = expected_hash.value_or(std::string{}), token = *token]() {
-            auto const released = merovingian::homeserver::RuntimeLockRelease{};
-            return !expected_hash.empty() && auth::registration_token_matches(expected_hash, token);
-        }();
+        // A token is valid while it is stored, unexpired and has a use left (ADR-0886). Only its keyed hash is
+        // compared, in constant time, so there is no Argon2id work and no admission slot. Asking spends no use:
+        // the use is claimed when the account is created.
+        auto const valid = registration_token_is_valid(rt.homeserver, *token);
         return dispatch_resp(req, rt, 200U,
                              json_serialize(json_obj({json_member("valid", canonicaljson::Value{valid})})));
     }
@@ -20438,6 +20429,17 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                     "account");
             }
         }
+        // CASA 7.1.2, ADR-0889: the Push Gateway API gives a gateway no way to show that it wants this server's
+        // notifications, so an http pusher may name only a gateway host the operator vouches for
+        // (server.push.allowed_gateway_hosts). The spec's 400 is "one or more of the pusher values were invalid";
+        // the text names the value and not the list. A deletion (kind null) is never refused.
+        if (body->kind.has_value() && *body->kind == "http" &&
+            !push::push_gateway_host_is_allowed(body->data_url,
+                                                rt.homeserver.config.server().push.allowed_gateway_hosts))
+        {
+            return dispatch_err(req, rt, 400U, "M_INVALID_PARAM",
+                                "data.url names a push gateway this homeserver does not send notifications to");
+        }
         // F-17: app_id m.email belongs to kind email (spec: "If the kind is "email", this is "m.email""). Any
         // other kind with that app_id would be a way to reach the email pushers of other users, whose pushkey is
         // an address the account owns.
@@ -21554,7 +21556,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             // this request into a SecretBuffer that is wiped when it goes out of scope; the secret is never
             // copied into a string, logged or compared (the TURN server, not this one, checks the MAC).
             constexpr auto max_turn_secret_bytes = std::size_t{4096U};
-            auto const secret = platform::read_secure_secret_line(turn.shared_secret_file, max_turn_secret_bytes);
+            auto const secret = platform::read_secure_secret_line("server.turn.shared_secret_file",
+                                                                  turn.shared_secret_file, max_turn_secret_bytes);
             auto const bytes =
                 secret.has_value() ? std::span<std::uint8_t const>{secret->bytes()} : std::span<std::uint8_t const>{};
             auto const now_seconds = static_cast<std::uint64_t>(
@@ -25308,76 +25311,133 @@ auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest cons
     return handle_client_server_request(rt, req, ClientServerDispatchOptions{.can_wait = can_wait});
 }
 
+namespace
+{
+
+    // G3 (ADR-0887): the admin listener is no browser API, so none of its answers may carry a CORS header. The
+    // handlers and the error paths below add CORS headers wherever they answer (`dispatch_resp`, `dispatch_err`,
+    // `apply_client_response_headers`), so the admin listener's answers are cleaned here, in the one place every
+    // answer passes, and a new route or error path cannot add one back. `Vary: Origin` goes too: only CORS adds it.
+    auto remove_cors_headers(LocalHttpResponse& response) -> void
+    {
+        std::erase_if(response.headers, [](std::pair<std::string, std::string> const& header) {
+            auto const& name = header.first;
+            constexpr auto cors_prefix = std::string_view{"access-control-"};
+            auto const is_cors =
+                name.size() >= cors_prefix.size() &&
+                http::header_names_equal(std::string_view{name}.substr(0U, cors_prefix.size()), cors_prefix);
+            return is_cors || (http::header_names_equal(name, "vary") && header.second == "Origin");
+        });
+    }
+
+    auto dispatch_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
+                                        ClientServerDispatchOptions const& options) -> DispatchResult;
+
+} // namespace
+
 auto handle_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
                                   ClientServerDispatchOptions const& options) -> DispatchResult
 {
-    auto const path = std::string_view{req.target}.substr(0U, req.target.find('?'));
-    if (core::path_component_contains_nul(path))
+    auto result = dispatch_client_server_request(rt, req, options);
+    if (options.admin_listener)
     {
-        // Refuse before any decoder or handler runs, without catching unrelated
-        // invalid_argument failures or reflecting the untrusted target (DB-6).
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    // ADR-0121: the fetch deep in the media service reads this mode. In defer
-    // mode a fetch that would go to the network records a deferral and returns;
-    // its placeholder response is discarded here and the transport hands the
-    // request to the media fetch pool.
-    auto const fetch_scope = RemoteMediaFetchScope{options.remote_media};
-    auto result = DispatchResult{};
-    try
-    {
-        result = handle_client_server_request_impl(rt, req, options);
-    }
-    catch (std::overflow_error const&)
-    {
-        // ADR-0315: what takes a sync position first fails here with nothing stored. Without this the
-        // client's connection is dropped rather than answered.
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "sync stream counter exhausted");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    catch (...)
-    {
-        // ADR-0803: any other exception a handler lets escape is answered here, so the client gets a 500 instead of
-        // a closed connection. The handler's RuntimeLock and RequestLockScope were unwound before this block runs
-        // (a RuntimeLockRelease scope re-acquires on unwind, and the guard then releases), so the lock is taken
-        // afresh, as the overflow_error answer does. The log names the route's template and the exception's type,
-        // never its message: what() can carry request data (a parser quoting its input, a path, a value).
-        auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
-        log_diagnostic("request.exception",
-                       {
-                           {"method", req.method,                          false},
-                           {"route",  normalized_target(req.target),       false},
-                           {"type",   core::current_exception_type_name(), false}
-        },
-                       observability::LogEventSeverity::error);
-        if (request_serves_page(rt, req, path))
-        {
-            // A browser is on the other end: a fixed page with the pages' own headers, and no CORS header (ADR-0785).
-            return DispatchResult{DispatchResult::Status::complete,
-                                  oauth_error_page_response(500U, oauth::HtmlText{"Something went wrong"},
-                                                            oauth::HtmlText{"The server could not answer this page. "
-                                                                            "Try again later."}),
-                                  {}};
-        }
-        result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "internal server error");
-        apply_cors_headers(req, result.response, rt.cors);
-        return result;
-    }
-    if (fetch_scope.deferred())
-    {
-        return DispatchResult{DispatchResult::Status::needs_media_fetch, {}, {}};
-    }
-    if (result.status == DispatchResult::Status::complete)
-    {
-        apply_client_response_headers(req, result.response, rt.cors);
+        remove_cors_headers(result.response);
     }
     return result;
 }
+
+namespace
+{
+
+    auto dispatch_client_server_request(ClientServerRuntime& rt, LocalHttpRequest const& req,
+                                        ClientServerDispatchOptions const& options) -> DispatchResult
+    {
+        auto const path = std::string_view{req.target}.substr(0U, req.target.find('?'));
+        if (core::path_component_contains_nul(path))
+        {
+            // Refuse before any decoder or handler runs, without catching unrelated
+            // invalid_argument failures or reflecting the untrusted target (DB-6).
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            auto result = dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "request path must not contain NUL");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        // G3 (ADR-0887): the operator routes are served on the admin listener and nowhere else, and the admin listener
+        // serves nothing else. Either mismatch is the same plain 404 an undeclared operator route gets, before any
+        // authentication, so neither listener tells a caller what the other serves. On the admin listener an OPTIONS
+        // request is that 404 too: no route declares OPTIONS and no CORS preflight is answered there. No answer of the
+        // admin listener carries an `Access-Control-` header: `handle_client_server_request` removes them all. Any
+        // other undeclared path or method on it reaches the rate limiter first and then its 404, so invented paths
+        // spend the admin allowance.
+        if (path.starts_with("/_merovingian/admin/") != options.admin_listener ||
+            (options.admin_listener && req.method == "OPTIONS"))
+        {
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            auto missing = LocalHttpResponse{404U, "route not found", {{"Content-Type", "text/plain; charset=utf-8"}}};
+            apply_cors_headers(req, missing, rt.cors);
+            return DispatchResult{DispatchResult::Status::complete, std::move(missing), {}};
+        }
+        // ADR-0121: the fetch deep in the media service reads this mode. In defer
+        // mode a fetch that would go to the network records a deferral and returns;
+        // its placeholder response is discarded here and the transport hands the
+        // request to the media fetch pool.
+        auto const fetch_scope = RemoteMediaFetchScope{options.remote_media};
+        auto result = DispatchResult{};
+        try
+        {
+            result = handle_client_server_request_impl(rt, req, options);
+        }
+        catch (std::overflow_error const&)
+        {
+            // ADR-0315: what takes a sync position first fails here with nothing stored. Without this the
+            // client's connection is dropped rather than answered.
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "sync stream counter exhausted");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        catch (...)
+        {
+            // ADR-0803: any other exception a handler lets escape is answered here, so the client gets a 500 instead of
+            // a closed connection. The handler's RuntimeLock and RequestLockScope were unwound before this block runs
+            // (a RuntimeLockRelease scope re-acquires on unwind, and the guard then releases), so the lock is taken
+            // afresh, as the overflow_error answer does. The log names the route's template and the exception's type,
+            // never its message: what() can carry request data (a parser quoting its input, a path, a value).
+            auto const guard = std::lock_guard<RuntimeMutex const>{rt.homeserver.mutex};
+            log_diagnostic("request.exception",
+                           {
+                               {"method", req.method,                          false},
+                               {"route",  normalized_target(req.target),       false},
+                               {"type",   core::current_exception_type_name(), false}
+            },
+                           observability::LogEventSeverity::error);
+            if (request_serves_page(rt, req, path))
+            {
+                // A browser is on the other end: a fixed page with the pages' own headers, and no CORS header
+                // (ADR-0785).
+                return DispatchResult{
+                    DispatchResult::Status::complete,
+                    oauth_error_page_response(500U, oauth::HtmlText{"Something went wrong"},
+                                              oauth::HtmlText{"The server could not answer this page. "
+                                                              "Try again later."}),
+                    {}};
+            }
+            result = dispatch_err(req, rt, 500U, "M_UNKNOWN", "internal server error");
+            apply_cors_headers(req, result.response, rt.cors);
+            return result;
+        }
+        if (fetch_scope.deferred())
+        {
+            return DispatchResult{DispatchResult::Status::needs_media_fetch, {}, {}};
+        }
+        if (result.status == DispatchResult::Status::complete)
+        {
+            apply_client_response_headers(req, result.response, rt.cors);
+        }
+        return result;
+    }
+
+} // namespace
 
 auto apply_client_response_headers(LocalHttpRequest const& req, LocalHttpResponse& response,
                                    config::CorsConfig const& cors) -> void

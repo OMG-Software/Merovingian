@@ -387,6 +387,12 @@ lists have no server maximum (ADR-0332).
 | `GET` | `/.well-known/matrix/policy_server` | `getWellknownPolicy` | none | - | 200, 404 |
 | `GET` | `/.well-known/matrix/support` | `getWellknownSupport` | none | - | 200, 404 |
 
+The five `admin` routes stay on the client listener, but they need the administrator's access token to have stepped up
+with a TOTP code on the admin listener (`POST /_merovingian/admin/mfa`, 15 minutes; [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). Without the step-up the answer is
+`403 M_FORBIDDEN`. `m.account_moderation` appears in `GET /capabilities` only while the caller's token is stepped up.
+`GET /_matrix/client/versions` and the three `/.well-known/matrix/` routes keep the authentication the table shows
+and need no step-up.
+
 ## Session management
 
 | Method | Path | Operation ID | Auth | Request body | Responses |
@@ -523,6 +529,7 @@ In each case below the spec leaves the choice to the server; the owner decided t
 - **A hole in the event graph makes a joined room's `/sync` timeline `limited` (ADR-0289).** The spec defines `limited` by the filter `limit` and leaves events the server never received over federation unspecified; an event in the window whose `prev_events` are not all held (no row, or an outlier with no state group; rejected, soft-failed and backfilled events count as held, ADR-0290) starts a limited timeline at that event, with `prev_batch` for `/messages` to reach what lies before. A limited incremental sync carries the state at the start of the timeline. Sliding sync is unchanged.
 - **`POST /user_directory/search` searches visible users only.** A search considers the users who share a joined room with the requester, and users joined to a room whose join rule is `public` or whose history visibility is `world_readable`. The requester is found only through a public or world-readable room. Before, every local profile matched. The result list is at most 100 users whatever `limit` asks for, and `limited` says when more matched (ADR-0334).
 - **`POST /account/password` deletes pushers of revoked devices.** With `logout_devices` true (the default), the pushers set (`POST /pushers/set`) with the access token of a device whose tokens the change revokes are deleted. The requesting device's pushers, and pushers with no recorded device, stay. A pusher records its device in `pushers.device_id`.
+- **`POST /pushers/set` accepts only an operator-listed gateway host.** A pusher of kind `http` whose `data.url` host is not on `server.push.allowed_gateway_hosts` (default `matrix.org`) is refused with `400 M_INVALID_PARAM`, the spec's "one or more of the pusher values were invalid", and a pusher stored before its host left the list is not sent to; a deletion (`kind: null`) is never refused. Merovingian's own policy, not the spec's: the Push Gateway API defines no check that a gateway wants a server's notifications (CASA 7.1.2, ADR-0889).
 - **`POST /account/3pid/bind` does not add an address to the account.** It binds at the identity server and records
   the bind so it can be undone. `GET /account/3pid` does not list it, it cannot reset the password or receive email pushes, and
   another user may bind the same address. `POST /account/3pid/add` is what puts an address on the account (ADR-0584).

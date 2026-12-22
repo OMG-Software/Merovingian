@@ -31,11 +31,13 @@
 #include "merovingian/homeserver/LocalUser.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/RedactionService.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
+#include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
 #include "merovingian/media/LocalMediaBlob.hpp"
 #include "merovingian/media/LocalMediaRecord.hpp"
@@ -204,7 +206,7 @@ namespace
 
     [[nodiscard]] auto read_database_uri_file(std::string const& path) -> std::string
     {
-        auto const secret = platform::read_secure_secret_line(path, 4096U);
+        auto const secret = platform::read_secure_secret_line("database.uri_file", path, 4096U);
         if (!secret)
         {
             return {};
@@ -543,6 +545,13 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , push_gateway_breaker_(std::move(other.push_gateway_breaker_))
     , push_batch_admission_(std::move(other.push_batch_admission_))
 {
+    // G3 (ADR-0887): the scrape token's hash is read once at start-up, before `main` moves the runtime to its final
+    // place, so it must move with it; so do the step-ups, the throttle and the tests' clock.
+    admin_step_ups = std::move(other.admin_step_ups);
+    admin_mfa_failures = std::move(other.admin_mfa_failures);
+    test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
+    test_admin_second_factor_frozen_clock_ms = other.test_admin_second_factor_frozen_clock_ms;
+    admin_scrape_token_hash = std::move(other.admin_scrape_token_hash);
     other.crypto_provider = nullptr;
 }
 
@@ -603,6 +612,11 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     push_delivery_in_flight_by_user_ = std::move(other.push_delivery_in_flight_by_user_);
     push_gateway_breaker_ = std::move(other.push_gateway_breaker_);
     push_batch_admission_ = std::move(other.push_batch_admission_);
+    admin_step_ups = std::move(other.admin_step_ups);
+    admin_mfa_failures = std::move(other.admin_mfa_failures);
+    test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
+    test_admin_second_factor_frozen_clock_ms = other.test_admin_second_factor_frozen_clock_ms;
+    admin_scrape_token_hash = std::move(other.admin_scrape_token_hash);
     return *this;
 }
 
@@ -1226,6 +1240,19 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     // The federation worker loads none (ADR-0296): see RuntimeStartOptions::load_appservices.
     if (opts.load_appservices)
     {
+        for (auto const& host : config.appservice().allow_cleartext_hosts)
+        {
+            // ADR-0881: a listed host receives the hs_token and room events in cleartext. The list is for
+            // backends on this machine or a private network the operator controls (CASA 4.1.1), which the
+            // server cannot check without DNS, so every entry is announced on every start.
+            log_diagnostic(
+                "appservice.cleartext_host_allowed",
+                {
+                    {"host",   host,                                                                      false},
+                    {"reason", "appservice.allow_cleartext_hosts lets application services on it use plain http", false}
+            },
+                observability::LogEventSeverity::critical);
+        }
         auto loaded =
             appservice::load_registrations(config.appservice().registration_files, config.server().server_name,
                                            config.appservice().allow_cleartext_hosts);
@@ -1281,10 +1308,21 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
                        observability::LogEventSeverity::info);
         runtime.appservices = std::move(loaded.registry);
     }
+    // ADR-0886: a test's known registration token. Nothing is seeded unless the test-only
+    // `registration.test_seed_token` is set, which no configuration file can do, so the federation worker, which
+    // reads its configuration from a file, never seeds one.
+    if (!seed_registration_token_for_tests(runtime))
+    {
+        log_diagnostic("start.rejected", {
+                                             {"reason", "the test registration token could not be stored", false}
+        });
+        return {false, "the test registration token could not be stored", {}};
+    }
     // Tests run in a long-lived Catch2 process. Applying seccomp/pledge/unveil
     // there would permanently restrict that process and break every subsequent
-    // test. The build scripts set MEROVINGIAN_TEST_DISABLE_HARDENING=1 when they
-    // invoke the test suite; production binaries never see it.
+    // test, so each test executable leaves its process unhardened through the
+    // test-only seam (ADR-0884). No production executable calls it, and nothing
+    // read from the environment, a file or an argument can turn the plan off.
     auto const hardening_controls = [&]() {
         if (opts.process_hardening_applied_by_caller)
         {
@@ -1293,17 +1331,18 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
             // would call (ISO-2, ADR-0112).
             return platform::HardeningPlanDecision{true, false, "applied by the caller before start_runtime"};
         }
-        if (std::getenv("MEROVINGIAN_TEST_DISABLE_HARDENING") != nullptr)
+        if (process_left_unhardened_for_tests())
         {
-            log_diagnostic(
-                "hardening.test_disable",
-                {
-                    {
-                     "reason", std::string{"runtime hardening controls disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"},
-                     false, }
+            // GCC's cleanup of the braced field list is unreachable by any test (ADR-0874). gcov gives the one field's
+            // line, which builds a std::string temporary, a count of zero as well, so it is marked like a first field.
+            log_diagnostic("hardening.test_disable", // GCOVR_EXCL_BR_LINE
+                           {
+                               // GCOVR_EXCL_START
+                               {"reason", std::string{"runtime hardening left off by the test executable"}, false}
+                               // GCOVR_EXCL_STOP
             },
-                observability::LogEventSeverity::info);
-            return platform::HardeningPlanDecision{true, false, "disabled by MEROVINGIAN_TEST_DISABLE_HARDENING"};
+                           observability::LogEventSeverity::info);
+            return platform::HardeningPlanDecision{true, false, "left off by the test executable"};
         }
 #if defined(__linux__)
         return platform::apply_runtime_hardening_controls(platform::default_linux_hardening_profile());

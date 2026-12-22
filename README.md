@@ -179,6 +179,8 @@ More detail and the full security checklist are in [docs/user-manual.md § Troub
 
 If you want to build or contribute to the project, start here:
 
+- [CONTRIBUTING.md](CONTRIBUTING.md) for what a pull request must carry, including its CASA check
+- [docs/casa-requirements.md](docs/casa-requirements.md) for the CASA security minimum every change must keep
 - [docs/dev-environment.md](docs/dev-environment.md) for Linux, BSD, and WSL development setup
 - [docs/testing-standards.md](docs/testing-standards.md) for the project's Given/When/Then testing rules
 - [docs/security-coding-rules.md](docs/security-coding-rules.md) for implementation constraints and secure coding expectations

@@ -140,9 +140,21 @@ shell = find_program('sh')
   )
 
   test(
+    'dependency-advisory-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_check_dependency_advisories.py'],
+  )
+
+  test(
     'stage-release-tarball-tooling',
     python,
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_stage_release_tarball.py'],
+  )
+
+  test(
+    'shipped-doc-links-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_shipped_doc_links.py'],
   )
 
   test(
@@ -205,6 +217,21 @@ shell = find_program('sh')
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_startup_hardening_gate.py'],
     # Several cases wait out the gate's own timeout on purpose.
     timeout: 90,
+  )
+
+  # No shipped executable may name the old hardening opt-out, and only the test
+  # executables may leave their process unhardened (CASA 6.2.1, ADR-0884).
+  hardening_opt_out_targets = [server_exe, federation_worker_exe]
+  hardening_opt_out_targets += thumbnail_worker_exe
+  hardening_opt_out_args = [meson.project_source_root() / 'tests' / 'tooling' / 'test_hardening_opt_out.py']
+  foreach shipped : hardening_opt_out_targets
+    hardening_opt_out_args += shipped.full_path()
+  endforeach
+  test(
+    'hardening-opt-out-tooling',
+    python,
+    args: hardening_opt_out_args,
+    depends: hardening_opt_out_targets,
   )
 
   test(
@@ -288,6 +315,12 @@ shell = find_program('sh')
   )
 
   test(
+    'casa-requirements-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_casa_requirements.py'],
+  )
+
+  test(
     'include-order-tooling',
     python,
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_include_order.py'],
@@ -320,6 +353,7 @@ shell = find_program('sh')
     'merovingian-unit-tests',
     sources: files(
       'unit/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'unit/test_password_hash_cost.cpp',
@@ -345,6 +379,9 @@ shell = find_program('sh')
       'unit/test_client_server.cpp',
       'unit/test_login_token_store.cpp',
       'unit/test_config_login_token.cpp',
+      'unit/test_config_admin_listener.cpp',
+      'unit/test_admin_step_up_table.cpp',
+      'unit/test_admin_totp_row_text.cpp',
       'unit/test_config_defaults.cpp',
       'unit/test_config_email.cpp',
       'unit/test_token_lifetime_policy.cpp',
@@ -376,6 +413,8 @@ shell = find_program('sh')
       'unit/test_config_sso.cpp',
       'unit/test_config_identity_server.cpp',
       'unit/test_config_turn_uris.cpp',
+      'unit/test_config_turn_ttl.cpp',
+      'unit/test_config_push_gateway_hosts.cpp',
       'unit/test_config_rtc.cpp',
       'unit/test_config_delayed_events.cpp',
       'unit/test_config_sticky_events.cpp',
@@ -388,6 +427,7 @@ shell = find_program('sh')
       'unit/test_crypto_livekit_token.cpp',
       'unit/test_crypto_oauth_client_id.cpp',
       'unit/test_crypto_token_key_cache.cpp',
+      'unit/test_crypto_totp.cpp',
       'unit/test_database_backend_config.cpp',
       'unit/test_database_connection_pool.cpp',
       'unit/test_postgresql_security_policy.cpp',
@@ -401,6 +441,8 @@ shell = find_program('sh')
       'unit/test_delayed_event_table.cpp',
       'unit/test_livekit_delegation_store.cpp',
       'unit/test_livekit_delegation_table.cpp',
+      'unit/test_registration_token_store.cpp',
+      'unit/test_registration_token_table.cpp',
       'unit/test_sticky_event_store.cpp',
       'unit/test_sticky_event_table.cpp',
       'unit/test_sticky_event_view.cpp',
@@ -560,6 +602,7 @@ shell = find_program('sh')
       'unit/test_runtime_database.cpp',
       'unit/test_runtime_federation.cpp',
       'unit/test_runtime_hardening.cpp',
+      'unit/test_test_only_process_hardening.cpp',
       'unit/test_runtime_listeners.cpp',
       'unit/test_runtime_signing_key_store.cpp',
       'unit/test_runtime_media.cpp',
@@ -636,7 +679,6 @@ shell = find_program('sh')
       'unit/test_trust_safety_policy.cpp',
       'unit/test_trust_safety_ignore_list.cpp',
       'unit/test_database_schema.cpp',
-      'unit/test_homeserver_auth_service.cpp',
       'unit/test_homeserver_media_service.cpp',
       'unit/test_homeserver_recently_unreachable_servers.cpp',
       'unit/test_streamed_body.cpp',
@@ -704,7 +746,9 @@ shell = find_program('sh')
     ),
     include_directories: inc,
     dependencies: [catch2_dep, thread_dep, libsodium_dep],
-    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib],
+    # crypto_lib's master key reader needs platform_lib (the secret-file reader) and observability_lib (its log
+    # line, ADR-0888). Neither links the cheap hash, so the cost this test sees is still the shipped one.
+    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib, observability_lib, platform_lib],
   )
 
   test('password-cost-tests', password_cost_tests)
@@ -713,6 +757,7 @@ shell = find_program('sh')
     'merovingian-conformance-tests',
     sources: files(
       'conformance/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'conformance/test_account_data_conformance.cpp',
@@ -867,6 +912,7 @@ shell = find_program('sh')
     'merovingian-integration-tests',
     sources: files(
       'integration/test_main.cpp',
+      'support/UnhardenedTestProcess.cpp',
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'integration/test_appservice_delivery_flow.cpp',
@@ -957,7 +1003,9 @@ shell = find_program('sh')
       'integration/test_oauth_legacy_api_flow.cpp',
       'integration/test_oauth_login_hand_off_flow.cpp',
       'integration/test_observability_flow.cpp',
+      'integration/test_admin_second_factor_flow.cpp',
       'integration/test_operator_admin_flow.cpp',
+      'integration/test_registration_token_flow.cpp',
       'integration/test_admin_masquerade_refusal_flow.cpp',
       'integration/test_forged_member_join_flow.cpp',
       'integration/test_current_state_retraction_flow.cpp',
@@ -1168,6 +1216,7 @@ shell = find_program('sh')
       'merovingian-live-integration-tests',
       sources: files(
         'integration/test_main.cpp',
+        'support/UnhardenedTestProcess.cpp',
         'integration/test_live_synapse_federation.cpp',
       ),
       include_directories: inc,
@@ -1183,6 +1232,7 @@ shell = find_program('sh')
       'merovingian-load-tests',
       sources: files(
         'integration/test_main.cpp',
+        'support/UnhardenedTestProcess.cpp',
         'integration/test_runtime_lock_soak_flow.cpp',
       ),
       include_directories: inc,

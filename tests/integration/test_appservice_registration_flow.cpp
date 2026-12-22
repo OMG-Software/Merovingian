@@ -12,6 +12,7 @@
 
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/appservice/AppserviceRegistration.hpp"
@@ -133,6 +134,7 @@ SCENARIO("appservice sender_localpart users are created at runtime startup",
         }
 
         auto config = runtime_enabled_config();
+        merovingian::tests::make_owner_read_only(path);
         config.appservice().registration_files = {path.string()};
 
         WHEN("the runtime starts")

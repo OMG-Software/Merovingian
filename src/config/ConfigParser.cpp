@@ -703,6 +703,12 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected unsigned integer");
             }
         }
+        // CASA 7.1.2, ADR-0889: the push gateway hosts pushers may name. validate() judges each entry; an empty value
+        // is an empty list, which refuses every http pusher.
+        else if (key == "server.push.allowed_gateway_hosts")
+        {
+            server.push.allowed_gateway_hosts = parse_string_list(value);
+        }
         // Request body size limits are size strings (e.g. 1MiB), parsed by the size helper.
         else if (key == "server.client_api.max_body_size")
         {
@@ -1451,6 +1457,37 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected boolean value");
             }
         }
+        // Admin listener (G3, ADR-0887): the only listener that serves the operator routes.
+        else if (key == "listeners.admin.enabled")
+        {
+            if (!parse_bool_value(value, listeners.admin.enabled))
+            {
+                add_parse_finding(findings, std::string{key}, "expected boolean value");
+            }
+        }
+        else if (key == "listeners.admin.bind")
+        {
+            listeners.admin.bind = std::string{value};
+        }
+        else if (key == "listeners.admin.tls")
+        {
+            if (!parse_bool_value(value, listeners.admin.tls))
+            {
+                add_parse_finding(findings, std::string{key}, "expected boolean value");
+            }
+        }
+        else if (key == "listeners.admin.tls_certificate_file")
+        {
+            listeners.admin.tls_certificate_file = std::string{value};
+        }
+        else if (key == "listeners.admin.tls_private_key_file")
+        {
+            listeners.admin.tls_private_key_file = std::string{value};
+        }
+        else if (key == "listeners.admin.metrics_token_file")
+        {
+            listeners.admin.metrics_token_file = std::string{value};
+        }
         // Database selection and connection settings. Credentials come from a file, never inline.
         else if (key == "database.backend")
         {
@@ -1522,9 +1559,15 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected boolean value");
             }
         }
+        // ADR-0886: the token file held one registration token that never expired and could be used without limit
+        // (CASA 1.1.2). An administrator now mints expiring tokens through /_merovingian/admin/registration_tokens.
+        // The key is refused, not ignored, so no long-lived token survives an upgrade unnoticed.
         else if (key == "security.registration.token_file")
         {
-            security.registration.token_file = std::string{value};
+            add_parse_finding(findings, std::string{key},
+                              "retired in 1.1.3: registration tokens now expire and are minted with POST "
+                              "/_merovingian/admin/registration_tokens on the admin listener; remove this line and "
+                              "delete the token file (ADR-0886)");
         }
         // Presence switch.
         else if (key == "presence.enabled")

@@ -192,21 +192,29 @@ auto write_minimal_config(std::filesystem::path const& config_path, std::filesys
     ::chmod(config_path.c_str(), 0644); // NOLINT(google-runtime-int)
 }
 
-// Build a child environment that strips MEROVINGIAN_TEST_DISABLE_HARDENING so
-// the spawned server runs with full platform hardening even when the Catch2
-// test runner has that variable set to skip in-process hardening.
+// The old test-only opt-out. The server once skipped its runtime hardening
+// plan when this was set (CASA 6.2.1, gap G6); it must now ignore it (ADR-0884).
+constexpr auto old_hardening_opt_out = std::string_view{"MEROVINGIAN_TEST_DISABLE_HARDENING"};
+
+// The diagnostic start_runtime() logs when it leaves the hardening plan off.
+constexpr auto hardening_left_off_event = std::string_view{"hardening.test_disable"};
+
+// Build a child environment from this process's, with the old opt-out set to 1,
+// so the scenario proves the shipped binary applies full platform hardening
+// even when its environment asks it not to.
 [[nodiscard]] auto build_child_env() -> std::vector<std::string>
 {
     auto result = std::vector<std::string>{};
     for (auto** p = environ; *p != nullptr; ++p)
     {
         auto const entry = std::string_view{*p};
-        if (entry.starts_with("MEROVINGIAN_TEST_DISABLE_HARDENING="))
+        if (entry.starts_with(old_hardening_opt_out) && entry.substr(old_hardening_opt_out.size()).starts_with('='))
         {
             continue;
         }
         result.emplace_back(entry);
     }
+    result.emplace_back(std::string{old_hardening_opt_out} + "=1");
     return result;
 }
 
@@ -271,8 +279,8 @@ struct ServerGuard final
 };
 
 // Launch the server, redirecting stdout and stderr to a pipe so we can detect
-// the "Listeners active" log line. The child runs without
-// MEROVINGIAN_TEST_DISABLE_HARDENING so seccomp and capability drop apply.
+// the "Listeners active" log line. The child's environment sets
+// MEROVINGIAN_TEST_DISABLE_HARDENING=1, which it must ignore.
 [[nodiscard]] auto launch_server(std::string const& binary, std::filesystem::path const& config_path,
                                  std::vector<std::string> const& child_env, ServerGuard& out) -> bool
 {
@@ -503,7 +511,7 @@ struct ServerGuard final
 } // namespace
 
 SCENARIO("merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be "
-         "enabled",
+         "enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
          "[platform][hardening][integration][startup][binary][serial]")
 {
     GIVEN("the server binary and federation worker binary are available")
@@ -554,12 +562,11 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
 
         write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port);
 
-        // Strip MEROVINGIAN_TEST_DISABLE_HARDENING from the child environment so
-        // the server runs with full seccomp + capability drop + no-new-privs even
-        // though the Catch2 test runner suppresses those controls in-process.
+        // Set the old opt-out in the child environment: the server must still
+        // apply full seccomp + capability drop + no-new-privs (ADR-0884).
         auto const child_env = build_child_env();
 
-        WHEN("the server binary is started with a minimal SQLite config")
+        WHEN("the server binary is started with a minimal SQLite config and MEROVINGIAN_TEST_DISABLE_HARDENING=1")
         {
             auto guard = ServerGuard{};
             auto const binary = std::string{server_binary()};
@@ -573,8 +580,13 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
             auto const ready =
                 wait_for_log_line(guard.log_pipe_read, "Listeners active", std::chrono::seconds{20}, startup_log);
 
-            THEN("the server reaches the listening state without crashing")
+            THEN("the server keeps its runtime hardening plan on and reaches the listening state without crashing")
             {
+                // Checked before any skip below: a server that honoured the
+                // variable logs this diagnostic during start-up, before it
+                // reaches (or is refused at) the final self-check.
+                REQUIRE(startup_log.find(hardening_left_off_event) == std::string::npos);
+
                 // The server may refuse startup before binding listeners when the
                 // runtime cannot satisfy every hardening control (e.g. a control is
                 // `disabled`). The refusal is logged with "Startup refused:

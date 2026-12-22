@@ -179,6 +179,34 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
         add_change(plan, "listeners.federation.tls_private_key_file");
     }
 
+    // The admin listener (G3, ADR-0887).
+    auto const& current_admin = current.listeners().admin;
+    auto const& next_admin = next.listeners().admin;
+    if (current_admin.enabled != next_admin.enabled)
+    {
+        add_change(plan, "listeners.admin.enabled");
+    }
+    if (current_admin.bind != next_admin.bind)
+    {
+        add_change(plan, "listeners.admin.bind");
+    }
+    if (current_admin.tls != next_admin.tls)
+    {
+        add_change(plan, "listeners.admin.tls");
+    }
+    if (current_admin.tls_certificate_file != next_admin.tls_certificate_file)
+    {
+        add_change(plan, "listeners.admin.tls_certificate_file");
+    }
+    if (current_admin.tls_private_key_file != next_admin.tls_private_key_file)
+    {
+        add_change(plan, "listeners.admin.tls_private_key_file");
+    }
+    if (current_admin.metrics_token_file != next_admin.metrics_token_file)
+    {
+        add_change(plan, "listeners.admin.metrics_token_file");
+    }
+
     // Database connection keys.
     if (current.database().uri_file != next.database().uri_file)
     {
@@ -229,10 +257,6 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
     if (current.security().password_hashing.max_concurrent != next.security().password_hashing.max_concurrent)
     {
         add_change(plan, "security.password_hashing.max_concurrent");
-    }
-    if (current.security().registration.token_file != next.security().registration.token_file)
-    {
-        add_change(plan, "security.registration.token_file");
     }
 
     // Room encryption policy keys.
@@ -696,6 +720,11 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
     if (current.server().push.total_timeout_seconds != next.server().push.total_timeout_seconds)
     {
         add_change(plan, "server.push.total_timeout_seconds");
+    }
+    // CASA 7.1.2, ADR-0889.
+    if (current.server().push.allowed_gateway_hosts != next.server().push.allowed_gateway_hosts)
+    {
+        add_change(plan, "server.push.allowed_gateway_hosts");
     }
 
     // Outbound email for email pushers: the SMTP client is configured at startup; every field restarts.

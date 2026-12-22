@@ -8,6 +8,7 @@
 #include "merovingian/appservice/EventInterestFacts.hpp"
 #include "merovingian/appservice/LoadRegistrationsResult.hpp"
 #include "merovingian/appservice/Namespace.hpp"
+#include "merovingian/core/Error.hpp"
 
 #include <cstddef>
 #include <string>
@@ -35,10 +36,26 @@ namespace merovingian::appservice
 // registration file is operator-authored configuration.
 [[nodiscard]] auto parse_registration_yaml(std::string_view contents) -> AppserviceRegistrationParseResult;
 
-// Reads and parses the registration file at `path`. `result.error`
-// (ErrorCode::io_failure) is set if the file cannot be opened/read,
-// otherwise this defers to parse_registration_json.
+// The largest registration file read or parsed: a registration file is
+// operator-authored configuration, so anything larger is a finding.
+inline constexpr std::size_t max_registration_file_bytes = 256U * 1024U;
+
+// Reads and parses the registration file at `path`. The file holds the
+// as_token and hs_token, so it is read as a secret file (CASA 6.7.1,
+// ADR-0888): `platform::read_secure_secret_file` refuses a symbolic link, a
+// file that is not regular, not owned by this process's user or not mode
+// 0400, an empty file and one over max_registration_file_bytes, and logs the
+// load. A refusal sets `result.error` (ErrorCode::io_failure) with the path
+// and never the content; otherwise this parses YAML, then JSON.
 [[nodiscard]] auto load_registration_file(std::string_view path) -> AppserviceRegistrationParseResult;
+
+// The start-up check for one appservice.registration_files entry, from its lstat metadata (CASA 6.7.1, ADR-0888).
+// It answers ErrorCode::none for a usable file and for a missing one: start then leaves that appservice out with a
+// warning. Otherwise the file must be a regular file (not a symbolic link) with mode 0400, non-empty and at most
+// max_registration_file_bytes, or the answer is ErrorCode::invalid_argument; metadata that cannot be read is
+// ErrorCode::io_failure. The message names the
+// path or the reason, never the content. load_registration_file checks the opened file again, including its owner.
+[[nodiscard]] auto check_registration_file(std::string const& path) -> core::Error;
 
 // The longest identifier a namespace is matched against: the spec's limit for a user ID and a room alias. std::regex
 // recurses on its input, so nothing longer reaches it (ADR-0613).

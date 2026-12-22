@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 
 // Conformance tests for CSAZ-12: event reports, room upgrades, directory visibility and room
@@ -94,7 +95,8 @@ struct Reply final
     return "@" + localpart + ":example.org";
 }
 
-auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart) -> void
+// Sets the admin flag and steps `token` up with the second factor (ADR-0887): administrator authority needs both.
+auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart, std::string const& token) -> void
 {
     for (auto& account : rt.homeserver.database.persistent_store.users)
     {
@@ -110,6 +112,7 @@ auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart) ->
             account.admin = true;
         }
     }
+    merovingian::tests::step_up_admin_token(rt, token);
 }
 
 [[nodiscard]] auto create_room(ClientServerRuntime& rt, std::string const& token) -> std::string
@@ -227,7 +230,7 @@ SCENARIO("An event report is accepted only from a joined member about an event i
         auto const room_id = create_room(rt, alice);
         join(rt, bob, room_id);
         auto const message = send_text(rt, alice, room_id, "r1");
-        make_server_admin(rt, "alice");
+        make_server_admin(rt, "alice", alice);
 
         WHEN("carol, who is not joined, reports the message")
         {
@@ -374,7 +377,7 @@ SCENARIO("Only a user with canonical-alias power or a server administrator may c
 
         WHEN("bob is a server administrator")
         {
-            make_server_admin(rt, "bob");
+            make_server_admin(rt, "bob", bob);
 
             THEN("he may publish the room")
             {
@@ -497,7 +500,7 @@ SCENARIO("A room alias may be deleted by its creator, a user with canonical-alia
 
         WHEN("carol, a server administrator outside the room, deletes it")
         {
-            make_server_admin(rt, "carol");
+            make_server_admin(rt, "carol", carol);
             auto const reply = call(rt, "DELETE", alias_path("#general:example.org"), carol);
 
             THEN("it is removed")
@@ -600,7 +603,7 @@ SCENARIO("Room alias requests are refused on malformed input, unknown rooms and 
         }
         WHEN("carol, a server administrator outside the room, maps an alias to it")
         {
-            make_server_admin(rt, "carol");
+            make_server_admin(rt, "carol", carol);
 
             THEN("it is created")
             {

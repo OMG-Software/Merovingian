@@ -729,8 +729,7 @@ def build_vm(args: argparse.Namespace) -> int:
     runs_tests = args.exec_command is None and not (args.no_tests or args.setup_only
                                                     or args.compile_only)
     if args.exec_command is not None:
-        run_line = ("exec env MEROVINGIAN_TEST_DISABLE_HARDENING=1 "
-                    + " ".join(quote_bash(arg) for arg in args.exec_command))
+        run_line = "exec " + " ".join(quote_bash(arg) for arg in args.exec_command)
         script_options = {}
     else:
         run_line = _vm_build_line(args, builddir, settings.jobs)

@@ -35,6 +35,12 @@ namespace merovingian::database
 // Migration 005: the sticky-events tables (ADR-0854).
 [[nodiscard]] auto sticky_events_migration() -> MigrationStep;
 [[nodiscard]] auto downgrade_sticky_events_migration() -> MigrationStep;
+// Migration 006 (ADR-0887): the administrators' sealed TOTP secrets.
+[[nodiscard]] auto admin_totp_secrets_migration() -> MigrationStep;
+[[nodiscard]] auto downgrade_admin_totp_secrets_migration() -> MigrationStep;
+// Migration 007: the registration-tokens table (ADR-0886).
+[[nodiscard]] auto registration_tokens_migration() -> MigrationStep;
+[[nodiscard]] auto downgrade_registration_tokens_migration() -> MigrationStep;
 [[nodiscard]] auto upgrade_migration_catalog() -> std::vector<MigrationStep>;
 [[nodiscard]] auto downgrade_migration_catalog() -> std::vector<MigrationStep>;
 [[nodiscard]] auto migration_plan_for(SchemaState const& state) -> MigrationPlan;

@@ -88,13 +88,48 @@ using namespace merovingian::tests;
     merovingian::tests::enable_token_registration(security);
     // push.enabled defaults to false; scenarios that need delivery flip it on
     // explicitly against started.runtime.homeserver.config.
+    // The operator allows every gateway host these scenarios use (CASA 7.1.2, ADR-0889); the
+    // "gateway not allowed" scenario takes its host off the list itself.
+    auto server = merovingian::config::ServerConfig{};
+    server.push.allowed_gateway_hosts = {
+        "push-cap-must-not-be-contacted.invalid",
+        "push-custom-data.localhost.test",
+        "push-f79-slow.localhost.test",
+        "push-f79-stalled.localhost.test",
+        "push-f79-working.localhost.test",
+        "push-f80-two-bob.localhost.test",
+        "push-f80-two-carol.localhost.test",
+        "push-f80.localhost.test",
+        "push-f81-fast.localhost.test",
+        "push-f81-slow.localhost.test",
+        "push-f81-stop.localhost.test",
+        "push-federation.localhost.test",
+        "push-ignored-invite-must-not-be-contacted.invalid",
+        "push-ignored-sender-must-not-be-contacted.invalid",
+        "push-invite-unreachable.localhost.test",
+        "push-invite.localhost.test",
+        "push-no-double.localhost.test",
+        "push-out3-answering.localhost.test",
+        "push-out3-breaker.localhost.test",
+        "push-out3-cap.localhost.test",
+        "push-out3-carol.localhost.test",
+        "push-out3-must-not-be-contacted.invalid",
+        "push-pusher-cap.localhost.test",
+        "push-reap.localhost.test",
+        "push-reject-other.localhost.test",
+        "push-reject.localhost.test",
+        "push-retry-reject.localhost.test",
+        "push-retry-stall.localhost.test",
+        "push-retry.localhost.test",
+        "push-slots-bob.localhost.test",
+        "push-slots-carol.localhost.test",
+        "push-unreachable.localhost.test",
+        "push.disabled.test",
+        "push.localhost.test",
+    };
     return {
-        merovingian::config::ServerConfig{},
-        merovingian::config::ListenersConfig{},
-        merovingian::tests::in_memory_database_config(),
-        security,
-        merovingian::config::ClientRateLimitsConfig{},
-        merovingian::config::LogModulesConfig{},
+        server,   merovingian::config::ListenersConfig{},        merovingian::tests::in_memory_database_config(),
+        security, merovingian::config::ClientRateLimitsConfig{}, merovingian::config::LogModulesConfig{},
     };
 }
 
@@ -2854,6 +2889,233 @@ SCENARIO("a recipient on an unproven gateway cannot take the share of the delive
             {
                 CHECK(carol_requests.size() == 1U);
                 CHECK(bob_connections.load() == 0U);
+            }
+        }
+    }
+}
+
+// CASA 7.1.2 (G8), ADR-0889: a pusher stored before its gateway host was taken off
+// server.push.allowed_gateway_hosts is never sent to. Nothing is resolved or connected, and the
+// notification is neither queued for a retry nor counted against the host's circuit.
+SCENARIO("a stored pusher whose gateway host the operator no longer allows is never contacted",
+         "[integration][push][g8]")
+{
+    GIVEN("alice and bob in a room, bob's pusher set on an allowed host, and that host then taken off the list")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        started.runtime.homeserver.config.server().push.enabled = true;
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+
+        auto const gateway_host = std::string{"push-g8-removed.localhost.test"};
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {gateway_host};
+        auto cert = merovingian::tests::tls_mock::write_test_tls_certificate(gateway_host);
+        auto acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        auto const port = acceptor.bound_port();
+        REQUIRE(port > 0U);
+        auto const gateway_url = "https://" + gateway_host + ":" + std::to_string(port) + "/_matrix/push/v1/notify";
+        started.runtime.homeserver.test_forced_push_gateway_resolution[gateway_host] =
+            merovingian::push::TestForcedPushGatewayResolution{{"127.0.0.1"}, cert.certificate_pem};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-g8-removed", gateway_url);
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {"matrix.org"};
+
+        auto connections = std::atomic<unsigned>{0U};
+        auto server_thread = std::thread{[&] {
+            auto const client_fd = merovingian::tests::tls_mock::accept_loopback(acceptor, 1000);
+            if (client_fd >= 0)
+            {
+                auto const dropped = merovingian::core::SocketHandle{client_fd};
+                connections.fetch_add(1U);
+            }
+        }};
+        auto const server_join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
+
+        WHEN("alice sends a message that would notify bob")
+        {
+            auto const send = send_text_message(started.runtime, alice, room_id, "txn-g8-removed", "hello bob");
+            REQUIRE(send.response.status == 200U);
+            wait_for_background_tasks(started.runtime.homeserver);
+            if (server_thread.joinable())
+            {
+                server_thread.join();
+            }
+
+            THEN("the gateway was never connected to and nothing was queued to send again")
+            {
+                CHECK(connections.load() == 0U);
+                REQUIRE(started.runtime.homeserver.push_retry_queue_ != nullptr);
+                CHECK(started.runtime.homeserver.push_retry_queue_->size() == 0U);
+            }
+
+            THEN("bob's pusher is kept, so it delivers again if the operator lists the host again")
+            {
+                CHECK(pusher_count(started.runtime, bob) == 1U);
+            }
+
+            THEN("the message was still recorded as a notification for bob")
+            {
+                auto const notifications = get_notifications(started.runtime, bob);
+                auto const* entries = object_member_as_array(notifications, "notifications");
+                REQUIRE(entries != nullptr);
+                CHECK(entries->size() == 1U);
+            }
+        }
+    }
+}
+
+// CASA 7.1.2 (G8), ADR-0889, ADR-0634: a pusher on a gateway host the operator no longer allows is
+// left out of its recipient's batch before admission. Otherwise its host, never proven reachable,
+// would put the batch in the unproven share and could keep the recipient's allowed pusher from
+// being notified while the reserved share of the budget is free.
+SCENARIO("a pusher on a gateway host no longer allowed takes no part in its recipient's batch admission",
+         "[integration][push][g8][push-slots]")
+{
+    GIVEN("a budget of 8 with 6 batches in flight, and bob with a pusher on a reachable allowed host and one on a "
+          "host taken off the list")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        started.runtime.homeserver.config.server().push.enabled = true;
+        started.runtime.homeserver.config.server().push.max_in_flight_deliveries = 8U;
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+
+        auto const allowed_host = std::string{"push-g8-mixed-allowed.localhost.test"};
+        auto const removed_host = std::string{"push-g8-mixed-removed.localhost.test"};
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {allowed_host, removed_host};
+
+        auto allowed_cert = merovingian::tests::tls_mock::write_test_tls_certificate(allowed_host);
+        auto allowed_tls = merovingian::homeserver::make_tls_server_context(allowed_cert.certificate_file,
+                                                                            allowed_cert.private_key_file);
+        REQUIRE(allowed_tls.ok());
+        auto allowed_acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(allowed_acceptor.bind("127.0.0.1", 0U).ok);
+        started.runtime.homeserver.test_forced_push_gateway_resolution[allowed_host] =
+            merovingian::push::TestForcedPushGatewayResolution{{"127.0.0.1"}, allowed_cert.certificate_pem};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-g8-mixed-allowed",
+                             "https://" + allowed_host + ":" + std::to_string(allowed_acceptor.bound_port()) +
+                                 "/_matrix/push/v1/notify");
+
+        auto removed_cert = merovingian::tests::tls_mock::write_test_tls_certificate(removed_host);
+        auto removed_acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(removed_acceptor.bind("127.0.0.1", 0U).ok);
+        started.runtime.homeserver.test_forced_push_gateway_resolution[removed_host] =
+            merovingian::push::TestForcedPushGatewayResolution{{"127.0.0.1"}, removed_cert.certificate_pem};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-g8-mixed-removed",
+                             "https://" + removed_host + ":" + std::to_string(removed_acceptor.bound_port()) +
+                                 "/_matrix/push/v1/notify");
+        started.runtime.homeserver.config.server().push.allowed_gateway_hosts = {allowed_host};
+
+        auto const breaker_policy = merovingian::push::GatewayCircuitBreakerPolicy{};
+        started.runtime.homeserver.push_gateway_breaker_->record(
+            allowed_host + ":" + std::to_string(allowed_acceptor.bound_port()), true, std::chrono::steady_clock::now(),
+            breaker_policy);
+        {
+            // 6 of 8: a batch whose hosts are all reachable is admitted, any other is past the unproven share.
+            auto const lock = std::lock_guard{started.runtime.homeserver.orphan_futures_mutex_};
+            started.runtime.homeserver.push_delivery_in_flight_ = 6U;
+        }
+
+        auto const ok_response = merovingian::tests::tls_mock::json_http_response("200 OK", R"({"rejected":[]})");
+        auto path_responses = std::vector<std::pair<std::string, std::string>>{
+            {"/_matrix/push/v1/notify", ok_response}
+        };
+        auto allowed_requests = std::vector<std::string>{};
+        auto allowed_thread = std::thread{[&] {
+            merovingian::tests::tls_mock::run_path_dispatch_tls_server(allowed_acceptor, *allowed_tls.context,
+                                                                       path_responses, &allowed_requests);
+        }};
+        auto const allowed_join = merovingian::tests::tls_mock::ScopedThreadJoin{allowed_thread};
+        auto removed_connections = std::atomic<unsigned>{0U};
+        auto removed_thread = std::thread{[&] {
+            auto const client_fd = merovingian::tests::tls_mock::accept_loopback(removed_acceptor, 3000);
+            if (client_fd >= 0)
+            {
+                auto const dropped = merovingian::core::SocketHandle{client_fd};
+                removed_connections.fetch_add(1U);
+            }
+        }};
+        auto const removed_join = merovingian::tests::tls_mock::ScopedThreadJoin{removed_thread};
+
+        WHEN("alice sends a message that would notify bob")
+        {
+            auto const send = send_text_message(started.runtime, alice, room_id, "txn-g8-mixed", "hello bob");
+            REQUIRE(send.response.status == 200U);
+            wait_for_background_tasks(started.runtime.homeserver);
+            if (allowed_thread.joinable())
+            {
+                allowed_thread.join();
+            }
+            if (removed_thread.joinable())
+            {
+                removed_thread.join();
+            }
+
+            THEN("the allowed gateway was notified and the removed host was never contacted or queued")
+            {
+                CHECK(allowed_requests.size() == 1U);
+                CHECK(removed_connections.load() == 0U);
+                REQUIRE(started.runtime.homeserver.push_retry_queue_ != nullptr);
+                CHECK(started.runtime.homeserver.push_retry_queue_->size() == 0U);
+            }
+        }
+    }
+}
+
+// CASA 7.1.2 (G8), ADR-0889: a delivery to a gateway host no longer allowed ends before the circuit
+// breaker is consulted, so an open circuit never queues it for a retry that could be sent if the
+// operator lists the host again.
+SCENARIO("a delivery to a gateway host no longer allowed is dropped even while that host's circuit is open",
+         "[integration][push][g8]")
+{
+    GIVEN("a delivery to a host whose circuit is open and which the operator has taken off the list")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        started.runtime.homeserver.config.server().push.enabled = true;
+        auto& homeserver = started.runtime.homeserver;
+        REQUIRE(homeserver.outbound_client != nullptr);
+        REQUIRE(homeserver.cached_discovery != nullptr);
+        REQUIRE(homeserver.push_gateway_breaker_ != nullptr);
+
+        auto const gateway_host = std::string{"push-g8-open-circuit.localhost.test"};
+        auto const gateway_url = "https://" + gateway_host + ":8448/_matrix/push/v1/notify";
+        auto const& push_config = homeserver.config.server().push;
+        auto const breaker_policy = merovingian::push::GatewayCircuitBreakerPolicy{
+            push_config.gateway_failure_threshold, std::chrono::seconds{push_config.gateway_cooldown_seconds}};
+        for (auto failure = 0U; failure < push_config.gateway_failure_threshold; ++failure)
+        {
+            homeserver.push_gateway_breaker_->record(gateway_host + ":8448", false, std::chrono::steady_clock::now(),
+                                                     breaker_policy);
+        }
+        REQUIRE_FALSE(homeserver.push_gateway_breaker_->allow(gateway_host + ":8448", std::chrono::steady_clock::now(),
+                                                              breaker_policy));
+        homeserver.config.server().push.allowed_gateway_hosts = {"matrix.org"};
+
+        auto delivery = merovingian::push::PushRetry{};
+        delivery.user_id = "@bob:example.org";
+        delivery.app_id = "org.matrix.integration";
+        delivery.pushkey = "bob-g8-open-circuit";
+        delivery.gateway_url = gateway_url;
+        delivery.notification.event_id = "$g8-open-circuit";
+        delivery.notification.room_id = "!room:example.org";
+
+        WHEN("one attempt is made")
+        {
+            auto client = merovingian::push::PushGatewayClient{
+                *homeserver.outbound_client, *homeserver.cached_discovery, homeserver.config.server().push,
+                &homeserver.test_forced_push_gateway_resolution};
+            merovingian::homeserver::attempt_push_delivery(homeserver, client, std::move(delivery),
+                                                           std::chrono::steady_clock::now());
+
+            THEN("nothing is queued to send again")
+            {
+                REQUIRE(homeserver.push_retry_queue_ != nullptr);
+                CHECK(homeserver.push_retry_queue_->size() == 0U);
             }
         }
     }

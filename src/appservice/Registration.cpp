@@ -7,22 +7,27 @@
 #include "merovingian/appservice/AppserviceRegistrationFinding.hpp"
 #include "merovingian/appservice/AppserviceRegistrationParseResult.hpp"
 #include "merovingian/appservice/AppserviceRegistry.hpp"
+#include "merovingian/appservice/CleartextPolicy.hpp"
 #include "merovingian/appservice/EventInterestFacts.hpp"
 #include "merovingian/appservice/LoadRegistrationsResult.hpp"
 #include "merovingian/appservice/Namespace.hpp"
-#include "merovingian/appservice/CleartextPolicy.hpp"
 #include "merovingian/appservice/SecretView.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/core/Error.hpp"
+#include "merovingian/core/ErrorCode.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
+#include "merovingian/platform/FileKind.hpp"
+#include "merovingian/platform/FileMetadata.hpp"
+#include "merovingian/platform/FileMetadataResult.hpp"
+#include "merovingian/platform/FileMetadataSupport.hpp"
 
 #include <algorithm>
-#include <fstream>
 #include <memory>
 #include <regex>
-#include <sstream>
+#include <string>
 #include <utility>
 
 namespace merovingian::appservice
@@ -372,26 +377,53 @@ auto parse_registration_json(std::string_view json_text) -> AppserviceRegistrati
     return {std::move(registration), core::Error{}};
 }
 
+auto check_registration_file(std::string const& path) -> core::Error
+{
+    // One lstat answers every question, so the file the mode was checked on is the file the size was checked on.
+    auto const metadata_result = platform::read_posix_file_metadata(path);
+    if (!metadata_result.metadata.has_value())
+    {
+        return core::Error{core::ErrorCode::io_failure,
+                           "unable to inspect secret file metadata: " + metadata_result.error};
+    }
+    auto const& metadata = *metadata_result.metadata;
+    if (metadata.kind == platform::FileKind::missing)
+    {
+        return {};
+    }
+    if (!platform::is_secure_secret_file(metadata))
+    {
+        return core::Error{core::ErrorCode::invalid_argument,
+                           "secret file must be a regular owner-only non-executable file"};
+    }
+    if (metadata.size == 0U || metadata.size > max_registration_file_bytes)
+    {
+        return core::Error{core::ErrorCode::invalid_argument,
+                           "registration file must be non-empty and at most 256 KiB: " + path};
+    }
+    return {};
+}
+
 auto load_registration_file(std::string_view path) -> AppserviceRegistrationParseResult
 {
-    auto stream = std::ifstream{std::string{path}, std::ios::binary};
-    if (!stream.is_open())
+    // A registration file holds the appservice's as_token and hs_token, so it is a secret file like any other (CASA
+    // 6.7.1, ADR-0888): opened without following a symbolic link, a regular file owned by this process's user with
+    // mode 0400 and at most the YAML parser's bound, read into locked memory, and the load logged.
+    auto const contents_buffer =
+        platform::read_secure_secret_file("appservice.registration_files", path, max_registration_file_bytes);
+    if (!contents_buffer.has_value())
     {
         return {
             std::nullopt,
-            core::Error{core::ErrorCode::io_failure, "cannot open appservice registration file: " + std::string{path}}
+            core::Error{core::ErrorCode::io_failure,
+                        "appservice registration file refused: it must exist and be a regular file (not a symbolic "
+                        "link) owned by the server's user with mode 0400, non-empty, at most 256 KiB, and lockable "
+                        "into memory: " +
+                            std::string{path}}
         };
     }
-    auto buffer = std::ostringstream{};
-    buffer << stream.rdbuf();
-    if (stream.bad())
-    {
-        return {
-            std::nullopt, core::Error{core::ErrorCode::io_failure,
-                                      "failed reading appservice registration file: " + std::string{path}}
-        };
-    }
-    auto const contents = buffer.str();
+    // Parsed from the locked buffer, never first copied whole into a std::string.
+    auto const contents = secret_view(*contents_buffer);
     // YAML first: that is the format the spec's example and real bridges use.
     // A JSON document is valid YAML 1.2 but is NOT in the bounded block-style
     // subset the YAML parser accepts, so fall back rather than reject a file

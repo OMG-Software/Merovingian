@@ -4,6 +4,7 @@
 // G5 (ADR-0504, ADR-0505, ADR-0506): the operator account and review routes under /_merovingian/admin.
 // These are choices of this server, not Matrix spec, so they are integration tests and not conformance tests.
 #include "../support/SqliteInsertFault.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
@@ -23,6 +24,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentUser.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -81,7 +83,11 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    return merovingian::homeserver::handle_client_server_request(runtime, req).response;
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
+    auto const operator_route = req.target.starts_with("/_merovingian/admin/");
+    return merovingian::homeserver::handle_client_server_request(
+               runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
+        .response;
 }
 
 [[nodiscard]] auto login_body(std::string_view localpart, std::string_view device) -> std::string
@@ -115,7 +121,10 @@ constexpr auto alice_path = std::string_view{"/_merovingian/admin/accounts/%40al
     REQUIRE(
         merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, std::string{localpart}, std::string{password})
             .ok);
-    return login(runtime, localpart, std::string{localpart} + "_DEV");
+    auto token = login(runtime, localpart, std::string{localpart} + "_DEV");
+    // Administrator authority needs the second factor too (ADR-0887).
+    merovingian::tests::step_up_admin_token(runtime, token);
+    return token;
 }
 
 struct World final
@@ -626,7 +635,10 @@ SCENARIO("Deactivation by an administrator closes the account completely", "[g5]
 {
     GIVEN("a user with a token, a refresh path, an email-style pusher and a second device")
     {
-        auto world = make_world(make_config());
+        auto config = make_config();
+        // The pusher's gateway is push.example.org, which the operator must list (ADR-0889).
+        config.server().push.allowed_gateway_hosts = {"push.example.org"};
+        auto world = make_world(config);
         std::ignore = login(world.runtime(), "alice", "SECOND");
         REQUIRE(
             send(
@@ -923,7 +935,7 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
     {
         auto world = make_world(make_config());
         auto const concrete = [](std::string path_template, std::string_view value) {
-            for (auto const* name : {"{userId}", "{targetType}", "{targetId}", "{mediaId}"})
+            for (auto const* name : {"{userId}", "{targetType}", "{targetId}", "{mediaId}", "{tokenId}"})
             {
                 auto const at = path_template.find(name);
                 if (at != std::string::npos)
@@ -946,11 +958,15 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
                     auto const path = concrete(route.path_template, "abc");
                     INFO(route.method << ' ' << path);
                     auto const response = send(world.runtime(), route.method, path, world.admin);
-                    // A media identifier that is unknown is a 404 from the media handler, which names the
-                    // media; a path the router did not recognise says "route not found".
+                    // A media identifier or registration token ID that is unknown is a 404 from its handler,
+                    // which names what is missing; a path the router did not recognise says "route not found".
                     REQUIRE(response.body.find("route not found") == std::string::npos);
-                    if (route.path_template.find("/media/") == std::string::npos ||
-                        route.path_template.find("metrics") != std::string::npos)
+                    if (route.path_template.find("{tokenId}") != std::string::npos)
+                    {
+                        REQUIRE(response.body == "registration token not found");
+                    }
+                    else if (route.path_template.find("/media/") == std::string::npos ||
+                             route.path_template.find("metrics") != std::string::npos)
                     {
                         REQUIRE(response.status != 404U);
                     }
@@ -964,7 +980,12 @@ SCENARIO("Every declared operator route is served, and counts under a fixed key"
         auto per_ip = std::unordered_map<std::string, merovingian::http::RateLimitPolicy>{};
         for (auto const& route : merovingian::observability::admin_routes())
         {
-            per_ip.emplace(route.path_template, merovingian::http::RateLimitPolicy{1U, 60U});
+            // The step-up route has no identifier, and both administrators of the world step up through it while it
+            // is built (ADR-0887), so one request a minute would refuse the second.
+            if (route.path_template != merovingian::homeserver::admin_step_up_path)
+            {
+                per_ip.emplace(route.path_template, merovingian::http::RateLimitPolicy{1U, 60U});
+            }
         }
         auto world = make_world(make_config(std::move(per_ip)));
 

@@ -361,7 +361,7 @@
 * [0064 - Spec-conformant PDU ingestion with delta state groups](0064-spec-conformant-pdu-ingestion-with-delta-state-groups.md) — Refined by ADR-0225: when the state across a room's forward extremities cannot be resolved, a local event is built on the newest extremity alone and the others are retired, instead of being refused; and by ADR-0228: local and federated-join bookkeeping commits in one transaction with the event; Refined by ADR-0256: a backfilled event whose resolvable auth events fail is stored rejected, not dropped
 * [0092 - Normalize known rate-limit routes and evict least-recently-used buckets](0092-normalize-rate-limit-routes-and-evict-lru.md) — Refined by ADR-0230: the matcher is also the list of served paths, so every implemented route, static or dynamic, must be recognised, and a path it cannot place is answered 404 M_UNRECOGNIZED before authentication
 * [0234 - A Complement run is judged by a summariser over a checked-in skip list](0234-a-complement-run-is-judged-by-a-summariser-over-a-checked-in-skip-list.md) — Refined by ADR-0237: only Complement's `./tests` and `./tests/csapi` packages run; the `tests/msc*` packages test proposals outside v1.19
-* [0090 - Bound Argon2id work with a process-wide admission semaphore](0090-bound-argon2id-work-with-admission.md) — Refined by ADR-0246: the semaphore's capacity is `security.password_hashing.max_concurrent` (default 4, 1 to 128), taken at start-up
+* [0090 - Bound Argon2id work with a process-wide admission semaphore](0090-bound-argon2id-work-with-admission.md) — Refined by ADR-0246: the semaphore's capacity is `security.password_hashing.max_concurrent` (default 4, 1 to 128), taken at start-up; superseded in part by ADR-0886: registration tokens take no slot
 * [0229 - SonarQube Cloud ignores tests and tooling, and keeps the server, packaging and workflows](0229-sonarqube-cloud-ignores-tests-and-tooling-and-keeps-the-server-packaging-and-workflows.md) — Refined by ADR-0250: the analysis runs in CI against the build's compilation database, and the exclusions live in `sonar-project.properties`
 * [0069 - Spec-conformant /state_ids fallback via /event_auth](0069-spec-conformant-state-ids-fallback-via-event-auth.md) — Refined by ADR-0255: events a `/state_ids` snapshot names are fetched with `GET /event`; `/event_auth` is a last resort
 * [0238 - The key resolver uses the key it fetched, not a cache read-back](0238-the-key-resolver-uses-the-key-it-fetched-not-a-cache-read-back.md) — Refined by ADR-0263: a worker re-reads public key rows main cached before fetching
@@ -692,7 +692,7 @@
 * [0811 - A bracketed IPv6 redirect target adds only its scheme to form-action](0811-a-bracketed-ipv6-redirect-target-adds-only-its-scheme-to-form-action.md)
 * [0812 - The OAuth 2.0 API is built into the homeserver](0812-the-oauth-2-0-api-is-built-into-the-homeserver.md)
 * [0813 - The legacy authentication API stays on by default, and a config key turns it off](0813-the-legacy-authentication-api-stays-on-by-default-and-a-config-key-turns-it-off.md)
-* [0814 - The registration page applies the legacy registration settings](0814-the-registration-page-applies-the-legacy-registration-settings.md)
+* [0814 - The registration page applies the legacy registration settings](0814-the-registration-page-applies-the-legacy-registration-settings.md) — Superseded in part by ADR-0886: `token_file` is retired
 * [0815 - The authentication pages are built into the binary, without JavaScript](0815-the-authentication-pages-are-built-into-the-binary-without-javascript.md)
 * [0816 - `server.oauth.*` replaces `server.oidc.*`, and the old keys are refused](0816-server-oauth-replaces-server-oidc-and-the-old-keys-are-refused.md)
 * [0817 - A form body is read strictly and refused whole](0817-a-form-body-is-read-strictly-and-refused-whole.md)
@@ -752,3 +752,14 @@
 * [0876 - The first presence change in a five-second window is kept, and every other one in it is dropped](0876-the-first-presence-change-in-a-five-second-window-is-kept.md)
 * [0877 - CI failure reports print each failed test's section of the Meson log, not a tail of the whole log](0877-ci-failure-reports-print-each-failed-test-not-a-tail-of-the-log.md)
 * [0878 - The documentation takes the outlined-toggle brand's colours and marks](0878-the-documentation-takes-the-outlined-toggle-brand-colours-and-marks.md)
+* [0879 - CASA is the security minimum, and the PR author checks every change against it](0879-casa-is-the-security-minimum-and-the-pr-author-checks-every-change-against-it.md)
+* [0880 - TLS 1.3 is the minimum on every connection](0880-tls-1-3-is-the-minimum-on-every-connection.md)
+* [0881 - Cleartext application-service hosts stay, for local backends only, and are logged at CRITICAL](0881-cleartext-application-service-hosts-stay-for-local-backends-only.md)
+* [0882 - The TLS 1.3 floor is pinned in each client's code, and TLS 1.3's suites are the library's](0882-the-tls-1-3-floor-is-pinned-in-code-and-tls-1-3-suites-are-the-librarys.md)
+* [0883 - The dependency advisory check uses OSV and fails at CVSS 7.0, unscored advisories included](0883-the-dependency-advisory-check-uses-osv-and-fails-at-cvss-7.md)
+* [0884 - Only a test executable can leave its process unhardened](0884-only-a-test-executable-can-leave-its-process-unhardened.md)
+* [0885 - Shipped docs keep links to files the archive holds and pin the rest to the build commit](0885-shipped-docs-keep-links-to-files-the-archive-holds-and-pin-the-rest-to-the-build-commit.md)
+* [0886 - Registration tokens are minted by an administrator, expire within 48 hours and live in the database](0886-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md)
+* [0887 - Administrator authority needs a TOTP step-up, and the operator routes a private listener](0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)
+* [0888 - Registration files are secret files, and every secret-file load is logged](0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)
+* [0889 - Push gateways are limited to an operator allowlist of host names](0889-push-gateways-are-limited-to-an-operator-allowlist.md)

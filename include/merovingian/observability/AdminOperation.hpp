@@ -21,6 +21,11 @@ enum class AdminOperation
     media_quarantine,
     media_release,
     media_remove,
+    registration_token_list,
+    registration_token_mint,
+    registration_token_revoke,
+    // G3 (ADR-0887): POST /_merovingian/admin/mfa, the TOTP step-up.
+    mfa_step_up,
 };
 
 } // namespace merovingian::observability

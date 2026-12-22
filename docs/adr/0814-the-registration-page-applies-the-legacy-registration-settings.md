@@ -9,6 +9,10 @@
 Under the OAuth 2.0 API an account is created on a page the homeserver serves, and the spec gives the homeserver
 "complete control over the requirements to create a new account". `POST /register` is governed by
 `security.registration.enabled`, `require_token`, `allow_open_registration` and `token_file`. What governs the page?
+*Superseded in part by [ADR-0886](0886-registration-tokens-are-minted-by-an-administrator-expire-within-48-hours-and-live-in-the-database.md):
+`token_file` is retired and a set key stops start-up. Registration tokens are minted by an administrator, expire
+within 48 hours and live in the database. The decision below is unchanged: the page and `POST /register` share one
+function, so a minted token governs both.*
 
 ## Considered Options
 

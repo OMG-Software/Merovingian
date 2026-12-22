@@ -17,9 +17,14 @@ auto reload_policy_for_key(std::string_view key) noexcept -> ReloadPolicy
         key == "listeners.client.tls_certificate_file" || key == "listeners.client.tls_private_key_file" ||
         key == "listeners.client.reverse_proxy" || key == "listeners.federation.tls_certificate_file" ||
         key == "listeners.federation.tls_private_key_file" || key == "listeners.federation.reverse_proxy" ||
-        key == "security.registration.token_file" || key == "database.pool_size" ||
-        key == "security.media.thumbnail_cache_size" || key == "security.media.thumbnail_max_concurrent_per_user" ||
-        key == "security.password_hashing.max_concurrent")
+        key == "database.pool_size" || key == "security.media.thumbnail_cache_size" ||
+        key == "security.media.thumbnail_max_concurrent_per_user" || key == "security.password_hashing.max_concurrent")
+    {
+        return ReloadPolicy::restart_required;
+    }
+
+    // G3 (ADR-0887): the admin listener is bound, and its scrape token read, once at start-up.
+    if (starts_with(key, "listeners.admin."))
     {
         return ReloadPolicy::restart_required;
     }

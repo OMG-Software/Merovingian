@@ -3,7 +3,6 @@
 #pragma once
 
 #include "merovingian/auth/AccountState.hpp"
-#include "merovingian/config/RegistrationSecurityConfig.hpp"
 #include "merovingian/config/SsoConfig.hpp"
 #include "merovingian/homeserver/AccountCreationRequest.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
@@ -148,7 +147,14 @@ namespace merovingian::homeserver
     -> std::optional<LocalSession>;
 [[nodiscard]] auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view access_token)
     -> std::optional<std::string>;
+// G3 (ADR-0887): both admin gates hold only for a session that stepped up with the second factor
+// (`admin_session_is_stepped_up`); `require_admin` then answers `Denial::second_factor_required`.
 [[nodiscard]] auto require_admin(HomeserverRuntime& runtime, std::string_view access_token) -> AdminAuthResult;
+// `require_admin` without the step-up: the administrator's own, unlocked, unsuspended token. Only the step-up route
+// (`step_up_admin_session`) calls it; anything that acts with administrator authority calls `require_admin` or
+// `authenticated_admin_user`.
+[[nodiscard]] auto require_admin_identity(HomeserverRuntime& runtime, std::string_view access_token)
+    -> AdminAuthResult;
 
 // Returns the account state (active/locked/suspended) of a server-local user,
 // or std::nullopt if the user is unknown. Used by the request-path moderation
@@ -205,14 +211,6 @@ namespace merovingian::homeserver
 // include soft_logout=true in the 401 body so clients use /refresh rather than
 // clearing their session entirely (spec §5.7.2).
 [[nodiscard]] auto access_token_is_soft_logout(HomeserverRuntime& runtime, std::string_view access_token) -> bool;
-
-// Load the configured registration token from disk, Argon2id-hash it, and cache
-// only the hash keyed by the file path. The plaintext token is zeroised after
-// hashing. Returns std::nullopt when no token file is configured or it cannot be
-// read/hashed. Exposed so the registration-token validity endpoint compares via
-// the hash rather than holding the plaintext token on the request path.
-[[nodiscard]] auto load_hashed_registration_token(config::RegistrationSecurityConfig const& registration)
-    -> std::optional<std::string>;
 
 // Mints a short-lived OpenID token for `user_id`. The token is stored in the
 // dedicated `openid_tokens` table -- NEVER the access-token store -- so it

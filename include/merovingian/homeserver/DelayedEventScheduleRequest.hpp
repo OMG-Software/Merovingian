@@ -12,8 +12,8 @@ namespace merovingian::homeserver
 // A request to schedule a delayed event (MSC4140), after the route has parsed it. `content_json` is the serialised
 // JSON object the event will carry. `state_key` is set for a state event (an empty value is the empty state key).
 // `txn_id` is empty for the legacy state form, which has none. `device_id` is the scheduling request's device, empty
-// when its token has none. `via_appservice` is set when an application service asserted the sender (the send passes
-// it on). `stable_errcode` selects the errcode of a too-large delay: `M_DELAY_TOO_LARGE` when set,
+// when its token has none. `via_appservice` is set when an application service asserted the sender (recorded on the
+// row). `stable_errcode` selects the errcode of a too-large delay: `M_DELAY_TOO_LARGE` when set,
 // `ORG.MATRIX.MSC4140_DELAY_TOO_LARGE` otherwise.
 struct DelayedEventScheduleRequest final
 {

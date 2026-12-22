@@ -23,8 +23,13 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `LiveKitDelegationStore.cpp` | `store_livekit_delegation` (one transaction replaces the row of the same key and of the same delay ID), `delete_livekit_delegation`, `delete_livekit_delegations_of_user` (always runs the DELETE, so a row hydration skipped goes too) |
 | `LiveKitDelegationRowText.cpp` | `parse_livekit_delegation_row`, the strict reading of a stored row both loaders use; a bad row is skipped and counted (`livekit_delegation_rows_skipped_at_load`), never repaired |
 | `StickyEventTable.cpp` | `StickyEventTable`, the in-memory copy of `sticky_events` (migration 005, ADR-0854): by event ID, by room and by sender (each ordered by expiry, then event ID) and by expiry; every reader takes `now_ms` and never returns an expired row; `rows_examined`; the cap `max_sticky_event_field_bytes` 255 and `sticky_event_is_storable` |
+| `AdminTotpRowText.cpp` | `parse_admin_totp_row`, the strict reading of an `admin_totp_secrets` row (migration 006, ADR-0887) both loaders use; a row it cannot read exactly is skipped and counted in `PersistentStore::admin_totp_rows_skipped_at_load` |
 | `StickyEventStore.cpp` | `record_sticky_event` (one transaction inserts the row and expires the sender's oldest unexpired rows past `max_per_sender`, then the room's fair-share victims past `max_per_room`, ADR-0857; returns a `StickyEventRecordOutcome` naming the other rooms that lost a row, ADR-0862), `delete_sticky_event`, `delete_sticky_events_of_user` (always runs the DELETE) and `prune_expired_sticky_events` (also deletes orphaned `delayed_event_sticky_durations` rows) |
 | `StickyEventView.cpp` | `attach_sticky_remaining` (adds `sticky_duration_remaining_ms` and `msc4354_sticky_duration_ttl_ms` to an unexpired sticky event's `unsigned`, called by `client_event_with_id`) and `sticky_clock_now_ms` (the clock the sticky readers judge against; `PersistentStore::test_sticky_clock_ms` overrides it in tests) |
+| `RegistrationTokenTable.cpp` | `RegistrationTokenTable`, the in-memory copy of `registration_tokens` (migration 007, ADR-0886): rows by token ID, and a digest index by hash whose every candidate is confirmed with `crypto::constant_time_equal`; `registration_token_is_storable`, `registration_token_is_live` and the caps (`max_registration_tokens` 1024) |
+| `RegistrationTokenStore.cpp` | `store_registration_token` (deletes dead rows and inserts one in one transaction, `full` at the cap, never evicts a live row), `set_registration_token_uses` and `delete_registration_token`; each takes an optional audit row committed in the same transaction |
+| `RegistrationTokenRowText.cpp` | `parse_registration_token_row`, the strict reading both loaders use; a bad row is skipped and counted (`registration_token_rows_skipped_at_load`), never repaired |
+| `StrictDecimal.cpp` | `parse_strict_u64`: one or more decimal digits that fit 64 bits, nothing else. Shared by the row readers of delayed events, LiveKit delegations and registration tokens |
 | `StickyEventRowText.cpp` | `parse_sticky_event_row` and `parse_sticky_duration_ms`, the strict readings both loaders use; a bad row is skipped and counted (`sticky_event_rows_skipped_at_load`), never repaired |
 | `OAuthStore.cpp` | The OAuth 2.0 store functions and their caps (`max_oauth_client_metadata_bytes` 16 KiB, `max_oauth_scope_bytes` 2048, `max_oauth_client_id_bytes` 128): insert-or-keep clients, the once-a-day touch, delete a set of clients, sessionless clients oldest first, and the session row's prepare/remember pair |
 | `EventTable.cpp` | `EventTable`, the in-memory mirror of the `events` table with its indexes by event ID, stream order, room and stream order, room and time, and relation target (ADR-0215, ADR-0300, ADR-0430, ADR-0435) |
@@ -247,6 +252,16 @@ single-table revokes. The grant's
 (hydration uses `insert`), and ask it by `find`, `find_by_key` and `count_of_user`. The store functions change memory
 only after `commit_persistent_transaction` returns true. The federation worker's load profile never reads the table.
 
+## Registration tokens (migration 007, ADR-0886)
+
+`PersistentStore::registration_tokens` is a `RegistrationTokenTable`: write it only through `RegistrationTokenStore.hpp`
+(hydration uses `insert`). Look a token up by hash only with `find_by_hash`, which confirms in constant time; never
+compare a stored hash with `==` or scan the rows for one. The table holds a keyed hash only: never a token, and never log
+a hash. The store functions change memory only after `commit_persistent_transaction` returns true, and an audit row given
+to them commits in the same transaction. A new token deletes the dead rows in its own transaction; at
+`max_registration_tokens` live rows a mint is `full` and nothing is evicted. The federation worker's load profile never
+reads the table.
+
 ## Sticky events (migration 005, ADR-0854)
 
 `PersistentStore::sticky_events` is a `StickyEventTable`: write it only through `StickyEventStore.hpp` (hydration uses
@@ -272,6 +287,16 @@ worker profile, does not load an expired row (not counted), and counts every row
 duration, in `PersistentStore::sticky_event_rows_skipped_at_load`, logged once by `main.cpp` as
 `sticky_events.rows_skipped_at_load`. The federation worker never reads either table: it holds the `sticky_events`
 rows of a room only from main's room snapshot (ADR-0858), and never writes one.
+
+## Administrator TOTP secrets (migration 006, ADR-0887)
+
+`PersistentStore::admin_totp_secrets` maps a user ID to a `PersistentAdminTotpSecret` (the sealed secret, the last step
+used and the enrolment time). Write it only through `commit_admin_totp_enrolment_with_audit` (replaces any earlier row,
+with its audit row), `commit_admin_totp_step_with_audit` (refuses a step that is not later than the recorded one, and
+commits it with its audit row before the caller grants authority), `commit_user_deactivation_with_audit` (deletes the
+row in the deactivation's own transaction) and `delete_admin_totp_secret` (always runs the `DELETE`; account
+deactivation calls it again, for a repeat deactivation). Memory changes only after the commit returns true. The federation worker's table
+load profile never loads the table: keep `admin_totp_secrets` out of the worker allowlist.
 
 ## Delayed events (migration 003, ADR-0824)
 

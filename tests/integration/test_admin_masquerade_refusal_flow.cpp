@@ -3,10 +3,12 @@
 //
 // ADR-0611: an application service acts for the users of its namespaces in rooms, never as a server administrator,
 // whatever user it asserts. These are choices of this server, not Matrix spec, so they are integration tests.
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/AppserviceTestConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
@@ -32,7 +34,11 @@ constexpr auto as_admin = std::string_view{"?user_id=@admin:example.org"};
 {
     auto req = LocalHttpRequest{std::move(method), std::move(target), std::move(token), std::move(body)};
     req.remote_addr = "192.0.2.44";
-    return merovingian::homeserver::handle_client_server_request(runtime, req).response;
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
+    auto const operator_route = req.target.starts_with("/_merovingian/admin/");
+    return merovingian::homeserver::handle_client_server_request(
+               runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
+        .response;
 }
 
 [[nodiscard]] auto admin_session(ClientServerRuntime& runtime) -> std::string
@@ -45,6 +51,8 @@ constexpr auto as_admin = std::string_view{"?user_id=@admin:example.org"};
     auto const body = merovingian::tests::parse_object(response.body);
     auto const* token = merovingian::tests::string_member(body, "access_token");
     REQUIRE(token != nullptr);
+    // The administrator's own session steps up with the second factor (ADR-0887).
+    merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }
 

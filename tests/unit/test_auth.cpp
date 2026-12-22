@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "merovingian/auth/AccountState.hpp"
-#include "merovingian/auth/PasswordPolicy.hpp"
-#include "merovingian/auth/UserIdentity.hpp"
 #include "merovingian/auth/Identity.hpp"
 #include "merovingian/auth/Password.hpp"
+#include "merovingian/auth/PasswordPolicy.hpp"
 #include "merovingian/auth/Token.hpp"
+#include "merovingian/auth/UserIdentity.hpp"
 #include "merovingian/crypto/TokenHmacKey.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <array>
 #include <chrono>
-#include <span>
 #include <string>
+#include <string_view>
 
 SCENARIO("Auth identity validators enforce Matrix-shaped identifiers", "[auth]")
 {
@@ -421,34 +420,6 @@ SCENARIO("Auth password matching is safe with a non-null-terminated string_view 
     }
 }
 
-// Same latent-buffer-shape regression as above, for registration_token_matches.
-SCENARIO("Auth registration token matching is safe with a non-null-terminated string_view slice",
-         "[auth][tokens][security]")
-{
-    GIVEN("a registration token hash embedded in a larger buffer, viewed through a non-null-terminated slice")
-    {
-        auto const token =
-            std::array<unsigned char, 32>{0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
-                                          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
-        auto const hash = merovingian::auth::hash_registration_token(std::span{token});
-        REQUIRE(hash.has_value());
-
-        auto const buffer = *hash + std::string{"TRAILING-NON-HASH-BYTES-NO-NULL-HERE"};
-        auto const sliced_hash = std::string_view{buffer}.substr(0U, hash->size());
-        auto const presented_token = std::string{reinterpret_cast<char const*>(token.data()), token.size()};
-
-        WHEN("the sliced hash is verified against the correct token")
-        {
-            auto const result = merovingian::auth::registration_token_matches(sliced_hash, presented_token);
-
-            THEN("verification still succeeds — the implementation copies into a null-terminated buffer first")
-            {
-                REQUIRE(result);
-            }
-        }
-    }
-}
-
 SCENARIO("Auth access token hashing produces versioned hashes", "[auth][tokens]")
 {
     GIVEN("a plaintext access token and an HMAC key")
@@ -501,25 +472,51 @@ SCENARIO("Auth password matching rejects malformed inputs", "[auth][password]")
     }
 }
 
-SCENARIO("Auth registration token hashing round-trips", "[auth][tokens][slow]")
+SCENARIO("Auth registration token hashing is keyed, labelled and deterministic", "[auth][tokens][registration]")
 {
-    GIVEN("a registration token")
+    GIVEN("a registration token and two different token keys")
     {
-        auto const token =
-            std::array<unsigned char, 32>{0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11, 12, 13, 14, 15,
-                                          16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31};
+        auto constexpr token = "Xq3c9rWn0b7Kd2Lm8Pz5Ty1Hv6Js4Ga0Ue2Rf7Ni9Ow";
+        auto key = merovingian::crypto::TokenHmacKey{};
+        key.bytes.fill(0xAB);
+        auto other_key = merovingian::crypto::TokenHmacKey{};
+        other_key.bytes.fill(0xCD);
 
-        WHEN("it is hashed and verified")
+        WHEN("the token is hashed twice under one key, once under the other, and as an access token")
         {
-            auto const hash = merovingian::auth::hash_registration_token(std::span{token});
+            auto const first = merovingian::auth::hash_registration_token(token, key);
+            auto const second = merovingian::auth::hash_registration_token(token, key);
+            auto const other = merovingian::auth::hash_registration_token(token, other_key);
+            auto const as_access_token = merovingian::auth::hash_access_token_v4(token, key);
 
-            THEN("the hash is non-empty and verifies only the original token")
+            THEN("the hash is prefixed, repeatable, depends on the key and differs from the access-token digest")
             {
-                REQUIRE(hash.has_value());
-                REQUIRE_FALSE(hash->empty());
-                REQUIRE(merovingian::auth::registration_token_matches(
-                    *hash, std::string{reinterpret_cast<char const*>(token.data()), token.size()}));
-                REQUIRE_FALSE(merovingian::auth::registration_token_matches(*hash, "wrong-token"));
+                REQUIRE(first.has_value());
+                auto const first_hash = first.value_or(std::string{});
+                REQUIRE(first_hash.starts_with(merovingian::auth::registration_token_hash_prefix));
+                // scripts/check-release-readiness.sh refuses the legacy access-token prefix anywhere in the sources.
+                auto const prefix = merovingian::auth::registration_token_hash_prefix;
+                REQUIRE(prefix.find("token-hash:v1") == std::string_view::npos);
+                REQUIRE(second == first);
+                REQUIRE(other.has_value());
+                REQUIRE(other.value_or(std::string{}) != first_hash);
+                REQUIRE(as_access_token.has_value());
+                auto const digest = first_hash.substr(merovingian::auth::registration_token_hash_prefix.size());
+                REQUIRE(digest.size() == merovingian::auth::registration_token_hash_digest_hex_size);
+                REQUIRE(as_access_token.value_or(std::string{}).find(digest) == std::string::npos);
+            }
+        }
+
+        WHEN("a different token and an empty token are hashed")
+        {
+            auto const wrong = merovingian::auth::hash_registration_token("not-the-token", key);
+            auto const empty = merovingian::auth::hash_registration_token("", key);
+
+            THEN("a different token has a different hash, and an empty token has none")
+            {
+                REQUIRE(wrong.has_value());
+                REQUIRE(wrong != merovingian::auth::hash_registration_token(token, key));
+                REQUIRE_FALSE(empty.has_value());
             }
         }
     }

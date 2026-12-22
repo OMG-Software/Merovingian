@@ -67,8 +67,10 @@ own primitives.
 * `sodium_init()` is wrapped in per-module `static` `sodium_is_ready()` helpers
   so it is called once and failures are checked (`src/events/EventSigner.cpp`,
   `src/homeserver/AuthService.cpp`, `src/crypto/SecretBox.cpp`, etc.).
-* Passwords and the registration token are hashed with Argon2id
-  (`crypto_pwhash_str` / `crypto_pwhash_str_verify`).
+* Passwords are hashed with Argon2id
+  (`crypto_pwhash_str` / `crypto_pwhash_str_verify`). Registration tokens are
+  256-bit random values that the server mints and that expire within 48 hours;
+  the database keeps only a keyed BLAKE2b hash of each (ADR-0886).
 * Access-token HMAC and signing-secret encryption keys are derived from the
   operator's master key with domain-separated libsodium generic hashes
   (`crypto_generichash`).
@@ -84,11 +86,10 @@ own primitives.
   Not every signing-secret copy checks that result. See
   [crypto-boundary.md](crypto-boundary.md) for the precise guarantees.
 * **Locked memory is a per-process budget the operating system sets.** Each
-  secret locks at least one 4 KiB page, and a secret file (the registration
-  token, an appservice token) is not read at all when its buffer cannot be
+  secret locks at least one 4 KiB page, and a secret file (an appservice
+  token, the LiveKit API secret) is not read at all when its buffer cannot be
   locked. FreeBSD's `default` login class allows 64 KiB (`memorylocked`), which
-  is 16 secrets; a server over it refuses registration tokens and logs
-  `registration.token_file_unusable`. The FreeBSD rc.d script therefore sets
+  is 16 secrets; a server over it refuses the secrets it cannot lock. The FreeBSD rc.d script therefore sets
   `merovingian_limits` to `-l 128m` itself (override it in `rc.conf`). A
   server started any other way on FreeBSD (a login shell, another supervisor)
   needs the limit raised by whoever starts it, for example
@@ -118,12 +119,25 @@ POSIX metadata:
 * `src/platform/FileMetadataSupport.cpp` reads file kind and mode with `lstat`.
 * Configuration and TLS certificate files must be regular files without group
   or other write or any execute bit (`is_secure_config_file`).
-* Secret files (master key, TLS private key, registration token) must be
+* Secret files (master key, TLS private keys, database URI file, SMTP
+  password, TURN and LiveKit secrets, application-service
+  registration files) must be
   regular owner-read-only, non-executable files with no group/other access
   (`is_secure_secret_file`). Until 0.12.5 the predicate did not actually check
   `owner_write`, so `0600` was accepted despite this line; it now enforces what
   it documents, and operators upgrading from an earlier release need a one-time
   `chmod 0400` on each secret file (see `docs/user-manual.md`).
+* Every `appservice.registration_files` entry, which holds the appservice's
+  `as_token` and `hs_token`, was added to the startup metadata check in 1.1.3,
+  and `load_registration_file` reads it through the descriptor-bound secret
+  reader (no symbolic link, owner, mode `0400`, 256 KiB bound, locked memory).
+  Before then it was read with a plain `std::ifstream` and no check (CASA G7,
+  [ADR-0888](adr/0888-registration-files-are-secret-files-and-every-secret-file-load-is-logged.md)).
+  A missing registration file is still allowed; that appservice is left out.
+* Every secret-file read is logged as `secret_file.loaded` under the
+  `secret_files` module, with the configuration key and path and never the
+  content: at info when the file is new or changed, at debug when unchanged
+  (ADR-0888).
 * `security.secrets.master_key_file` was added to the startup metadata check in
   0.12.13. Before then the file was opened with a plain `std::ifstream` without
   an ownership, symlink, or file-kind check, so a group/world-readable or
@@ -1021,11 +1035,32 @@ Hardening is exercised by automated tests:
   `CapEff`, and `NoNewPrivs: 1`, then requires the worker to answer federation
   requests with Landlock still required.
 
-Because seccomp/pledge/unveil are permanent in-process, the test suite sets
-`MEROVINGIAN_TEST_DISABLE_HARDENING=1` when invoking `meson test`. The build
-scripts export this variable automatically; direct invocations of the test binary
-(such as the PostgreSQL integration workflow) must set it manually. Production
-server binaries never see this variable and always apply the platform profile.
+Because seccomp/pledge/unveil are permanent in-process, a test executable must
+not let `start_runtime()` harden the Catch2 process that runs all its scenarios.
+Each Catch2 test executable that links the homeserver library calls
+`homeserver::test_only_leave_process_unhardened()` once, during static
+initialisation, from `tests/support/UnhardenedTestProcess.cpp`; `start_runtime()`
+then skips the plan and logs `hardening.test_disable` at info. The fuzz targets
+never start the runtime, so they do not list that file; `hardening-opt-out-tooling`
+fails if a fuzz source calls `start_runtime()` or `start_client_server()`. No
+environment variable, config key or argument can do this (CASA 6.2.1,
+[ADR-0884](adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)):
+
+* no production source reads an opt-out, and `merovingian-server` always applies
+  its Linux runtime controls before the early self-check;
+* nothing under `src/` calls the seam, and `merovingian-server` refuses to start,
+  at CRITICAL, if it is ever on;
+* `hardening-opt-out-tooling` (`tests/tooling/test_hardening_opt_out.py`) fails if
+  a production source names the old `MEROVINGIAN_TEST_DISABLE_HARDENING`, if a
+  build script or workflow still sets it, if a production source calls the seam,
+  or if a built `merovingian-server`, `merovingian-fed-worker` or
+  `merovingian-thumbnail-worker` contains the variable's name;
+* `scripts/check-startup-hardening-gate.sh` and the live-binary scenario in
+  `tests/integration/test_server_startup_hardening_flow.cpp` start the server
+  with `MEROVINGIAN_TEST_DISABLE_HARDENING=1` set and require full hardening.
+
+Before version 1.1.3 the server honoured that variable, which turned its
+runtime hardening off for anyone who could set its environment (gap G6).
 
 ## What is intentionally deferred
 

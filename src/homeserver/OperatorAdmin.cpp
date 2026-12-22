@@ -6,20 +6,25 @@
 #include "merovingian/auth/Identity.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/RegistrationTokenStoreOutcome.hpp"
+#include "merovingian/database/RegistrationTokenTable.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
-#include "merovingian/homeserver/OperatorReply.hpp"
-#include "merovingian/homeserver/ReviewOutcome.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/LocalServices.hpp"
+#include "merovingian/homeserver/MintedRegistrationToken.hpp"
+#include "merovingian/homeserver/OperatorReply.hpp"
+#include "merovingian/homeserver/RegistrationTokenRevocation.hpp"
+#include "merovingian/homeserver/RegistrationTokens.hpp"
+#include "merovingian/homeserver/ReviewOutcome.hpp"
 #include "merovingian/observability/AuditCategory.hpp"
-#include "merovingian/trust_safety/ReviewRecord.hpp"
 #include "merovingian/trust_safety/PolicyEngine.hpp"
+#include "merovingian/trust_safety/ReviewRecord.hpp"
 
 #include <stdexcept>
 #include <variant>
@@ -141,6 +146,76 @@ namespace
             result.confirmed = *confirm;
         }
         return result;
+    }
+
+    // The mint request: `lifetime_ms` and `uses_allowed`, each a whole number when present. Any other member, a value
+    // of another type, a negative number, or a body that is not a JSON object is nullopt (400). An empty body takes
+    // both defaults. The bounds are judged by `mint_registration_token`.
+    struct MintRequest final
+    {
+        std::uint64_t lifetime_ms{default_registration_token_lifetime_ms};
+        std::uint64_t uses_allowed{0U};
+    };
+
+    [[nodiscard]] auto parse_mint_request(std::string_view body) -> std::optional<MintRequest>
+    {
+        auto request = MintRequest{};
+        if (body.empty())
+        {
+            return request;
+        }
+        auto const parsed = canonicaljson::parse_lossless(body);
+        if (parsed.error != canonicaljson::ParseError::none)
+        {
+            return std::nullopt;
+        }
+        auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        if (object == nullptr)
+        {
+            return std::nullopt;
+        }
+        for (auto const& member : *object)
+        {
+            auto const* number = std::get_if<std::int64_t>(&member.value->storage());
+            if (number == nullptr || *number < 0)
+            {
+                return std::nullopt;
+            }
+            if (member.key == "lifetime_ms")
+            {
+                request.lifetime_ms = static_cast<std::uint64_t>(*number);
+            }
+            else if (member.key == "uses_allowed")
+            {
+                request.uses_allowed = static_cast<std::uint64_t>(*number);
+            }
+            else
+            {
+                return std::nullopt;
+            }
+        }
+        return request;
+    }
+
+    [[nodiscard]] auto number_value(std::uint64_t value) -> canonicaljson::Value
+    {
+        return canonicaljson::Value{static_cast<std::int64_t>(value)};
+    }
+
+    // A token's public fields: never the token, never its hash.
+    [[nodiscard]] auto token_members(database::PersistentRegistrationToken const& row, std::uint64_t now_ms)
+        -> canonicaljson::Object
+    {
+        auto members = canonicaljson::Object{};
+        members.push_back(canonicaljson::make_member("created_by", canonicaljson::Value{row.created_by}));
+        members.push_back(canonicaljson::make_member("created_ms", number_value(row.created_ms)));
+        members.push_back(canonicaljson::make_member("expires_ms", number_value(row.expires_ms)));
+        members.push_back(canonicaljson::make_member("token_id", canonicaljson::Value{row.token_id}));
+        members.push_back(canonicaljson::make_member("uses_allowed", number_value(row.uses_allowed)));
+        members.push_back(canonicaljson::make_member("uses_completed", number_value(row.uses_completed)));
+        members.push_back(canonicaljson::make_member(
+            "valid", canonicaljson::Value{database::registration_token_is_live(row, now_ms)}));
+        return members;
     }
 
     // Decodes one path segment once. A segment holding a NUL is refused by the router before it gets here;
@@ -359,6 +434,77 @@ auto operator_review_request(HomeserverRuntime& runtime, std::string_view admin_
         return {200U, "{}", true};
     }
     return text_reply(outcome.status, outcome.message);
+}
+
+auto operator_registration_token_list(HomeserverRuntime& runtime) -> OperatorReply
+{
+    auto const now = registration_token_clock_ms(runtime);
+    auto listed = canonicaljson::Array{};
+    for (auto const& row : runtime.database.persistent_store.registration_tokens.rows())
+    {
+        listed.push_back(canonicaljson::Value{token_members(row, now)});
+    }
+    auto members = canonicaljson::Object{};
+    members.push_back(canonicaljson::make_member("registration_tokens", canonicaljson::Value{std::move(listed)}));
+    return json_reply(std::move(members));
+}
+
+auto operator_registration_token_mint(HomeserverRuntime& runtime, std::string_view admin_id, std::string_view body)
+    -> OperatorReply
+{
+    if (body.size() > operator_registration_token_body_limit)
+    {
+        return text_reply(413U, "request body too large");
+    }
+    auto const request = parse_mint_request(body);
+    if (!request.has_value())
+    {
+        return text_reply(400U, "body must be a JSON object with optional whole numbers lifetime_ms and uses_allowed");
+    }
+    if (request->lifetime_ms < min_registration_token_lifetime_ms ||
+        request->lifetime_ms > max_registration_token_lifetime_ms)
+    {
+        return text_reply(400U, "lifetime_ms must be from 60000 (1 minute) to 172800000 (48 hours)");
+    }
+    if (request->uses_allowed > max_registration_token_uses)
+    {
+        return text_reply(400U, "uses_allowed must be from 0 (no limit) to 100000");
+    }
+    auto minted = mint_registration_token(runtime, admin_id, request->lifetime_ms, request->uses_allowed);
+    switch (minted.outcome)
+    {
+    case database::RegistrationTokenStoreOutcome::stored:
+        break;
+    case database::RegistrationTokenStoreOutcome::full:
+        return text_reply(409U, "too many usable registration tokens: revoke one first");
+    case database::RegistrationTokenStoreOutcome::refused:
+    case database::RegistrationTokenStoreOutcome::failed:
+        return text_reply(500U, "the registration token could not be stored");
+    }
+    auto members = token_members(minted.row, registration_token_clock_ms(runtime));
+    // The token itself is in this one answer and nowhere else: the server keeps only its keyed hash.
+    members.push_back(canonicaljson::make_member("token", canonicaljson::Value{std::move(minted.token)}));
+    return json_reply(std::move(members));
+}
+
+auto operator_registration_token_revoke(HomeserverRuntime& runtime, std::string_view admin_id,
+                                        std::string_view encoded_token_id) -> OperatorReply
+{
+    auto const token_id = decode_segment(encoded_token_id);
+    if (!token_id.has_value() || token_id->empty() || token_id->size() > database::max_registration_token_id_bytes)
+    {
+        return text_reply(404U, "registration token not found");
+    }
+    switch (revoke_registration_token(runtime, admin_id, *token_id))
+    {
+    case RegistrationTokenRevocation::revoked:
+        return {200U, "{}", true};
+    case RegistrationTokenRevocation::not_found:
+        return text_reply(404U, "registration token not found");
+    case RegistrationTokenRevocation::failed:
+        break;
+    }
+    return text_reply(500U, "the registration token could not be revoked");
 }
 
 } // namespace merovingian::homeserver

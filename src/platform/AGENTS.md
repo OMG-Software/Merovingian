@@ -14,7 +14,7 @@ This module is security-critical. Changes here affect the server's attack surfac
 | `SignalHardening.cpp` | `ignore_sigpipe()`: `sigaction(SIGPIPE, SIG_IGN)`, called first in every executable's `main()` (HTTP-5) |
 | `HardeningSelfCheck.cpp` | Verifies that hardening controls are active; aborts if a required control failed |
 | `ElfProbe.cpp` | Checks ELF binary properties (PIE, stack canaries, RELRO, NX) at startup |
-| `FileMetadataSupport.cpp` | Safe file metadata helpers that avoid TOCTOU races |
+| `FileMetadataSupport.cpp` | Safe file metadata helpers that avoid TOCTOU races, and the one secret-file reader, which logs each load (ADR-0888) |
 
 ## Security rules — non-negotiable
 
@@ -97,6 +97,24 @@ This module is security-critical. Changes here affect the server's attack surfac
    `exec` or before its own filter, must be on main's list. Test a spawn path with main's filter installed, never only
    without it. The decoder has no `newfstatat` or `statx` (ADR-0643): a filter cannot read
    a path, so only `fstat` is safe.
+
+11. **Nothing read at run time turns the runtime hardening plan off (CASA 6.2.1,
+    [ADR-0884](../../docs/adr/0884-only-a-test-executable-can-leave-its-process-unhardened.md)).** No environment
+    variable, config key or argument may skip `apply_runtime_hardening_controls` or the seccomp filter in
+    `merovingian-server` or a worker. The only way to leave a process unhardened is
+    `homeserver::test_only_leave_process_unhardened()`, which only `tests/support/UnhardenedTestProcess.cpp` calls and
+    which `main.cpp` refuses to run with. `hardening-opt-out-tooling` fails if a production source names the old
+    `MEROVINGIAN_TEST_DISABLE_HARDENING` or calls the seam. A test that needs a hardened process spawns the real binary
+    (`tests/integration/test_server_startup_hardening_flow.cpp`) or forks a child.
+12. **Every secret file is read through `read_secure_secret_file` or `read_secure_secret_line`, with its name**
+   (CASA 6.7.1, ADR-0888). They open with `O_NOFOLLOW`, require a regular file owned by the effective UID with mode
+   `0400` and a size bound on the opened descriptor, read into a locked `SecretBuffer`, and log `secret_file.loaded`
+   (`secret_files` module: `name`, `path`, `change`) on success. `name` is the configuration key or flag that names
+   the file, never a value from the file. Never read a secret with `std::ifstream`, `fopen` or a raw `read` loop, and
+   never log a load from a caller: one line per read, from the reader, is the contract. A refused read logs nothing
+   here; the caller reports it. A new secret file also gets a check in `main.cpp` `validate_existing_secret_files`, a
+   path in `worker_landlock_secret_paths` (`LandlockHardening.cpp`) and a row in the user manual's secret file access
+   policy.
 
 ## Platform support
 

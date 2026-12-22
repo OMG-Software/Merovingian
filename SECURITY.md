@@ -30,6 +30,12 @@ Reports should include:
 - proof-of-concept if safe
 - suggested remediation if available
 
+## Security minimum
+
+All work meets or exceeds the App Defense Alliance's CASA specification (v2.1.1, on OWASP ASVS 4.0.3).
+[docs/casa-requirements.md](docs/casa-requirements.md) records how each requirement is met, the evidence, and
+every open gap. It is a self-assessment, not a certification.
+
 ## Security rules
 
 - No custom cryptography.

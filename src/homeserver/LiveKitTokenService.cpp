@@ -132,7 +132,8 @@ namespace
                                 std::string_view const room_id) -> std::optional<SignedToken>
     {
         // The secret is read for this token into locked memory that wipes itself, and is gone before the response.
-        auto const secret = platform::read_secure_secret_line(service.api_secret_file, max_livekit_secret_file_bytes);
+        auto const secret = platform::read_secure_secret_line("server.rtc.livekit.api_secret_file",
+                                                              service.api_secret_file, max_livekit_secret_file_bytes);
         auto const now = now_seconds();
         auto signed_token = std::optional<SignedToken>{};
         if (secret.has_value())

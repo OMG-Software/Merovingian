@@ -22,16 +22,14 @@ import re
 from pathlib import Path
 from urllib.parse import unquote
 
+# MkDocs puts this file's directory on sys.path while it imports the hooks.
+from markdown_links import URL_SCHEME, map_link_targets
+
 REPO_ROOT = Path(__file__).resolve().parents[1]
 CHANGELOG_PAGE = "changelog.md"
 SPEC_MIRROR = "docs/matrix-v1.19-spec/"
 SPEC_BASE = "https://spec.matrix.org/v1.19/"
 
-_FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-_CODE_SPAN = re.compile(r"(`+)(?:.+?)\1")
-_INLINE_TARGET = re.compile(r"(\]\(\s*)(<[^>]+>|[^)\s]+)")
-_REFERENCE_TARGET = re.compile(r"^( {0,3}\[[^\]]+\]:\s*)(<[^>]+>|\S+)")
-_URL_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 _PROJECT_VERSION = re.compile(r"project\(.*?\bversion:\s*'([^']+)'", re.DOTALL)
 
 
@@ -64,12 +62,10 @@ def _rewrite_target(
     repo_url: str,
     ref: str,
 ) -> str:
-    bracketed = target.startswith("<") and target.endswith(">")
-    raw = target[1:-1] if bracketed else target
-    if not raw or raw.startswith(("#", "/")) or _URL_SCHEME.match(raw):
+    if not target or target.startswith(("#", "/")) or URL_SCHEME.match(target):
         return target
 
-    path, hash_mark, fragment = raw.partition("#")
+    path, hash_mark, fragment = target.partition("#")
     anchor = hash_mark + fragment
     repo_path = posixpath.normpath(posixpath.join(origin_dir, unquote(path)))
     if repo_path == ".." or repo_path.startswith("../"):
@@ -80,13 +76,11 @@ def _rewrite_target(
         if docs_path in published:
             if origin_dir == "docs" or origin_dir.startswith("docs/"):
                 return target
-            relative = posixpath.relpath(docs_path, page_dir or ".")
-            return f"<{relative}{anchor}>" if bracketed else relative + anchor
+            return posixpath.relpath(docs_path, page_dir or ".") + anchor
 
     if repo_path.startswith(SPEC_MIRROR) and repo_path.endswith(".md"):
         if (repo_root / repo_path).is_file():
-            url = _spec_url(repo_path.removeprefix(SPEC_MIRROR), anchor)
-            return f"<{url}>" if bracketed else url
+            return _spec_url(repo_path.removeprefix(SPEC_MIRROR), anchor)
 
     location = repo_root / repo_path
     if location.is_file():
@@ -95,7 +89,7 @@ def _rewrite_target(
         url = f"{repo_url}/tree/{ref}/{repo_path}{anchor}"
     else:
         return target
-    return f"<{url}>" if bracketed else url
+    return url
 
 
 def rewrite_links(
@@ -116,9 +110,9 @@ def rewrite_links(
     Fenced code blocks and inline code spans are reproduced unchanged.
     """
 
-    def replace(match: re.Match[str]) -> str:
-        rewritten = _rewrite_target(
-            match.group(2),
+    def rewrite(target: str) -> str:
+        return _rewrite_target(
+            target,
             origin_dir=origin_dir,
             page_dir=page_dir,
             published=published,
@@ -126,32 +120,8 @@ def rewrite_links(
             repo_url=repo_url,
             ref=ref,
         )
-        return match.group(1) + rewritten
 
-    def rewrite_prose(line: str) -> str:
-        pieces = []
-        position = 0
-        for span in _CODE_SPAN.finditer(line):
-            pieces.append(_INLINE_TARGET.sub(replace, line[position : span.start()]))
-            pieces.append(span.group(0))
-            position = span.end()
-        pieces.append(_INLINE_TARGET.sub(replace, line[position:]))
-        return _REFERENCE_TARGET.sub(replace, "".join(pieces))
-
-    output = []
-    fence = ""
-    for line in markdown.splitlines(keepends=True):
-        opening = _FENCE.match(line)
-        if fence:
-            if opening and opening.group(1)[0] == fence[0] and len(opening.group(1)) >= len(fence):
-                fence = ""
-            output.append(line)
-        elif opening:
-            fence = opening.group(1)
-            output.append(line)
-        else:
-            output.append(rewrite_prose(line))
-    return "".join(output)
+    return map_link_targets(markdown, rewrite)
 
 
 # --- MkDocs event handlers ---------------------------------------------------
