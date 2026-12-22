@@ -1216,7 +1216,7 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
             {
                 {"reason",
                  "federation.worker.apply_hardening=false: the federation worker skips its own sandbox step and "
-                 "runs without its seccomp filter",
+                 "runs without its own seccomp filter",
                  false}
         },
             observability::LogEventSeverity::critical);
