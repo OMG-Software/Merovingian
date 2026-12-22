@@ -1238,7 +1238,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
     control, kept by the owner for local backends only, with each listed host logged at CRITICAL
     on start (ADR-0881);
   - LiveKit's room service at a loopback IP literal (`server.rtc.livekit.api_url`, ADR-0830);
-  - URL previews of `http` pages, which carry no credential (ADR-0213);
+  - URL previews of `http` pages, which carry no credential (ADR-0213), kept by the owner as CASA
+    exception E4 (ADR-0895);
   - PostgreSQL on a local socket or loopback address, since remote PostgreSQL needs
     `sslmode=verify-full`.
 

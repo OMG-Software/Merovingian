@@ -768,3 +768,4 @@
 * [0892 - A requirement met but for one owner-agreed case has the status Exception](0892-a-requirement-met-but-for-one-owner-agreed-case-has-the-status-exception.md)
 * [0893 - A mint purges only expired registration tokens](0893-a-mint-purges-only-expired-registration-tokens.md)
 * [0894 - The federation worker's hardening switch stays, as an owner-agreed exception, and is logged at CRITICAL](0894-the-federation-worker-hardening-switch-stays-as-an-owner-agreed-exception.md)
+* [0895 - Cleartext URL previews of `http` pages stay, as an owner-agreed exception](0895-cleartext-url-previews-stay-as-an-owner-agreed-exception.md)

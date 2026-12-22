@@ -288,7 +288,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The database docs give the schema as seven steps at version 7, and the capability tracker lists the CASA security
   minimum as `production-gated`: every CI run and release checks its document (ADR-0879).
 * The CASA document lists a weakness: the in-process capability drop ignores each capability it cannot drop, and only
-  the main process reads the set back. The packaged systemd unit empties the bounding set itself.
+  the main process refuses to start on the read-back. The packaged systemd unit empties the bounding set itself.
+* The CASA document records `http` URL previews as owner-agreed exception E4 under 4.1.1: with previews on, an
+  `http` page or image is fetched in cleartext, as before, and the switch table lists the setting (ADR-0895).
 
 ## Release notes
 
