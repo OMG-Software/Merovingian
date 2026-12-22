@@ -89,8 +89,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `listeners.admin.metrics_token_file`, and the sealed TOTP secret is bound to its SQL insert as a sensitive value.
 * The store refuses a registration token row whose expiry is more than 48 hours after its creation, at a mint and
   when the row is read back from the database (CASA 1.1.2).
-* CASA gap G9 is recorded: `federation.worker.apply_hardening=false` still turns off the worker's seccomp filter on
-  Linux in a release build; requirement 6.2.1 is a Gap until the owner chooses the fix.
+* `federation.worker.apply_hardening=false` is logged at CRITICAL on every start, by the main process and the worker.
+  CASA gap G9 closes as owner-agreed exception E3, and 6.2.1 becomes Exception (ADR-0894).
 * No answer of the admin listener carries a CORS header, for any origin: with `server.cors.allowed_origins` at its `*`
   default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
 * A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
@@ -311,7 +311,7 @@ now expire and are minted by an administrator on the admin listener (migration 0
 `security.registration.token_file` and delete the old token file, which is no longer read; until then the server logs
 `registration.token_file_ignored` at CRITICAL on every start (ADR-0891). At most 1024 unexpired registration tokens
 exist at once, used-up ones included: past that, a mint gets `409` until one expires or an administrator revokes one
-(ADR-0893).
+(ADR-0893). A server with `federation.worker.apply_hardening=false` now logs it at CRITICAL on every start (ADR-0894).
 
 # Version 1.1.2
 

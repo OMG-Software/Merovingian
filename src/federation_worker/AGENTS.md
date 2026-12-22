@@ -168,6 +168,9 @@ denies `execve`/`execveat` (`clone`/`clone3` stay allowed because the worker run
 `apply_worker_landlock()` sets `PR_SET_NO_NEW_PRIVS` on its own before `landlock_restrict_self()`, because it runs
 whether or not `apply_hardening` is on. On platforms with no in-process equivalent,
 `apply_worker_hardening()` fails closed — the worker refuses to start rather than run unsandboxed (ADR-0041).
+`federation.worker.apply_hardening=false` skips it on any platform; that is the owner-agreed CASA exception E3, logged
+at CRITICAL by both processes on every start (ADR-0894). Do not widen it, for example to Landlock, without the
+owner's agreement.
 ASan builds disable exit-time LeakSanitizer in the worker because the seccomp profile denies the `ptrace` it needs.
 
 The worker filter also denies `kill`, `tkill` and `setrlimit`, allows `tgkill` only on the worker's

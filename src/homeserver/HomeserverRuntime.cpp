@@ -1207,6 +1207,20 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         },
             observability::LogEventSeverity::critical);
     }
+    if (!opts.signing_disabled && config.security().federation.enabled && !config.federation_worker().apply_hardening)
+    {
+        // ADR-0894, CASA exception E3: the key stays for platforms with no worker sandbox (ADR-0041), and on Linux
+        // too, so the main process announces it on every start. The worker logs its own line as well.
+        log_diagnostic(
+            "federation.worker_hardening_disabled",
+            {
+                {"reason",
+                 "federation.worker.apply_hardening=false: the federation worker runs without its seccomp filter, "
+                 "capability drop and core-dump policy",
+                 false}
+        },
+            observability::LogEventSeverity::critical);
+    }
     if (auto const& password_policy = runtime.config.security().password_policy;
         password_policy.min_length < config::PasswordPolicyConfig{}.min_length ||
         !password_policy.require_character_classes)

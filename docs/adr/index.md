@@ -767,3 +767,4 @@
 * [0891 - The retired registration token-file key is ignored and announced at CRITICAL](0891-the-retired-registration-token-file-key-is-ignored-and-announced.md)
 * [0892 - A requirement met but for one owner-agreed case has the status Exception](0892-a-requirement-met-but-for-one-owner-agreed-case-has-the-status-exception.md)
 * [0893 - A mint purges only expired registration tokens](0893-a-mint-purges-only-expired-registration-tokens.md)
+* [0894 - The federation worker's hardening switch stays, as an owner-agreed exception, and is logged at CRITICAL](0894-the-federation-worker-hardening-switch-stays-as-an-owner-agreed-exception.md)

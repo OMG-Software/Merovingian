@@ -4,8 +4,9 @@
 // A setting that weakens the server is announced at CRITICAL every time the
 // server starts (ADR-0232, ADR-0236, ADR-0880): open registration, a password
 // policy weaker than the default, and each host application-service traffic may
-// reach in cleartext, and the retired registration token-file key (ADR-0891). A server
-// at its defaults announces none of them.
+// reach in cleartext, the retired registration token-file key (ADR-0891), and a
+// federation worker left without its hardening (ADR-0894). A server at its defaults
+// announces none of them.
 
 #include "../support/ConsoleLogCapture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
@@ -223,6 +224,65 @@ SCENARIO("The retired registration token file key is logged at CRITICAL on start
             {
                 REQUIRE(started.started);
                 REQUIRE_FALSE(capture.has_line("CRITICAL", "registration.token_file_ignored"));
+            }
+        }
+    }
+}
+
+SCENARIO("Turning off the federation worker's hardening is logged at CRITICAL on start",
+         "[homeserver][startup][security][federation][casa]")
+{
+    GIVEN("a federating server with federation.worker.apply_hardening=false")
+    {
+        auto config = config_with({}, {});
+        config.federation_worker().apply_hardening = false;
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("it announces the key once at CRITICAL, as exception E3 requires (ADR-0894)")
+            {
+                REQUIRE(started.started);
+                REQUIRE(lines_with(capture.text(), "CRITICAL", "federation.worker_hardening_disabled",
+                                   "apply_hardening=false") == 1U);
+            }
+        }
+    }
+
+    GIVEN("a server at its defaults")
+    {
+        auto const config = config_with({}, {});
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("nothing is announced")
+            {
+                REQUIRE(started.started);
+                REQUIRE_FALSE(capture.has_line("CRITICAL", "federation.worker_hardening_disabled"));
+            }
+        }
+    }
+
+    GIVEN("a non-federating server with the key off, which starts no worker")
+    {
+        auto config = config_with({}, {});
+        config.federation_worker().apply_hardening = false;
+        config.security().federation.enabled = false;
+
+        WHEN("it starts")
+        {
+            auto const capture = merovingian::tests::ConsoleLogCapture{};
+            auto started = merovingian::homeserver::start_client_server(config);
+
+            THEN("nothing is announced")
+            {
+                REQUIRE(started.started);
+                REQUIRE_FALSE(capture.has_line("CRITICAL", "federation.worker_hardening_disabled"));
             }
         }
     }
