@@ -1055,8 +1055,10 @@ as absent. A cookie that names no live session is deleted (`Max-Age=0`).
 (`ClientServerDispatchOptions::admin_listener`): the client listener answers these paths `404 route not found`, and
 the admin listener answers every other path `404`. The bind is a loopback address (cleartext allowed) or a private
 address with TLS, validated at config start (`observability::admin_surface_is_safe`), and the keys need a restart.
-Operator responses carry no CORS header. The client-server dispatcher routes the
-`/_merovingian/admin/` prefix to the local router **before** the general
+Operator responses carry no CORS header, whatever `server.cors.*` allows: `handle_client_server_request` removes every
+`Access-Control-*` header and `Vary: Origin` from each admin-listener answer, the 500s included, in the one place
+every answer passes, since the handlers and error paths add CORS headers where they answer. The client-server
+dispatcher routes the `/_merovingian/admin/` prefix to the local router **before** the general
 user-token gate, so `require_admin()` owns the auth outcome: 401
 `M_MISSING_TOKEN`/`M_UNKNOWN_TOKEN` for a missing or invalid token, 403
 `M_FORBIDDEN` for a valid token belonging to a non-admin user, and 403 `admin second factor required` for an

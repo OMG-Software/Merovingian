@@ -352,10 +352,13 @@ The table `observability::admin_routes()` is the only list of operator routes. A
 Operator routes are served only on the admin listener (`listeners.admin`, `HttpDispatchMode::admin`, ADR-0887).
 `handle_client_server_request` answers 404 `route not found` to `/_merovingian/admin/*` unless
 `ClientServerDispatchOptions::admin_listener` is set, and answers 404 to every other path, and to OPTIONS (no CORS
-preflight), when it is set. Both are answered before the rate limiter, as a CORS preflight is on the client listener;
-an undeclared operator path or method is rate limited first, so invented paths spend the admin allowance. Operator
-responses carry no CORS header. A scrape token (`scrape_auth_denied` in `LocalHttpRouter.cpp`) is accepted only for
-`GET /_merovingian/admin/health`, `/metrics` and `/media/metrics`; a new route never accepts it.
+preflight), when it is set. Both are answered before the rate limiter, as a CORS preflight is on the client listener; an
+undeclared operator path or method is rate limited first, so invented paths spend the admin allowance. Operator
+responses carry no CORS header: `handle_client_server_request` removes every `Access-Control-*` header and
+`Vary: Origin` from each admin-listener answer (`remove_cors_headers`), so do not add a per-route or per-path check for
+it, and do not bypass that function on the admin listener. A scrape token (`scrape_auth_denied` in
+`LocalHttpRouter.cpp`) is accepted only for `GET /_merovingian/admin/health`, `/metrics` and `/media/metrics`; a new
+route never accepts it.
 
 The operator surface answers errors with a plain-text line and results with JSON (`OperatorReply`, no Matrix `errcode`).
 Put the logic in `OperatorAdmin.cpp`, taking `HomeserverRuntime&`: it runs under `runtime.mutex` and must not make a
