@@ -8,14 +8,16 @@
 //   - a restricted child is shown to a user who meets one of its allow conditions
 //   - the federation hierarchy answers a restricted room only to a server that has
 //     a user joined to an allowed room, and lists what it withholds as inaccessible
+//   - the rooms an allow list names are read once each for a request, and only as many entries count as for a join
 
 #include "../support/JsonTestSupport.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/homeserver/RestrictedJoin.hpp"
+#include "merovingian/homeserver/SpaceHierarchy.hpp"
 #include "merovingian/homeserver/SpaceHierarchyRequest.hpp"
 #include "merovingian/homeserver/SpaceHierarchyResult.hpp"
-#include "merovingian/homeserver/SpaceHierarchy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -436,6 +438,221 @@ SCENARIO("the federation hierarchy shows a room to a server that already has a u
             {
                 REQUIRE_FALSE(for_resident.empty());
                 REQUIRE(for_stranger.empty());
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// `entries` equal conditions that name one room.
+[[nodiscard]] auto allow_list_of(std::string_view room_id, std::size_t entries) -> std::string
+{
+    auto rules = std::string{R"({"join_rule":"restricted","allow":[)"};
+    for (auto entry = std::size_t{0U}; entry < entries; ++entry)
+    {
+        rules += (entry == 0U ? "" : ",") + std::string{R"({"type":"m.room_membership","room_id":")"} +
+                 std::string{room_id} + R"("})";
+    }
+    return rules + "]}";
+}
+
+// A member event near the 64 KiB event limit.
+auto add_padded_leave(merovingian::database::PersistentStore& store, std::string_view room_id, std::string_view user_id)
+    -> void
+{
+    add_state_event(store, room_id, user_id, "m.room.member", user_id,
+                    R"({"membership":"leave","x":")" + std::string(60'000U, 'x') + R"("})");
+}
+
+constexpr auto named_room = std::string_view{"!named:example.org"};
+
+// A public space with `children` rooms, each restricted by 700 entries that name one room.
+[[nodiscard]] auto setup_repeated_allow_list(std::size_t children) -> merovingian::homeserver::HomeserverRuntime
+{
+    auto runtime = merovingian::homeserver::HomeserverRuntime{};
+    auto& store = runtime.database.persistent_store;
+    add_room(store, "!space:example.org", "@alice:example.org", R"({"type":"m.space","room_version":"10"})",
+             R"({"join_rule":"public"})");
+    add_room(store, named_room, "@alice:example.org", R"({"room_version":"10"})", R"({"join_rule":"invite"})");
+    for (auto position = std::size_t{0U}; position < children; ++position)
+    {
+        auto const child = "!restricted" + std::to_string(position) + ":example.org";
+        add_room(store, child, "@alice:example.org", R"({"room_version":"10"})", allow_list_of(named_room, 700U));
+        add_child_link(store, "!space:example.org", child, false);
+    }
+    return runtime;
+}
+
+} // namespace
+
+// Spec: Matrix Client-Server API v1.19, GET /_matrix/client/v1/rooms/{roomId}/hierarchy, 200 `rooms`: a room whose join
+// rules are `restricted` is returned "provided the user meets one of the specified conditions". The list is room state
+// another user or server writes, so judging it must not cost one read for each entry (ADR-0185, ADR-0902).
+SCENARIO("a join rule that names one room many times is judged by one read of the user's membership there",
+         "[homeserver][space-hierarchy][restricted][allow-list]")
+{
+    GIVEN("five rooms restricted by 700 equal entries, and bob's large leave event in the room they name")
+    {
+        auto runtime = setup_repeated_allow_list(5U);
+        auto& store = runtime.database.persistent_store;
+        add_padded_leave(store, named_room, "@bob:example.org");
+        merovingian::database::rebuild_state_index(store);
+        auto const rows_before = store.state_rows_examined.value();
+
+        WHEN("bob asks for the space")
+        {
+            auto const request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("no restricted room is listed, and his membership was read once for all of them")
+            {
+                REQUIRE(room_ids_of(result) == std::vector<std::string>{"!space:example.org"});
+                // One lookup for each of 3,500 entries would be 3,500 rows more.
+                REQUIRE(store.state_rows_examined.value() - rows_before < 100U);
+                // Five join rules of about 45 KB, one member event of 60 KB, and small events.
+                REQUIRE(result.state_bytes_read > 60'000U);
+                REQUIRE(result.state_bytes_read < 5U * 50'000U + 70'000U);
+            }
+        }
+
+        WHEN("bob asks for the summary of one of them")
+        {
+            auto const result = merovingian::homeserver::handle_client_room_summary(
+                runtime, "@bob:example.org", "!restricted0:example.org", {}, "client");
+
+            THEN("he is refused after one read of his membership")
+            {
+                REQUIRE(result.status == 404U);
+                REQUIRE(store.state_rows_examined.value() - rows_before < 20U);
+                REQUIRE(result.state_bytes_read < 50'000U + 70'000U);
+            }
+        }
+
+        WHEN("bob joins the named room and asks again")
+        {
+            add_member(store, named_room, "@bob:example.org");
+            auto const request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("he sees every restricted room")
+            {
+                REQUIRE(room_ids_of(result).size() == 6U);
+            }
+        }
+    }
+}
+
+SCENARIO("a peer's answer judges a repeated join rule by one read of each of the peer's members",
+         "[homeserver][space-hierarchy][federation][restricted][allow-list]")
+{
+    GIVEN("a room restricted by 700 equal entries, and eight users of a server who left the room they name")
+    {
+        auto runtime = setup_repeated_allow_list(1U);
+        auto& store = runtime.database.persistent_store;
+        for (auto position = 0; position < 8; ++position)
+        {
+            add_padded_leave(store, named_room, "@left" + std::to_string(position) + ":remote.example.org");
+        }
+
+        WHEN("that server asks for the restricted room")
+        {
+            merovingian::database::rebuild_state_index(store);
+            auto const rows_before = store.state_rows_examined.value();
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!restricted0:example.org", false, "remote.example.org");
+
+            THEN("it is refused, and each leave event was read once")
+            {
+                REQUIRE(result.status == 404U);
+                REQUIRE(result.body.empty());
+                REQUIRE(store.state_rows_examined.value() - rows_before < 100U);
+                REQUIRE(result.state_bytes_read > 8U * 60'000U);
+                REQUIRE(result.state_bytes_read < 9U * 65'536U);
+            }
+        }
+
+        WHEN("a ninth user of that server is joined to the named room")
+        {
+            add_member(store, named_room, "@joined:remote.example.org");
+            merovingian::database::rebuild_state_index(store);
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!restricted0:example.org", false, "remote.example.org");
+
+            THEN("the room is described to that server")
+            {
+                REQUIRE(result.status == 200U);
+            }
+        }
+
+        WHEN("forty users have left and the membership table names the one who is joined")
+        {
+            for (auto position = 8; position < 40; ++position)
+            {
+                add_padded_leave(store, named_room, "@left" + std::to_string(position) + ":remote.example.org");
+            }
+            add_member(store, named_room, "@joined:remote.example.org");
+            store.memberships.push_back({std::string{named_room}, "@joined:remote.example.org", "join", 1U});
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!restricted0:example.org", false, "remote.example.org");
+
+            THEN("the joined user is read first, so the users who left cannot use up the budget")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.state_bytes_read < 2U * 65'536U);
+            }
+        }
+
+        WHEN("the membership table says a user is joined and the room's state says they left")
+        {
+            store.memberships.push_back({std::string{named_room}, "@left0:remote.example.org", "join", 1U});
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!restricted0:example.org", false, "remote.example.org");
+
+            THEN("the state decides and the server is refused")
+            {
+                REQUIRE(result.status == 404U);
+            }
+        }
+    }
+}
+
+SCENARIO("the hierarchy judges a restricted room by the same entries as a join",
+         "[homeserver][space-hierarchy][restricted][allow-list]")
+{
+    GIVEN("two rooms whose join rules name bob's room as entry 32 and as entry 33")
+    {
+        auto runtime = setup_restricted_runtime();
+        auto& store = runtime.database.persistent_store;
+        auto const rules_with_last_entry = [](std::size_t position) {
+            auto rules = std::string{R"({"join_rule":"restricted","allow":[)"};
+            for (auto entry = std::size_t{1U}; entry < position; ++entry)
+            {
+                rules +=
+                    R"({"type":"m.room_membership","room_id":"!other)" + std::to_string(entry) + R"(:example.org"},)";
+            }
+            return rules + R"({"type":"m.room_membership","room_id":"!bobs:example.org"}]})";
+        };
+        static_assert(merovingian::homeserver::max_restricted_join_conditions == 32U);
+        add_room(store, "!bobs:example.org", "@bob:example.org", "{}", R"({"join_rule":"invite"})");
+        add_room(store, "!judged:example.org", "@alice:example.org", "{}", rules_with_last_entry(32U));
+        add_room(store, "!past:example.org", "@alice:example.org", "{}", rules_with_last_entry(33U));
+        add_child_link(store, "!space:example.org", "!judged:example.org", false);
+        add_child_link(store, "!space:example.org", "!past:example.org", false);
+
+        WHEN("bob asks for the space")
+        {
+            auto const request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            auto const ids = room_ids_of(
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request));
+
+            THEN("the first is listed and the second is not, as he could join the first only")
+            {
+                REQUIRE(contains(ids, "!judged:example.org"));
+                REQUIRE_FALSE(contains(ids, "!past:example.org"));
             }
         }
     }

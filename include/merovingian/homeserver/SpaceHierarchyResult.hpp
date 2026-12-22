@@ -18,6 +18,9 @@ struct SpaceHierarchyResult final
     // The rooms the walk looked at to answer (ADR-0345): bounded by the page asked for and by
     // `max_hierarchy_walk_visits`, never by the size of the space.
     std::size_t rooms_visited{0U};
+    // The bytes of stored events and remote answers parsed to answer, for tests (ADR-0902): bounded by
+    // `max_hierarchy_state_bytes` and one read that may cost more than is left of it.
+    std::size_t state_bytes_read{0U};
 };
 
 } // namespace merovingian::homeserver

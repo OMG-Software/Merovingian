@@ -71,6 +71,15 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* `GET /hierarchy`, `GET /room_summary` and the federation hierarchy answer parse at most 1 MiB of stored events for a
+  request and keep only the text of the answer; 200 large links took 470 MiB, and a few requests ended the server
+  (ADR-0902).
+* A `/hierarchy` page ends when that budget is used up, or when it may ask other servers for no more rooms; its
+  `next_batch` names a place in the space tree, so no page reads the ones before it again (ADR-0902).
+* A restricted room in a space or a room summary is judged by the first 32 entries of its join rule, as a join is, and
+  each named room is read once for a request; 20 rooms of 700 equal entries held the server for 38 s (ADR-0902).
+* A federation hierarchy answer lists a space's links smallest first within the budget, and does not call a child it
+  left out inaccessible (ADR-0902).
 * Administrator authority needs a TOTP step-up of the session, at `POST /_merovingian/admin/mfa`, for 15 minutes;
   secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
 * The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default

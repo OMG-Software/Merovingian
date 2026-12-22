@@ -37,11 +37,16 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/core/QueryParams.hpp"
+#include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
+#include "merovingian/homeserver/RuntimeMutex.hpp"
+#include "merovingian/homeserver/SpaceHierarchy.hpp"
+#include "merovingian/homeserver/SpaceHierarchyRequest.hpp"
+#include "merovingian/homeserver/SpaceHierarchyResult.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
@@ -51,7 +56,9 @@
 #include <sodium.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -512,6 +519,405 @@ SCENARIO("A space on another server is walked and its children are not asked for
             AND_THEN("a room the remote server listed but no space links to is not shown")
             {
                 REQUIRE_FALSE(contains(room_ids(response), "!smuggled:remote.example.org"));
+            }
+        }
+    }
+}
+
+// Spec: `from` is "A pagination token from a previous result". The token names the next room and its servers, so a page
+// that starts inside a remote space asks for that room only, and for the space when it goes on after it (ADR-0902).
+SCENARIO("Paging goes on inside a space on another server", "[integration][space-hierarchy][federation][pagination]")
+{
+    GIVEN("alice's space links to a remote space that links to two rooms on that server")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        link_child(runtime, alice, space, "!remotespace:remote.example.org");
+
+        auto const link = [](std::string_view child) {
+            return R"({"content":{"via":["remote.example.org"]},"origin_server_ts":1,"sender":"@r:remote.example.org",)"
+                   R"("state_key":")" +
+                   std::string{child} + R"(","type":"m.space.child"})";
+        };
+        auto const remote_space =
+            summary_json("!remotespace:remote.example.org", "public", false,
+                         R"("room_type":"m.space","children_state":[)" + link("!first:remote.example.org") + "," +
+                             link("!second:remote.example.org") + "]");
+        auto const answer =
+            hierarchy_response(remote_space, "[" + summary_json("!first:remote.example.org", "public", false) + "," +
+                                                 summary_json("!second:remote.example.org", "public", false) + "]");
+
+        WHEN("alice follows the tree one room at a time")
+        {
+            auto remote = RemoteServer{
+                runtime,
+                {{"remotespace", answer},
+                  {"first", hierarchy_response(summary_json("!first:remote.example.org", "public", false))},
+                  {"remotespace", answer}}
+            };
+            auto listed = std::vector<std::string>{};
+            auto query = std::string{"?limit=1"};
+            for (auto page = 0; page < 6; ++page)
+            {
+                auto const response = hierarchy(runtime, alice, space, query);
+                for (auto& id : room_ids(response))
+                {
+                    listed.push_back(std::move(id));
+                }
+                auto const body = parse_object(response.body);
+                auto const* next = string_member(body, "next_batch");
+                if (next == nullptr)
+                {
+                    break;
+                }
+                query = "?limit=1&from=" + merovingian::core::percent_encode_path_component(*next);
+            }
+            auto const& seen = remote.finish();
+
+            THEN("each room is listed once, in the order of the tree")
+            {
+                REQUIRE(listed == std::vector<std::string>{space, "!remotespace:remote.example.org",
+                                                           "!first:remote.example.org", "!second:remote.example.org"});
+                REQUIRE(seen.size() == 3U);
+            }
+        }
+    }
+}
+
+// One answer may cost more than the budget has left, or no page could get past a large one. The spaces above it are not
+// asked for again, so that is one answer for a request at any depth (ADR-0902).
+SCENARIO("A page reads one oversized remote answer at most, however deep in remote spaces it starts",
+         "[integration][space-hierarchy][federation][byte-budget]")
+{
+    GIVEN("alice's space leads to four remote spaces, each in the one before, that answer with 1.9 MB each")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        auto const remote_id = [](int level) {
+            return "!level" + std::to_string(level) + "z:remote.example.org";
+        };
+        link_child(runtime, alice, space, remote_id(1));
+
+        constexpr auto levels = 4;
+        auto const answer = [&remote_id](int level) {
+            auto const link = R"({"content":{"via":["remote.example.org"]},"origin_server_ts":1,)"
+                              R"("sender":"@r:remote.example.org","type":"m.space.child","state_key":")" +
+                              remote_id(level + 1) + R"("})";
+            return std::pair{"level" + std::to_string(level) + "z",
+                             hierarchy_response(summary_json(remote_id(level), "public", false,
+                                                             R"("room_type":"m.space","children_state":[)" +
+                                                                 (level < levels ? link : "") + R"(],"x":")" +
+                                                                 std::string(1'900'000U, 'x') + R"(")"))};
+        };
+
+        WHEN("a token says that links are left in every space above the last one")
+        {
+            // The last space is read, and the one above it is asked for and refused. None of the others is asked for.
+            auto remote = RemoteServer{
+                runtime, {answer(levels), answer(levels - 1)}
+            };
+            auto stack = R"({"room_id":")" + space + R"(","via":[],"link":0})";
+            for (auto level = 1; level < levels; ++level)
+            {
+                stack += R"(,{"room_id":")" + remote_id(level) + R"(","via":["remote.example.org"],"link":0})";
+            }
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{space};
+            request.max_depth = 10U;
+            request.client_key = std::string{client_address};
+            request.from = merovingian::crypto::base64_urlsafe_encode(
+                R"({"max_depth":10,"room_id":")" + space + R"(","spaces":"","suggested_only":false,"visits":0,"at":)" +
+                R"({"room_id":")" + remote_id(levels) + R"(","via":["remote.example.org"]},"stack":[)" + stack + "]}");
+            auto const guard = merovingian::homeserver::RuntimeLock{runtime.homeserver.mutex};
+            auto const result = merovingian::homeserver::handle_client_space_hierarchy(runtime.homeserver,
+                                                                                       "@alice:example.org", request);
+
+            THEN("one answer is read, and the page ends there")
+            {
+                REQUIRE(room_ids({result.status, result.body}) == std::vector<std::string>{remote_id(levels)});
+                REQUIRE(result.state_bytes_read > 1'900'000U);
+                REQUIRE(result.state_bytes_read < 2U * 1'900'000U);
+                REQUIRE(result.body.find("next_batch") != std::string::npos);
+                REQUIRE(remote.finish().size() == 2U);
+            }
+        }
+
+        WHEN("alice follows the tree")
+        {
+            // Each answer is refused by the page before, and read by the page that starts at it.
+            auto responses = std::vector<std::pair<std::string, std::string>>{};
+            for (auto level = 1; level <= levels; ++level)
+            {
+                responses.push_back(answer(level));
+                responses.push_back(answer(level));
+            }
+            auto remote = RemoteServer{runtime, std::move(responses)};
+            auto listed = std::vector<std::string>{};
+            auto most_bytes = std::size_t{0U};
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{space};
+            request.max_depth = 10U;
+            request.client_key = std::string{client_address};
+            for (auto page = 0; page < 10; ++page)
+            {
+                auto const result = std::invoke([&] {
+                    auto const guard = merovingian::homeserver::RuntimeLock{runtime.homeserver.mutex};
+                    return merovingian::homeserver::handle_client_space_hierarchy(runtime.homeserver,
+                                                                                  "@alice:example.org", request);
+                });
+                most_bytes = std::max(most_bytes, result.state_bytes_read);
+                for (auto& id : room_ids({result.status, result.body}))
+                {
+                    listed.push_back(std::move(id));
+                }
+                auto const body = parse_object(result.body);
+                auto const* next = string_member(body, "next_batch");
+                if (next == nullptr)
+                {
+                    break;
+                }
+                request.from = *next;
+            }
+
+            THEN("no page reads two of the answers, and every space is listed once")
+            {
+                REQUIRE(most_bytes > 1'900'000U);
+                REQUIRE(most_bytes < 2U * 1'900'000U);
+                REQUIRE(listed ==
+                        std::vector<std::string>{space, remote_id(1), remote_id(2), remote_id(3), remote_id(4)});
+                REQUIRE(remote.finish().size() == 2U * levels);
+            }
+        }
+    }
+}
+
+// The outbound requests of one page are limited (ADR-0260): what is past the limit is for the next page.
+SCENARIO("Rooms past the remote requests of one page are on the next page",
+         "[integration][space-hierarchy][federation][pagination]")
+{
+    GIVEN("alice's space links to a remote space with 30 rooms it says nothing about")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        link_child(runtime, alice, space, "!rootz:remote.example.org");
+
+        auto links = std::string{};
+        auto responses = std::vector<std::pair<std::string, std::string>>{};
+        for (auto child = 0; child < 30; ++child)
+        {
+            auto const id = "!kid" + std::to_string(child) + "z:remote.example.org";
+            links +=
+                (child == 0 ? "" : ",") + (R"({"content":{"via":["remote.example.org"]},"origin_server_ts":1,)"
+                                           R"("sender":"@r:remote.example.org","type":"m.space.child","state_key":")" +
+                                           id + R"("})");
+            responses.emplace_back("kid" + std::to_string(child) + "z",
+                                   hierarchy_response(summary_json(id, "public", false)));
+        }
+        auto const root = hierarchy_response(summary_json("!rootz:remote.example.org", "public", false,
+                                                          R"("room_type":"m.space","children_state":[)" + links + "]"));
+        // Once for each of the two pages.
+        responses.emplace_back("rootz", root);
+        responses.emplace_back("rootz", root);
+
+        WHEN("alice follows the tree")
+        {
+            auto remote = RemoteServer{runtime, std::move(responses)};
+            auto listed = std::vector<std::string>{};
+            auto query = std::string{};
+            for (auto page = 0; page < 4; ++page)
+            {
+                auto const response = hierarchy(runtime, alice, space, query);
+                for (auto& id : room_ids(response))
+                {
+                    listed.push_back(std::move(id));
+                }
+                auto const body = parse_object(response.body);
+                auto const* next = string_member(body, "next_batch");
+                if (next == nullptr)
+                {
+                    break;
+                }
+                query = "?from=" + merovingian::core::percent_encode_path_component(*next);
+            }
+
+            THEN("all 32 rooms are listed, each once")
+            {
+                REQUIRE(listed.size() == 32U);
+                std::ranges::sort(listed);
+                REQUIRE(std::ranges::adjacent_find(listed) == listed.end());
+                REQUIRE(remote.finish().size() == 32U);
+            }
+        }
+    }
+}
+
+// A room can be known only from the answer about its parent, so a page that starts at it asks that server (ADR-0902).
+SCENARIO("A page that starts at a described room asks the server that described it",
+         "[integration][space-hierarchy][federation][pagination]")
+{
+    GIVEN("alice's space links to a remote space whose links name only a server that is gone")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        runtime.homeserver.test_forced_outbound_resolution["dead.example.org"] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{"localhost", 1U, {"127.0.0.1"}, {}};
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        link_child(runtime, alice, space, "!rootz:remote.example.org");
+
+        auto const kid = [](int position) {
+            return "!kid" + std::to_string(position) + "z:gone.example.org";
+        };
+        auto links = std::string{};
+        auto kids = std::string{};
+        for (auto position = 0; position < 10; ++position)
+        {
+            auto const comma = std::string{position == 0 ? "" : ","};
+            links += comma + (R"({"content":{"via":["dead.example.org"]},"origin_server_ts":1,)"
+                              R"("sender":"@r:remote.example.org","type":"m.space.child","state_key":")" +
+                              kid(position) + R"("})");
+            kids += comma + summary_json(kid(position), "public", false);
+        }
+        auto const root =
+            std::pair{std::string{"rootz"},
+                      hierarchy_response(summary_json("!rootz:remote.example.org", "public", false,
+                                                      R"("room_type":"m.space","children_state":[)" + links + "]"),
+                                         "[" + kids + "]")};
+        auto const about = [&kid](int position) {
+            return std::pair{"kid" + std::to_string(position) + "z",
+                             hierarchy_response(summary_json(kid(position), "public", false))};
+        };
+
+        WHEN("alice follows the tree three rooms at a time")
+        {
+            // Pages two to four start at the rooms 1, 4 and 7, and go on in the remote space.
+            auto remote = RemoteServer{
+                runtime, {root, about(1), root, about(4), root, about(7), root}
+            };
+            auto listed = std::vector<std::string>{};
+            auto query = std::string{"?limit=3"};
+            for (auto page = 0; page < 8; ++page)
+            {
+                auto const response = hierarchy(runtime, alice, space, query);
+                for (auto& id : room_ids(response))
+                {
+                    listed.push_back(std::move(id));
+                }
+                auto const body = parse_object(response.body);
+                auto const* next = string_member(body, "next_batch");
+                if (next == nullptr)
+                {
+                    break;
+                }
+                query = "?limit=3&from=" + merovingian::core::percent_encode_path_component(*next);
+            }
+
+            THEN("all twelve rooms are listed, each once")
+            {
+                REQUIRE(listed.size() == 12U);
+                std::ranges::sort(listed);
+                REQUIRE(std::ranges::adjacent_find(listed) == listed.end());
+            }
+        }
+    }
+}
+
+// Spec: a `restricted` room is shown "provided the user meets one of the specified conditions". An answer larger than
+// the budget must leave enough of it to find that out (ADR-0902).
+SCENARIO("A large remote answer leaves enough of the budget to check who may see the room",
+         "[integration][space-hierarchy][room-summary][federation][byte-budget]")
+{
+    GIVEN("a remote room restricted to members of alice's space, whose server answers with 1.1 MB")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const bob = register_user(runtime, "bob");
+        auto const space = create_space(runtime, alice);
+        auto const answer =
+            std::pair{std::string{"remoteroom"},
+                      hierarchy_response(summary_json("!remoteroom:remote.example.org", "restricted", false,
+                                                      R"("allowed_room_ids":[")" + space + R"("],"x":")" +
+                                                          std::string(1'100'000U, 'x') + R"(")"))};
+        auto const summary = "/_matrix/client/v1/room_summary/" +
+                             merovingian::core::percent_encode_path_component("!remoteroom:remote.example.org") +
+                             "?via=remote.example.org";
+
+        WHEN("alice, who is in the space, and bob, who is not, ask for its summary")
+        {
+            auto remote = RemoteServer{
+                runtime, {answer, answer}
+            };
+            auto const to_alice = request(runtime, "GET", summary, alice);
+            auto const to_bob = request(runtime, "GET", summary, bob);
+
+            THEN("only alice gets it")
+            {
+                REQUIRE(to_alice.status == 200U);
+                REQUIRE(to_bob.status == 404U);
+            }
+        }
+
+        WHEN("alice follows her space, which links to it")
+        {
+            link_child(runtime, alice, space, "!remoteroom:remote.example.org");
+            auto remote = RemoteServer{
+                runtime, {answer, answer}
+            };
+            auto const first = hierarchy(runtime, alice, space);
+            auto const body = parse_object(first.body);
+            auto const* next = string_member(body, "next_batch");
+            REQUIRE(next != nullptr);
+            auto const second =
+                hierarchy(runtime, alice, space, "?from=" + merovingian::core::percent_encode_path_component(*next));
+
+            THEN("the room is on the page that can read the answer")
+            {
+                REQUIRE(room_ids(second) == std::vector<std::string>{"!remoteroom:remote.example.org"});
+            }
+        }
+    }
+}
+
+// An answer is read into memory whole, so its size is capped (ADR-0902).
+SCENARIO("A remote hierarchy answer over the cap is not used", "[integration][space-hierarchy][federation]")
+{
+    GIVEN("alice's space links to a remote room whose server answers with 3 MiB")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        link_child(runtime, alice, space, "!remoteroom:remote.example.org");
+        auto const answer =
+            hierarchy_response(summary_json("!remoteroom:remote.example.org", "public", false,
+                                            R"("x":")" + std::string(3U * 1024U * 1024U, 'x') + R"(")"));
+
+        WHEN("alice asks for the hierarchy")
+        {
+            auto remote = RemoteServer{runtime, {{"remoteroom", answer}}};
+            auto const response = hierarchy(runtime, alice, space);
+            std::ignore = remote.finish();
+
+            THEN("her own space is answered without that room")
+            {
+                REQUIRE(room_ids(response) == std::vector<std::string>{space});
             }
         }
     }

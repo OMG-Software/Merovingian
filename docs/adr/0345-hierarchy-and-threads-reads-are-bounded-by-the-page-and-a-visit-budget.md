@@ -4,6 +4,10 @@
 * Deciders: James Chapman
 * Date: 2026-11-03
 
+Amended 2026-12-22 by [ADR-0902](0902-a-hierarchy-request-parses-1-mib-and-its-token-names-a-place-in-the-tree.md): the
+`/hierarchy` token names a place in the tree, not an offset, so a page no longer walks from the root again; a page also ends
+when its byte budget is used up. The 4096 rooms count over all pages of a walk.
+
 Technical Story: security audit run-2, F-32 (`GET /hierarchy`) and F-33 (`GET /threads`)
 
 ## Context and Problem Statement

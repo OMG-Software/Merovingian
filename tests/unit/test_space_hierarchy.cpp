@@ -7,24 +7,31 @@
 //   - Client GET /_matrix/client/v1/rooms/{roomId}/hierarchy (module handler)
 //   - Federation GET /_matrix/federation/v1/hierarchy/{roomId} response builder
 //   - Depth-first traversal, pagination tokens, suggested_only filter, max_depth
+//   - The byte budget of a request (ADR-0902), and that paging still reaches every room and link
 
 #include "../support/JsonTestSupport.hpp"
+#include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/homeserver/SpaceHierarchy.hpp"
 #include "merovingian/homeserver/SpaceHierarchyRequest.hpp"
 #include "merovingian/homeserver/SpaceHierarchyResult.hpp"
-#include "merovingian/homeserver/SpaceHierarchy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <catch2/generators/catch_generators_range.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace canonicaljson = merovingian::canonicaljson;
@@ -526,6 +533,786 @@ SCENARIO("A hierarchy page walks only as far as the page reaches", "[homeserver]
                     REQUIRE(second.status == 400U);
                     REQUIRE(second.body.find("M_INVALID_PARAM") != std::string::npos);
                 }
+            }
+        }
+    }
+}
+
+namespace
+{
+
+constexpr auto tree_owner = std::string_view{"@alice:example.org"};
+
+auto add_tree_state(merovingian::database::PersistentStore& store, std::string const& room_id,
+                    std::string_view event_type, std::string const& state_key, std::string const& content) -> void
+{
+    auto const event_id = "$" + std::to_string(store.events.size()) + "-tree";
+    append_event(store, event_id, room_id, tree_owner, 1'000, event_type, content);
+    append_state(store, room_id, event_type, state_key, event_id);
+}
+
+auto add_tree_room(merovingian::database::PersistentStore& store, std::string const& room_id, bool space,
+                   std::string_view join_rule = "public") -> void
+{
+    store.rooms.push_back({room_id, std::string{tree_owner}});
+    add_tree_state(store, room_id, "m.room.create", {}, space ? R"({"type":"m.space"})" : "{}");
+    add_tree_state(store, room_id, "m.room.join_rules", {}, R"({"join_rule":")" + std::string{join_rule} + R"("})");
+}
+
+auto add_tree_link(merovingian::database::PersistentStore& store, std::string const& space, std::string const& child,
+                   std::size_t padding = 0U) -> void
+{
+    add_tree_state(store, space, "m.space.child", child,
+                   R"({"via":["example.org"])" +
+                       (padding == 0U ? std::string{} : R"(,"x":")" + std::string(padding, 'x') + R"(")") + "}");
+}
+
+[[nodiscard]] auto links_of(canonicaljson::Object const& room) -> std::vector<std::string>
+{
+    auto keys = std::vector<std::string>{};
+    auto const* links = merovingian::tests::object_member_as_array(room, "children_state");
+    REQUIRE(links != nullptr);
+    for (auto const& link : *links)
+    {
+        auto const* event = std::get_if<canonicaljson::Object>(&link.storage());
+        REQUIRE(event != nullptr);
+        keys.push_back(*merovingian::tests::string_member(*event, "state_key"));
+    }
+    return keys;
+}
+
+// Every page of a walk, followed to its end.
+struct FollowedPages final
+{
+    // How often each room was listed.
+    std::map<std::string, std::size_t> listed{};
+    // The links of each room, over all its chunks.
+    std::map<std::string, std::set<std::string>> links{};
+    std::size_t pages{0U};
+    std::size_t most_state_bytes{0U};
+    std::size_t largest_body{0U};
+    std::size_t most_rows_examined{0U};
+    // The longest `next_batch`, with its padding percent-encoded.
+    std::size_t longest_token{0U};
+    // Every `next_batch`, decoded.
+    std::vector<std::string> tokens{};
+};
+
+[[nodiscard]] auto follow_pages(merovingian::homeserver::HomeserverRuntime& runtime,
+                                merovingian::homeserver::SpaceHierarchyRequest request, std::string_view user_id,
+                                std::size_t most_pages) -> FollowedPages
+{
+    auto followed = FollowedPages{};
+    while (true)
+    {
+        auto const& rows = runtime.database.persistent_store.state_rows_examined;
+        auto const rows_before = rows.value();
+        auto const page = merovingian::homeserver::handle_client_space_hierarchy(runtime, user_id, request);
+        REQUIRE(page.status == 200U);
+        ++followed.pages;
+        followed.most_rows_examined = std::max(followed.most_rows_examined, rows.value() - rows_before);
+        followed.most_state_bytes = std::max(followed.most_state_bytes, page.state_bytes_read);
+        followed.largest_body = std::max(followed.largest_body, page.body.size());
+        auto const body = merovingian::tests::parse_object(page.body);
+        for (auto const& room : *merovingian::tests::object_member_as_array(body, "rooms"))
+        {
+            auto const& object = std::get<canonicaljson::Object>(room.storage());
+            auto const& room_id = *merovingian::tests::string_member(object, "room_id");
+            ++followed.listed[room_id];
+            for (auto& key : links_of(object))
+            {
+                followed.links[room_id].insert(std::move(key));
+            }
+        }
+        auto const* next = merovingian::tests::string_member(body, "next_batch");
+        if (next == nullptr)
+        {
+            return followed;
+        }
+        request.from = *next;
+        followed.longest_token = std::max(
+            followed.longest_token, next->size() + 2U * static_cast<std::size_t>(std::ranges::count(*next, '=')));
+        followed.tokens.push_back(merovingian::crypto::base64_urlsafe_decode(*next).value());
+        REQUIRE(followed.pages < most_pages);
+    }
+}
+
+// A link of about 62 KB, near the 64 KiB event limit.
+constexpr auto link_padding = std::size_t{62'000U};
+constexpr auto padded_links = std::size_t{60U};
+
+// A public space with 60 large links to rooms no server holds, and a small room linked after every third.
+[[nodiscard]] auto setup_padded_space() -> merovingian::homeserver::HomeserverRuntime
+{
+    auto runtime = merovingian::homeserver::HomeserverRuntime{};
+    auto& store = runtime.database.persistent_store;
+    add_tree_room(store, "!space:example.org", true);
+    for (auto position = std::size_t{0U}; position < padded_links; ++position)
+    {
+        add_tree_link(store, "!space:example.org", "!ghost" + std::to_string(position) + ":example.org", link_padding);
+        if (position % 3U == 0U)
+        {
+            auto const child = "!small" + std::to_string(position) + ":example.org";
+            add_tree_room(store, child, false);
+            add_tree_link(store, "!space:example.org", child);
+        }
+    }
+    merovingian::database::rebuild_state_index(store);
+    return runtime;
+}
+
+constexpr auto space_budget = merovingian::homeserver::max_hierarchy_state_bytes;
+
+} // namespace
+
+// Spec: Matrix v1.19 Client-Server API, GET /_matrix/client/v1/rooms/{roomId}/hierarchy: `limit` "Servers should apply
+// a default value, and impose a maximum value to avoid resource exhaustion"; `next_batch` "Not present when there are
+// no further results"; "a given child room might appear multiple times in the response". ADR-0902.
+SCENARIO("A hierarchy page reads a bounded number of bytes of a space with large links",
+         "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space with 60 links of 62 KB and 20 small rooms among them")
+    {
+        auto runtime = setup_padded_space();
+
+        WHEN("a user asks for the space alone")
+        {
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org", {}, 1U, 0U};
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("the page reads and answers no more than the budget, and says there is more")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.state_bytes_read > 0U);
+                REQUIRE(result.state_bytes_read <= space_budget);
+                REQUIRE(result.body.size() < space_budget + 65'536U);
+                auto const body = merovingian::tests::parse_object(result.body);
+                REQUIRE(merovingian::tests::string_member(body, "next_batch") != nullptr);
+            }
+        }
+
+        WHEN("the space alone is followed to its last page")
+        {
+            auto const followed =
+                follow_pages(runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org", {}, 1U, 0U},
+                             "@bob:example.org", 20U);
+
+            THEN("its chunks together carry every link")
+            {
+                REQUIRE(followed.listed.size() == 1U);
+                REQUIRE(followed.links.at("!space:example.org").size() == padded_links + 20U);
+                REQUIRE(followed.most_state_bytes <= space_budget);
+            }
+        }
+
+        WHEN("the whole tree is followed")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 40U);
+
+            THEN("every small room is listed once, whatever stands before it, and no page passes the budget")
+            {
+                REQUIRE(followed.listed.size() == 21U);
+                for (auto const& [room_id, times] : followed.listed)
+                {
+                    REQUIRE((times == 1U || room_id == "!space:example.org"));
+                }
+                REQUIRE(followed.most_state_bytes <= space_budget);
+                REQUIRE(followed.largest_body < space_budget + 65'536U);
+            }
+        }
+    }
+}
+
+SCENARIO("One event larger than the whole budget does not end the paging", "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space whose first link and first room are each larger than the budget")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        add_tree_link(store, "!space:example.org", "!ghost:example.org", 2U * space_budget);
+        add_tree_room(store, "!large:example.org", false);
+        add_tree_state(store, "!large:example.org", "m.room.topic", {},
+                       R"({"topic":")" + std::string(2U * space_budget, 't') + R"("})");
+        add_tree_link(store, "!space:example.org", "!large:example.org");
+        add_tree_room(store, "!last:example.org", false);
+        add_tree_link(store, "!space:example.org", "!last:example.org");
+
+        WHEN("the tree is followed page by page")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 10U);
+
+            THEN("each room and each link is reached")
+            {
+                REQUIRE(followed.listed.contains("!large:example.org"));
+                REQUIRE(followed.listed.contains("!last:example.org"));
+                REQUIRE(followed.links.at("!space:example.org").size() == 3U);
+            }
+        }
+    }
+}
+
+SCENARIO("Rooms the user may not see cannot hide the rooms after them", "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space with 30 private rooms of 180 KB of state each, and a public room after them")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = std::size_t{0U}; position < 30U; ++position)
+        {
+            auto const child = "!private" + std::to_string(position) + ":example.org";
+            auto const padding = R"("x":")" + std::string(60'000U, 'x') + R"("})";
+            store.rooms.push_back({child, std::string{tree_owner}});
+            add_tree_state(store, child, "m.room.create", {}, "{" + padding);
+            add_tree_state(store, child, "m.room.join_rules", {}, R"({"join_rule":"invite",)" + padding);
+            add_tree_state(store, child, "m.room.history_visibility", {},
+                           R"({"history_visibility":"shared",)" + padding);
+            add_tree_link(store, "!space:example.org", child);
+        }
+        add_tree_room(store, "!last:example.org", false);
+        add_tree_link(store, "!space:example.org", "!last:example.org");
+        merovingian::database::rebuild_state_index(store);
+
+        WHEN("the tree is followed page by page")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 20U);
+
+            THEN("the public room is listed, no private one is, and each page stays in the budget")
+            {
+                REQUIRE(followed.listed.size() == 2U);
+                REQUIRE(followed.listed.contains("!last:example.org"));
+                REQUIRE(followed.pages > 1U);
+                REQUIRE(followed.most_state_bytes <= space_budget);
+            }
+        }
+    }
+}
+
+SCENARIO("A space with more links than one chunk carries is listed with the rest on the next page",
+         "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space with one link more than the cap")
+    {
+        constexpr auto cap = merovingian::homeserver::max_hierarchy_links_per_chunk;
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = std::size_t{0U}; position < cap; ++position)
+        {
+            add_tree_link(store, "!space:example.org", "!ghost" + std::to_string(position) + ":example.org");
+        }
+        add_tree_room(store, "!last:example.org", false);
+        add_tree_link(store, "!space:example.org", "!last:example.org");
+        merovingian::database::rebuild_state_index(store);
+
+        WHEN("the tree is followed page by page")
+        {
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            auto const first =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+            auto const followed = follow_pages(runtime, request, "@bob:example.org", 10U);
+
+            THEN("the first page holds the cap, and the pages together hold every link and the last room")
+            {
+                auto const body = merovingian::tests::parse_object(first.body);
+                auto const& rooms = *merovingian::tests::object_member_as_array(body, "rooms");
+                REQUIRE(rooms.size() == 1U);
+                REQUIRE(links_of(std::get<canonicaljson::Object>(rooms.front().storage())).size() == cap);
+                REQUIRE(followed.links.at("!space:example.org").size() == cap + 1U);
+                REQUIRE(followed.listed.at("!last:example.org") == 1U);
+            }
+        }
+    }
+}
+
+SCENARIO("Paging through spaces that link to each other ends, and enters each space once",
+         "[homeserver][space-hierarchy][pagination]")
+{
+    GIVEN("six spaces that all link to each other, each with one room of its own")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        auto const space = [](int position) {
+            return "!space" + std::to_string(position) + ":example.org";
+        };
+        for (auto from = 0; from < 6; ++from)
+        {
+            add_tree_room(store, space(from), true);
+            for (auto to = 0; to < 6; ++to)
+            {
+                add_tree_link(store, space(from), space(to));
+            }
+            auto const child = "!room" + std::to_string(from) + ":example.org";
+            add_tree_room(store, child, false);
+            add_tree_link(store, space(from), child);
+        }
+
+        WHEN("the tree is followed one and two rooms at a time")
+        {
+            auto const limit = GENERATE(std::size_t{1U}, std::size_t{2U});
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{space(0), {}, limit, 10U};
+            auto const followed = follow_pages(runtime, request, "@bob:example.org", 13U);
+
+            THEN("each of the twelve rooms is listed once")
+            {
+                REQUIRE(followed.listed.size() == 12U);
+                REQUIRE(std::ranges::all_of(followed.listed, [](auto const& room) {
+                    return room.second == 1U;
+                }));
+            }
+        }
+    }
+}
+
+SCENARIO("A pagination token gives no more access than the user has", "[homeserver][space-hierarchy][pagination]")
+{
+    GIVEN("a public space, and a private space that links to a public room")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        add_tree_room(store, "!private:example.org", true, "invite");
+        add_tree_room(store, "!first:example.org", false);
+        add_tree_room(store, "!second:example.org", false);
+        add_tree_link(store, "!private:example.org", "!first:example.org");
+        add_tree_link(store, "!private:example.org", "!second:example.org");
+        auto request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+        // A stack of spaces, and what follows it.
+        auto const token = [](std::string_view stack, std::string_view rest) {
+            return merovingian::crypto::base64_urlsafe_encode(
+                       R"({"max_depth":3,"room_id":"!space:example.org","spaces":"","suggested_only":false,"visits":1,)"
+                       R"("stack":)" +
+                       std::string{stack} + std::string{rest} + "}")
+                .value();
+        };
+        constexpr auto root = std::string_view{R"([{"room_id":"!space:example.org","via":[]})"};
+
+        WHEN("a user writes a token that points into the private space")
+        {
+            request.from = token(std::string{root} + R"(,{"room_id":"!private:example.org","via":[],"link":0}])", "");
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("no room is listed through it")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(room_ids_of(result).empty());
+            }
+        }
+
+        WHEN("the token asks for the rest of the private space's links")
+        {
+            request.from =
+                token(std::string{root} + "]", R"(,"at":{"room_id":"!private:example.org","via":[],"link":1})");
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("nothing of it is listed")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(room_ids_of(result).empty());
+            }
+        }
+
+        WHEN("a token is deeper than the request, incomplete, or says nothing that can be done")
+        {
+            auto const place = std::string{R"(,{"room_id":"!a:x","via":[]})"};
+            auto const broken =
+                GENERATE_COPY(token(std::string{root} + place + place + place + "]", ""), token("[]", ""),
+                              token(R"([{"room_id":"!private:example.org","via":[],"link":0}])", ""),
+                              token("[]", R"(,"at":{"room_id":"!private:example.org","via":[]})"), token("[1]", ""),
+                              token(std::string{root} + "]", R"(,"at":{"room_id":"!a:x"})"),
+                              token(std::string{root} + "]", R"(,"at":{"room_id":"no sigil","via":[]})"),
+                              token(std::string{root} + "]", R"(,"at":{"room_id":"!a:x","via":[],"link":-1})"),
+                              token(std::string{root} + "]", R"(,"at":{"room_id":"!a:x","via":["a","b","c","d"]})"),
+                              std::string{"not a token"});
+            request.from = broken;
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("it is refused with 400 M_INVALID_PARAM")
+            {
+                // Spec 400: "The `from` token is unknown to the server."
+                REQUIRE(result.status == 400U);
+                REQUIRE(result.body.find("M_INVALID_PARAM") != std::string::npos);
+            }
+        }
+    }
+}
+
+// Spec: Matrix v1.19 Server-Server API, GET /_matrix/federation/v1/hierarchy/{roomId}: the endpoint "does not
+// paginate". `inaccessible_children`: "Rooms which the responding server cannot provide details on will be outright
+// excluded from the response instead"; the rooms listed there "should not be re-requested". The chunk of a child has no
+// `children_state` in the specification. ADR-0902.
+SCENARIO("A peer's hierarchy answer reads a bounded number of bytes and hides no room for good",
+         "[homeserver][space-hierarchy][federation][byte-budget]")
+{
+    GIVEN("a space with 60 links of 62 KB and 20 small rooms among them")
+    {
+        auto runtime = setup_padded_space();
+
+        WHEN("a server asks for the space")
+        {
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!space:example.org", false, "remote.example.org");
+
+            THEN("the answer stays in the budget, and every ordinary link is in it")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.state_bytes_read > 0U);
+                REQUIRE(result.state_bytes_read <= space_budget);
+                REQUIRE(result.body.size() < space_budget + 65'536U);
+                auto const body = merovingian::tests::parse_object(result.body);
+                auto const links = links_of(*merovingian::tests::object_member_as_object(body, "room"));
+                for (auto position = std::size_t{0U}; position < padded_links; position += 3U)
+                {
+                    auto const child = "!small" + std::to_string(position) + ":example.org";
+                    REQUIRE(std::ranges::find(links, child) != links.end());
+                }
+            }
+
+            AND_THEN("a room left out for the budget is not called inaccessible")
+            {
+                auto const body = merovingian::tests::parse_object(result.body);
+                REQUIRE(merovingian::tests::object_member_as_array(body, "children")->size() < 20U);
+                REQUIRE(merovingian::tests::object_member_as_array(body, "inaccessible_children")->empty());
+            }
+        }
+    }
+
+    GIVEN("a small space with a child space whose links do not fit the budget")
+    {
+        auto runtime = setup_padded_space();
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!parent:example.org", true);
+        add_tree_link(store, "!parent:example.org", "!space:example.org");
+
+        WHEN("a server asks for the parent")
+        {
+            auto const result = merovingian::homeserver::answer_federation_space_hierarchy(
+                runtime, "!parent:example.org", false, "remote.example.org");
+
+            THEN("the child space is described without a `children_state`, so that the server asks for it")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.state_bytes_read <= space_budget);
+                auto const body = merovingian::tests::parse_object(result.body);
+                auto const& children = *merovingian::tests::object_member_as_array(body, "children");
+                REQUIRE(children.size() == 1U);
+                auto const& child = std::get<canonicaljson::Object>(children.front().storage());
+                REQUIRE(*merovingian::tests::string_member(child, "room_type") == "m.space");
+                REQUIRE(merovingian::tests::object_member(child, "children_state") == nullptr);
+            }
+        }
+    }
+}
+
+// Spec: Matrix v1.19 Client-Server API, GET /_matrix/client/v1/room_summary/{roomIdOrAlias}; it answers without a
+// token.
+SCENARIO("A room summary reads each of the room's state events once", "[homeserver][room-summary][byte-budget]")
+{
+    GIVEN("a public room whose nine state events are 60 KB each")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        store.rooms.push_back({"!room:example.org", std::string{tree_owner}});
+        auto const add_padded = [&store](std::string_view event_type, std::string const& members) {
+            add_tree_state(store, "!room:example.org", event_type, {},
+                           "{" + members + R"(,"x":")" + std::string(60'000U, 'x') + R"("})");
+        };
+        add_padded("m.room.create", R"("type":"m.space","room_version":"10")");
+        add_padded("m.room.join_rules", R"("join_rule":"public")");
+        add_padded("m.room.history_visibility", R"("history_visibility":"shared")");
+        add_padded("m.room.guest_access", R"("guest_access":"can_join")");
+        add_padded("m.room.name", R"("name":"Name")");
+        add_padded("m.room.topic", R"("topic":"Topic")");
+        add_padded("m.room.canonical_alias", R"("alias":"#room:example.org")");
+        add_padded("m.room.avatar", R"("url":"mxc://example.org/a")");
+        add_padded("m.room.encryption", R"("algorithm":"m.megolm.v1.aes-sha2")");
+
+        WHEN("a caller without a token asks for the summary")
+        {
+            auto const result =
+                merovingian::homeserver::handle_client_room_summary(runtime, {}, "!room:example.org", {}, "client");
+
+            THEN("nine events are read, and the summary has every field")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.state_bytes_read > 9U * 60'000U);
+                REQUIRE(result.state_bytes_read < 10U * 60'000U);
+                REQUIRE(result.body ==
+                        R"({"avatar_url":"mxc://example.org/a","canonical_alias":"#room:example.org",)"
+                        R"("encryption":"m.megolm.v1.aes-sha2","guest_can_join":true,"join_rule":"public",)"
+                        R"("name":"Name","num_joined_members":0,"room_id":"!room:example.org","room_type":"m.space",)"
+                        R"("room_version":"10","topic":"Topic","world_readable":false})");
+            }
+        }
+    }
+}
+
+SCENARIO("A listed link keeps the whole content of its event", "[homeserver][space-hierarchy]")
+{
+    GIVEN("a space with a link that carries a key of its sender's own")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        add_tree_state(store, "!space:example.org", "m.space.child", "!child:example.org",
+                       R"({"via":["example.org"],"order":"a","org.example.note":{"text":"\"quoted\""}})");
+
+        WHEN("a user and a server ask for the space")
+        {
+            auto const request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            auto const client =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+            auto const peer = merovingian::homeserver::answer_federation_space_hierarchy(runtime, "!space:example.org",
+                                                                                         false, "remote.example.org");
+
+            THEN("both get the stripped state event with its content unchanged")
+            {
+                auto const link = std::string_view{
+                    R"("children_state":[{"content":{"order":"a","org.example.note":{"text":"\"quoted\""},)"
+                    R"("via":["example.org"]},"origin_server_ts":1000,"sender":"@alice:example.org",)"
+                    R"("state_key":"!child:example.org","type":"m.space.child"}])"};
+                REQUIRE(client.body.find(link) != std::string::npos);
+                REQUIRE(peer.body.find(link) != std::string::npos);
+            }
+        }
+    }
+}
+
+// A removed link has no `via`. Spec: "When not present or invalid (not an array), the child room is not considered to
+// be part of the space."
+SCENARIO("A pagination token does not name a room the space no longer links to",
+         "[homeserver][space-hierarchy][pagination]")
+{
+    GIVEN("a space with large links, and a public space after them that has removed one of its links")
+    {
+        // The budget ends inside the second space, and for some of these sizes at the removed link.
+        auto const padding = GENERATE(range(std::size_t{40'000U}, std::size_t{60'000U}, std::size_t{1'000U}));
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = 0; position < 16; ++position)
+        {
+            add_tree_link(store, "!space:example.org", "!ghost" + std::to_string(position) + ":example.org",
+                          link_padding);
+        }
+        add_tree_link(store, "!space:example.org", "!other:example.org", padding);
+        add_tree_room(store, "!other:example.org", true);
+        add_tree_link(store, "!other:example.org", "!first:example.org");
+        add_tree_state(store, "!other:example.org", "m.space.child", "!removed:example.org",
+                       R"({"x":")" + std::string(2'000U, 'x') + R"("})");
+        add_tree_link(store, "!other:example.org", "!last:example.org");
+
+        WHEN("a user follows the pages")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 20U);
+
+            THEN("no token holds the removed room's ID, and the links that are left are all listed")
+            {
+                REQUIRE(std::ranges::none_of(followed.tokens, [](std::string const& token) {
+                    return token.find("removed") != std::string::npos;
+                }));
+                REQUIRE(followed.links.at("!other:example.org") ==
+                        std::set<std::string>{"!first:example.org", "!last:example.org"});
+            }
+        }
+    }
+}
+
+SCENARIO("A token cannot make the server follow the links of a room that is not a space",
+         "[homeserver][space-hierarchy][pagination]")
+{
+    GIVEN("a space, and a public room that is no space but holds an m.space.child event")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        add_tree_room(store, "!plain:example.org", false);
+        add_tree_room(store, "!other:example.org", false);
+        add_tree_link(store, "!plain:example.org", "!other:example.org");
+
+        WHEN("a user writes a token that goes on inside that room")
+        {
+            // In the form of this version, and in the one that named links by their room.
+            auto const place = GENERATE(
+                std::string_view{
+                    R"("stack":[{"room_id":"!space:example.org","via":[]},{"link":0,"room_id":"!plain:example.org","via":[]}])"},
+                std::string_view{R"("after":false,"path":["!plain:example.org","!x"])"});
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"};
+            request.from = merovingian::crypto::base64_urlsafe_encode(
+                R"({"max_depth":3,"room_id":"!space:example.org","spaces":"","suggested_only":false,"visits":0,)" +
+                std::string{place} + "}");
+            auto const result =
+                merovingian::homeserver::handle_client_space_hierarchy(runtime, "@bob:example.org", request);
+
+            THEN("the room it links to is not listed")
+            {
+                REQUIRE(result.body.find("!other:example.org") == std::string::npos);
+            }
+        }
+    }
+}
+
+SCENARIO("A space that fits a page is listed once, with all its links, wherever the page before it ends",
+         "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space whose links use up most of the budget, and a smaller space after them")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = 0; position < 15; ++position)
+        {
+            add_tree_link(store, "!space:example.org", "!ghost" + std::to_string(position) + ":example.org",
+                          link_padding);
+        }
+        add_tree_room(store, "!small:example.org", true);
+        for (auto position = 0; position < 6; ++position)
+        {
+            add_tree_link(store, "!small:example.org", "!child" + std::to_string(position) + ":example.org", 30'000U);
+        }
+        add_tree_link(store, "!space:example.org", "!small:example.org");
+
+        WHEN("the tree is followed page by page")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 10U);
+
+            THEN("the smaller space has one chunk, and it is complete")
+            {
+                REQUIRE(followed.listed.at("!small:example.org") == 1U);
+                REQUIRE(followed.links.at("!small:example.org").size() == 6U);
+                REQUIRE(followed.listed.at("!space:example.org") == 1U);
+            }
+        }
+    }
+}
+
+SCENARIO("Links that lead nowhere do not make one page look at the state of a space again and again",
+         "[homeserver][space-hierarchy][byte-budget]")
+{
+    GIVEN("a space with 20,000 m.space.child events whose key is no room ID, and a room linked after them")
+    {
+        constexpr auto rows = std::size_t{20'000U};
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = std::size_t{0U}; position < rows; ++position)
+        {
+            add_tree_link(store, "!space:example.org", "x" + std::to_string(position));
+        }
+        add_tree_room(store, "!last:example.org", false);
+        add_tree_link(store, "!space:example.org", "!last:example.org");
+        merovingian::database::rebuild_state_index(store);
+
+        WHEN("the tree is followed page by page")
+        {
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org"}, "@bob:example.org", 30U);
+
+            THEN("no page looks at the rows of the space more than twice, and the room is found")
+            {
+                REQUIRE(followed.most_rows_examined < 2U * rows + 100U);
+                REQUIRE(followed.listed.at("!last:example.org") == 1U);
+            }
+        }
+    }
+}
+
+// The request line may have 8,192 bytes (http::RequestLimits). The rest of it is the path with the room ID, at most 765
+// bytes when percent-encoded, and a few short parameters.
+constexpr auto longest_usable_token = std::size_t{7'200U};
+
+SCENARIO("A pagination token fits a request line, whatever the rooms are called",
+         "[homeserver][space-hierarchy][pagination]")
+{
+    GIVEN("a space with 130 spaces, nine nested spaces whose IDs are long and need escaping, and a room after them")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        add_tree_room(store, "!space:example.org", true);
+        for (auto position = 0; position < 130; ++position)
+        {
+            auto const child = "!s" + std::to_string(position) + ":example.org";
+            add_tree_room(store, child, true);
+            add_tree_link(store, "!space:example.org", child);
+        }
+        auto parent = std::string{"!space:example.org"};
+        for (auto level = 0; level < 9; ++level)
+        {
+            auto const child = "!" + std::string(240U, '\x01') + std::to_string(level) + ":x";
+            add_tree_room(store, child, true);
+            add_tree_link(store, parent, child);
+            parent = child;
+        }
+        add_tree_room(store, "!last:example.org", false);
+        add_tree_link(store, "!space:example.org", "!last:example.org");
+
+        WHEN("the tree is followed ten rooms at a time and one at a time")
+        {
+            auto const limit = GENERATE(std::size_t{10U}, std::size_t{1U});
+            auto const followed = follow_pages(
+                runtime, merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org", {}, limit, 10U},
+                "@bob:example.org", 200U);
+
+            THEN("every token can be sent back, and the room after the long names is reached")
+            {
+                REQUIRE(followed.longest_token <= longest_usable_token);
+                REQUIRE(followed.listed.contains("!last:example.org"));
+                REQUIRE(followed.listed.contains("!s129:example.org"));
+            }
+        }
+    }
+
+    GIVEN("eight nested spaces, and a token that holds three long server names for each")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        auto via = std::string{};
+        for (auto const* letter : {"a", "b", "c"})
+        {
+            via += (via.empty() ? "\"" : ",\"") + std::string{letter} + std::string(230U, 'x') + "\"";
+        }
+        add_tree_room(store, "!space:example.org", true);
+        auto parent = std::string{"!space:example.org"};
+        auto stack = std::string{R"({"room_id":"!space:example.org","via":[],"link":1})"};
+        for (auto level = 0; level < 8; ++level)
+        {
+            auto const child = "!level" + std::to_string(level) + ":example.org";
+            add_tree_room(store, child, true);
+            add_tree_link(store, parent, child);
+            stack += R"(,{"room_id":")" + child + R"(","link":0,"via":[)" + via + "]}";
+            parent = child;
+        }
+        for (auto const* child : {"!first:example.org", "!second:example.org"})
+        {
+            add_tree_room(store, child, false);
+            add_tree_link(store, parent, child);
+        }
+
+        WHEN("a page ends in the innermost space")
+        {
+            auto request = merovingian::homeserver::SpaceHierarchyRequest{"!space:example.org", {}, 1U, 10U};
+            request.from = merovingian::crypto::base64_urlsafe_encode(
+                R"({"max_depth":10,"room_id":"!space:example.org","spaces":"","suggested_only":false,"visits":0,"stack":[)" +
+                stack + "]}");
+            auto const followed = follow_pages(runtime, request, "@bob:example.org", 20U);
+
+            THEN("its token keeps the first server of each, and the walk goes on where it was")
+            {
+                REQUIRE(followed.longest_token <= longest_usable_token);
+                REQUIRE(followed.tokens.front().find("axxx") != std::string::npos);
+                REQUIRE(followed.tokens.front().find("bxxx") == std::string::npos);
+                REQUIRE(followed.listed.at("!first:example.org") == 1U);
+                REQUIRE(followed.listed.at("!second:example.org") == 1U);
             }
         }
     }
