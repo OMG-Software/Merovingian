@@ -280,7 +280,8 @@ migration 006 is added (see the user manual, "Admin API"). Application-service r
 the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
 or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
-`security.registration.token_file` and the old token file before the upgrade, or the server refuses to start.
+`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
+which is no longer read.
 
 # Version 1.1.2
 
