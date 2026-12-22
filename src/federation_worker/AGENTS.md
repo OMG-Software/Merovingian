@@ -170,10 +170,10 @@ denies `execve`/`execveat` (`clone`/`clone3` stay allowed because the worker run
 whether or not `apply_hardening` is on. On platforms with no in-process equivalent,
 `apply_worker_hardening()` fails closed — the worker refuses to start rather than run unsandboxed (ADR-0041).
 `federation.worker.apply_hardening=false` skips it on any platform; `start_runtime()` then attempts the platform's
-runtime controls but only logs a failure, so on Linux the worker seccomp filter is lost and the core-dump policy and
-capability drop are best effort. That is the owner-agreed CASA exception E3,
-logged at CRITICAL by both processes on every start (ADR-0894). Do not widen it, for example to Landlock, without the
-owner's agreement.
+runtime controls but does not stop on a failure (it logs a rejected control and skips the rest; a failed capability
+drop is not even logged), so on Linux the worker seccomp filter is lost and the other controls are best effort.
+That is the owner-agreed CASA exception E3, logged at CRITICAL by both processes on every start (ADR-0894). Do not
+widen it, for example to Landlock, without the owner's agreement.
 ASan builds disable exit-time LeakSanitizer in the worker because the seccomp profile denies the `ptrace` it needs.
 
 The worker filter also denies `kill`, `tkill` and `setrlimit`, allows `tgkill` only on the worker's
