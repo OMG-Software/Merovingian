@@ -42,8 +42,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -145,6 +147,31 @@ struct TempDir final
     ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len);
     ::close(fd);
     return ntohs(addr.sin_port);
+}
+
+// Three probed ports that all differ, or a zero where a probe failed or no distinct port came in a bounded number of
+// draws.
+[[nodiscard]] auto probe_distinct_free_ports() -> std::array<std::uint16_t, 3>
+{
+    constexpr auto max_draws = 32;
+    auto ports = std::array<std::uint16_t, 3>{};
+    for (auto index = std::size_t{0U}; index < ports.size(); ++index)
+    {
+        for (auto draw = 0; draw < max_draws && ports[index] == 0; ++draw)
+        {
+            auto const port = probe_free_port();
+            if (port == 0)
+            {
+                break;
+            }
+            auto const taken = std::next(ports.begin(), static_cast<std::ptrdiff_t>(index));
+            if (std::find(ports.begin(), taken, port) == taken)
+            {
+                ports[index] = port;
+            }
+        }
+    }
+    return ports;
 }
 
 // Write a minimal no-TLS SQLite config that the server can start with.
@@ -559,12 +586,15 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
         auto const db_path = tmp.path / "test.db";
         auto const config_path = tmp.path / "test.conf";
 
-        auto const client_port = probe_free_port();
-        auto const fed_port = probe_free_port();
-        auto const admin_port = probe_free_port();
+        // Each probe closes its socket, so a later probe can return a port an earlier one gave: draw until all
+        // three differ, as the config refuses two listeners on one address.
+        auto const [client_port, fed_port, admin_port] = probe_distinct_free_ports();
         REQUIRE(client_port != 0);
         REQUIRE(fed_port != 0);
         REQUIRE(admin_port != 0);
+        REQUIRE(client_port != fed_port);
+        REQUIRE(client_port != admin_port);
+        REQUIRE(fed_port != admin_port);
 
         write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port, admin_port);
 

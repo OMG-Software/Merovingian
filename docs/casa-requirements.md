@@ -245,8 +245,9 @@ OMG-Software/Merovingian#614 changed.
 
 Every Exception row above is listed here. Each is one case that the owner agreed to leave outside a requirement that
 holds everywhere else, recorded in an ADR before it was accepted. Under [the CASA minimum](#the-casa-minimum), adding an
-exception or widening its case needs the owner's agreement first, as lowering a status does. Closing one sets the row
-back to Met and removes it from this list; its number is never reused.
+exception or widening its case needs the owner's agreement first, as lowering a status does. Closing one removes it
+from this list, and its number is never reused. A row that another entry still covers stays Exception; it goes back to
+Met only when its last exception closes.
 
 | Exception | CASA | The case | Owner's agreement | Risk that remains |
 |---|---|---|---|---|

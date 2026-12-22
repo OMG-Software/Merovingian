@@ -83,8 +83,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   must support SHA-512 (ADR-0890).
 * Locking or suspending an administrator ends that account's TOTP step-ups, so lifting the lock within 15 minutes
   needs a fresh code (ADR-0887).
-* The otpauth URI and a new registration token's random bytes are wiped with `core::secure_zero`, and the URI is
-  built in one buffer, so no copy of the TOTP secret or the token is freed unwiped.
+* The otpauth URI, a new registration token's random bytes and a token the store refuses are wiped with
+  `core::secure_zero`, and the URI is built in one buffer. The copies sent to the administrator are not wiped.
 * The federation worker's Landlock check also guards `listeners.admin.tls_private_key_file` and
   `listeners.admin.metrics_token_file`, and the sealed TOTP secret is bound to its SQL insert as a sensitive value.
 * The store refuses a registration token row whose expiry is more than 48 hours after its creation, at a mint and
@@ -283,8 +283,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `continue-on-error` fails it, and the start-up hardening test binds the admin listener on a free port.
 * TOTP tests check a code with a leading zero and that the step after the last one used is accepted, and new tests
   show a minted registration token is stored only as its keyed hash.
-* The database docs give the schema as seven steps at version 7, as migration 007 made it, and the capability
-  tracker lists the CASA security minimum as `production-gated`, as releases are gated on its document's checks.
+* The database docs give the schema as seven steps at version 7, and the capability tracker lists the CASA security
+  minimum as `production-gated`: every CI run and release checks its document (ADR-0879).
 
 ## Release notes
 
@@ -309,7 +309,9 @@ the service user with mode `0400` (`chown merovingian` and `chmod 0400` each fil
 or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
 `security.registration.token_file` and delete the old token file, which is no longer read; until then the server logs
-`registration.token_file_ignored` at CRITICAL on every start (ADR-0891).
+`registration.token_file_ignored` at CRITICAL on every start (ADR-0891). At most 1024 unexpired registration tokens
+exist at once, used-up ones included: past that, a mint gets `409` until one expires or an administrator revokes one
+(ADR-0893).
 
 # Version 1.1.2
 

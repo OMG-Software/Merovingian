@@ -39,6 +39,8 @@ LISTS = {
 }
 LIST_ENTRY_START = re.compile(r"^\|\s*([A-Z])(\d+)\s*\|")
 TABLE_SEPARATOR = re.compile(r"^\|(\s*:?-+:?\s*\|)+\s*$")
+# A Markdown list item: a bullet, or a number with "." or ")", then any whitespace.
+LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s")
 ADR_REFERENCE = re.compile(r"\bADR-\d{4}\b")
 # The extensions a backticked file at the repository root is recognised by, in
 # any case, and the root-level file names with no extension that are recognised
@@ -108,7 +110,7 @@ def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
     stripped = line.strip()
     if not stripped:
         return None
-    if stripped.startswith(("- ", "* ", "+ ")) or re.match(r"^\d+\.\s", stripped):
+    if LIST_ITEM.match(stripped):
         return f"the {LIST_NAMES[heading]} has an entry that is not a table row: {stripped[:60]!r}"
     if not stripped.startswith("|"):
         return None
@@ -413,9 +415,11 @@ class CasaShapeCheckTests(unittest.TestCase):
         self.assertIn("gap G9 does not name its CASA requirements as numbers", problems)
 
     def test_a_gap_list_entry_the_check_cannot_read_is_reported(self) -> None:
-        # GIVEN gap-list entries that are a list item, a lower-case number, a suffixed number and an exception's letter.
-        for entry in ("- G6: 6.2.1 still open", "| g6 | 6.2.1 | missing | plan |", "| G6a | 6.2.1 | missing | plan |",
-                      "| E1 | 6.2.1 | missing | plan |"):
+        # GIVEN gap-list entries that are list items of each kind, a lower-case number, a suffixed number and an
+        # exception's letter.
+        for entry in ("- G6: 6.2.1 still open", "-\tG6: 6.2.1 still open", "1. G6: 6.2.1 still open",
+                      "1) G6: 6.2.1 still open", "2)\tG6: 6.2.1 still open", "| g6 | 6.2.1 | missing | plan |",
+                      "| G6a | 6.2.1 | missing | plan |", "| E1 | 6.2.1 | missing | plan |"):
             with self.subTest(entry=entry):
                 text = sample(full_rows(), [entry])
 
@@ -424,6 +428,22 @@ class CasaShapeCheckTests(unittest.TestCase):
 
                 # THEN the entry is reported rather than skipped, so a stale gap cannot hide in the list.
                 self.assertTrue(any(problem.startswith("the gap list has an entry") for problem in problems),
+                                problems)
+
+    def test_an_exception_list_entry_written_as_a_list_item_is_reported(self) -> None:
+        # GIVEN an Exception row for CASA 4.1.1 listed as E1, a Met 7.1.1, and a stale E2 for 7.1.1 written as a
+        # list item of each kind.
+        for entry in ("- E2: 7.1.1 (ADR-0881)", "*\tE2: 7.1.1 (ADR-0881)", "1. E2: 7.1.1 (ADR-0881)",
+                      "1) E2: 7.1.1 (ADR-0881)"):
+            with self.subTest(entry=entry):
+                text = sample(full_rows({"4.1.1": "Exception"}), [],
+                              ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |", entry])
+
+                # WHEN its shape is checked.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the entry is reported rather than read as prose, so the stale exception cannot pass unseen.
+                self.assertTrue(any(problem.startswith("the exception list has an entry") for problem in problems),
                                 problems)
 
     def test_a_listed_exception_with_its_adr_passes(self) -> None:

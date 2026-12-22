@@ -37,9 +37,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace
@@ -74,6 +77,40 @@ constexpr auto hour_ms = std::uint64_t{60U} * 60U * 1000U;
     database.backend = merovingian::config::DatabaseBackend::sqlite;
     database.sqlite_path = path.string();
     return make_config(std::move(database));
+}
+
+// A SQLite database file under a unique temporary path, removed with its WAL and shared-memory files on scope exit.
+struct SqliteFile
+{
+    std::filesystem::path path;
+
+    explicit SqliteFile(std::string_view stem) : path{merovingian::tests::unique_temporary_path(stem, ".db")}
+    {
+    }
+    SqliteFile(SqliteFile const&) = delete;
+    auto operator=(SqliteFile const&) -> SqliteFile& = delete;
+    SqliteFile(SqliteFile&&) = delete;
+    auto operator=(SqliteFile&&) -> SqliteFile& = delete;
+    ~SqliteFile()
+    {
+        auto ignored = std::error_code{};
+        for (auto const* suffix : {"", "-wal", "-shm"})
+        {
+            std::filesystem::remove(path.string() + suffix, ignored);
+        }
+    }
+};
+
+// The bytes of the database file and its WAL file, as written so far.
+[[nodiscard]] auto sqlite_bytes(std::filesystem::path const& path) -> std::string
+{
+    auto bytes = std::string{};
+    for (auto const* suffix : {"", "-wal"})
+    {
+        auto file = std::ifstream{path.string() + suffix, std::ios::binary};
+        bytes.append(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+    }
+    return bytes;
 }
 
 [[nodiscard]] auto send(ClientServerRuntime& runtime, std::string method, std::string target, std::string token = {},
@@ -633,9 +670,10 @@ SCENARIO("A registration token revoked or expired while the password is hashed c
 
 SCENARIO("A token whose last use is held while the password is hashed survives a mint", "[registration-token][race]")
 {
-    GIVEN("a one-use token, and a registration that reaches the password hash holding that use")
+    GIVEN("a SQLite server, a one-use token, and a registration that reaches the password hash holding that use")
     {
-        auto started = merovingian::homeserver::start_client_server(make_config());
+        auto const database = SqliteFile{"merovingian-registration-token-race"};
+        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
         auto const admin = admin_login(runtime);
@@ -676,9 +714,10 @@ SCENARIO("A token whose last use is held while the password is hashed survives a
 
 SCENARIO("A minted registration token is stored only as its keyed hash", "[registration-token][casa][storage]")
 {
-    GIVEN("a server and an administrator")
+    GIVEN("a SQLite server and an administrator")
     {
-        auto started = merovingian::homeserver::start_client_server(make_config());
+        auto const database = SqliteFile{"merovingian-registration-token-hash"};
+        auto started = merovingian::homeserver::start_client_server(sqlite_config(database.path));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
         auto const admin = admin_login(runtime);
@@ -687,8 +726,10 @@ SCENARIO("A minted registration token is stored only as its keyed hash", "[regis
         {
             auto const minted = mint(runtime, admin);
 
-            THEN("its row holds the keyed hash, not the token, and no row anywhere holds the token")
+            THEN("its row holds the keyed hash, not the token, no row anywhere holds the token, and nor does the "
+                 "database file")
             {
+                REQUIRE(sqlite_bytes(database.path).find(minted.token) == std::string::npos);
                 auto const& tokens = runtime.homeserver.database.persistent_store.registration_tokens;
                 auto const* row = tokens.find(minted.token_id);
                 REQUIRE(row != nullptr);

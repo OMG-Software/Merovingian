@@ -39,7 +39,8 @@ Chosen option: "add a status, Exception, with its own list", decided by the owne
 * In order from strongest to weakest: Met, By design, Not applicable and Owner; then Exception; then Gap. Moving a row
   down this order lowers its status under rule 3, and so does adding an exception or widening one's case. Each needs
   the owner's agreement first.
-* An exception does not block feature work. Closing one sets the row back to Met, and its number is never reused.
+* An exception does not block feature work. Closing one removes its entry, and its number is never reused. A row
+  covered by another entry stays Exception; it goes back to Met only when its last exception closes.
 * `tests/tooling/test_casa_requirements.py` checks that the exception list names exactly the Exception rows, and that
   each entry gives requirement numbers and an ADR. It also refuses any entry it cannot read, in either list, so that a
   stale entry written as a list item cannot pass unseen.
