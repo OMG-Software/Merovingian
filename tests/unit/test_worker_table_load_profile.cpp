@@ -212,6 +212,9 @@ namespace
         // federation worker never serves a client and never decides what is sticky.
         "sticky_events",
         "delayed_event_sticky_durations",
+        // ADR-0887: administrators' sealed TOTP secrets (migration 006). Main only: the second factor is checked on
+        // the admin and client listeners, which the worker never serves.
+        "admin_totp_secrets",
         // Vestigial: declared in src/database/Schema.cpp's DDL but never
         // populated or queried by any runtime code path, main's or the
         // worker's (confirmed by grep finding no reference outside
@@ -288,6 +291,7 @@ SCENARIO("The federation_worker load profile excludes every table outside the al
             REQUIRE_FALSE(merovingian::database::table_load_profile_includes("livekit_delegations", profile));
             REQUIRE_FALSE(merovingian::database::table_load_profile_includes("sticky_events", profile));
             REQUIRE_FALSE(merovingian::database::table_load_profile_includes("delayed_event_sticky_durations", profile));
+            REQUIRE_FALSE(merovingian::database::table_load_profile_includes("admin_totp_secrets", profile));
         }
         AND_THEN("an arbitrary non-allowlisted table is excluded, proving this is a fail-closed allowlist "
                  "rather than a denylist")

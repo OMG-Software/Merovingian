@@ -69,6 +69,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Administrator authority needs a TOTP step-up of the session, at `POST /_merovingian/admin/mfa`, for 15 minutes;
+  secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
+* The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
+  `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
+* A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
+  written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
   participants; the API secret is read per token and never logged (ADR-0828).
 * LiveKit's webhook is believed only when signed with the API secret for its exact body and recent, and even then only
@@ -255,7 +261,10 @@ merge queue on in the "Protect main" ruleset, or pull requests merge after the c
 hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
 application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
 before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
-`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to.
+`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
+upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
+TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
+migration 006 is added (see the user manual, "Admin API").
 
 # Version 1.1.2
 

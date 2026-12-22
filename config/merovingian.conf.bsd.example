@@ -208,6 +208,19 @@ listeners.federation.tls=false
 listeners.federation.reverse_proxy=true
 listeners.federation.tls_certificate_file=
 listeners.federation.tls_private_key_file=
+# The admin listener (ADR-0887) is the only place the operator routes
+# (/_merovingian/admin/*) are served. Cleartext only on 127.0.0.1 or [::1]; any
+# other private address needs listeners.admin.tls=true with a certificate and
+# key. A public or wildcard bind is refused. Every admin action also needs a
+# TOTP step-up: enrol each administrator with --enrol-admin-totp.
+listeners.admin.enabled=true
+listeners.admin.bind=127.0.0.1:8010
+listeners.admin.tls=false
+listeners.admin.tls_certificate_file=
+listeners.admin.tls_private_key_file=
+# Optional owner-only (0400) file holding the scrape token, which reads only the
+# health and metrics routes on this listener (for Prometheus).
+listeners.admin.metrics_token_file=
 # Maximum accepted connections waiting for their first request. 0 disables
 # this cap; changes are classified as reloadable, but currently need restart
 # because the live reload control path is not yet wired.
@@ -928,6 +941,7 @@ appservice.max_queued_events=100000
 # Every module a structured logger call names. The legacy LOG_* lines log
 # under the calling function's name instead (for example `main`), and a
 # function name is a valid key that this list leaves out:
+# log_modules.admin_mfa=info
 # log_modules.appservice=info
 # log_modules.auth=info
 # log_modules.client_server=info

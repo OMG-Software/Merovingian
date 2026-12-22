@@ -13,6 +13,17 @@ Structured logging and audit trail for the server.
 | `SingleLog.hpp` (header-only) | Structured logger with level filtering; sinks to stdout/file; writer threads only after `start_writers()` |
 | `LogFileSink.hpp` (header-only) | The `--log-file` descriptor: opened `O_NOFOLLOW\|O_CLOEXEC`, only as a regular file this process owns, made 0600 (ISO-6, ADR-0146). Never open the log file any other way |
 
+## The operator surface (G3, ADR-0887)
+
+- `admin_surface_is_safe` is enforced at config validation (`validate_admin_listener`, `src/config/Config.cpp`): it is no
+  longer only a description. `AdminSurface::private_https` is safe only with TLS and a loopback or private IP address
+  literal (strict dotted decimal for IPv4, no leading zeros, no host names); `loopback_http` is safe only for
+  `127.0.0.1` and `::1`. Do not widen either rule.
+- `admin_routes()` has the row `POST /_merovingian/admin/mfa` (`AdminOperation::mfa_step_up`), the TOTP step-up. It is
+  the only operator route that does not need a step-up, because it grants one. Every other row needs it.
+- The audit events `admin.totp_enrolled`, `admin.mfa_verified` and `admin.mfa_failed` are durable and never
+  rate-gated; the logger module is `admin_mfa`. Never log a code, a secret or the otpauth URI.
+
 ## Writer threads (ADR-0082)
 
 `SingleLog` starts **no thread** in its constructor. Until `start_writers()` is called every

@@ -24,6 +24,12 @@ auto reload_policy_for_key(std::string_view key) noexcept -> ReloadPolicy
         return ReloadPolicy::restart_required;
     }
 
+    // G3 (ADR-0887): the admin listener is bound, and its scrape token read, once at start-up.
+    if (starts_with(key, "listeners.admin."))
+    {
+        return ReloadPolicy::restart_required;
+    }
+
     // The built-in MatrixRTC token service (ADR-0829) is read once at start-up: the start-up check of the secret file's
     // owner and mode, the advertised transport and the webhook all depend on it. Only the external service URL
     // (ADR-0822) stays reloadable.

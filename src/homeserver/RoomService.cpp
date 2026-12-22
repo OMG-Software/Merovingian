@@ -9704,11 +9704,14 @@ namespace
     }
 
     // send_event once the sender is known. The profile propagation job (ADR-0353) calls it directly: it holds no token.
-    // `via_appservice` is set when an application service asserted the sender: the server-administrator override of
-    // a redaction is then not applied (ADR-0628).
+    // `sender_holds_admin_authority` is set only when the request's own token holds server-administrator authority
+    // (`authenticated_admin_user`: an administrator's own session with a live second-factor step-up, never an
+    // application service's assertion; ADR-0628, ADR-0887). Only then is the administrator override of a redaction
+    // applied. A path with no request token (profile propagation, delayed events) never sets it.
     [[nodiscard]] auto send_event_as_user(HomeserverRuntime& runtime, std::string const& user_id,
                                           std::string_view room_id, std::string_view event_json,
-                                          std::optional<std::int64_t> origin_server_ts, bool via_appservice = false,
+                                          std::optional<std::int64_t> origin_server_ts,
+                                          bool sender_holds_admin_authority = false,
                                           std::optional<StickySendOptions> sticky = std::nullopt) -> OperationResult
     {
         if (auto refusal = unsendable_room_refusal(runtime, user_id, room_id); refusal.has_value())
@@ -9783,13 +9786,8 @@ namespace
         // their server. Refusing here keeps a redaction that would not be applied out of the room.
         if (composed->event_type == "m.room.redaction")
         {
-            auto const sender_is_server_admin = [&] {
-                return !via_appservice && std::ranges::any_of(runtime.database.users, [&](LocalUser const& user) {
-                    return user.user_id == user_id && user.admin;
-                });
-            };
             auto const check = check_local_redaction(runtime.database.persistent_store, room_id, composed->json,
-                                                     sender_is_server_admin(), runtime.config.server().server_name);
+                                                     sender_holds_admin_authority, runtime.config.server().server_name);
             if (check != LocalRedactionCheck::permitted)
             {
                 auto const missing = check == LocalRedactionCheck::target_unknown;
@@ -9922,16 +9920,21 @@ namespace
         return make_operation_result(false, {}, "unauthenticated", 401U);
     }
 
-    return send_event_as_user(runtime, *user_id, room_id, event_json, origin_server_ts,
-                              appservice::decode_masquerade_token(access_token).has_value(), sticky);
+    // The authority is judged on this request's token, so the step-up (G3, ADR-0887) and the masquerade refusal
+    // (ADR-0628) both hold: `authenticated_admin_user` is the one test.
+    auto const admin_user = authenticated_admin_user(runtime, access_token);
+    auto const holds_admin_authority = admin_user.has_value() && *admin_user == *user_id;
+    return send_event_as_user(runtime, *user_id, room_id, event_json, origin_server_ts, holds_admin_authority, sticky);
 }
 // NOLINTEND(bugprone-easily-swappable-parameters)
 
 auto send_event_as_resolved_user(HomeserverRuntime& runtime, std::string const& user_id, std::string_view room_id,
-                                 std::string_view event_json, bool via_appservice,
-                                 std::optional<StickySendOptions> sticky) -> OperationResult
+                                 std::string_view event_json, std::optional<StickySendOptions> sticky)
+    -> OperationResult
 {
-    return send_event_as_user(runtime, user_id, room_id, event_json, std::nullopt, via_appservice, sticky);
+    // A delayed event is sent with no request token, so no step-up can stand behind it: it never takes the
+    // administrator override of a redaction (ADR-0887).
+    return send_event_as_user(runtime, user_id, room_id, event_json, std::nullopt, false, sticky);
 }
 
 auto room_send_refusal(HomeserverRuntime& runtime, std::string const& user_id, std::string_view room_id)

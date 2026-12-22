@@ -30,7 +30,9 @@
 #include <chrono>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 SCENARIO("Admin control surfaces default to local-only safe exposure", "[observability][admin]")
@@ -57,6 +59,110 @@ SCENARIO("Admin control surfaces default to local-only safe exposure", "[observa
                 REQUIRE(merovingian::observability::admin_surface_is_safe(socket));
                 REQUIRE(merovingian::observability::admin_surface_is_safe(loopback));
                 REQUIRE_FALSE(merovingian::observability::admin_surface_is_safe(public_http));
+            }
+        }
+    }
+}
+
+SCENARIO("A TLS admin surface may bind loopback or a private address, and nothing wider", "[observability][admin]")
+{
+    GIVEN("TLS admin surfaces on loopback, private, public, wildcard, link-local and named binds")
+    {
+        auto const https_on = [](std::string bind) {
+            auto surface = merovingian::observability::AdminControlSurface{};
+            surface.surface = merovingian::observability::AdminSurface::private_https;
+            surface.enabled = true;
+            surface.tls_required = true;
+            surface.bind_address = std::move(bind);
+            return surface;
+        };
+
+        WHEN("safety is evaluated")
+        {
+            THEN("loopback, RFC 1918 and IPv6 unique local addresses are safe")
+            {
+                for (auto const* bind : {"127.0.0.1", "::1", "10.0.0.5", "10.255.255.255", "172.16.0.1",
+                                         "172.31.255.254", "192.168.1.20", "fd12:3456:789a::1", "fc00::2"})
+                {
+                    INFO(bind);
+                    REQUIRE(merovingian::observability::admin_surface_is_safe(https_on(bind)));
+                }
+            }
+            THEN("public, wildcard, link-local, out-of-range, named and malformed binds are not")
+            {
+                for (auto const* bind :
+                     {"0.0.0.0", "::", "8.8.8.8", "172.15.255.255", "172.32.0.1", "192.169.0.1", "11.0.0.1",
+                      "169.254.1.1", "fe80::1", "2001:db8::1", "localhost", "admin.example.org", "10.0.0", "10.0.0.256",
+                      "010.0.0.1", "", "[::1]", "10.0.0.1 "})
+                {
+                    INFO(bind);
+                    REQUIRE_FALSE(merovingian::observability::admin_surface_is_safe(https_on(bind)));
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("An admin surface on a private address must use TLS, and cleartext only loopback", "[observability][admin]")
+{
+    GIVEN("a private-address surface without TLS and cleartext surfaces on loopback and a private address")
+    {
+        auto private_without_tls = merovingian::observability::AdminControlSurface{};
+        private_without_tls.surface = merovingian::observability::AdminSurface::private_https;
+        private_without_tls.enabled = true;
+        private_without_tls.tls_required = false;
+        private_without_tls.bind_address = "10.0.0.5";
+        auto cleartext_loopback = merovingian::observability::AdminControlSurface{};
+        cleartext_loopback.surface = merovingian::observability::AdminSurface::loopback_http;
+        cleartext_loopback.enabled = true;
+        cleartext_loopback.bind_address = "::1";
+        auto cleartext_private = cleartext_loopback;
+        cleartext_private.bind_address = "192.168.1.20";
+        auto without_token = cleartext_loopback;
+        without_token.requires_admin_token = false;
+
+        WHEN("safety is evaluated")
+        {
+            THEN("only cleartext loopback with an administrator token is safe")
+            {
+                REQUIRE_FALSE(merovingian::observability::admin_surface_is_safe(private_without_tls));
+                REQUIRE(merovingian::observability::admin_surface_is_safe(cleartext_loopback));
+                REQUIRE_FALSE(merovingian::observability::admin_surface_is_safe(cleartext_private));
+                REQUIRE_FALSE(merovingian::observability::admin_surface_is_safe(without_token));
+            }
+        }
+    }
+}
+
+SCENARIO("The second-factor step-up is an operator route", "[observability][admin]")
+{
+    GIVEN("the step-up target")
+    {
+        WHEN("it is matched with POST and with GET")
+        {
+            auto const post = merovingian::observability::match_admin_route("POST", "/_merovingian/admin/mfa");
+            auto const get = merovingian::observability::match_admin_route("GET", "/_merovingian/admin/mfa");
+
+            THEN("POST is the step-up operation and GET is no route")
+            {
+                REQUIRE(post.matched);
+                REQUIRE(post.route.operation == merovingian::observability::AdminOperation::mfa_step_up);
+                REQUIRE_FALSE(get.matched);
+            }
+        }
+
+        WHEN("the step-up operation and the private TLS surface are named for a log line")
+        {
+            auto const operation =
+                std::string_view{merovingian::observability::admin_operation_name(
+                    merovingian::observability::AdminOperation::mfa_step_up)};
+            auto const surface = std::string_view{merovingian::observability::admin_surface_name(
+                merovingian::observability::AdminSurface::private_https)};
+
+            THEN("each has its own stable name")
+            {
+                REQUIRE(operation == "mfa_step_up");
+                REQUIRE(surface == "private_https");
             }
         }
     }

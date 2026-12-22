@@ -1457,6 +1457,37 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected boolean value");
             }
         }
+        // Admin listener (G3, ADR-0887): the only listener that serves the operator routes.
+        else if (key == "listeners.admin.enabled")
+        {
+            if (!parse_bool_value(value, listeners.admin.enabled))
+            {
+                add_parse_finding(findings, std::string{key}, "expected boolean value");
+            }
+        }
+        else if (key == "listeners.admin.bind")
+        {
+            listeners.admin.bind = std::string{value};
+        }
+        else if (key == "listeners.admin.tls")
+        {
+            if (!parse_bool_value(value, listeners.admin.tls))
+            {
+                add_parse_finding(findings, std::string{key}, "expected boolean value");
+            }
+        }
+        else if (key == "listeners.admin.tls_certificate_file")
+        {
+            listeners.admin.tls_certificate_file = std::string{value};
+        }
+        else if (key == "listeners.admin.tls_private_key_file")
+        {
+            listeners.admin.tls_private_key_file = std::string{value};
+        }
+        else if (key == "listeners.admin.metrics_token_file")
+        {
+            listeners.admin.metrics_token_file = std::string{value};
+        }
         // Database selection and connection settings. Credentials come from a file, never inline.
         else if (key == "database.backend")
         {

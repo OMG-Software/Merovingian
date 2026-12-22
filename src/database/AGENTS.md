@@ -23,6 +23,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `LiveKitDelegationStore.cpp` | `store_livekit_delegation` (one transaction replaces the row of the same key and of the same delay ID), `delete_livekit_delegation`, `delete_livekit_delegations_of_user` (always runs the DELETE, so a row hydration skipped goes too) |
 | `LiveKitDelegationRowText.cpp` | `parse_livekit_delegation_row`, the strict reading of a stored row both loaders use; a bad row is skipped and counted (`livekit_delegation_rows_skipped_at_load`), never repaired |
 | `StickyEventTable.cpp` | `StickyEventTable`, the in-memory copy of `sticky_events` (migration 005, ADR-0854): by event ID, by room and by sender (each ordered by expiry, then event ID) and by expiry; every reader takes `now_ms` and never returns an expired row; `rows_examined`; the cap `max_sticky_event_field_bytes` 255 and `sticky_event_is_storable` |
+| `AdminTotpRowText.cpp` | `parse_admin_totp_row`, the strict reading of an `admin_totp_secrets` row (migration 006, ADR-0887) both loaders use; a row it cannot read exactly is skipped and counted in `PersistentStore::admin_totp_rows_skipped_at_load` |
 | `StickyEventStore.cpp` | `record_sticky_event` (one transaction inserts the row and expires the sender's oldest unexpired rows past `max_per_sender`, then the room's fair-share victims past `max_per_room`, ADR-0857; returns a `StickyEventRecordOutcome` naming the other rooms that lost a row, ADR-0862), `delete_sticky_event`, `delete_sticky_events_of_user` (always runs the DELETE) and `prune_expired_sticky_events` (also deletes orphaned `delayed_event_sticky_durations` rows) |
 | `StickyEventView.cpp` | `attach_sticky_remaining` (adds `sticky_duration_remaining_ms` and `msc4354_sticky_duration_ttl_ms` to an unexpired sticky event's `unsigned`, called by `client_event_with_id`) and `sticky_clock_now_ms` (the clock the sticky readers judge against; `PersistentStore::test_sticky_clock_ms` overrides it in tests) |
 | `StickyEventRowText.cpp` | `parse_sticky_event_row` and `parse_sticky_duration_ms`, the strict readings both loaders use; a bad row is skipped and counted (`sticky_event_rows_skipped_at_load`), never repaired |
@@ -272,6 +273,16 @@ worker profile, does not load an expired row (not counted), and counts every row
 duration, in `PersistentStore::sticky_event_rows_skipped_at_load`, logged once by `main.cpp` as
 `sticky_events.rows_skipped_at_load`. The federation worker never reads either table: it holds the `sticky_events`
 rows of a room only from main's room snapshot (ADR-0858), and never writes one.
+
+## Administrator TOTP secrets (migration 006, ADR-0887)
+
+`PersistentStore::admin_totp_secrets` maps a user ID to a `PersistentAdminTotpSecret` (the sealed secret, the last step
+used and the enrolment time). Write it only through `commit_admin_totp_enrolment_with_audit` (replaces any earlier row,
+with its audit row), `commit_admin_totp_step_with_audit` (refuses a step that is not later than the recorded one, and
+commits it with its audit row before the caller grants authority), `commit_user_deactivation_with_audit` (deletes the
+row in the deactivation's own transaction) and `delete_admin_totp_secret` (always runs the `DELETE`; account
+deactivation calls it again, for a repeat deactivation). Memory changes only after the commit returns true. The federation worker's table
+load profile never loads the table: keep `admin_totp_secrets` out of the worker allowlist.
 
 ## Delayed events (migration 003, ADR-0824)
 

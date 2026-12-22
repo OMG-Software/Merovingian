@@ -13,8 +13,8 @@ namespace merovingian::database
 
 // Migration 003 (ADR-0824): one delayed event (`delayed_events`), an event a user scheduled to be sent later
 // (MSC4140). `device_id` is the scheduling request's device, empty when its token had none; `txn_id` is empty for
-// the legacy state form, which has none; `via_appservice` records that an application service scheduled it, which the
-// send passes on. `delayed_since_ms` is when the timer last started: the event is due at `delayed_since_ms +
+// the legacy state form, which has none; `via_appservice` records that an application service scheduled it (a delayed
+// send never holds administrator authority, whoever scheduled it: ADR-0887). `delayed_since_ms` is when the timer last started: the event is due at `delayed_since_ms +
 // delay_ms`. `finalised_at_ms` is 0 while scheduled; `event_id` is empty unless sent; `error_json` is empty unless
 // failed and then holds the standard error object. Times are wall-clock milliseconds since the Unix epoch.
 // `sticky_duration_ms` is the MSC4354 sticky duration the event is sent with, set only on a scheduled row; it is stored

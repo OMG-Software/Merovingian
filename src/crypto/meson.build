@@ -1,4 +1,5 @@
 crypto_sources = files(
+  'AdminTotpSecret.cpp',
   'ConstantTime.cpp',
   'Ed25519.cpp',
   'Encoding.cpp',
@@ -19,6 +20,7 @@ crypto_sources = files(
   'SigningService.cpp',
   'SigningKeyStore.cpp',
   'TokenKey.cpp',
+  'Totp.cpp',
 )
 
 crypto_lib = static_library(

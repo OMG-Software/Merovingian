@@ -9,6 +9,8 @@ enum class AdminSurface
 {
     local_socket,
     loopback_http,
+    // G3 (ADR-0887): HTTPS on a loopback or private (RFC 1918, IPv6 unique local) address literal.
+    private_https,
 };
 
 } // namespace merovingian::observability

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/MockIdentityServer.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/CrossSigningFixture.hpp"
@@ -1604,6 +1605,7 @@ SCENARIO("GET /_merovingian/admin/audit filters by category and event_type query
         auto const admin_login = merovingian::homeserver::handle_local_http_request(
             runtime, {"POST", "/_matrix/client/v3/login", {}, "@ops:example.org|CorrectHorse7!|OPSDEV"});
         REQUIRE(admin_login.status == 200U);
+        merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.body);
         // The local-router login handler returns the access token in
         // the response body as a plain string (no JSON wrapper). The
         // /admin/audit endpoint accepts the token in the `access_token`
@@ -1674,6 +1676,7 @@ SCENARIO("GET /_merovingian/admin/audit renders each stored row as exactly one e
         auto const admin_login = merovingian::homeserver::handle_local_http_request(
             runtime, {"POST", "/_matrix/client/v3/login", {}, "@ops:example.org|CorrectHorse7!|OPSDEV"});
         REQUIRE(admin_login.status == 200U);
+        merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.body);
         auto const forged_actor = std::string{"@x entry=auth:auth.login:@ops:example.org:OPSDEV:accepted"};
         auto const forged_target = std::string{"D entry=auth:auth.login:@ops:example.org:OPSDEV:accepted"};
         merovingian::homeserver::append_local_audit(runtime.database, merovingian::observability::AuditCategory::auth,
@@ -1748,6 +1751,7 @@ SCENARIO("a failed login that claims a malformed user id or device id is audited
         auto const admin_login = merovingian::homeserver::handle_local_http_request(
             runtime, {"POST", "/_matrix/client/v3/login", {}, "@ops:example.org|CorrectHorse7!|OPSDEV"});
         REQUIRE(admin_login.status == 200U);
+        merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.body);
 
         WHEN("the login is refused")
         {
@@ -1773,16 +1777,15 @@ SCENARIO("a failed login that claims a malformed user id or device id is audited
     }
 }
 
-// WS3: /_merovingian/admin/* routes are now wired into the production
-// client-server dispatch (previously they 404'd on the public client port —
-// only reachable via the test-only local router). This scenario exercises the
-// full handle_client_server_request path: the allow() rate-limit gate runs
-// first, then the admin branch dispatches to the local router. It asserts the
-// per-IP /_merovingian/admin/ prefix policy (30/60s) inherited from
-// default_client_rate_limit_config() is enforced end-to-end and that a second
-// source IP is unaffected — proving admin routes are served AND throttled in
-// production, with no double-count (a single allow() call per request).
-SCENARIO("/_merovingian/admin/* routes are served and rate-limited on the client port",
+// WS3, G3 (ADR-0887): /_merovingian/admin/* routes are served by the production
+// dispatch on the admin listener only; the public client port answers 404. This
+// scenario exercises the full handle_client_server_request path in admin-listener
+// mode: the allow() rate-limit gate runs first, then the admin branch dispatches
+// to the local router. It asserts the per-IP /_merovingian/admin/ prefix policy
+// (30/60s) inherited from default_client_rate_limit_config() is enforced
+// end-to-end and that a second source IP is unaffected, with no double-count (a
+// single allow() call per request).
+SCENARIO("/_merovingian/admin/* routes are served and rate-limited on the admin listener only",
          "[homeserver][admin][rate-limit][integration]")
 {
     GIVEN("a started client-server runtime with a bootstrapped and logged-in admin")
@@ -1808,15 +1811,27 @@ SCENARIO("/_merovingian/admin/* routes are served and rate-limited on the client
              R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@ops:example.org"},"password":"CorrectHorse7!","device_id":"OPSDEV"})"});
         REQUIRE(admin_login.response.status == 200U);
         auto const admin_token = response_string_field(admin_login.response.body, "access_token");
+        merovingian::tests::step_up_admin_token(rt, admin_token);
 
         // LocalHttpRequest aggregate-init order: method, target, access_token,
         // body, headers, remote_addr. Setting remote_addr drives the per-IP
         // bucket key in allow(); an empty remote_addr would collapse to the
         // "unknown" bucket and mask per-IP isolation.
         auto const admin_health = [&](std::string const& ip) {
-            return merovingian::homeserver::handle_client_server_request(
+            return merovingian::tests::dispatch_on_admin_listener(
                 rt, {"GET", "/_merovingian/admin/health", admin_token, {}, {}, ip});
         };
+
+        WHEN("the stepped-up administrator asks the client listener for the same route")
+        {
+            auto const on_client_port = merovingian::homeserver::handle_client_server_request(
+                rt, {"GET", "/_merovingian/admin/health", admin_token, {}, {}, "10.0.0.3"});
+
+            THEN("the client listener does not serve it")
+            {
+                REQUIRE(on_client_port.response.status == 404U);
+            }
+        }
 
         WHEN("30 admin health requests arrive from one source IP")
         {

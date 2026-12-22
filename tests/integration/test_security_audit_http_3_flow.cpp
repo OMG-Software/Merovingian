@@ -9,6 +9,7 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
+#include "merovingian/homeserver/ClientServerDispatchOptions.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 
@@ -52,7 +53,11 @@ using RatePolicies = std::unordered_map<std::string, merovingian::http::RateLimi
 {
     auto req = merovingian::homeserver::LocalHttpRequest{"GET", std::move(target), std::move(access_token), {}};
     req.remote_addr = "192.0.2.44";
-    return merovingian::homeserver::handle_client_server_request(runtime, req).response.status;
+    // Operator routes are served only on the admin listener (ADR-0887); every other route on the client listener.
+    auto const operator_route = req.target.starts_with("/_merovingian/admin/");
+    return merovingian::homeserver::handle_client_server_request(
+               runtime, req, merovingian::homeserver::ClientServerDispatchOptions{.admin_listener = operator_route})
+        .response.status;
 }
 
 [[nodiscard]] auto access_token(std::string const& body) -> std::string
