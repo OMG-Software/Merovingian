@@ -15,7 +15,7 @@ namespace merovingian::database
 
 struct PersistentStore;
 
-// The registration tokens of migration 006 (ADR-0886). Every function here reads or writes
+// The registration tokens of migration 007 (ADR-0886). Every function here reads or writes
 // `PersistentStore::registration_tokens` and, for a write, the database in one transaction with bound parameters only.
 // Memory changes only after the commit returns true. None takes a lock; in main the caller holds `runtime.mutex`.
 

@@ -22,7 +22,7 @@ namespace
     // never an edit to core_tables that changes what v1 creates. Each later
     // version's tables and indexes are an array of their own, below core_indexes
     // (ADR-0778).
-    constexpr auto schema_version = std::uint32_t{6U};
+    constexpr auto schema_version = std::uint32_t{7U};
 
     constexpr auto core_tables = std::array{
         SchemaTableDefinition{"schema_migrations",
@@ -327,7 +327,17 @@ namespace
         SchemaIndexDefinition{"idx_sticky_events_sender", "sticky_events", "sender"},
     };
 
-    // Migration 006 (ADR-0886): registration tokens an administrator mints (CASA 1.1.2). One row per token, keyed by
+    // Migration 006 (ADR-0887): one row per administrator who enrolled a TOTP second factor. `sealed_secret` is the
+    // secret sealed under a key derived from the master key (`totp-secretbox:v1:`), never the secret itself;
+    // `last_used_step` is the last RFC 6238 step accepted (decimal text), so a code is never accepted twice, also
+    // across a restart. Every lookup is by user ID, the primary key, so the table has no other index.
+    constexpr auto admin_totp_tables = std::array{
+        SchemaTableDefinition{"admin_totp_secrets",
+                              "user_id TEXT PRIMARY KEY, sealed_secret TEXT NOT NULL, last_used_step TEXT NOT NULL, "
+                              "enrolled_at_ms TEXT NOT NULL"},
+    };
+
+    // Migration 007 (ADR-0886): registration tokens an administrator mints (CASA 1.1.2). One row per token, keyed by
     // its public `token_id`; the token itself is never stored, only its keyed hash. Every number is decimal text like
     // the rest of the schema; `uses_allowed` 0 means no use limit. No index: the store answers every lookup from
     // memory and deletes by the primary key.
@@ -407,6 +417,10 @@ auto schema_definitions_added_by(std::uint32_t version) -> std::vector<SchemaTab
         append_all(tables, sticky_event_tables);
     }
     else if (version == 6U)
+    {
+        append_all(tables, admin_totp_tables);
+    }
+    else if (version == 7U)
     {
         append_all(tables, registration_token_tables);
     }
@@ -516,6 +530,10 @@ auto schema_table_definition(std::string_view table_name) noexcept -> std::optio
     if (auto const sticky = std::ranges::find_if(sticky_event_tables, named); sticky != sticky_event_tables.end())
     {
         return *sticky;
+    }
+    if (auto const totp = std::ranges::find_if(admin_totp_tables, named); totp != admin_totp_tables.end())
+    {
+        return *totp;
     }
     if (auto const tokens = std::ranges::find_if(registration_token_tables, named);
         tokens != registration_token_tables.end())

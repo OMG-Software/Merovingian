@@ -1049,12 +1049,19 @@ as absent. A cookie that names no live session is deleted (`Max-Age=0`).
 
 ### Admin routes
 
-`/_merovingian/admin/*` (health, metrics, audit, accounts, review, media moderation) is served on
-the public client listener. The client-server dispatcher routes the
+`/_merovingian/admin/*` (health, metrics, audit, accounts, review, media moderation, and the step-up
+`POST /_merovingian/admin/mfa`) is served only on the admin listener (`listeners.admin`, default
+`127.0.0.1:8010`; [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). That listener dispatches in `HttpDispatchMode::admin`
+(`ClientServerDispatchOptions::admin_listener`): the client listener answers these paths `404 route not found`, and
+the admin listener answers every other path `404`. The bind is a loopback address (cleartext allowed) or a private
+address with TLS, validated at config start (`observability::admin_surface_is_safe`), and the keys need a restart.
+Operator responses carry no CORS header. The client-server dispatcher routes the
 `/_merovingian/admin/` prefix to the local router **before** the general
 user-token gate, so `require_admin()` owns the auth outcome: 401
 `M_MISSING_TOKEN`/`M_UNKNOWN_TOKEN` for a missing or invalid token, 403
-`M_FORBIDDEN` for a valid token belonging to a non-admin user. The routes
+`M_FORBIDDEN` for a valid token belonging to a non-admin user, and 403 `admin second factor required` for an
+administrator whose token has not stepped up (`POST /_merovingian/admin/mfa`, 15 minutes). A scrape token
+(`listeners.admin.metrics_token_file`) is accepted instead only for `GET` `health`, `metrics` and `media/metrics`. The routes
 inherit the same `allow()` rate-limit gate as every other client-server
 request — throttled exactly once per request, no double-count — under the
 admin-tier default (30/60s, operator-tunable via

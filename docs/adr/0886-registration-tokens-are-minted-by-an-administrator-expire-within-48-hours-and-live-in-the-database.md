@@ -39,12 +39,13 @@ an expiry the server controls, a durable use limit and no secret on disk.
 The rules the code depends on:
 
 1. **Minting.** `POST /_merovingian/admin/registration_tokens` (server administrators only, like every
-   `/_merovingian/admin/` route, ADR-0504) draws 32 random bytes and returns them once as URL-safe base64 without
+   `/_merovingian/admin/` route, ADR-0504; served only on the admin listener and only to a session with a live
+   second-factor step-up, ADR-0887) draws 32 random bytes and returns them once as URL-safe base64 without
    padding (43 characters, inside the spec grammar). The body may set `lifetime_ms` (60 000 to 172 800 000, default
    86 400 000) and `uses_allowed` (0 for no limit, up to 100 000). There is no "never expires" value and no config key
    that widens the 48-hour cap. `GET` lists tokens without the token or its hash; `DELETE …/{tokenId}` revokes one.
    Mint and revoke each write a durable audit row in the same transaction as the change.
-2. **Storage.** Migration 006 adds `registration_tokens`. The server stores a keyed BLAKE2b hash under the v4 token
+2. **Storage.** Migration 007 adds `registration_tokens`. The server stores a keyed BLAKE2b hash under the v4 token
    key (the same master-key-derived key as access tokens, with its own domain label), not Argon2id. A 256-bit token
    that the server makes cannot be guessed offline, so a slow hash adds only admission load: the old file token's
    Argon2id ran on every `/validity` request. Lookup goes through a digest index, and every candidate is confirmed

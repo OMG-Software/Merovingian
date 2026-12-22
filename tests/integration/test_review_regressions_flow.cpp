@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -564,6 +565,10 @@ SCENARIO("Admin routes split missing-token 401 from non-admin 403", "[homeserver
 
         WHEN("admin, non-admin, and missing-token callers hit the admin health route")
         {
+            // Before the second factor (ADR-0887) the administrator is refused too.
+            auto const before_step_up = merovingian::homeserver::handle_local_http_request(
+                runtime, {"GET", "/_merovingian/admin/health", admin_login.value, {}});
+            merovingian::tests::step_up_admin_token_on_runtime(runtime, admin_login.value);
             auto const admin_response = merovingian::homeserver::handle_local_http_request(
                 runtime, {"GET", "/_merovingian/admin/health", admin_login.value, {}});
             auto const normal_response = merovingian::homeserver::handle_local_http_request(
@@ -571,8 +576,10 @@ SCENARIO("Admin routes split missing-token 401 from non-admin 403", "[homeserver
             auto const missing_response = merovingian::homeserver::handle_local_http_request(
                 runtime, {"GET", "/_merovingian/admin/health", {}, {}});
 
-            THEN("admin gets 200, non-admin gets 403, missing token gets 401")
+            THEN("admin gets 200 once stepped up, non-admin gets 403, missing token gets 401")
             {
+                REQUIRE(before_step_up.status == 403U);
+                REQUIRE(before_step_up.body == "admin second factor required");
                 REQUIRE(admin_response.status == 200U);
                 REQUIRE(normal_response.status == 403U);
                 REQUIRE(normal_response.body == "admin privileges required");

@@ -105,6 +105,15 @@ implementing custom cryptographic primitives.
   component must not be a symlink. Inputs outside 32–4096 bytes, and all-zero
   roots, are rejected. These checks are not an entropy test: operators must
   provision cryptographically random material.
+- Every secret file, the master key included, is read through
+  `platform::read_secure_secret_file` or `read_secure_secret_line`, which take
+  the configuration key that names the file. A successful read logs
+  `secret_file.loaded` under the `secret_files` module with `name`, `path` and
+  `change` (`new` or `changed` at info, `unchanged` at debug), never the
+  content or anything derived from it (CASA 6.7.1, ADR-0888). Application
+  service registration files, which hold `as_token` and `hs_token`, go through
+  the same reader since 1.1.3: they were read with `std::ifstream` and no
+  owner, mode or symlink check before.
 - `SecretBoxKey`, `TokenHmacKey` and `IpcAuthKey` store their 32-byte values in
   `crypto::SecureKeyBytes`. Each copy owns its own locked sodium allocation;
   moves transfer ownership. Derivation and cache return paths fail closed
@@ -305,6 +314,16 @@ sign is covered by `tests/unit/test_crypto.cpp` and
 `tests/integration/test_server_signing_key_lifecycle_flow.cpp` (tag `[worker_signing_refused]`),
 and that main refuses a `sign_request` without signing or taking the runtime lock
 by `tests/integration/test_federation_worker_flow.cpp` (same tag).
+
+## Administrator TOTP ([ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md))
+
+`crypto/Totp.cpp` implements RFC 6238 with HMAC-SHA256 (libsodium `crypto_auth_hmacsha256`), 6 digits and a 30-second
+step. HMAC-SHA1, the RFC default, is not used (ADR-0480). `verify_totp_code` accepts the step before, at and after the
+given time, only for a step later than `last_used_step`, and compares codes in constant time.
+`crypto/AdminTotpSecret.cpp` generates the 32-byte secret into a `SecretBuffer` and seals it with a secret box
+(`totp-secretbox:v1:` prefix) under a key derived from the master key with the label
+`merovingian:admin-totp-secretbox:1`. The key is derived on each call and never cached. `base32_encode_unpadded`
+(`Encoding.cpp`) writes the secret into the otpauth URI. libsodium stays inside `src/crypto/`.
 
 ## Deliberately not included
 

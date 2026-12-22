@@ -44,8 +44,9 @@ chmod 0644 "$config.tmp"
 
 # 2b. The application service registrations Complement copied in. Their
 #     as_token and hs_token are secrets, so they go beside the master key, out
-#     of the directories the federation worker's Landlock grants.
-registrations=$("$lib/install-appservices.sh" /complement/appservice "$state/secrets/appservice" merovingian)
+#     of the directories the federation worker's Landlock grants, owned by
+#     merovingian with mode 0400 like every secret file (ADR-0888).
+registrations=$("$lib/install-appservices.sh" /complement/appservice "$state/secrets/appservice" "$owner")
 if [ -n "$registrations" ]; then
     printf 'appservice.registration_files=%s\n' "$registrations" >>"$config.tmp"
 fi

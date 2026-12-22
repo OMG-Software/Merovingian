@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/CrossSigningFixture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
@@ -271,9 +272,10 @@ SCENARIO("Homeserver runtime starts from validated config with listeners databas
                 // Do NOT remove - startup flag gates all downstream request handling.
                 REQUIRE(started.started);
                 REQUIRE(started.runtime.started);
-                // Spec MUST: at least the CS and SS listeners are bound.
+                // Spec MUST: at least the CS and SS listeners are bound; the admin listener is on by
+                // default too (ADR-0887).
                 // Do NOT remove/change - missing listeners mean silent traffic loss.
-                REQUIRE(started.runtime.listeners.count() == 2U);
+                REQUIRE(started.runtime.listeners.count() == 3U);
                 // Spec MUST: database is open and schema is valid before serving requests.
                 // Do NOT remove - an unvalidated schema risks data corruption.
                 REQUIRE(started.runtime.database.opened);
@@ -315,6 +317,8 @@ SCENARIO("Homeserver admin health requires an admin session", "[homeserver][vert
         // Spec MUST: login MUST return 200 with a valid token before admin routes are tested.
         // Do NOT remove - test is invalid if setup login fails.
         REQUIRE(login.status == 200U);
+        // Administrator authority needs the second factor too (ADR-0887).
+        merovingian::tests::step_up_admin_token_on_runtime(runtime, login.body);
 
         WHEN("admin health is requested with and without the admin token")
         {
@@ -519,6 +523,8 @@ SCENARIO("Homeserver admin observability endpoints expose runtime metrics and du
         // Spec MUST: setup login MUST succeed before admin endpoints can be tested.
         // Do NOT remove - test is invalid if admin session is not established.
         REQUIRE(login.status == 200U);
+        // Administrator authority needs the second factor too (ADR-0887).
+        merovingian::tests::step_up_admin_token_on_runtime(runtime, login.body);
 
         WHEN("admin metrics and audit are requested")
         {

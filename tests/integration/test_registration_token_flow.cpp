@@ -4,6 +4,7 @@
 // G1 (CASA 1.1.2, ASVS 2.3.1; ADR-0886): registration tokens are minted by an administrator, expire within 48 hours,
 // may carry a use limit, and can be revoked. These scenarios drive the operator routes and `POST /register` through the
 // client-server stack, and pin the token clock with `test_registration_token_clock_ms`, never with a sleep.
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
@@ -83,6 +84,15 @@ constexpr auto hour_ms = std::uint64_t{60U} * 60U * 1000U;
     return merovingian::homeserver::handle_client_server_request(runtime, req).response;
 }
 
+// An operator route, as the admin listener serves it (G3, ADR-0887): operator routes are served only there.
+[[nodiscard]] auto send_admin(ClientServerRuntime& runtime, std::string method, std::string target,
+                              std::string token = {}, std::string body = {})
+    -> merovingian::homeserver::LocalHttpResponse
+{
+    return merovingian::tests::send_on_admin_listener(runtime, std::move(method), std::move(target), std::move(token),
+                                                      std::move(body));
+}
+
 [[nodiscard]] auto login(ClientServerRuntime& runtime, std::string_view localpart) -> std::string
 {
     auto const body = std::string{R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@)"} +
@@ -98,7 +108,10 @@ constexpr auto hour_ms = std::uint64_t{60U} * 60U * 1000U;
 [[nodiscard]] auto admin_login(ClientServerRuntime& runtime) -> std::string
 {
     REQUIRE(merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, "admin", std::string{password}).ok);
-    return login(runtime, "admin");
+    auto token = login(runtime, "admin");
+    // Administrator authority needs a live second-factor step-up of the session (G3, ADR-0887).
+    merovingian::tests::step_up_admin_token(runtime, token);
+    return token;
 }
 
 [[nodiscard]] auto register_with(ClientServerRuntime& runtime, std::string_view localpart, std::string_view token)
@@ -139,7 +152,7 @@ struct Minted final
 
 [[nodiscard]] auto mint(ClientServerRuntime& runtime, std::string const& admin, std::string body = {}) -> Minted
 {
-    auto const response = send(runtime, "POST", std::string{tokens_path}, admin, std::move(body));
+    auto const response = send_admin(runtime, "POST", std::string{tokens_path}, admin, std::move(body));
     INFO(response.body);
     REQUIRE(response.status == 200U);
     auto const parsed = merovingian::tests::parse_object(response.body);
@@ -200,7 +213,7 @@ SCENARIO("An administrator mints a registration token that expires in 24 hours b
 
             THEN("the answer that carries the token may not be cached")
             {
-                auto const answer = send(runtime, "POST", std::string{tokens_path}, admin);
+                auto const answer = send_admin(runtime, "POST", std::string{tokens_path}, admin);
                 REQUIRE(answer.status == 200U);
                 REQUIRE(std::ranges::any_of(answer.headers, [](auto const& header) {
                     return header.first == "Cache-Control" && header.second == "no-store";
@@ -209,7 +222,7 @@ SCENARIO("An administrator mints a registration token that expires in 24 hours b
 
             THEN("the list shows the token's fields but neither the token nor its hash")
             {
-                auto const listed = send(runtime, "GET", std::string{tokens_path}, admin);
+                auto const listed = send_admin(runtime, "GET", std::string{tokens_path}, admin);
                 REQUIRE(listed.status == 200U);
                 REQUIRE(listed.body.find(minted.token_id) != std::string::npos);
                 REQUIRE(listed.body.find(minted.token) == std::string::npos);
@@ -240,15 +253,55 @@ SCENARIO("An administrator mints a registration token that expires in 24 hours b
             REQUIRE(register_with(runtime, "mallory", merovingian::tests::registration_token) == 200U);
             auto const mallory = login(runtime, "mallory");
             auto const before = runtime.homeserver.database.persistent_store.registration_tokens.size();
-            auto const anonymous = send(runtime, "POST", std::string{tokens_path});
-            auto const user = send(runtime, "POST", std::string{tokens_path}, mallory);
-            auto const user_list = send(runtime, "GET", std::string{tokens_path}, mallory);
+            auto const anonymous = send_admin(runtime, "POST", std::string{tokens_path});
+            auto const user = send_admin(runtime, "POST", std::string{tokens_path}, mallory);
+            auto const user_list = send_admin(runtime, "GET", std::string{tokens_path}, mallory);
 
             THEN("they are refused with 401 and 403, and no token is minted")
             {
                 REQUIRE(anonymous.status == 401U);
                 REQUIRE(user.status == 403U);
                 REQUIRE(user_list.status == 403U);
+                REQUIRE(runtime.homeserver.database.persistent_store.registration_tokens.size() == before);
+            }
+        }
+    }
+}
+
+SCENARIO("The registration-token routes need the admin listener and a second-factor step-up",
+         "[registration-token][operator-admin][g3]")
+{
+    GIVEN("an administrator who has logged in but not stepped up")
+    {
+        auto started = merovingian::homeserver::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        REQUIRE(merovingian::homeserver::bootstrap_admin_user(runtime.homeserver, "admin", std::string{password}).ok);
+        auto const admin = login(runtime, "admin");
+        auto const before = runtime.homeserver.database.persistent_store.registration_tokens.size();
+
+        WHEN("the administrator mints and lists on the admin listener without a step-up")
+        {
+            auto const minted = send_admin(runtime, "POST", std::string{tokens_path}, admin);
+            auto const listed = send_admin(runtime, "GET", std::string{tokens_path}, admin);
+
+            THEN("both are refused with 403 for the missing second factor, and no token is minted")
+            {
+                REQUIRE(minted.status == 403U);
+                REQUIRE(minted.body.find("admin second factor required") != std::string::npos);
+                REQUIRE(listed.status == 403U);
+                REQUIRE(runtime.homeserver.database.persistent_store.registration_tokens.size() == before);
+            }
+        }
+
+        WHEN("the administrator steps up and then mints on the client listener")
+        {
+            merovingian::tests::step_up_admin_token(runtime, admin);
+            auto const minted = send(runtime, "POST", std::string{tokens_path}, admin);
+
+            THEN("the client listener does not serve the route, and no token is minted")
+            {
+                REQUIRE(minted.status == 404U);
                 REQUIRE(runtime.homeserver.database.persistent_store.registration_tokens.size() == before);
             }
         }
@@ -273,7 +326,7 @@ SCENARIO("A registration token cannot be minted to live longer than 48 hours or 
                                        R"({"lifetime_ms":"3600000"})", R"({"uses_allowed":true})",
                                        R"({"expires_ms":1})", R"([])", R"(not json)");
             INFO(body);
-            auto const response = send(runtime, "POST", std::string{tokens_path}, admin, body);
+            auto const response = send_admin(runtime, "POST", std::string{tokens_path}, admin, body);
 
             THEN("it is refused with 400 and no token is stored")
             {
@@ -285,7 +338,7 @@ SCENARIO("A registration token cannot be minted to live longer than 48 hours or 
         WHEN("a mint body is larger than 1 KiB")
         {
             auto const body = R"({"lifetime_ms":3600000)" + std::string(1100U, ' ') + "}";
-            auto const response = send(runtime, "POST", std::string{tokens_path}, admin, body);
+            auto const response = send_admin(runtime, "POST", std::string{tokens_path}, admin, body);
 
             THEN("it is refused with 413 and no token is stored")
             {
@@ -429,7 +482,7 @@ SCENARIO("A registration token with a use limit registers that many accounts and
                 REQUIRE(second == 200U);
                 REQUIRE(third == 403U);
                 REQUIRE_FALSE(is_valid(runtime, minted.token));
-                auto const listed = send(runtime, "GET", std::string{tokens_path}, admin);
+                auto const listed = send_admin(runtime, "GET", std::string{tokens_path}, admin);
                 REQUIRE(listed.body.find("\"uses_completed\":2") != std::string::npos);
                 REQUIRE(listed.body.find("\"valid\":false") != std::string::npos);
             }
@@ -478,8 +531,8 @@ SCENARIO("A revoked registration token registers nothing more", "[registration-t
         WHEN("the administrator revokes it, and revokes it again")
         {
             auto const path = std::string{tokens_path} + "/" + minted.token_id;
-            auto const revoked = send(runtime, "DELETE", path, admin);
-            auto const again = send(runtime, "DELETE", path, admin);
+            auto const revoked = send_admin(runtime, "DELETE", path, admin);
+            auto const again = send_admin(runtime, "DELETE", path, admin);
 
             THEN("the first answers 200, the second 404, and the token no longer registers")
             {
@@ -503,7 +556,8 @@ SCENARIO("A revoked registration token registers nothing more", "[registration-t
                 REQUIRE(register_with(runtime, "mallory", merovingian::tests::registration_token) == 200U);
                 return login(runtime, "mallory");
             }();
-            auto const refused = send(runtime, "DELETE", std::string{tokens_path} + "/" + minted.token_id, mallory);
+            auto const refused =
+                send_admin(runtime, "DELETE", std::string{tokens_path} + "/" + minted.token_id, mallory);
 
             THEN("it is refused with 403 and the token stays valid")
             {

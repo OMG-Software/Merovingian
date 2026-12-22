@@ -8,7 +8,7 @@
 namespace merovingian::database
 {
 
-// Migration 006 (ADR-0886): one registration token an administrator minted (`registration_tokens`). The token itself
+// Migration 007 (ADR-0886): one registration token an administrator minted (`registration_tokens`). The token itself
 // is never stored: `token_hash` is its keyed hash (`auth::hash_registration_token`). `token_id` is a public handle
 // for listing and revoking, never usable to register. Times are wall-clock milliseconds since the Unix epoch. A token
 // registers an account while `now < expires_ms` and, when `uses_allowed` is not 0, `uses_completed < uses_allowed`.

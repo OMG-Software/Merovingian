@@ -5,6 +5,10 @@
 
 #include <sodium.h>
 
+#include <cstdint>
+#include <string>
+#include <string_view>
+
 namespace merovingian::crypto
 {
 namespace
@@ -100,6 +104,30 @@ auto base64_original_decode(std::string_view input) -> std::optional<std::string
         return std::nullopt;
     }
     output.resize(decoded_len);
+    return output;
+}
+
+auto base32_encode_unpadded(std::span<std::uint8_t const> bytes) -> std::string
+{
+    constexpr auto alphabet = std::string_view{"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"};
+    auto output = std::string{};
+    output.reserve((bytes.size() * 8U + 4U) / 5U);
+    auto buffer = std::uint32_t{0U};
+    auto bits = 0U;
+    for (auto const byte : bytes)
+    {
+        buffer = (buffer << 8U) | byte;
+        bits += 8U;
+        while (bits >= 5U)
+        {
+            bits -= 5U;
+            output.push_back(alphabet[(buffer >> bits) & 0x1FU]);
+        }
+    }
+    if (bits > 0U)
+    {
+        output.push_back(alphabet[(buffer << (5U - bits)) & 0x1FU]);
+    }
     return output;
 }
 

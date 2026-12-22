@@ -71,6 +71,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Administrator authority needs a TOTP step-up of the session, at `POST /_merovingian/admin/mfa`, for 15 minutes;
+  secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
+* The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
+  `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
+* A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
+  written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
   48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
 * The packages no longer write a registration token that never expires, and `security.registration.token_file` is
@@ -129,6 +135,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   backends only (CASA 4.1.1 and 7.1.1, ADR-0881).
 * Pushers may name only gateway hosts on `server.push.allowed_gateway_hosts` (default `matrix.org`): others are refused
   with `400 M_INVALID_PARAM` and never sent to, closing CASA gap G8 (7.1.2, ADR-0889).
+* Application-service registration files (`as_token`, `hs_token`) are read as secret files: owner-only mode `0400`, no
+  symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
+* Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
+  when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
 
 ## Bug fixes
 
@@ -263,9 +273,14 @@ merge queue on in the "Protect main" ruleset, or pull requests merge after the c
 hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
 application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
 before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
-`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Registration tokens now expire and
-are minted by an administrator (migration 006, `registration_tokens`): remove `security.registration.token_file` and the
-old token file before the upgrade, or the server refuses to start.
+`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
+upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
+TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
+migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
+the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
+or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
+now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
+`security.registration.token_file` and the old token file before the upgrade, or the server refuses to start.
 
 # Version 1.1.2
 

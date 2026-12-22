@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -792,6 +793,7 @@ SCENARIO("Persistent homeserver runtime bootstraps a fresh migrated schema", "[d
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "oauth_clients"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "delayed_events"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "livekit_delegations"));
+                REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "admin_totp_secrets"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database, "sticky_events"));
                 REQUIRE(merovingian::homeserver::database_has_table(started.runtime.database,
                                                                     "delayed_event_sticky_durations"));
@@ -983,6 +985,8 @@ SCENARIO("Admin safety-report listing keeps earlier reports after unauthenticate
              R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@alice:example.org"},"password":"CorrectHorse7!","device_id":"DEVICE1"})"});
         REQUIRE(login.response.status == 200U);
         auto const token = token_from_login_body(login.response.body);
+        // Administrator authority needs the second factor too (ADR-0887).
+        merovingian::tests::step_up_admin_token(runtime, token);
         // Spec: a report needs a joined reporter and an event in the room (CSAZ-12).
         auto const created = merovingian::homeserver::handle_client_server_request(
             runtime, {"POST", "/_matrix/client/v3/createRoom", token, R"({"preset":"private_chat"})"});

@@ -379,6 +379,9 @@ shell = find_program('sh')
       'unit/test_client_server.cpp',
       'unit/test_login_token_store.cpp',
       'unit/test_config_login_token.cpp',
+      'unit/test_config_admin_listener.cpp',
+      'unit/test_admin_step_up_table.cpp',
+      'unit/test_admin_totp_row_text.cpp',
       'unit/test_config_defaults.cpp',
       'unit/test_config_email.cpp',
       'unit/test_token_lifetime_policy.cpp',
@@ -424,6 +427,7 @@ shell = find_program('sh')
       'unit/test_crypto_livekit_token.cpp',
       'unit/test_crypto_oauth_client_id.cpp',
       'unit/test_crypto_token_key_cache.cpp',
+      'unit/test_crypto_totp.cpp',
       'unit/test_database_backend_config.cpp',
       'unit/test_database_connection_pool.cpp',
       'unit/test_postgresql_security_policy.cpp',
@@ -742,7 +746,9 @@ shell = find_program('sh')
     ),
     include_directories: inc,
     dependencies: [catch2_dep, thread_dep, libsodium_dep],
-    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib],
+    # crypto_lib's master key reader needs platform_lib (the secret-file reader) and observability_lib (its log
+    # line, ADR-0888). Neither links the cheap hash, so the cost this test sees is still the shipped one.
+    link_with: [auth_lib, canonicaljson_lib, core_lib, crypto_lib, observability_lib, platform_lib],
   )
 
   test('password-cost-tests', password_cost_tests)
@@ -997,6 +1003,7 @@ shell = find_program('sh')
       'integration/test_oauth_legacy_api_flow.cpp',
       'integration/test_oauth_login_hand_off_flow.cpp',
       'integration/test_observability_flow.cpp',
+      'integration/test_admin_second_factor_flow.cpp',
       'integration/test_operator_admin_flow.cpp',
       'integration/test_registration_token_flow.cpp',
       'integration/test_admin_masquerade_refusal_flow.cpp',

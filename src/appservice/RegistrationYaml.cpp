@@ -53,7 +53,6 @@ namespace
     // Input bounds (fail closed): a registration file is operator-authored
     // configuration, so anything larger or deeper than what real bridges
     // ship is a finding, not a resource-exhaustion opportunity.
-    constexpr std::size_t kMaxFileBytes = 256U * 1024U;
     constexpr std::size_t kMaxLineBytes = 4U * 1024U;
     constexpr std::size_t kMaxNamespaceEntries = 64U;
     constexpr std::size_t kMaxProtocols = 32U;
@@ -732,7 +731,7 @@ namespace
 auto parse_registration_document(std::string_view contents, std::vector<RegistrationFinding>& findings)
     -> std::optional<Registration>
 {
-    if (contents.size() > kMaxFileBytes)
+    if (contents.size() > max_registration_file_bytes)
     {
         findings.push_back({"<file>", "registration file exceeds 256 KiB"});
         return std::nullopt;

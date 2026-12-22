@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AdminSecondFactor.hpp"
 #include "../support/CrossSigningFixture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
@@ -253,6 +254,8 @@ using merovingian::tests::tls_mock::MockIdentityServer;
     auto const* token = string_member(body, "access_token");
     REQUIRE(token != nullptr);
     REQUIRE(!token->empty());
+    // The administrator steps up with the second factor (ADR-0887) before acting.
+    merovingian::tests::step_up_admin_token(runtime, *token);
     return *token;
 }
 

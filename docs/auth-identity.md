@@ -225,12 +225,12 @@ production-gated.
   `src/homeserver/ClientServerRuntime.cpp` when a lookup misses local state.
 - Unit coverage for identity validation, account lock/suspension behavior, password policy, token activity, and log redaction.
 - Registration tokens that expire (CASA 1.1.2, ADR-0886). A server administrator mints each token
-  with `POST /_merovingian/admin/registration_tokens` (`mint_registration_token` in
-  `src/homeserver/RegistrationTokens.cpp`): 32 random bytes, returned once as 43 characters of
+  with `POST /_merovingian/admin/registration_tokens` on the admin listener, after a second-factor
+  step-up (ADR-0887) (`mint_registration_token` in `src/homeserver/RegistrationTokens.cpp`): 32 random bytes, returned once as 43 characters of
   URL-safe base64, inside the spec's opaque-identifier grammar. Every token has an expiry: 24 hours
   by default, from one minute to at most 48 hours, and no setting removes or widens the cap. A token
   may carry a use limit (`uses_allowed`, 0 for none, at most 100 000). The `token_hash` column of
-  the `registration_tokens` table (migration 006) keeps only the output of
+  the `registration_tokens` table (migration 007) keeps only the output of
   `auth::hash_registration_token`: the prefix `registration-token-digest:v1:` and the 64 hex digits of
   a keyed BLAKE2b hash under the v4 token key with its own domain label, never the token. A slow hash is not needed: the server makes
   the 256-bit token, so it cannot be guessed offline. Lookup uses a digest index and confirms each
@@ -728,7 +728,36 @@ not local is `400 M_INVALID_PARAM`; an unknown or deactivated one is
 `404 M_NOT_FOUND`. The response lists the user's devices, each with one
 session whose `connections` array is empty: the server records no source
 address, user agent or last-seen time, and this endpoint does not start
-recording them.
+recording them. Like every use of administrator authority, it needs the caller's access token to have stepped up
+([administrator second factor](#administrator-second-factor)); without it the answer is `403 M_FORBIDDEN`.
+
+## Administrator second factor
+
+CASA 3.3.1 (G3, [ADR-0887](adr/0887-administrator-authority-needs-a-totp-step-up-and-the-operator-routes-a-private-listener.md)). An account with the `admin` flag holds server-administrator authority
+only while its access token holds a live step-up. `require_admin` and `authenticated_admin_user`
+(`src/homeserver/AuthService.cpp`) are the only two gates and both refuse a token with no step-up (403 `admin second
+factor required`, `AdminAuthResult::Denial::second_factor_required`). `require_admin_identity` is the identity-only
+check, used by the step-up route alone. All three refuse a locked or suspended account, even while its step-up is
+live. The Matrix routes that need it are lock, suspend, whois and the safety
+routes, and the powers inside ordinary routes (aliases, directory visibility, redacting another local user's event).
+An asserted identity (an application service) never holds it, and a delayed event never carries it.
+
+- **Step-up.** `POST /_merovingian/admin/mfa` with `{"code":"123456"}`, on the admin listener only, answers
+  `200 {"expires_in_ms":900000}`. The step-up belongs to that one access token (by its stored hash) for a fixed
+  15 minutes. Another session, a refreshed token and a new login hold none. The table is in memory, holds at most 256
+  entries and is lost at restart.
+- **Throttle.** Five refused codes for one account in 15 minutes answer 429 with `Retry-After` before any code is
+  judged, so the right code is refused too until the window ends.
+- **Code.** RFC 6238 TOTP, HMAC-SHA256, 6 digits, 30-second step, one step either side accepted. The step is committed
+  to the database before authority is granted, so a code is used once, also across a restart. The step-up reads the
+  session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
+- **Enrolment.** `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>` with the server
+  stopped. It creates a new `0400` file first (a path that exists or is a symbolic link is refused and changes nothing),
+  writes and syncs the `otpauth://` URI to it, and only then commits the new secret, so a failed write changes
+  nothing; then it exits. Running it again replaces the secret and ends
+  the account's step-ups. There is no enrolment route. Without a master key there is no enrolment and no step-up.
+  Deactivating the account deletes its secret, in the same transaction as the deactivation.
+- **Audit.** `admin.totp_enrolled`, `admin.mfa_verified`, `admin.mfa_failed` (see `docs/observability-audit.md`).
 
 ## Account deactivation
 

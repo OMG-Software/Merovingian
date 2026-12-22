@@ -16,16 +16,16 @@ namespace merovingian::homeserver
 struct HomeserverRuntime;
 
 // Registration tokens (`m.login.registration_token`, Matrix v1.19 "Token-authenticated registration"), minted by an
-// administrator and kept in the database (migration 006, ADR-0886). Every token expires; CASA 1.1.2 (ASVS 2.3.1)
+// administrator and kept in the database (migration 007, ADR-0886). Every token expires; CASA 1.1.2 (ASVS 2.3.1)
 // requires an activation code to expire within 48 hours. Every function here reads or writes runtime state: call it
 // with `runtime.mutex` held. None makes a network call or runs Argon2id.
 
 // The longest lifetime a token may have: 48 hours (CASA 1.1.2).
-inline constexpr auto max_registration_token_lifetime_ms = std::uint64_t{48U * 60U * 60U * 1000U};
+inline constexpr auto max_registration_token_lifetime_ms = std::uint64_t{48ULL * 60ULL * 60ULL * 1000ULL};
 // The lifetime of a token minted without one: 24 hours, CASA's recommendation.
-inline constexpr auto default_registration_token_lifetime_ms = std::uint64_t{24U * 60U * 60U * 1000U};
+inline constexpr auto default_registration_token_lifetime_ms = std::uint64_t{24ULL * 60ULL * 60ULL * 1000ULL};
 // The shortest lifetime a token may have: one minute.
-inline constexpr auto min_registration_token_lifetime_ms = std::uint64_t{60U * 1000U};
+inline constexpr auto min_registration_token_lifetime_ms = std::uint64_t{60ULL * 1000ULL};
 // The largest use limit a token may carry. 0 means no use limit.
 inline constexpr auto max_registration_token_uses = std::uint64_t{100000U};
 

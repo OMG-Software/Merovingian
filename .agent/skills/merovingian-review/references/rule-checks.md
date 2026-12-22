@@ -72,7 +72,7 @@ Run each pattern over `git diff -U0 <base>...<head>` added lines (`^\+`), then r
 | Does a large-body route authenticate before reading, with an explicit opt-out from the 64 KiB cap? | SCR#HTTP and network boundary |
 | Do identity, push, media and preview fetches resolve through `deny_ip_ranges`, over HTTPS? | SCR#Identity Service client; SCR#HTTP and network boundary |
 | Are variable-length secrets hashed with domain separation before comparison? | SCR#Cryptography |
-| Is a secret file checked and read through one descriptor? | SCR#Cryptography |
+| Is a secret file checked and read through one descriptor, by `read_secure_secret_file` or `read_secure_secret_line` with its configuration key, so the load is logged? Is a new secret file in `validate_existing_secret_files` and the user manual's access policy? | SCR#Cryptography; SCR#Secrets and logging (ADR-0888) |
 | Do client read paths use `HistoryVisibility` and `room_read_access_for`? Can a not-found or presence answer enumerate users? | SCR#Sync |
 | Is every unauthenticated-triggerable audit event rate-gated and size-bounded? | SCR#Secrets and logging |
 | Does every hardening step run before the first socket and thread? Does each isolated child get its own profile? | SCR#Platform hardening |

@@ -367,12 +367,12 @@ auto claim_membership_event_template(canonicaljson::Object& event, std::string_v
 // caller. The caller holds runtime.mutex.
 //
 // `send_event`'s core with the sender already known: `event_json` is a `{"type", "content", "state_key"?}` body, and
-// the event is stamped with the event clock's reading (never a caller's `origin_server_ts`). `via_appservice` is set
-// when an application service asserted the sender (ADR-0628). `sticky` is as for `send_event`: a delayed event
+// the event is stamped with the event clock's reading (never a caller's `origin_server_ts`). It never holds
+// server-administrator authority: no request token, so no second-factor step-up, stands behind it (ADR-0628,
+// ADR-0887). `sticky` is as for `send_event`: a delayed event
 // scheduled with a sticky duration is sent through it, so its lifetime starts when it is sent (ADR-0854).
 [[nodiscard]] auto send_event_as_resolved_user(HomeserverRuntime& runtime, std::string const& user_id,
                                                std::string_view room_id, std::string_view event_json,
-                                               bool via_appservice,
                                                std::optional<StickySendOptions> sticky = std::nullopt)
     -> OperationResult;
 // What `send_event_as_resolved_user` answers, with the same logging, when the room is not held (404 shape, reason

@@ -1,4 +1,5 @@
 database_sources = files(
+  'AdminTotpRowText.cpp',
   'Connection.cpp',
   'DelayedEventRowText.cpp',
   'DelayedEventStatusText.cpp',

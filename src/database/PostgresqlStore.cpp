@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/database/AdminTotpRowText.hpp"
 #include "merovingian/database/ConnectionPool.hpp"
 #include "merovingian/database/DelayedEventRowText.hpp"
 #include "merovingian/database/LiveKitDelegationRowText.hpp"
@@ -1503,7 +1504,34 @@ namespace
             }
         }
 
-        // Migration 006 (ADR-0886): registration tokens, main only. A row that is not read exactly is skipped and
+        // Migration 006 (ADR-0887): administrators' sealed TOTP secrets, main only. A row that is not read exactly is
+        // skipped and counted, never repaired.
+        if (table_load_profile_includes("admin_totp_secrets", profile))
+        {
+            auto secrets = query_rows(connection, "postgresql_load_admin_totp_secrets",
+                                      "SELECT user_id, sealed_secret, last_used_step, enrolled_at_ms FROM "
+                                      "admin_totp_secrets ORDER BY user_id");
+            if (!secrets.ok)
+            {
+                return false;
+            }
+            for (auto const& row : secrets.rows)
+            {
+                auto parsed = parse_admin_totp_row(row);
+                if (!parsed.has_value())
+                {
+                    ++store.admin_totp_rows_skipped_at_load;
+                    continue;
+                }
+                auto user_id = parsed->user_id;
+                if (!store.admin_totp_secrets.try_emplace(std::move(user_id), std::move(*parsed)).second)
+                {
+                    ++store.admin_totp_rows_skipped_at_load;
+                }
+            }
+        }
+
+        // Migration 007 (ADR-0886): registration tokens, main only. A row that is not read exactly is skipped and
         // counted, never repaired; it registers nothing.
         if (table_load_profile_includes("registration_tokens", profile))
         {

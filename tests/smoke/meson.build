@@ -42,6 +42,29 @@ test(
   ],
 )
 
+# G3 (ADR-0887): the administrator TOTP enrolment is listed, and its two flags are refused apart and with --dry-run.
+test(
+  'server-admin-totp-enrolment-help-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    server_executable + ' --help 2>&1 | grep -q -- "--enrol-admin-totp" && '
+      + server_executable + ' --help 2>&1 | grep -q -- "--admin-totp-uri-file"',
+  ],
+)
+
+test(
+  'server-admin-totp-enrolment-arguments-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    server_executable + ' --enrol-admin-totp ops >/dev/null 2>&1; test $? -eq 64 && '
+      + server_executable + ' --admin-totp-uri-file /nonexistent/uri >/dev/null 2>&1; test $? -eq 64 && '
+      + server_executable + ' --enrol-admin-totp ops --admin-totp-uri-file /nonexistent/uri --dry-run >/dev/null 2>&1;'
+      + ' test $? -eq 64',
+  ],
+)
+
 test(
   'server-debug-help-smoke-test',
   smoke_test,
@@ -664,5 +687,45 @@ test(
     '-c',
     db_migrate_executable + ' --plan 0 5 --migrations "' + migrations_directory
     + '" | grep -q "current_version=0 target_version=5 steps=5"',
+  ],
+)
+
+test(
+  'db-migrate-plans-v5-to-v6-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 5 6 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=5 target_version=6 steps=1"',
+  ],
+)
+
+test(
+  'db-migrate-plans-empty-to-v6-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 0 6 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=0 target_version=6 steps=6"',
+  ],
+)
+
+test(
+  'db-migrate-plans-v6-to-v7-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 6 7 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=6 target_version=7 steps=1"',
+  ],
+)
+
+test(
+  'db-migrate-plans-empty-to-v7-from-files-smoke-test',
+  smoke_test,
+  args: [
+    '-c',
+    db_migrate_executable + ' --plan 0 7 --migrations "' + migrations_directory
+    + '" | grep -q "current_version=0 target_version=7 steps=7"',
   ],
 )

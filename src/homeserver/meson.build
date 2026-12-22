@@ -15,6 +15,8 @@ homeserver_sources = files(
   'DeviceAuthorisationStore.cpp',
   'UserCodeAttemptThrottle.cpp',
   'AccountPresenceTracker.cpp',
+  'AdminSecondFactor.cpp',
+  'AdminStepUpTable.cpp',
   'RequestHeaders.cpp',
   'SafetyReportIndex.cpp',
   'RetentionSweep.cpp',

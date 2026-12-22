@@ -75,13 +75,23 @@ service runs in main), not in the allowlist.
 the file equal to the step. The side table exists because the framework has no add-column step and `delayed_events` is
 released. Both tables are classified in the worker's never-reads set, not in the allowlist.
 
-## Migration 006: registration tokens (ADR-0886)
+## Migration 006: administrator TOTP secrets (ADR-0887)
 
-`006_registration_tokens.sql` creates `registration_tokens` (seven `TEXT` columns, `token_id` the primary key) and no
-index. It follows migration 005's pattern exactly: its own array `registration_token_tables` in `Schema.cpp`, a case in
+`006_admin_totp_secrets.sql` creates `admin_totp_secrets` (four `TEXT` columns, `user_id` the primary key: the sealed
+secret, the last step used and the enrolment time). It has no index and no foreign key. It follows migration 005's
+pattern: its own arrays in `Schema.cpp`, a case in both `*_added_by` functions and in `schema_table_definition`, the step
+`admin_totp_secrets_migration()` built with `schema_step_creating` and its downgrade
+`downgrade_admin_totp_secrets_migration()` (`drop_admin_totp_secrets`, to version 5) at the front of the downgrade
+catalog, and the file equal to the step. The table is classified in the worker's never-reads set, not in the allowlist:
+the federation worker must never hold a second-factor secret.
+
+## Migration 007: registration tokens (ADR-0886)
+
+`007_registration_tokens.sql` creates `registration_tokens` (seven `TEXT` columns, `token_id` the primary key) and no
+index. It follows migration 006's pattern exactly: its own array `registration_token_tables` in `Schema.cpp`, a case in
 both `*_added_by` functions and in `schema_table_definition`, the step `registration_tokens_migration()` built with
 `schema_step_creating` and its downgrade `downgrade_registration_tokens_migration()` (`drop_registration_tokens`, to
-version 5) at the front of the downgrade catalog, and the file equal to the step. The table is classified in the
+version 6) at the front of the downgrade catalog, and the file equal to the step. The table is classified in the
 worker's never-reads set (registration runs in main), not in the allowlist.
 
 ## File naming

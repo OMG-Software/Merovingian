@@ -6,6 +6,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/database/AdminTotpRowText.hpp"
 #include "merovingian/database/ConnectionPool.hpp"
 #include "merovingian/database/DelayedEventRowText.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -827,7 +828,39 @@ namespace
                          });
     }
 
-    // Migration 006 (ADR-0886): registration tokens. A row that is not read exactly (a field empty, over its cap or not
+    // Migration 006 (ADR-0887): administrators' sealed TOTP secrets. A row that is not read exactly is skipped and
+    // counted, never repaired. Skipped for a profile that does not include the table, as PostgreSQL does.
+    [[nodiscard]] auto load_admin_totp_rows(sqlite3& connection, PersistentStore& store, TableLoadProfile profile)
+        -> bool
+    {
+        if (!table_load_profile_includes("admin_totp_secrets", profile))
+        {
+            return true;
+        }
+        return load_rows(connection,
+                         "SELECT user_id, sealed_secret, last_used_step, enrolled_at_ms FROM admin_totp_secrets "
+                         "ORDER BY user_id",
+                         [&store](sqlite3_stmt& row) {
+                             auto columns = std::array<std::string, admin_totp_row_columns>{};
+                             for (auto index = std::size_t{0U}; index < columns.size(); ++index)
+                             {
+                                 columns[index] = column_text(row, static_cast<int>(index));
+                             }
+                             auto parsed = parse_admin_totp_row(columns);
+                             if (!parsed.has_value())
+                             {
+                                 ++store.admin_totp_rows_skipped_at_load;
+                                 return;
+                             }
+                             auto user_id = parsed->user_id;
+                             if (!store.admin_totp_secrets.try_emplace(std::move(user_id), std::move(*parsed)).second)
+                             {
+                                 ++store.admin_totp_rows_skipped_at_load;
+                             }
+                         });
+    }
+
+    // Migration 007 (ADR-0886): registration tokens. A row that is not read exactly (a field empty, over its cap or not
     // of its form, a number that is not digits, a duplicate token ID or hash) is skipped and counted, never repaired;
     // it registers nothing. Skipped for a profile that does not include the table, as PostgreSQL does.
     [[nodiscard]] auto load_registration_token_rows(sqlite3& connection, PersistentStore& store,
@@ -934,7 +967,7 @@ namespace
         {
             return false;
         }
-        // Migration 006 (ADR-0886): registration tokens, loaded the same way: the table depends on no other table and
+        // Migration 007 (ADR-0886): registration tokens, loaded the same way: the table depends on no other table and
         // none depends on it.
         if (!load_registration_token_rows(connection, store, profile))
         {
@@ -943,6 +976,11 @@ namespace
         // Migration 005 (ADR-0854): sticky events and the durations of scheduled delayed events, loaded after both
         // tables they depend on (the durations attach to rows `load_delayed_event_rows` loaded).
         if (!load_sticky_event_rows(connection, store, profile))
+        {
+            return false;
+        }
+        // Migration 006 (ADR-0887): administrators' TOTP secrets; the table depends on no other table.
+        if (!load_admin_totp_rows(connection, store, profile))
         {
             return false;
         }

@@ -26,7 +26,7 @@
 - Token handling
 - The OAuth 2.0 API (1.1.0): the server's own HTML pages, unauthenticated client registration, the authorization,
   token, revocation and device endpoints, and the account pages (see "OAuth 2.0 API" below)
-- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505)
+- The operator surface (`/_merovingian/admin/*`): one route table (`observability::admin_routes()`) that the dispatcher, the router and the rate limiter all read (ADR-0504); administrators can lock, suspend and permanently deactivate accounts (`confirm` required, ADR-0506); there is no route that stops the process (ADR-0505); it is served only on its own loopback or private listener, and every use of administrator authority needs a TOTP step-up of the session (ADR-0887)
 - Server signing-key persistence
 - Media handling
 - Image decoding (thumbnail generation; isolated in a sandboxed worker)
@@ -88,7 +88,7 @@ flowchart TB
 | Malicious federated server | Federation worker IPC channel | Frames are valid UTF-8 by construction and request bytes cross losslessly (ADR-0321); a frame whose payload does not parse fails one request, not the channel (ADR-0322); identifiers are grammar-checked before they are looked up or relayed; the supervisor replaces a worker whose main-side channel died (ADR-0323) (F-35, F-09, F-08) |
 | DB exfiltration attacker | Persistence | Prepared statements only, runtime/migration role separation, audit redaction; at-rest encryption for the server signing secret when a master key is configured; Argon2id hashing for registration tokens |
 | Supply-chain attacker | Dependencies, release | Vendored/pinned subprojects, secret scanning, SBOM; signing/provenance tracked in production milestone |
-| Compromised administrator | Admin surface | Audited admin actions; richer admin authZ tracked as a gap |
+| Compromised administrator | Admin surface | Audited admin actions; a stolen administrator token or password alone holds no administrator authority, which needs a TOTP step-up of that session (ADR-0887); the operator routes are reachable only on the admin listener; richer admin authZ tracked as a gap |
 
 ## Mitigations applied
 
@@ -1680,6 +1680,15 @@ threat it closes; the controls above are the standing defences these reinforce.
   process, or a future feature lets a namespace owner influence `url` — this
   exemption must be revisited alongside it.
 
+- **A readable or swapped application-service registration file (CASA 6.7.1, gap G7, ADR-0888).** A
+  registration file holds `as_token`, which lets its holder act as any user in the appservice's namespaces, and
+  `hs_token`. It was read with `std::ifstream` and no owner, mode or symlink check, so a group- or world-readable
+  copy handed both tokens to any local account, and a symlink let whoever controlled the link choose the file.
+  Mitigated: the file is read through the secret-file reader (`O_NOFOLLOW`, a regular file owned by the service
+  user with mode `0400`, a size bound, locked memory), and `--check-config` and start refuse an insecure one with
+  exit 79. Each load is logged by name and path. This also keeps the trust boundary above: a lower-privilege
+  process cannot edit a file only the service account may read and no one may write.
+
 - **Unbounded appservice queues, ephemeral fan-out under the lock, and appservice-chosen directory
   listings (conformance wave 3, ADR-0190 to ADR-0192).** The outbox of a bridge that never returned grew
   without bound; it is now capped per appservice (`appservice.max_queued_events`), with the refusal
@@ -2564,9 +2573,8 @@ not a check (ADR-0881).
   password hash wins. The
   database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is a
   startup error and the packages write no token.
-- **Residual risk:** an administrator account can mint tokens, and administrator routes still have no second factor
-  ([G3](casa-requirements.md#gaps)). A token is a bearer secret for its lifetime: send it over a private channel and use
-  a use limit.
+- **Residual risk:** an administrator who holds a live second-factor step-up on the admin listener can mint tokens
+  (ADR-0887). A token is a bearer secret for its lifetime: send it over a private channel and use a use limit.
 
 ## Security principles
 
@@ -3574,3 +3582,35 @@ does not build or review; the packages trust whatever binary is at `/usr/local/b
 operator installs and updates; a compromised SFU holds the API secret, so it can mint any LiveKit token and forge
 webhooks (which only prompt checks, above); the unit has been checked only against itself, not run against a real
 `livekit-server` in CI.
+
+### Administrator second factor and the admin listener (1.1.3, ADR-0887, CASA 3.3.1)
+
+Before this change an administrator's ordinary access token, on the public client listener, held every
+administrator power. A token leaked from a client, a log or a proxy, or a guessed password, was enough.
+
+- **A stolen token or password.** Administrator authority (`require_admin`, `authenticated_admin_user`) needs a live
+  step-up of the very session that acts: `POST /_merovingian/admin/mfa` with a TOTP code. The step-up is keyed by the
+  session's token hash, so another device of the same user, a new login on the same device ID, or the token after a
+  restart has none. It lasts 15 minutes, fixed. **Residual risk:** an attacker who holds the token while its step-up is
+  live acts as the administrator until it ends; nothing binds the step-up to a client address.
+- **Guessing codes.** Six digits, three steps accepted, so one guess in about 333,000 succeeds. Five wrong codes in
+  15 minutes per account answer 429 before any code is judged (even a right one), so an attacker gets at most about
+  480 guesses a day per account, and every wrong code is a durable `admin.mfa_failed` audit row. The throttle table is
+  bounded (`auth::FailureWindowTable`).
+- **Replaying a code.** Each step is used once: the step is committed to the database before authority is granted, so
+  a code seen on the wire, or used in a race, is refused, also across a restart. A write that fails grants nothing.
+- **Reading the secret.** The TOTP secret is stored only sealed (secretbox) under a key derived from the master key
+  with its own label, never cached; the database alone does not reveal it, and the federation worker never loads the
+  table. The otpauth URI goes only to a new mode-0400 file named by the operator, never to a log. **Residual risk:**
+  whoever holds the master key and the database can derive every code; the secret lives in the authenticator too.
+- **Weak or missing enrolment.** Enrolment is an offline operator command; there is no route that enrols, so a stolen
+  administrator token cannot enrol a factor of the attacker's own. An administrator without a secret cannot step up.
+- **Reaching the operator routes.** They are served only on `listeners.admin`, which config validation holds to
+  `admin_surface_is_safe`: cleartext only on `127.0.0.1` or `::1`, TLS on any other private address, never a public,
+  wildcard, link-local or named bind, never another listener's bind. Each listener answers the other's paths 404.
+- **The scrape token.** A long-lived bearer secret for unattended metrics. It is no user, reads only health and
+  metrics, only on the admin listener, is compared as a keyed hash in constant time, and must be an owner-only file.
+  **Residual risk:** a leaked scrape token reveals the metrics, which include row counts and health.
+- **What is not covered.** Matrix clients cannot send a code on the spec admin routes; an administrator steps up on
+  the admin listener first, so those routes need local or private-network access to the admin listener as well as the
+  client API. WebAuthn and recovery codes do not exist; a lost authenticator is replaced by enrolling again offline.
