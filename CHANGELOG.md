@@ -287,6 +287,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   show a minted registration token is stored only as its keyed hash.
 * The database docs give the schema as seven steps at version 7, and the capability tracker lists the CASA security
   minimum as `production-gated`: every CI run and release checks its document (ADR-0879).
+* The CASA document lists a weakness: the in-process capability drop ignores each capability it cannot drop, and only
+  the main process reads the set back. The packaged systemd unit empties the bounding set itself.
 
 ## Release notes
 

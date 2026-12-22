@@ -245,8 +245,8 @@ auto main(int argc, char const* const* argv) -> int
     {
         // ADR-0894, CASA exception E3: an owner-agreed loosening, so it is announced at CRITICAL.
         LOG_CRITICAL("Federation worker: runtime hardening disabled by config "
-                     "(federation.worker.apply_hardening=false): no worker seccomp filter; start_runtime applies "
-                     "the platform controls");
+                     "(federation.worker.apply_hardening=false): no worker seccomp filter; start_runtime only "
+                     "attempts the platform controls");
     }
 
     // ISO-1 / ADR-0082: no thread may exist before Landlock and the seccomp
