@@ -360,6 +360,9 @@ namespace
 SCENARIO("check_registration_file accepts only a file the secure reader would read",
          "[appservice][registration][secret_files]")
 {
+    // ADR-0888: a missing registration file is not a secrecy problem, so the check allows it and start-up drops
+    // that appservice with a warning. Every other case below is one the secure secret-file reader refuses: a
+    // mode other than 0400, a symbolic link, an empty or oversized file, and metadata that cannot be read.
     GIVEN("a path that names no file")
     {
         auto const path = merovingian::tests::unique_temporary_path("merovingian-test-appservice-missing", ".yaml");

@@ -326,6 +326,10 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
         auto const code =
             merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, "@admin:example.org");
 
+        // ADR-0887 rule 2: a correct code steps up only the access token that posted it, for a fixed 15 minutes.
+        // The AND_WHEN blocks below each try one way to keep or move that authority: a reused code, another
+        // session, a new login with the same device ID, the lifetime ending, sign-out, a lock and a suspension.
+        // Rule 1 requires every one of them to end with no administrator authority (CASA 3.3.1).
         WHEN("the administrator posts the current code")
         {
             auto const stepped = step_up(world.started.runtime, world.admin, code);
@@ -532,6 +536,9 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
     {
         auto world = make_world(make_config());
 
+        // ADR-0887 rule 3: enrolment makes a 32-byte random secret and hands it out once, as an otpauth URI for
+        // RFC 6238 with HMAC-SHA256. The secret is stored only encrypted under the master key, so the checks
+        // below look for it in the store's plain columns and must not find it. A failed hand-off commits nothing.
         WHEN("the operator enrols the administrator")
         {
             auto const enrolled = enrol(world.started.runtime, "admin");
@@ -834,6 +841,10 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
         config.listeners().admin.metrics_token_file = token_file.string();
         auto world = make_world(config);
 
+        // ADR-0887: unattended metrics use a separate scrape token, not an exemption from the second factor.
+        // It may read only the metrics and health routes on the admin listener. It is no user, holds no other
+        // authority, and is compared in constant time, so a near miss in its last character is refused too.
+        // The GIVEN blocks after this one prove the token file itself is a checked secret file (CASA 6.7.1).
         WHEN("the scrape token reads the metrics, the media metrics and the health routes on the admin listener")
         {
             auto const target = GENERATE(metrics_path, std::string_view{"/_merovingian/admin/media/metrics"},
