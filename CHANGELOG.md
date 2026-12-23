@@ -291,6 +291,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   the main process refuses to start on the read-back. The packaged systemd unit empties the bounding set itself.
 * The CASA document records `http` URL previews as owner-agreed exception E4 under 4.1.1: with previews on, an
   `http` page or image is fetched in cleartext, as before, and the switch table lists the setting (ADR-0895).
+* The six local string-wipe helpers are now one `core::secure_zero(std::string&)` overload, with its own test, and
+  a new test checks that a worker started with its hardening off logs that at CRITICAL itself (ADR-0894).
+* The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
+  and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
 ## Release notes
 

@@ -21,7 +21,7 @@ namespace
     // old one unwiped.
     auto wipe_secret_string(std::string& value) noexcept -> void
     {
-        core::secure_zero(std::as_writable_bytes(std::span{value}));
+        core::secure_zero(value);
         value.clear();
     }
 

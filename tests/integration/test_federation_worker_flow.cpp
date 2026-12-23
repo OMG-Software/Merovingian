@@ -88,9 +88,12 @@
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sodium.h>
+#include <spawn.h>
 #include <sqlite3.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -800,6 +803,118 @@ SCENARIO("The federation worker pool starts real worker processes and routes non
                     REQUIRE(response.status != 503U);
                     REQUIRE_FALSE(response.body.find("M_UNAVAILABLE") != std::string::npos);
                 }
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Runs the real worker binary against `config_path` with stdout and stderr on one pipe, and returns all it writes.
+// The key pipe's write end is closed at once, so the worker logs its start-up, fails to read its IPC auth key, and
+// exits; a worker still running after `limit` is killed.
+[[nodiscard]] auto run_worker_and_collect_output(std::filesystem::path const& config_path,
+                                                 std::chrono::seconds limit) -> std::string
+{
+    auto ipc = std::array<int, 2>{-1, -1};
+    auto key = std::array<int, 2>{-1, -1};
+    auto out = std::array<int, 2>{-1, -1};
+    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ipc.data()) == 0);
+    REQUIRE(::pipe(key.data()) == 0);
+    REQUIRE(::pipe(out.data()) == 0);
+
+    auto actions = posix_spawn_file_actions_t{};
+    REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
+    ::posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
+    ::posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
+    for (auto const fd : {out[0], out[1], key[1], ipc[0]})
+    {
+        ::posix_spawn_file_actions_addclose(&actions, fd);
+    }
+    auto const binary = std::string{worker_binary_path()};
+    auto const config = config_path.string();
+    auto const ipc_fd = std::to_string(ipc[1]);
+    auto const key_fd = std::to_string(key[0]);
+    // argv must be char* per POSIX; posix_spawn does not write through it.
+    auto argv = std::array<char*, 8>{const_cast<char*>(binary.c_str()), const_cast<char*>("--config"),
+                                     const_cast<char*>(config.c_str()), const_cast<char*>("--ipc-fd"),
+                                     const_cast<char*>(ipc_fd.c_str()), const_cast<char*>("--ipc-key-fd"),
+                                     const_cast<char*>(key_fd.c_str()), nullptr};
+    auto envp = std::array<char*, 1>{nullptr};
+    auto pid = pid_t{-1};
+    auto const spawned = ::posix_spawn(&pid, binary.c_str(), &actions, nullptr, argv.data(), envp.data());
+    ::posix_spawn_file_actions_destroy(&actions);
+    for (auto const fd : {out[1], key[1], key[0], ipc[1]})
+    {
+        ::close(fd);
+    }
+    REQUIRE(spawned == 0);
+
+    auto output = std::string{};
+    auto const deadline = std::chrono::steady_clock::now() + limit;
+    auto buffer = std::array<char, 4096>{};
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        auto ready = pollfd{out[0], POLLIN, 0};
+        if (::poll(&ready, 1, 200) <= 0)
+        {
+            continue;
+        }
+        auto const count = ::read(out[0], buffer.data(), buffer.size());
+        if (count <= 0)
+        {
+            break;
+        }
+        output.append(buffer.data(), static_cast<std::size_t>(count));
+    }
+    ::close(out[0]);
+    ::close(ipc[0]);
+    if (::waitpid(pid, nullptr, WNOHANG) == 0)
+    {
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, nullptr, 0);
+    }
+    return output;
+}
+
+} // namespace
+
+SCENARIO("A federation worker started with its hardening off logs that at CRITICAL itself",
+         "[integration][federation-worker][hardening][casa]")
+{
+    GIVEN("a worker configuration with federation.worker.apply_hardening=false")
+    {
+        if (worker_binary_path().empty())
+        {
+            SKIP("MEROVINGIAN_TEST_FEDERATION_WORKER is not defined");
+        }
+
+        auto const tmp_dir = unique_temp_dir("merovingian-fed-worker-critical");
+        auto config = make_federation_worker_config(tmp_dir);
+        REQUIRE_FALSE(config.federation_worker().apply_hardening);
+        auto const config_path = tmp_dir / "merovingian.conf";
+        write_worker_config(config_path, config);
+
+        WHEN("the real worker binary starts")
+        {
+            auto const output = run_worker_and_collect_output(config_path, std::chrono::seconds{30});
+
+            THEN("it writes one CRITICAL line naming the key, the worker's half of exception E3 (ADR-0894)")
+            {
+                auto lines = std::istringstream{output};
+                auto matching = 0U;
+                for (auto line = std::string{}; std::getline(lines, line);)
+                {
+                    if (line.find("<CRITICAL>") != std::string::npos &&
+                        line.find("runtime hardening disabled by config") != std::string::npos &&
+                        line.find("federation.worker.apply_hardening=false") != std::string::npos)
+                    {
+                        ++matching;
+                    }
+                }
+                INFO(output);
+                REQUIRE(matching == 1U);
             }
         }
     }

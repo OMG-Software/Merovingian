@@ -49,12 +49,6 @@ namespace
     }
 
     // The keyed hash of `token` under the v4 token key, or nullopt without a master key or for an empty token.
-    // A token not handed back is wiped before its string is freed.
-    auto wipe(std::string& token) -> void
-    {
-        core::secure_zero(std::as_writable_bytes(std::span{token}));
-    }
-
     [[nodiscard]] auto token_hash_of(HomeserverRuntime const& runtime, std::string_view token)
         -> std::optional<std::string>
     {
@@ -103,7 +97,7 @@ namespace
         auto token_id = crypto::secure_random_hex(registration_token_id_bytes);
         if (!hash.has_value() || !token_id.has_value())
         {
-            wipe(token);
+            core::secure_zero(token);
             return {};
         }
         auto const now = registration_token_clock_ms(runtime);
@@ -122,7 +116,7 @@ namespace
                                                                 std::move(audit));
         if (outcome != database::RegistrationTokenStoreOutcome::stored)
         {
-            wipe(token);
+            core::secure_zero(token);
             return {outcome, {}, {}};
         }
         if (audited)

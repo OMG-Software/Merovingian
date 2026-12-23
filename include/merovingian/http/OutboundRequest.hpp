@@ -52,7 +52,8 @@ struct OutboundRequest final
     //      real-world bridges) gives as a plain `http://` localhost address.
     //   2. A URL preview hop (ADR-0213), made only through the preview gate
     //      (`gated_fetch` in homeserver/UrlPreviewService.cpp). It is
-    //      client-named, but carries no credential, and the gate checks and
+    //      client-named; the server adds no credential, though the URL may
+    //      carry one (CASA exception E4, ADR-0895), and the gate checks and
     //      pins its addresses like any other request.
     // It MUST be left false for every other URL that is attacker- or
     // client-influenced in any way (federation destinations, a pusher's

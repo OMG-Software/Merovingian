@@ -1447,7 +1447,7 @@ struct ListenerBinding final
                 line.reserve(uri.size() + 1U);
                 line.append(uri).push_back('\n');
                 delivered = write_and_close_new_file(std::move(uri_file), *args.admin_totp_uri_file, line);
-                merovingian::core::secure_zero(std::as_writable_bytes(std::span{line.data(), line.size()}));
+                merovingian::core::secure_zero(line);
                 return delivered;
             });
         if (!enrolled.ok)

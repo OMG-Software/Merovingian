@@ -1,6 +1,6 @@
 # A requirement met but for one owner-agreed case has the status Exception
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0895](0895-cleartext-url-previews-stay-as-an-owner-agreed-exception.md) (2026-12-22)
 * Deciders: the project owner
 * Date: 2026-12-22
 
@@ -56,5 +56,6 @@ Chosen option: "add a status, Exception, with its own list", decided by the owne
 
 * One more status for authors and reviewers to learn.
 * Other cleartext paths that row 4.1.1 lists under ADR-0880 (a loopback listener behind a reverse proxy, SMTP to a
-  loopback relay, `http` URL previews) are not exceptions here. Each stays as ADR-0880 judged it until the owner
-  decides otherwise.
+  loopback relay) are not exceptions here. Each stays as ADR-0880 judged it until the owner decides otherwise.
+  `http` URL previews were one of them until the owner made them exception E4
+  ([ADR-0895](0895-cleartext-url-previews-stay-as-an-owner-agreed-exception.md)).

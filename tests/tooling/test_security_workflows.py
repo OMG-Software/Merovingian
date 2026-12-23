@@ -79,6 +79,28 @@ def workflow_steps(workflow: str) -> list[dict[str, object]]:
     return steps
 
 
+ADVISORY_COMMAND = "python3 scripts/check_dependency_advisories.py"
+# A command chained, piped or followed by anything that could turn the check's failure into a pass.
+MASKED_EXIT = re.compile(r"\|\||;|&&|\|\s|\bexit\b|\btrue\b")
+
+
+def advisory_steps(job: str) -> list[dict[str, object]]:
+    """Return the steps of `job` that run the OSV advisory check."""
+    return [step for step in workflow_steps(job) if str(step.get("run", "")).startswith(ADVISORY_COMMAND)]
+
+
+def advisory_step_problems(step: dict[str, object]) -> list[str]:
+    """Return each way `step` could pass when the advisory check fails; empty when it cannot."""
+    problems = []
+    if "if" in step:
+        problems.append("a step-level if")
+    if "continue-on-error" in step:
+        problems.append("continue-on-error")
+    if MASKED_EXIT.search(str(step["run"])):
+        problems.append("a command that can mask the check's exit status")
+    return problems
+
+
 def job_block(workflow: str, job: str) -> str:
     """The text of one job under `jobs:`, comment lines removed; empty when there is no such job."""
     lines: list[str] = []
@@ -215,12 +237,9 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertNotIn("continue-on-error", job)
         # The step itself, read as a step: no condition of its own, no continue-on-error, and a command whose exit
         # status is the check's, with nothing chained after it that could turn a failure into a pass.
-        steps = [step for step in workflow_steps(job)
-                 if str(step.get("run", "")).startswith("python3 scripts/check_dependency_advisories.py")]
+        steps = advisory_steps(job)
         self.assertEqual(len(steps), 1, steps)
-        self.assertNotIn("if", steps[0])
-        self.assertNotIn("continue-on-error", steps[0])
-        self.assertIsNone(re.search(r"\|\||;|&&|\|\s|\bexit\b|\btrue\b", str(steps[0]["run"])), steps[0]["run"])
+        self.assertEqual(advisory_step_problems(steps[0]), [], steps[0])
         self.assertIn("    permissions:\n      contents: read\n\n", job)
         self.assertIn("persist-credentials: false", job)
         for trigger in ("  push:", "  pull_request:", "  merge_group:", "  schedule:"):
@@ -231,7 +250,7 @@ class SecurityWorkflowTests(unittest.TestCase):
     def test_the_advisory_step_check_catches_a_step_that_cannot_fail(self) -> None:
         # GIVEN copies of the library-advisories job, each changed so the check could no longer fail it.
         job = job_block(DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8"), "library-advisories")
-        command = "run: python3 scripts/check_dependency_advisories.py"
+        command = "run: " + ADVISORY_COMMAND
         weakened = {
             "a chained || true": job.replace('--summary "$GITHUB_STEP_SUMMARY"',
                                              '--summary "$GITHUB_STEP_SUMMARY" || true'),
@@ -243,15 +262,12 @@ class SecurityWorkflowTests(unittest.TestCase):
             with self.subTest(change=name):
                 self.assertNotEqual(text, job, "the change did not apply")
 
-                # WHEN the advisory step is read the way the triage test reads it.
-                steps = [step for step in workflow_steps(text)
-                         if str(step.get("run", "")).startswith("python3 scripts/check_dependency_advisories.py")]
+                # WHEN the advisory step is read with the helpers the triage test uses.
+                steps = advisory_steps(text)
 
-                # THEN the weakening is visible to that check.
+                # THEN those helpers report the weakening.
                 self.assertEqual(len(steps), 1)
-                step = steps[0]
-                self.assertTrue("if" in step or "continue-on-error" in step
-                                or re.search(r"\|\||;|&&|\|\s|\bexit\b|\btrue\b", str(step["run"])), step)
+                self.assertNotEqual(advisory_step_problems(steps[0]), [], steps[0])
 
     def test_dependency_triage_scan_fails_on_a_fixed_high_advisory(self) -> None:
         # GIVEN the Grype scan of the Syft inventory.

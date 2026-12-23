@@ -117,12 +117,6 @@ namespace
         return escaped;
     }
 
-    // Erases a string's bytes with `core::secure_zero`, which the compiler may not remove as a dead store.
-    auto wipe(std::string& text) noexcept -> void
-    {
-        core::secure_zero(std::as_writable_bytes(std::span{text.data(), text.size()}));
-    }
-
     // The otpauth URI an authenticator reads (Key Uri Format): issuer and account in the label, then the secret in
     // unpadded base32 and the parameters this server checks. The URI holds the secret, so it is built in one buffer
     // reserved to its full size, and the base32 copy is wiped: no buffer holding the secret is freed unwiped.
@@ -147,7 +141,7 @@ namespace
             .append(secret_key)
             .append(encoded)
             .append(parameters);
-        wipe(encoded);
+        core::secure_zero(encoded);
         return uri;
     }
 
@@ -239,7 +233,7 @@ auto enrol_admin_totp(HomeserverRuntime& runtime, std::string_view localpart,
     {
         auto uri = otpauth_uri(server_name, user_id, secret->bytes());
         auto const delivered = deliver(uri);
-        wipe(uri);
+        core::secure_zero(uri);
         if (!delivered)
         {
             log_diagnostic("admin.totp.enrolment_failed",

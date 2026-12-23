@@ -44,7 +44,9 @@ quickly finding everything a given `AGENTS.md` file contributed.
   secret bytes with `core::secure_zero()` — never by calling `sodium_memzero` directly, and
   never by relying on a container's destructor.**
   Prefer `core::SecretBuffer` wherever the owning type can be move-only; `secure_zero` is for
-  the cases where it cannot, such as a database row that has to stay copyable.
+  the cases where it cannot, such as a database row that has to stay copyable. A `std::string`
+  that held a secret is erased with the `secure_zero(std::string&)` overload, not a local wipe
+  helper of the module's own (ADR-0513).
   Why: the crypto boundary exists so libsodium use stays auditable in four directories rather
   than the whole tree, and `scripts/reject-unsafe.sh` enforces it. A plain `clear()` or a
   destructor leaves the bytes in freed heap memory (CWE-226 Sensitive Information in Resource
@@ -1341,7 +1343,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
   (`gated_fetch` in `src/homeserver/UrlPreviewService.cpp`).** It resolves and checks every
   hop, redirects and images included, pins the connection to the checked addresses, and follows
   redirects itself. Its use of `allow_cleartext_http` is the second, and last, sanctioned one: the
-  request carries no credential and the address pin applies to cleartext too. Every failure to
+  server adds no credential to the request, though the user's URL may carry one (CASA exception
+  E4, ADR-0895), and the address pin applies to cleartext too. Every failure to
   fetch the target (refused address, unknown name, timeout, size, redirects, HTTP error) answers
   the same `502 M_UNKNOWN`. Answers given before any fetch keep their own status and say nothing
   about the target: `400` for bad parameters, `404` while previews are disabled, `429` from the
