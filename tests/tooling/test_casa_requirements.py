@@ -42,8 +42,12 @@ TABLE_SEPARATOR = re.compile(r"^\|(\s*:?-+:?\s*\|)+\s*$")
 # A Markdown list item: a bullet, or a number with "." or ")", then any whitespace.
 LIST_ITEM = re.compile(r"^(?:[-*+]|\d+[.)])\s")
 ADR_REFERENCE = re.compile(r"\bADR-\d{4}\b")
-# A Markdown inline link: [text](destination), with an optional #fragment on the destination.
-MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\(([^)\s#]*)(?:#[^)\s]*)?\)")
+# The one link form an owner's-agreement cell may use: [ADR-NNNN](adr/NNNN-name.md), where the file's number is the
+# number shown, with an optional #fragment. The name allows no "/" or ".", so the link cannot leave docs/adr/.
+ADR_LINK = re.compile(r"\[ADR-(\d{4})\]\(adr/(\1-[a-z0-9]+(?:-[a-z0-9]+)*\.md)(?:#[a-z0-9-]+)?\)")
+# Characters that start any other kind of Markdown link: inline, titled, angle-bracketed, reference, shortcut,
+# autolink or raw HTML. None may stay in the cell once its ADR links are taken out.
+OTHER_LINK_SYNTAX = re.compile(r"[\[\]<>]")
 # The extensions a backticked file at the repository root is recognised by, in
 # any case, and the root-level file names with no extension that are recognised
 # by name.
@@ -117,8 +121,9 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
     in the gap list, `| E<n> | numbers |` naming an ADR in its owner's-agreement cell in the exception list. Every
     ADR that cell names must be a regular file in `docs/adr/` under root, so an entry cannot cite a decision that
     was never recorded or was removed (AGENTS.md: nothing may cite an ADR number that has no file); an ADR cited
-    only in another cell does not count. A link whose text names an ADR must point at that ADR's own file, so an
-    entry cannot show one decision and link to another. A list item is refused, because the
+    only in another cell does not count. A link in that cell must be [ADR-NNNN](adr/NNNN-name.md) with the same
+    number and a file that exists, and any other link syntax there is refused rather than parsed, so an entry cannot
+    show one decision and link to another. A list item is refused, because the
     check would otherwise skip it and a stale entry would pass unseen.
     """
     letter, _, needs_adr = LISTS[heading]
@@ -152,14 +157,12 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
             candidates = (root / "docs" / "adr").glob(f"{number.removeprefix('ADR-')}-*.md")
             if not any(candidate.is_file() for candidate in candidates):
                 return f"{entry} names {number}, which has no file in docs/adr/"
-        adr_dir = (root / "docs" / "adr").resolve()
-        for text, destination in MARKDOWN_LINK.findall(agreement):
-            for number in sorted(set(ADR_REFERENCE.findall(text))):
-                # The destination is relative to docs/, where the CASA document is.
-                target = (root / "docs" / destination).resolve()
-                prefix = f"{number.removeprefix('ADR-')}-"
-                if target.parent != adr_dir or not target.name.startswith(prefix) or not target.is_file():
-                    return f"{entry} links {number} to {destination!r}, which is not that ADR's file"
+        if OTHER_LINK_SYNTAX.search(ADR_LINK.sub("", agreement)):
+            return f"{entry} has a link that is not [ADR-NNNN](adr/NNNN-name.md) with that ADR's own number"
+        for number, name in ADR_LINK.findall(agreement):
+            # The destination is relative to docs/, where the CASA document is.
+            if not (root / "docs" / "adr" / name).is_file():
+                return f"{entry} links ADR-{number} to 'adr/{name}', which has no file"
     listed.update(named)
     return None
 
@@ -522,37 +525,60 @@ class CasaShapeCheckTests(unittest.TestCase):
         # THEN the missing agreement is reported, not satisfied by the citation in another cell.
         self.assertIn("exception E1 names no ADR for the owner's agreement", problems)
 
-    def test_an_exception_whose_adr_link_points_elsewhere_is_reported(self) -> None:
-        # GIVEN E1 entries whose link text names ADR-0887 but whose link points at another recorded ADR's file,
-        # at a file that does not exist, or outside docs/adr/.
-        cases = (
-            "adr/0881-cleartext-application-service-hosts-stay-for-local-backends-only.md",
-            "adr/0887-no-such-file.md",
-            "casa-requirements.md",
+    def test_an_exception_whose_adr_link_is_not_the_strict_form_is_reported(self) -> None:
+        # GIVEN E1 entries showing ADR-0887 whose link leads to another ADR, leaves docs/adr/, is not a .md file, or
+        # uses a link form the check does not parse: a title, angle brackets, a reference or a shortcut reference.
+        other = next((REPO_ROOT / "docs" / "adr").glob("0881-*.md")).name
+        own = next((REPO_ROOT / "docs" / "adr").glob("0887-*.md")).name
+        agreements = (
+            f"[ADR-0887](adr/{other})",
+            "[ADR-0887](casa-requirements.md)",
+            f"[ADR-0887](adr/0887-x/../{other})",
+            "[ADR-0887](adr/0887-notes.txt)",
+            f'[ADR-0887](adr/{other} "Owner decision")',
+            f'[ADR-0887](adr/{own} "Owner decision")',
+            f"[ADR-0887](<adr/{own}>)",
+            "[ADR-0887][x]",
+            "[ADR-0887]",
+            f"ADR-0887 <adr/{other}>",
         )
-        for destination in cases:
-            with self.subTest(destination=destination):
+        for agreement in agreements:
+            with self.subTest(agreement=agreement):
                 text = sample(full_rows({"4.1.1": "Exception"}), [],
-                              [f"| E1 | 4.1.1 | the case | [ADR-0887]({destination}) | the risk |"])
+                              [f"| E1 | 4.1.1 | the case | {agreement} | the risk |", f"\n[x]: adr/{other}"])
 
                 # WHEN its shape is checked against the repository.
                 problems = document_problems(text, REPO_ROOT)
 
-                # THEN the entry is reported: the link must lead to the decision it names.
-                self.assertIn(f"exception E1 links ADR-0887 to {destination!r}, which is not that ADR's file",
-                              problems)
+                # THEN the entry is refused rather than parsed: only the strict form can be checked.
+                self.assertIn("exception E1 has a link that is not [ADR-NNNN](adr/NNNN-name.md) with that ADR's own "
+                              "number", problems)
 
-    def test_an_exception_whose_adr_link_points_at_that_adr_passes(self) -> None:
-        # GIVEN an E1 entry whose ADR-0887 link points at ADR-0887's own file, with a fragment.
-        destination = next((REPO_ROOT / "docs" / "adr").glob("0887-*.md")).name
+    def test_an_exception_whose_strict_adr_link_has_no_file_is_reported(self) -> None:
+        # GIVEN an E1 entry in the strict form whose ADR-0887 link names a file that does not exist.
         text = sample(full_rows({"4.1.1": "Exception"}), [],
-                      [f"| E1 | 4.1.1 | the case | [ADR-0887](adr/{destination}#decision) | the risk |"])
+                      ["| E1 | 4.1.1 | the case | [ADR-0887](adr/0887-no-such-file.md) | the risk |"])
 
         # WHEN its shape is checked against the repository.
         problems = document_problems(text, REPO_ROOT)
 
-        # THEN nothing about the entry's ADR is reported.
-        self.assertFalse(any("ADR-" in problem for problem in problems), problems)
+        # THEN the entry is reported: the link must lead to a recorded decision.
+        self.assertIn("exception E1 links ADR-0887 to 'adr/0887-no-such-file.md', which has no file", problems)
+
+    def test_an_exception_whose_adr_link_points_at_that_adr_passes(self) -> None:
+        # GIVEN E1 entries whose ADR-0887 link is in the strict form and leads to ADR-0887's file, with and without
+        # a fragment.
+        own = next((REPO_ROOT / "docs" / "adr").glob("0887-*.md")).name
+        for agreement in (f"[ADR-0887](adr/{own})", f"[ADR-0887](adr/{own}#decision)"):
+            with self.subTest(agreement=agreement):
+                text = sample(full_rows({"4.1.1": "Exception"}), [],
+                              [f"| E1 | 4.1.1 | the case | {agreement} | the risk |"])
+
+                # WHEN its shape is checked against the repository.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN nothing about the entry's ADR is reported.
+                self.assertFalse(any("ADR-" in problem for problem in problems), problems)
 
     def test_an_exception_that_names_a_recorded_adr_passes(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 whose E1 entry names ADR-0887, which has a file.

@@ -297,8 +297,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   green check means each owner agreement is on file. The worker-log test now fails if the worker hangs.
 * The federation worker tests now check that each config file write succeeded, and the worker-log test removes its
   scratch directory.
-* The CASA shape check now refuses an exception whose ADR link leads anywhere but that ADR's own file, so an entry
-  cannot name one decision and link to another.
+* The CASA shape check now accepts an exception's ADR link only as `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own
+  file, and refuses any other link form, so an entry cannot name one decision and link to another.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
