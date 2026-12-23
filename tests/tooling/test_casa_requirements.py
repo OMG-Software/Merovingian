@@ -108,12 +108,14 @@ def is_list_header(row: list[str], heading: str) -> bool:
     return len(row) > 1 and row[0] == LISTS[heading][1] and row[1] == "CASA"
 
 
-def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
+def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> str | None:
     """Read one line of the gap or exception list into listed; return a problem when it cannot be read.
 
     Prose is allowed. A table line must be the header, the separator or a well-formed entry: `| G<n> | numbers |`
-    in the gap list, `| E<n> | numbers |` naming an ADR in the exception list. A list item is refused, because
-    the check would otherwise skip it and a stale entry would pass unseen.
+    in the gap list, `| E<n> | numbers |` naming an ADR in the exception list. Every ADR an exception names must
+    have a file in `docs/adr/` under root, so an entry cannot cite a decision that was never recorded or was
+    removed (AGENTS.md: nothing may cite an ADR number that has no file). A list item is refused, because the
+    check would otherwise skip it and a stale entry would pass unseen.
     """
     letter, _, needs_adr = LISTS[heading]
     stripped = line.strip()
@@ -136,8 +138,13 @@ def list_line_problem(line: str, heading: str, listed: set[str]) -> str | None:
     named = {part.strip() for part in row[1].split(",") if part.strip()} if len(row) > 1 else set()
     if not named or not all(re.fullmatch(r"\d+\.\d+\.\d+", part) for part in named):
         return f"{entry} does not name its CASA requirements as numbers"
-    if needs_adr and not ADR_REFERENCE.search(stripped):
-        return f"{entry} names no ADR for the owner's agreement"
+    if needs_adr:
+        numbers = sorted(set(ADR_REFERENCE.findall(stripped)))
+        if not numbers:
+            return f"{entry} names no ADR for the owner's agreement"
+        for number in numbers:
+            if not any((root / "docs" / "adr").glob(f"{number.removeprefix('ADR-')}-*.md")):
+                return f"{entry} names {number}, which has no file in docs/adr/"
     listed.update(named)
     return None
 
@@ -152,7 +159,7 @@ def document_problems(text: str, root: Path) -> list[str]:
         if line.startswith("## "):
             in_list = line.strip() if line.strip() in LISTS else None
         if in_list is not None:
-            problem = list_line_problem(line, in_list, listed[in_list])
+            problem = list_line_problem(line, in_list, listed[in_list], root)
             if problem:
                 problems.append(problem)
             continue
@@ -454,6 +461,30 @@ class CasaShapeCheckTests(unittest.TestCase):
                 # THEN the entry is reported rather than read as prose, so the stale exception cannot pass unseen.
                 self.assertTrue(any(problem.startswith("the exception list has an entry") for problem in problems),
                                 problems)
+
+    def test_an_exception_that_names_an_adr_with_no_file_is_reported(self) -> None:
+        # GIVEN an Exception row for CASA 4.1.1 whose E1 entry names an ADR number that has no file, alone or beside
+        # one that does.
+        for adrs in ("ADR-9999", "ADR-0887, ADR-9999"):
+            with self.subTest(adrs=adrs):
+                text = sample(full_rows({"4.1.1": "Exception"}), [],
+                              [f"| E1 | 4.1.1 | the case | {adrs} | the risk |"])
+
+                # WHEN its shape is checked against the repository.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the missing decision is reported, so a green check means the agreement is on file.
+                self.assertIn("exception E1 names ADR-9999, which has no file in docs/adr/", problems)
+
+    def test_an_exception_that_names_a_recorded_adr_passes(self) -> None:
+        # GIVEN an Exception row for CASA 4.1.1 whose E1 entry names ADR-0887, which has a file.
+        text = sample(full_rows({"4.1.1": "Exception"}), [], ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |"])
+
+        # WHEN its shape is checked against the repository.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN nothing about the entry's ADR is reported.
+        self.assertFalse(any("ADR-" in problem for problem in problems), problems)
 
     def test_a_list_entry_that_starts_like_the_header_is_reported(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 listed as E1, a Met 7.1.1, and a stale entry for 7.1.1 whose first

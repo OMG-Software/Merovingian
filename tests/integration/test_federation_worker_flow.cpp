@@ -812,12 +812,20 @@ SCENARIO("The federation worker pool starts real worker processes and routes non
 namespace
 {
 
+// What a worker run wrote, and whether its output was still open when the time limit ran out.
+struct WorkerOutput final
+{
+    std::string text;
+    bool timed_out = false;
+};
+
 // Runs the real worker binary against `config_path` with stdout and stderr on one pipe, and returns all it writes.
 // The key pipe's write end is closed at once, so the worker logs its start-up, fails to read its IPC auth key, and
-// exits; a worker still running after `limit` is killed. Every descriptor, the spawn actions and the child have an
-// owner from the moment they exist, so a failed REQUIRE leaks none of them.
+// exits. A worker that still holds its output open after `limit` is reported as timed out, and killed. Every
+// descriptor, the spawn actions and the child have an owner from the moment they exist, so a failed REQUIRE leaks
+// none of them.
 [[nodiscard]] auto run_worker_and_collect_output(std::filesystem::path const& config_path,
-                                                 std::chrono::seconds limit) -> std::string
+                                                 std::chrono::seconds limit) -> WorkerOutput
 {
     using merovingian::core::FileDescriptor;
     auto const make_pair = [](bool socket) -> std::pair<FileDescriptor, FileDescriptor> {
@@ -874,7 +882,11 @@ namespace
             if (pid_ > 0 && ::waitpid(pid_, nullptr, WNOHANG) == 0)
             {
                 ::kill(pid_, SIGKILL);
-                ::waitpid(pid_, nullptr, 0);
+                // A signal handler installed without SA_RESTART can interrupt the wait: retry, or the child is
+                // left a zombie.
+                while (::waitpid(pid_, nullptr, 0) == -1 && errno == EINTR)
+                {
+                }
             }
         }
 
@@ -913,10 +925,11 @@ namespace
     key_read.reset();
     ipc_worker.reset();
 
-    auto output = std::string{};
+    auto output = WorkerOutput{};
     auto const deadline = std::chrono::steady_clock::now() + limit;
     auto buffer = std::array<char, 4096>{};
-    while (std::chrono::steady_clock::now() < deadline)
+    auto closed = false;
+    while (!closed && std::chrono::steady_clock::now() < deadline)
     {
         auto ready = pollfd{out_read.get(), POLLIN, 0};
         if (::poll(&ready, 1, 200) <= 0)
@@ -924,12 +937,16 @@ namespace
             continue;
         }
         auto const count = ::read(out_read.get(), buffer.data(), buffer.size());
-        if (count <= 0)
+        if (count < 0)
         {
-            break;
+            // Only an interrupted read is retried: any other error must fail the test, not pass for the end.
+            REQUIRE(errno == EINTR);
+            continue;
         }
-        output.append(buffer.data(), static_cast<std::size_t>(count));
+        closed = count == 0;
+        output.text.append(buffer.data(), static_cast<std::size_t>(count));
     }
+    output.timed_out = !closed;
     return output;
 }
 
@@ -957,7 +974,10 @@ SCENARIO("A federation worker started with its hardening off logs that at CRITIC
 
             THEN("it writes one CRITICAL line naming the key, the worker's half of exception E3 (ADR-0894)")
             {
-                auto lines = std::istringstream{output};
+                INFO(output.text);
+                // A worker that logs the line and then hangs must fail, not pass on what it wrote before the limit.
+                REQUIRE_FALSE(output.timed_out);
+                auto lines = std::istringstream{output.text};
                 auto matching = 0U;
                 for (auto line = std::string{}; std::getline(lines, line);)
                 {
@@ -968,7 +988,6 @@ SCENARIO("A federation worker started with its hardening off logs that at CRITIC
                         ++matching;
                     }
                 }
-                INFO(output);
                 REQUIRE(matching == 1U);
             }
         }

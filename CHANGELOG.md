@@ -293,6 +293,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `http` page or image is fetched in cleartext, as before, and the switch table lists the setting (ADR-0895).
 * The six local string-wipe helpers are now one `core::secure_zero(std::string&)` overload, with its own test, and
   a new test checks that a worker started with its hardening off logs that at CRITICAL itself (ADR-0894).
+* The CASA shape check now refuses an exception that names an ADR with no file in `docs/adr/`, so a green check
+  means each owner agreement is on file. The worker-log test now fails if the worker hangs.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
