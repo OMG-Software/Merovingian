@@ -119,6 +119,7 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -813,67 +814,121 @@ namespace
 
 // Runs the real worker binary against `config_path` with stdout and stderr on one pipe, and returns all it writes.
 // The key pipe's write end is closed at once, so the worker logs its start-up, fails to read its IPC auth key, and
-// exits; a worker still running after `limit` is killed.
+// exits; a worker still running after `limit` is killed. Every descriptor, the spawn actions and the child have an
+// owner from the moment they exist, so a failed REQUIRE leaks none of them.
 [[nodiscard]] auto run_worker_and_collect_output(std::filesystem::path const& config_path,
                                                  std::chrono::seconds limit) -> std::string
 {
-    auto ipc = std::array<int, 2>{-1, -1};
-    auto key = std::array<int, 2>{-1, -1};
-    auto out = std::array<int, 2>{-1, -1};
-    REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM, 0, ipc.data()) == 0);
-    REQUIRE(::pipe(key.data()) == 0);
-    REQUIRE(::pipe(out.data()) == 0);
+    using merovingian::core::FileDescriptor;
+    auto const make_pair = [](bool socket) -> std::pair<FileDescriptor, FileDescriptor> {
+        auto fds = std::array<int, 2>{-1, -1};
+        REQUIRE((socket ? ::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) : ::pipe(fds.data())) == 0);
+        return {FileDescriptor{fds[0]}, FileDescriptor{fds[1]}};
+    };
+    auto [ipc_main, ipc_worker] = make_pair(true);
+    auto [key_read, key_write] = make_pair(false);
+    auto [out_read, out_write] = make_pair(false);
 
-    auto actions = posix_spawn_file_actions_t{};
-    REQUIRE(::posix_spawn_file_actions_init(&actions) == 0);
-    ::posix_spawn_file_actions_adddup2(&actions, out[1], STDOUT_FILENO);
-    ::posix_spawn_file_actions_adddup2(&actions, out[1], STDERR_FILENO);
-    for (auto const fd : {out[0], out[1], key[1], ipc[0]})
+    // Destroys the spawn actions however this scope is left.
+    class SpawnActions final
     {
-        ::posix_spawn_file_actions_addclose(&actions, fd);
-    }
-    auto const binary = std::string{worker_binary_path()};
-    auto const config = config_path.string();
-    auto const ipc_fd = std::to_string(ipc[1]);
-    auto const key_fd = std::to_string(key[0]);
-    // argv must be char* per POSIX; posix_spawn does not write through it.
-    auto argv = std::array<char*, 8>{const_cast<char*>(binary.c_str()), const_cast<char*>("--config"),
-                                     const_cast<char*>(config.c_str()), const_cast<char*>("--ipc-fd"),
-                                     const_cast<char*>(ipc_fd.c_str()), const_cast<char*>("--ipc-key-fd"),
-                                     const_cast<char*>(key_fd.c_str()), nullptr};
-    auto envp = std::array<char*, 1>{nullptr};
+    public:
+        SpawnActions()
+            : initialised_{::posix_spawn_file_actions_init(&actions_) == 0}
+        {
+        }
+        SpawnActions(SpawnActions const&) = delete;
+        auto operator=(SpawnActions const&) -> SpawnActions& = delete;
+        ~SpawnActions()
+        {
+            if (initialised_)
+            {
+                ::posix_spawn_file_actions_destroy(&actions_);
+            }
+        }
+        [[nodiscard]] auto initialised() const noexcept -> bool
+        {
+            return initialised_;
+        }
+        [[nodiscard]] auto get() noexcept -> posix_spawn_file_actions_t*
+        {
+            return &actions_;
+        }
+
+    private:
+        posix_spawn_file_actions_t actions_{};
+        bool initialised_ = false;
+    };
+    // Kills and reaps the child however this scope is left.
+    class Child final
+    {
+    public:
+        explicit Child(pid_t pid) noexcept
+            : pid_{pid}
+        {
+        }
+        Child(Child const&) = delete;
+        auto operator=(Child const&) -> Child& = delete;
+        ~Child()
+        {
+            if (pid_ > 0 && ::waitpid(pid_, nullptr, WNOHANG) == 0)
+            {
+                ::kill(pid_, SIGKILL);
+                ::waitpid(pid_, nullptr, 0);
+            }
+        }
+
+    private:
+        pid_t pid_ = -1;
+    };
+
     auto pid = pid_t{-1};
-    auto const spawned = ::posix_spawn(&pid, binary.c_str(), &actions, nullptr, argv.data(), envp.data());
-    ::posix_spawn_file_actions_destroy(&actions);
-    for (auto const fd : {out[1], key[1], key[0], ipc[1]})
     {
-        ::close(fd);
+        auto spawn = SpawnActions{};
+        REQUIRE(spawn.initialised());
+        ::posix_spawn_file_actions_adddup2(spawn.get(), out_write.get(), STDOUT_FILENO);
+        ::posix_spawn_file_actions_adddup2(spawn.get(), out_write.get(), STDERR_FILENO);
+        for (auto const fd : {out_read.get(), out_write.get(), key_write.get(), ipc_main.get()})
+        {
+            ::posix_spawn_file_actions_addclose(spawn.get(), fd);
+        }
+        // posix_spawn takes char* const*: the strings are mutable copies, so no cast is needed.
+        auto arguments = std::vector<std::string>{
+            std::string{worker_binary_path()}, "--config",     config_path.string(),          "--ipc-fd",
+            std::to_string(ipc_worker.get()),  "--ipc-key-fd", std::to_string(key_read.get())};
+        auto argv = std::vector<char*>{};
+        for (auto& argument : arguments)
+        {
+            argv.push_back(argument.data());
+        }
+        argv.push_back(nullptr);
+        auto envp = std::array<char*, 1>{nullptr};
+        auto const spawned = ::posix_spawn(&pid, argv.front(), spawn.get(), nullptr, argv.data(), envp.data());
+        REQUIRE(spawned == 0);
     }
-    REQUIRE(spawned == 0);
+    auto const child = Child{pid};
+    // The child holds its own copies; the parent keeps only the read end of its output and its end of the IPC pair.
+    out_write.reset();
+    key_write.reset();
+    key_read.reset();
+    ipc_worker.reset();
 
     auto output = std::string{};
     auto const deadline = std::chrono::steady_clock::now() + limit;
     auto buffer = std::array<char, 4096>{};
     while (std::chrono::steady_clock::now() < deadline)
     {
-        auto ready = pollfd{out[0], POLLIN, 0};
+        auto ready = pollfd{out_read.get(), POLLIN, 0};
         if (::poll(&ready, 1, 200) <= 0)
         {
             continue;
         }
-        auto const count = ::read(out[0], buffer.data(), buffer.size());
+        auto const count = ::read(out_read.get(), buffer.data(), buffer.size());
         if (count <= 0)
         {
             break;
         }
         output.append(buffer.data(), static_cast<std::size_t>(count));
-    }
-    ::close(out[0]);
-    ::close(ipc[0]);
-    if (::waitpid(pid, nullptr, WNOHANG) == 0)
-    {
-        ::kill(pid, SIGKILL);
-        ::waitpid(pid, nullptr, 0);
     }
     return output;
 }
