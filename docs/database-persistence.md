@@ -377,6 +377,8 @@ value. Test fixtures that do not exercise persistence select it through
   and is updated by `database::allocate_sync_stream_id()` before the ID is
   used for ephemeral events such as typing notifications and read receipts. This
   prevents the monotonic sync stream counter from rolling back across restarts.
+  Receipts, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
+  ADR-0898, ADR-0901), and a refused batch still records the positions it took.
 - `database::restore_sync_stream_id()` writes the highest `sync_stream_id` found
   in durable rows (account data, to-device messages, device-list changes,
   presence, read receipts) into the watermark on startup, so a restart starts from the
@@ -393,6 +395,17 @@ value. Test fixtures that do not exercise persistence select it through
   this rule (duplicates per pair) are harmless, are collapsed by
   `sync::collect_device_list_delta()` on read, and are replaced the next time
   their pair changes.
+  A change finds the row it replaces by an (observer, subject) index in memory and deletes it by the whole primary
+  key (ADR-0898).
+- One key upload, one key claim, one key backup upload and one `PUT /sendToDevice` each write their rows in one
+  transaction, not one for each key or device (ADR-0901, ADR-0921).
+- Every start deletes, by SQL and before a table is loaded, rows of earlier versions that do harm once loaded:
+  server names, IDs and account-data types over 255 bytes, unused delivery records of servers that never answered,
+  and on SQLite types and transaction IDs that are not UTF-8. It logs each count as `store.rows_repaired` and does
+  not start when the deletion fails (ADR-0899).
+- An event's signature entries and `prev_events` / `auth_events` references that its rows cannot hold are left out
+  of the rows; the event is stored (ADR-0897).
+- A PostgreSQL database must have the encoding `UTF8`; the server refuses any other at start (ADR-0900).
 - `event_stream_watermark` table stores the highest allocated timeline
   `stream_ordering` and is updated by `homeserver::allocate_stream_ordering()`
   (via `database::persist_event_stream_watermark()`) on every allocation. Some

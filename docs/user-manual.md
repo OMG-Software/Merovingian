@@ -140,6 +140,10 @@ libraries. Use the portable static Linux tarball (musl) for those hosts.
 - **Large federated rooms:** Federation joins to rooms with tens of thousands of
   members need extra RAM and a higher `security.federation.join_timeout` budget
   (see [Federation](#federation)).
+- **Hosts with 4 GiB or less:** the server limits the memory of each kind of costly work by itself, but not all of them
+  together, and the worst sums are above 4 GiB: 4,135 to 4,647 MiB with one federation worker and 5,127 to 6,151 MiB
+  with two (ADR-0932), before the stored rows and the database. On such a host set `federation.worker.shards=1` and
+  lower `server.client_api.max_key_backup_bytes_per_user`: each MiB less is about 3.7 MiB less at the peak.
 
 ## Installation
 
@@ -549,7 +553,7 @@ its own requests finishes, while other clients are served.
 | Key | Default | When to change |
 |---|---|---|
 | `server.http.request_threads` | `32` | Threads in the main request pool that serves every listener, 4..256. Raise for a busy server with many cores; each client address may use a quarter of them, and remote directory and media proxying at most half. |
-| `server.http.client_outbound_max_per_client` | `3` | Remote calls one client address may have in flight at once (directory, profile and key lookups, remote media without the fetch pool, and federated joins, knocks and leaves), 1..128, never more than `request_threads / 2`. A call over it is answered `429 M_LIMIT_EXCEEDED` with `retry_after_ms`, except `/keys/query` and `/keys/claim`, which still answer locally and list the remote servers they could not ask in `failures`. Raise when many users share one address and no `server.trusted_proxies` entry tells them apart (ADR-0751). |
+| `server.http.client_outbound_max_per_client` | `3` | Remote calls one client address may have in flight at once (directory, profile and key lookups, remote media without the fetch pool, and federated joins, knocks and leaves), 1..128, never more than `request_threads / 2`. Remote joins, knocks, leaves and invite rejections are also counted against the account, with the same number (ADR-0927). A call over it is answered `429 M_LIMIT_EXCEEDED` with `retry_after_ms`, except `/keys/query` and `/keys/claim`, which still answer locally and list the remote servers they could not ask in `failures`. Raise when many users share one address and no `server.trusted_proxies` entry tells them apart (ADR-0751). |
 | `server.http.keep_alive` | `true` | Set `false` to restore strict one-request-per-connection behaviour (e.g. in front of a proxy that pools upstream connections itself). |
 | `server.http.keep_alive_idle_seconds` | `15` | Idle window per kept-alive connection, seconds, 1..300. Raise for chatty API clients that re-use connections; lower to close idle connections sooner. |
 | `server.http.keep_alive_max_connections` | `256` | Process-wide cap on connections parked awaiting a next request, 1..4096. Beyond the cap the server answers `Connection: close`. A parked connection holds no worker thread, so this bounds open descriptors and memory and need not match `request_threads`; raise it to let more clients re-use their connections. |
@@ -595,13 +599,19 @@ Notification history retains the newest `max_notifications_retained_per_user` ro
 
 `max_create_room_invites` and `max_create_room_initial_state` limit the entries of one `POST /createRoom` (ADR-0316). Each entry stores one event while the server holds its global lock, so a request past either cap is refused with HTTP 400 `M_TOO_LARGE` before anything is stored. A user listed twice in `invite` is invited once, and the raw list length is what is counted.
 
-The to-device queue is bounded in bytes as well as rows (ADR-0335). A queue is shared out per sender (a user of this server, or a remote server as a whole): once another sender is queued, one sender holds at most half of a device's or a user's budget and a message from a sender at that share evicts the sender's own oldest row; a message that finds the budget full evicts the oldest row of the sender holding the most, and is always queued (ADR-0674). `max_to_device_message_bytes` is the largest content one to-device message may have: a client `PUT /sendToDevice` with any message over it is refused with HTTP 413 `M_TOO_LARGE` and queues nothing, while an inbound `m.direct_to_device` EDU loses only the oversized message. `max_to_device_bytes_per_user_device` is the content bytes one `(user, device)` queue may hold; when a new message would pass it the device's oldest rows are evicted first, as `max_to_device_messages_per_user_device` does for rows. One `PUT /sendToDevice` may address at most 1,000 local devices (a `*` counts one per device) and is refused with 413 `M_TOO_LARGE` past that (ADR-0336). A message larger than the byte budget could never be queued, so the validator refuses a message limit over the budget. `max_to_device_messages_per_user` and `max_to_device_bytes_per_user` bound all of one user's queues together; past either, the user's oldest rows are evicted first, whichever device holds them (ADR-0618).
+The to-device queue is bounded in bytes as well as rows (ADR-0335). A queue is shared out per sender (a user of this server, or a remote server as a whole): once another sender is queued, one sender holds at most half of a device's or a user's budget and a message from a sender at that share evicts the sender's own oldest row; a message that finds the budget full evicts the oldest row of the sender holding the most, and is always queued (ADR-0674). `max_to_device_message_bytes` is the largest content one to-device message may have: a client `PUT /sendToDevice` with any message over it is refused with HTTP 413 `M_TOO_LARGE` and queues nothing, while an inbound `m.direct_to_device` EDU loses only the oversized message. `max_to_device_bytes_per_user_device` is the content bytes one `(user, device)` queue may hold; when a new message would pass it the device's oldest rows are evicted first, as `max_to_device_messages_per_user_device` does for rows. One `PUT /sendToDevice` may address at most 1,000 local devices (a `*` counts one per device) and is refused with 413 `M_TOO_LARGE` past that (ADR-0336). It may name at most 256 remote servers that share no room with the user, and is refused the same way past that (ADR-0924). A message larger than the byte budget could never be queued, so the validator refuses a message limit over the budget. `max_to_device_messages_per_user` and `max_to_device_bytes_per_user` bound all of one user's queues together; past either, the user's oldest rows are evicted first, whichever device holds them (ADR-0618).
 
 A local user holds at most 1,024 invites and 32 MiB of them from other servers, with at most an eighth of each from one server, and one server may hold at most 16,384 invites and 64 MiB of them here in all, whatever the number of users, while all remote invites together may take at most 256 MiB (ADR-0707). An invite's `invite_room_state` may take at most 64 KiB. Past these an invite is answered 403 `M_FORBIDDEN` (400 `M_INVALID_PARAM` for an over-large `invite_room_state`). Invites from this server's own users are not counted. A user may have at most 128 knocks pending on rooms elsewhere, holding at most 2 MiB between them (ADR-0619, ADR-0708); a resident's `knock_room_state` keeps one entry for each state, the last. These limits are fixed.
 
 Uploaded keys and room tags are bounded by fixed limits rather than configuration. A one-time or fallback key must be a string of 1 to 256 bytes or a key object (`key`, optional `signatures` object and boolean `fallback`) of at most 4 KiB, or `/keys/upload` answers 400 `M_BAD_JSON`; `device_keys`, each cross-signing key and each signed key of a signature upload may be at most 16 KiB, or the request answers 400 `M_TOO_LARGE` (ADR-0338). A room holds at most 100 tags per user, each tag's value at most 1 KiB, and a tag name at most 255 bytes (the spec's limit; 400 `M_INVALID_PARAM`); any account-data row, including the `m.tag` row the server writes itself, is at most 256 KiB (ADR-0339).
 
-Per-user caps bound end-to-end key material, filters, account data, push rules and room aliases. A request that would take a user over a cap is refused with HTTP 400 `M_TOO_LARGE` and stores nothing from that request; stored rows are never evicted to make room, so a client at its cap must delete or consume entries first. `max_one_time_keys_per_device` limits the one-time keys held for one device on `/keys/upload` (key IDs the device already holds are not counted twice, and a refused upload stores no device, one-time or fallback keys). `max_fallback_keys_per_device` limits the fallback keys held for one device. A device keeps one fallback key per algorithm, as the Matrix specification requires, and a new fallback key replaces the previous key of its algorithm, so the cap bounds the distinct algorithms (the key ID up to its first `:`); replacing the key of an algorithm the device already holds always succeeds, even on a device left above a lowered cap, which can add no algorithm until it is back under it (GHSA-3p9g-gpvx-2cx9, ADR-0594). `max_key_signatures_per_user` limits the distinct (target user, target key) pairs a user has signed through `/keys/signatures/upload`. `max_key_backup_sessions_per_user` limits the backed-up room-key sessions a user holds across all their backup versions, and `max_key_backup_versions_per_user` the versions themselves. A `PUT /room_keys/keys` (whole, per room or per session) is checked before anything is written and counts only the sessions it would add, so replacing a session already held is always accepted; one that would take the user over the cap is refused with `M_TOO_LARGE`, as is a `POST /room_keys/version` past the version cap. Deleting sessions or a version makes room (ADR-0606). `max_filters_per_user` limits the filters stored through `POST /user/{userId}/filter`, and each list of a filter (`types`, `not_types`, `senders`, `not_senders`, `rooms`, `not_rooms`, `event_fields`) may hold at most 100 entries, refused with `M_INVALID_PARAM` at upload and whenever a filter is used (ADR-0657); a filter identical to one the user already stores (compared in canonical JSON form; new filters are stored in that form) returns the existing `filter_id` instead of storing a duplicate, even at the cap. `max_global_account_data_per_user` limits the global (non-room) account-data types a user stores through `PUT /user/{userId}/account_data/{type}`; updating a type the user already holds always succeeds, and room account data is not counted. `max_room_account_data_per_room` limits the account-data types a user stores for one room through `PUT /user/{userId}/rooms/{roomId}/account_data/{type}`; updating a held type always succeeds, the tags and read-marker APIs are never refused (their `m.tag` and `m.fully_read` rows still count), and the room must be one the user is or was a member of. The Matrix specification has no way to delete account data, so a user at either cap cannot make room: every new type is refused with `M_TOO_LARGE` until an operator raises the cap. `max_push_rules_per_user` limits the user-defined push rules (created through `PUT /pushrules/global/{kind}/{ruleId}`, counted across all five kinds) a user holds; a `PUT` that would create one more is refused with `M_TOO_LARGE`, updating an existing rule always succeeds, server-default rules are not counted, and deleting a rule makes room. `max_room_aliases_per_user` limits the room aliases a user has created through `PUT /directory/room/{roomAlias}` and `POST /createRoom` (`room_alias_name`), and `max_room_aliases_per_room` the aliases one room holds; a new alias past either is refused with `M_TOO_LARGE` and an alias that already exists keeps its old answer. A registered application service is exempt from the per-user cap only. Deleting an alias makes room. Two more per-user limits are fixed in code and have no configuration key (ADR-0582): a user holds at most 200 devices, and a login that would create a 201st is refused with HTTP 403 `M_FORBIDDEN` (logging in with a device the user already has still works; the user can delete a device to make room, nothing is evicted); and a device display name (`initial_device_display_name` on login and registration, `display_name` on a device rename) is at most 256 bytes, refused with HTTP 400 `M_TOO_LARGE` and never truncated.
+A room ID and a session ID of a key backup, a user ID and a key ID of a signature upload, and an account data type may
+each be at most 255 bytes; a longer one is refused with 400 `M_INVALID_PARAM`. So may the event ID of a redaction, the
+room ID or alias of a join or knock, and the room ID, user ID or server name of an administrator's policy rule or review
+(ADR-0914). One `PUT /room_keys/keys` or `PUT /room_keys/keys/{roomId}` holds at most 5,000 sessions, else 413
+`M_TOO_LARGE` with nothing stored (ADR-0921).
+
+Per-user caps bound end-to-end key material, filters, account data, push rules and room aliases. A request that would take a user over a cap is refused with HTTP 400 `M_TOO_LARGE` and stores nothing from that request; stored rows are never evicted to make room, so a client at its cap must delete or consume entries first. `max_one_time_keys_per_device` limits the one-time keys held for one device on `/keys/upload` (key IDs the device already holds are not counted twice, and a refused upload stores no device, one-time or fallback keys). `max_fallback_keys_per_device` limits the fallback keys held for one device. A device keeps one fallback key per algorithm, as the Matrix specification requires, and a new fallback key replaces the previous key of its algorithm, so the cap bounds the distinct algorithms (the key ID up to its first `:`); replacing the key of an algorithm the device already holds always succeeds, even on a device left above a lowered cap, which can add no algorithm until it is back under it (GHSA-3p9g-gpvx-2cx9, ADR-0594). `max_key_signatures_per_user` limits the distinct (target user, target key) pairs a user has signed through `/keys/signatures/upload`. `max_key_backup_sessions_per_user` limits the backed-up room-key sessions a user holds across all their backup versions, and `max_key_backup_versions_per_user` the versions themselves. A `PUT /room_keys/keys` (whole, per room or per session) is checked before anything is written and counts only the sessions it would add, so replacing a session already held is always accepted; one that would take the user over the cap is refused with `M_TOO_LARGE`, as is a `POST /room_keys/version` past the version cap. Deleting sessions or a version makes room (ADR-0606). `max_filters_per_user` limits the filters stored through `POST /user/{userId}/filter`, and each list of a filter (`types`, `not_types`, `senders`, `not_senders`, `rooms`, `not_rooms`, `event_fields`) may hold at most 100 entries, refused with `M_INVALID_PARAM` at upload and whenever a filter is used (ADR-0657); and `types` and `not_types` hold at most 16 patterns with a `*` before their last character between them (400 `M_INVALID_PARAM`, also for a filter stored by an earlier version; ADR-0922); a filter identical to one the user already stores (compared in canonical JSON form; new filters are stored in that form) returns the existing `filter_id` instead of storing a duplicate, even at the cap. `max_global_account_data_per_user` limits the global (non-room) account-data types a user stores through `PUT /user/{userId}/account_data/{type}`; updating a type the user already holds always succeeds, and room account data is not counted. `max_room_account_data_per_room` limits the account-data types a user stores for one room through `PUT /user/{userId}/rooms/{roomId}/account_data/{type}`; updating a held type always succeeds, the tags and read-marker APIs are never refused (their `m.tag` and `m.fully_read` rows still count), and the room must be one the user is or was a member of. The Matrix specification has no way to delete account data, so a user at either cap cannot make room: every new type is refused with `M_TOO_LARGE` until an operator raises the cap. `max_push_rules_per_user` limits the user-defined push rules (created through `PUT /pushrules/global/{kind}/{ruleId}`, counted across all five kinds) a user holds; a `PUT` that would create one more is refused with `M_TOO_LARGE`, updating an existing rule always succeeds, server-default rules are not counted, and deleting a rule makes room. `max_room_aliases_per_user` limits the room aliases a user has created through `PUT /directory/room/{roomAlias}` and `POST /createRoom` (`room_alias_name`), and `max_room_aliases_per_room` the aliases one room holds; a new alias past either is refused with `M_TOO_LARGE` and an alias that already exists keeps its old answer. A registered application service is exempt from the per-user cap only. Deleting an alias makes room. Two more per-user limits are fixed in code and have no configuration key (ADR-0582): a user holds at most 200 devices, and a login that would create a 201st is refused with HTTP 403 `M_FORBIDDEN` (logging in with a device the user already has still works; the user can delete a device to make room, nothing is evicted); and a device display name (`initial_device_display_name` on login and registration, `display_name` on a device rename) is at most 256 bytes, refused with HTTP 400 `M_TOO_LARGE` and never truncated.
 
 The HTTP generic body cap and the client API body cap both apply to ordinary client JSON requests; raise both if necessary. Federation `/send` instead uses `security.federation.max_transaction_size`. Media uploads retain authenticated admission and their media-specific cap. Head byte/count limits remain enforced before bodies. `sync_max_in_flight` bounds parked, queued and running sync long-polls together and is not limited by `sync_threads`, because a parked wait holds no thread (ADR-0569, ADR-0570); each parked wait keeps its socket open, so a high value needs file-descriptor headroom. The per-device and per-user caps cannot exceed the global cap.
 
@@ -619,12 +629,12 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 |---|---|---|
 | `max_sync_rooms` | `1000` | 1..10,000; the joined rooms one `/sync` serves (ADR-0654) |
 | `max_sync_events_per_room` | `100` | 1..1,000 |
-| `max_search_events_scanned` | `10000` | 1..1,000,000 |
+| `max_search_events_scanned` | `10000` | 1..1,000,000; a search also stops at 16 MiB of event JSON (ADR-0922) |
 | `max_messages_events_examined` | `10000` | 1..1,000,000; also the rows `/context` (per side) and `/initialSync` examine (ADR-0656) |
 | `max_messages_page_size` | `500` | 1..1,000 |
 | `max_context_events` | `100` | 1..1,000 |
 | `max_search_page_size` | `100` | 1..1,000 |
-| `max_search_context_events` | `100` | 1..1,000 |
+| `max_search_context_events` | `100` | 1..1,000; the contexts of one search share 40,000 rows and 4 MiB (ADR-0922) |
 | `sliding_sync_max_timeline_limit` | `100` | 1..1,000 |
 | `sliding_sync_max_room_subscriptions` | `100` | 1..4,096 (above 100 acts as 100: MSC4186 caps a request at 100 subscriptions) |
 | `sliding_sync_max_required_state_entries` | `256` | 1..4,096 |
@@ -633,12 +643,12 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_registration_validation_sessions_per_remote` | `16` | 1..256; counted per client address as the rate limiter resolves it (ADR-0684) |
 | `max_uia_sessions` | `2048` | 1..65,536; one owner holds at most 16, and a full pool answers a new challenge 429 (ADR-0683) |
 | `max_safety_report_rows` | `1000` | 1..10,000 |
-| `max_notifications_page_size` | `1000` | 1..10,000 |
+| `max_notifications_page_size` | `1000` | 1..10,000; a page also ends at 2 MiB of event JSON, with a `next_token` (ADR-0923) |
 | `max_relations_page_size` | `500` | 1..1,000 |
 | `max_public_rooms_page_size` | `1000` | 1..10,000 |
 | `max_create_room_invites` | `100` | 1..10,000 |
 | `max_create_room_initial_state` | `100` | 1..10,000 |
-| `max_hierarchy_rooms` | `1000` | 1..10,000 |
+| `max_hierarchy_rooms` | `1000` | 1..10,000; a page also ends after 1 MiB of state read, about 300 ordinary rooms, with a `next_batch` (ADR-0902) |
 | `max_threads_page_size` | `500` | 1..1,000 |
 | `max_notifications_retained_per_user` | `1000` | 1..100,000 |
 | `max_to_device_messages_per_user_device` | `10000` | 1..1,000,000 |
@@ -652,13 +662,38 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_key_signatures_per_user` | `10000` | 1..1,000,000 |
 | `max_key_backup_sessions_per_user` | `500000` | 1..100,000,000 |
 | `max_key_backup_versions_per_user` | `100` | 1..10,000 |
+| `max_key_backup_bytes_per_user` | `268435456` | 1,048,576..1,073,741,824 (ADR-0931) |
 | `max_filters_per_user` | `1000` | 1..100,000 |
 | `max_global_account_data_per_user` | `1000` | 1..100,000 |
 | `max_room_account_data_per_room` | `100` | 1..100,000 |
+| `max_account_data_bytes_per_user` | `8388608` | 1,048,576..134,217,728 (ADR-0931) |
 | `max_push_rules_per_user` | `200` | 1..10,000 |
 | `max_room_aliases_per_user` | `100` | 1..100,000 |
 | `max_room_aliases_per_room` | `100` | 1..100,000 |
 | `max_body_size` | `1MiB` | 1 byte..64MiB |
+
+`max_key_backup_bytes_per_user` counts the room IDs, session IDs and JSON of all the sessions a user has backed up, over
+all backup versions. The default, 256 MiB, holds about 297,000 sessions of an ordinary client. The server keeps them in
+memory, so plan for this much for each user with a very large backup. When an upload would pass the limit, the server
+refuses it with HTTP 400 `M_TOO_LARGE`, and the user's client stops backing up new message keys. What the user sees
+depends on the client: a key backup that does not finish, an error, or nothing. Messages stay readable on the devices
+that have the keys, and what is already backed up can still be restored. Better copies of keys that are already in the
+backup are accepted up to a sixteenth above the limit. The server writes one warning for each refused upload:
+
+    event=key_backup.upload_refused user_id=@alice:example.org reason=... held_bytes=268434912
+
+Raise the limit and restart the server, or ask the user to delete a backup version they no longer need. Do this soon: a
+user who loses all devices loses the keys that were not backed up.
+
+`max_account_data_bytes_per_user` counts the room ID, type and content of all of a user's account data, with tags and
+push rules. Over it, a change that makes a row larger is refused with `M_TOO_LARGE`.
+
+A user who is already above either limit when it is introduced or lowered loses nothing and is refused only growth. If
+your users have key backups of more than about 297,000 sessions, raise `max_key_backup_bytes_per_user` before you
+upgrade.
+
+Large answers with this data share a limited amount of memory (ADR-0932). While many are being written, the server
+answers a `/sync` or a restore of a backup with 429 and `retry_after_ms`. Clients wait and ask again.
 
 `server.http.*`:
 
@@ -760,7 +795,7 @@ not survive a restart. These limits are fixed. See
 | `bad_signature_cache_entries` | `4096` | 1..1,000,000 |
 | `pending_join_max_rooms` | `32` | 1..256 |
 | `pending_join_max_pdus` | `32` | 1..4,096 |
-| `outbound_queue_capacity` | `4096` | 1..65,536 |
+| `outbound_queue_capacity` | `4096` | 1..65,536 places of 32 KiB; a transaction takes one for each started 32 KiB of its body |
 | `outbound_max_retries` | `32` | 1..256 |
 | `outbound_delivery_threads` | `4` | 1..64 |
 | `pending_join_max_size` | `512KiB` | 1 byte..16MiB |
@@ -1290,7 +1325,8 @@ Email pushers (`kind: "email"` in `POST /pushers/set`) are **refused unless
 `server.email.smtp_url` is set**; the section is independent of
 `server.push.enabled`. Only an email address already added to the account as a
 3PID can receive notification emails, and an email carries only an unread count,
-never message content, room names or sender names. Every key requires a restart.
+never message content, room names or sender names. When the server stopped counting early, the email says "At least N
+unread notifications", or gives no number (ADR-0904). Every key requires a restart.
 
 The libcurl the server links must support `smtp`/`smtps`; the server refuses to start with a
 relay it cannot speak. RHEL 10, AlmaLinux 10 and Fedora install `libcurl-minimal` by default,
@@ -1702,6 +1738,9 @@ and direct rooms with `default_for_new_rooms`.
 | `security.federation.remote_timeout` | `60s` | General outbound federation HTTP timeout. |
 | `security.federation.max_transaction_size` | `20MiB` | Inbound `/send` body cap, enforced at HTTP admission as well as federation parsing. Positive and at most `64MiB`. |
 
+The default of `outbound_queue_capacity` holds at most about 128 MiB of transaction bodies. Servers that never answered,
+or whose last attempt failed, share at most half of the places (ADR-0891, ADR-0892).
+
 Remote lookups that a client triggers (`GET`/`POST /publicRooms?server=` and a
 room-alias lookup for a remote alias) are not governed by
 `remote_timeout` alone: they are limited to half of `server.http.request_threads`
@@ -1719,7 +1758,7 @@ client's slots.
 
 | Key | Default | When to change |
 |---|---|---|
-| `security.federation.join_timeout` | `180s` | Budget for `make_join`/`send_join`/`make_leave`/`send_leave`. |
+| `security.federation.join_timeout` | `180s` | Limit of one step of a federated join: the resident's `send_join` answer, and again the signing keys of the servers in it. A whole join ends at `join_race_deadline` plus twice this value (405 s by default, ADR-0927). |
 | `security.federation.join_parallelism` | `8` | Concurrent `make_join` candidate probes. |
 | `security.federation.join_race_deadline` | `45s` | Overall wall-clock budget for the whole candidate race. |
 | `security.federation.join_max_candidates` | `20` | Hard cap on `via` candidates raced. |
@@ -1759,6 +1798,11 @@ federation call uses. It also sizes the federation-worker IPC channel's
 frame budget, which is fixed for the worker process's lifetime — raising
 this value takes effect only after both the main process and the worker
 restart.
+
+The JSON documents that take much memory to read, such as the state of a large room, share 896 MiB in the server and
+896 MiB in its federation worker (ADR-0910). While that is taken, a federation request is answered 503 and the other
+server sends it again. A document with more than 8,388,608 values (above 64 MiB, one for each 8 bytes) is refused
+(ADR-0908). If you raise `join_response_max_size`, allow for up to 14 times that size of memory for one join.
 
 As the resident of a room, this server plans the answer to a `send_join` before it stores the join. If the
 events it would send (the room's state and the auth chain, counted at twice their size for the worker channel) do
@@ -3764,7 +3808,7 @@ and `media_repository_metrics` in `src/media/LocalMediaRepository.cpp`):
 | `merovingian_health_status{component,status}` | gauge | Per component (`runtime`, `listeners`, `database`, `federation`, `media`, `hardening`): `1` ok, `0` degraded, `-1` failed. |
 | `users_total`, `sessions_total`, `rooms_total`, `events_total` | gauge | Row counts in the store. |
 | `audit_events_appended_total`, `admin_actions_total` | counter | Durable audit and admin-action rows. |
-| `merovingian_federation_outbound_rejected_total` | counter | Outbound transactions refused because the dispatch queue was full. |
+| `merovingian_federation_outbound_rejected_total` | counter | Outbound transactions refused because the dispatch queue, the server's or its domain's share of it, or the share of the servers that did not answer last time was full, and no other transaction could give way. |
 | `merovingian_federation_outbound_pending` | gauge | Outbound transactions waiting in the dispatch queue. |
 | `merovingian_appservice_outbox_queued{appservice_id}` | gauge | Events queued for an application service. |
 | `merovingian_appservice_outbox_dropped_total{appservice_id}`, `merovingian_appservice_ephemeral_dropped_total{appservice_id}` | counter | Items dropped at the queue caps since the process started. |

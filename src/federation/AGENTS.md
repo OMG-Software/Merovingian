@@ -217,17 +217,18 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `DispatchWorker::enqueue` refuses a transaction once its destination holds
    `effective_max_pending_per_destination` queued ones, or the queue is full, and counts it in
    `summary().rejected`. A destination's slots count its queued AND in-flight transactions:
-   `push_queue_locked` takes a slot on admission (enqueue, replay), `requeue_locked` puts a
-   retried transaction back without taking another, and `release_destination_slot_locked` frees
-   it only when the transaction leaves for good (delivered, dropped, or failed to persist), all
-   under `mutex_`. Replay parks rows past a destination's share instead of promoting them. A new
-   path that touches `queue_` uses these. Destinations whose last attempt failed hold at most
-   `effective_max_pending_failing` slots between them (half the queue, never below one destination's own share, ADR-0621): `remember_destination_locked` is the
-   only place a destination starts or stops failing, and past the share it cuts the largest holders' newest
-   transactions. A failing destination past its backoff is always admitted: never refuse it, or it can never recover.
+   Slots are places of 32 KiB (ADR-0892): `take_slots_locked` takes them, `release_slots_locked` gives them back when the
+   transaction leaves for good (delivered, dropped, or failed to persist), and they change only inside
+   `change_record_locked`, which also keeps `domains_`, all under `mutex_`. `admission_refusal_locked` is the one
+   admission rule. Replay parks rows past a destination's share instead of promoting them. Destinations that never
+   answered or whose last attempt failed, and all invites, hold at most `effective_max_pending_failing` slots between
+   them (half the queue, never below one destination's own share, ADR-0621, ADR-0891), shared by registered domain or
+   network (ADR-0893). Past its backoff, only a destination that has answered before and has no `/send` queued is
+   always admitted.
    Destinations that deliver but slowly (an answer over a quarter of `slow_attempt_ms`) hold at most the same number
    of slots between them, refused at enqueue and never shed, and `next_ready_locked` offers their oldest row only
-   when nothing else is ready (`set_slow_locked`, ADR-0720).
+   when nothing else is ready (ADR-0720). `next_ready_locked` alone decides which class goes next (`DispatchTurn`,
+   ADR-0891).
    A failing destination's transaction past `max_failing_transaction_age_ms` is deleted by `sweep_aged_locked`. An event's destinations go through `enqueue_batch` (ADR-0441): one durable commit, all or none on a failed commit. Never discard `enqueue`'s result: log a refusal. Give
    every destination its own transaction ID: it is the durable `federation_transactions` key.
    A failure's backoff runs from the end of the attempt (`finished_at`, `perform_outbound_transaction`'s
@@ -282,12 +283,14 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 
 16. **A PDU whose event ID is already stored is answered as handled, before it is verified (ADR-0285).**
    Spec "PDU Processing Result": no `error` means "successfully handled". A re-send in another
-   transaction, or twice in one, is looked up by event ID (any status, in the PDU's own room) first:
+   transaction, or twice in one, is looked up by event ID (any status but that exception, in the PDU's own room) first:
    `FederationRuntimeState::pdu_already_stored` in `/send` after the ACL check and before signature
    verification, `pdu_event_already_stored` on main's side of a worker `pdu_ingest` relay, and
-   `ingest_pdu_event` (twice; the check under the room stripe is the decisive one). A hit is
+   `ingest_pdu_event` (twice; the check under the room stripe is the decisive one). One exception: an outlier that its
+   own server delivers is judged (ADR-0919). A hit is
    `PduIngestionStatus::already_stored`: empty result, not re-verified, re-authorised or stored, no
-   stream ordering, push, fan-out or projection, and a stored `rejected` copy is never re-judged. The
+   stream ordering, push, fan-out or projection, and a stored `rejected` copy is never re-judged on a re-send; a list of
+   state that names it has it judged again by its own `auth_events` (ADR-0918). The
    worker leaves `pdu_already_stored` unset (its event snapshot is not the record). A per-PDU
    `internal_error` is logged at WARNING level as well as audited: never turn a duplicate back into
    one, or the sender is told a stored event failed.
@@ -384,6 +387,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `InboundRequest.cpp` | Parses and authenticates inbound federation HTTP requests |
 | `InboundIngestion.cpp` | Validates, verifies, and ingests inbound PDUs |
 | `OutboundTransactionSupport.cpp` | Batches local events and delivers them to remote servers |
+| `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0891) |
+| `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without a lock (ADR-0890) |
+| `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0893) |
 | `ServerDiscovery.cpp` | Resolves `server_name` → host:port per SS API §Resolving Server Names |
 | `RemoteKeyCache.cpp` | Caches remote server signing keys with validity TTL |
 | `ThirdPartyInvite.cpp` | Parsers for `exchange_third_party_invite` and `3pid/onbind` bodies and the outbound exchange body (ADR-0484) |
@@ -434,11 +440,17 @@ a full queue refuses is not sent again until that destination joins again (a kno
 
 ## Outbound delivery: one thread per destination at most (F-20, ADR-0354)
 
-`DispatchWorker` runs `delivery_threads` threads over one queue. `next_ready_locked` offers only a destination's oldest
-transaction, and only with none in flight: the spec's "must wait and retry for a 200 OK" is why, so keep `requeue_locked` at
-the front. Injected callbacks run concurrently. Never hold a `FederationDestination&` across a network call: an attempt works
-on a copy and puts it back with `remember_destination_locked`. Do not make a slow success free: it is what let one peer hold
-the only thread.
+`DispatchWorker` runs `delivery_threads` threads over one queue. `next_ready_locked` offers a destination its oldest
+`/send`, and its oldest invite if no older `/send` waits, and only with none in flight: the spec's "must wait and retry
+for a 200 OK" is why, and the order of an invite and its withdrawal rests on it. `queue_` is always in the order of
+`origin_server_ts` (`insert_in_order_locked`, `requeue_locked`), and a new `/send` never passes an older one of its
+destination in `pending_replay_`. A `/send` leaves the queue only by delivery or through `discard_locked` or
+`drop_withdrawn_invites_locked`, so that its invites go with it (ADR-0890). Nothing under `mutex_` parses a body or walks
+the queue for each transaction it handles: withdrawals look invites up in
+`DispatchDestinationRecord::waiting_invites`, kept by `list_invite_locked` and `unlist_invite_locked`. Never call the
+runtime from the worker: `runtime.mutex` is taken before `mutex_`. Injected callbacks run concurrently. Never hold a
+`FederationDestination&` across a network call: an attempt works on a copy and puts it back with
+`remember_destination_locked`. Do not make a slow success free: it is what let one peer hold the only thread.
 
 `lookup_srv` can run on several delivery threads at once, so never call a resolver function that keeps process-wide state
 there. On NetBSD `res_query`, `res_search` and `res_send` all share one state with no lock, and a thread can end up blocked
@@ -448,6 +460,12 @@ state (`ResolverState`): `res_ninit` and `res_nclose` change the configuration a
 a glibc lock ThreadSanitizer cannot see, so they run under `resolver_configuration_mutex`; `res_nquery` runs outside it
 (ADR-0849). Never move the query under that mutex, and never suppress a resolver report in `tsan.supp`: its stack runs
 through `lookup_srv`.
+
+## A parse that found no memory (ADR-0910)
+
+A parse can fail for want of memory (`ParseError::memory_unavailable`). That is never the peer's fault: answer 503,
+record nothing, charge nobody. An EDU sink returns `EduDispositionStatus::memory_unavailable` for it, and
+`build_outbound_request` returns a request without a URL when it cannot sign, which every client refuses.
 
 ## The federation state mutex is not recursive (ADR-0518)
 

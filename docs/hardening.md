@@ -690,6 +690,7 @@ Linux receives the richest set of in-process controls.
 | Core dump policy | `apply_linux_core_dump_policy()` | `setrlimit(RLIMIT_CORE, {0, 0})` and `prctl(PR_SET_DUMPABLE, 0)`. |
 | Self-check probes | `src/platform/HardeningSelfCheck.cpp` | Confirms `Seccomp: 2` and `NoNewPrivs: 1` for every task under `/proc/self/task`, `PR_GET_NO_NEW_PRIVS`, and `RLIMIT_CORE == 0`. |
 | Ignored SIGPIPE | `src/platform/SignalHardening.cpp` | `platform::ignore_sigpipe()` is the first call in every executable's `main()`. |
+| Fixed allocator thresholds | `src/platform/AllocatorThresholds.cpp` | `platform::fix_allocator_thresholds()` bounds the free memory that glibc keeps for each thread; called in `main()` of the server and the federation worker (ADR-0911). |
 | systemd sandboxing | `packaging/systemd/merovingian.service` | `PrivateTmp=true`, `ProtectSystem=strict`, `ProtectHome=true`, `NoNewPrivileges=true`, `CapabilityBoundingSet=`, `SystemCallArchitectures=native`, `MemoryDenyWriteExecute=true`, `UMask=0077`, `RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6`, `RestrictNamespaces=true`, `ProtectKernelTunables=`/`Modules=`/`Logs=`, `ProtectControlGroups=`, `ProtectClock=`, `ProtectHostname=` (ISO-8, ADR-0147), `ProtectProc=invisible`, `LimitNOFILE=65536`, `TasksMax=4096`, `TimeoutStopSec=300s` and a `SystemCallFilter` that is `@system-service` plus every call the processes' own seccomp filters allow (ADR-0499; `WatchdogSec` is absent because the server never calls `sd_notify`), etc. |
 
 The seccomp-bpf filter is deliberately narrow: it allows only the syscalls the

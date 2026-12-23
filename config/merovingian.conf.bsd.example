@@ -93,7 +93,8 @@ server.http.request_threads=32
 # client_outbound_max_per_client (1..128) is how many of those remote calls
 # (directory, profile and key lookups, federated joins, knocks and leaves) one
 # client address may have in flight at once; more are answered 429. It never
-# exceeds request_threads / 2. Restart required.
+# exceeds request_threads / 2. Remote joins, knocks, leaves and invite rejections are also counted against the
+# account, with the same number (ADR-0927). Restart required.
 server.http.client_outbound_max_per_client=3
 server.http.keep_alive=true
 server.http.keep_alive_idle_seconds=15
@@ -434,7 +435,8 @@ security.federation.key_resolution_failure_ttl=60s
 # though the resident server eventually answers successfully.
 # join_parallelism caps concurrent make_join candidate probes (first success
 # wins). join_race_deadline bounds the whole candidate race, independent of
-# join_timeout. join_max_candidates truncates an oversized via list before
+# join_timeout. join_timeout also limits the signing keys of the servers in the room; a whole join ends at
+# join_race_deadline plus twice join_timeout (ADR-0927). join_max_candidates truncates an oversized via list before
 # racing. join_state_key_parallelism caps concurrent remote signing-key
 # resolutions when verifying a send_join response's state/auth_chain events.
 # join_response_max_size overrides the general 16 MiB response-body cap for
@@ -802,6 +804,7 @@ client_rate_limits.per_ip./_matrix/media/v3/thumbnail=480/60s
 # server.client_api
 server.client_api.max_sync_rooms=1000
 server.client_api.max_sync_events_per_room=100
+# A search also stops at 16 MiB of event JSON (ADR-0922).
 server.client_api.max_search_events_scanned=10000
 server.client_api.max_messages_events_examined=10000
 server.client_api.max_messages_page_size=500
@@ -816,6 +819,7 @@ server.client_api.max_registration_validation_sessions=1024
 server.client_api.max_registration_validation_sessions_per_remote=16
 server.client_api.max_uia_sessions=2048
 server.client_api.max_safety_report_rows=1000
+# A page also ends at 2 MiB of event JSON, with a next_token (ADR-0923).
 server.client_api.max_notifications_page_size=1000
 server.client_api.max_relations_page_size=500
 server.client_api.max_public_rooms_page_size=1000
@@ -823,6 +827,7 @@ server.client_api.max_public_rooms_page_size=1000
 # while the server holds its global lock. A request past either cap is refused with 400 M_TOO_LARGE. 1..10000.
 server.client_api.max_create_room_invites=100
 server.client_api.max_create_room_initial_state=100
+# A page also ends after 1 MiB of state read, with a next_batch (ADR-0902).
 server.client_api.max_hierarchy_rooms=1000
 server.client_api.max_threads_page_size=500
 server.client_api.max_notifications_retained_per_user=1000
@@ -915,6 +920,7 @@ security.federation.key_resolution_cache_entries=16384
 security.federation.bad_signature_cache_entries=4096
 security.federation.pending_join_max_rooms=32
 security.federation.pending_join_max_pdus=32
+# Places of 32 KiB in the outbound queue: a transaction takes one for each started 32 KiB of its body (ADR-0892).
 security.federation.outbound_queue_capacity=4096
 security.federation.outbound_max_retries=32
 security.federation.outbound_delivery_threads=4

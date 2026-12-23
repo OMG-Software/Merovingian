@@ -297,7 +297,9 @@ memory. Give the VM memory rather than lowering `--jobs` where you can.
 
 The `--builddir` must be a relative path whose first part starts with `build`,
 so the sync never sends it. PostgreSQL integration tests run only when
-`MEROVINGIAN_TEST_POSTGRESQL_URI` is set on the VM, as on any other host. If
+`MEROVINGIAN_TEST_POSTGRESQL_URI` is set on the VM, as on any other host. The
+database must have the encoding `UTF8`: make its cluster with
+`initdb --encoding=UTF8` (ADR-0900). If
 ssh drops mid-run, the build keeps running on the VM and holds the lock until it
 ends; the next run waits for it.
 

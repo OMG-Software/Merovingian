@@ -872,9 +872,10 @@ Before any receipt check, `ingest_pdu_event` looks the event ID up in the room i
 any status (accepted, soft-failed, rejected, outlier) means this server handled the PDU when it first
 arrived, so the answer is `PduIngestionStatus::already_stored`: no error entry in the `/send` response
 (spec "PDU Processing Result"), no re-verification, re-authorisation or second store, no stream ordering,
-and a rejected copy stays rejected. The `/send` handler and main's `pdu_ingest` relay ask even earlier,
-before the sender's signature is checked. The check inside `ingest_pdu_event` is repeated under the room
-stripe so two transactions racing with one PDU store it once.
+and a rejected copy stays rejected. One exception: an `outlier` in a resident room that is not the current state of its
+key is judged when the server of its sender delivers it (ADR-0919). The `/send` handler and main's `pdu_ingest` relay
+ask even earlier, before the sender's signature is checked. The check inside `ingest_pdu_event` is repeated under the
+room stripe so two transactions racing with one PDU store it once.
 
 ### Phase B2: the receipt-order auth checks themselves (ADR-0064)
 
@@ -1074,16 +1075,21 @@ fetches them from that origin before retrying the PDU.
   verification only if it is the very event already stored under its
   `"event_id"` field (equal reference hash); a matching field alone proves
   nothing, since the origin writes it. The snapshot is refused if it
-  names an event from another room, a `rejected` event, a non-state event, or
-  a duplicate `(type, state_key)`. The missing event is then authorised against
-  the verified snapshot as its state-before.
+  names an event from another room, an event that fails against its own `auth_events`, a non-state event, or
+  a duplicate `(type, state_key)`. No list is used when the state can be computed from the events already here
+  (ADR-0917). The missing event is then authorised against the verified snapshot as its state-before.
 * An event verified only against its own `auth_events` has an unknown
   state-before, so it is stored as an outlier **with no state group**
   (ADR-0070). A PDU that names it as a `prev_event` therefore triggers the
   `/state_ids` fallback at that event rather than being authorised against a
   state derived from the event's `auth_events`. Once a verified state before a
   stored group-less event is known and the event passes auth against it, it
-  gains a state group and keeps its status.
+  gains a state group and keeps its status (until its own server delivers it, ADR-0919).
+* A list is one server's word (ADR-0917, ADR-0918). A state that rests on one is marked by the `sa:` prefix of its state
+  group ID, as is everything derived from it, and an event is never rejected for it. An event such a state denies is
+  judged again on what this server holds and on the newer memberships and power levels of the event's own auth chain;
+  if that does not allow it either it is soft failed. An event the state denies that this server computed itself is
+  rejected as before.
 * If references remain missing after the capped attempt, the original PDU is not applied (and
   not stored in `events`), but it is no longer forgotten: see "Retention of unresolved PDUs"
   below. Fail-closed is preserved; backfill only turns a *resolvable* gap into accepted
