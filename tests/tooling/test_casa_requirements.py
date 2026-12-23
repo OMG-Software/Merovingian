@@ -112,9 +112,10 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
     """Read one line of the gap or exception list into listed; return a problem when it cannot be read.
 
     Prose is allowed. A table line must be the header, the separator or a well-formed entry: `| G<n> | numbers |`
-    in the gap list, `| E<n> | numbers |` naming an ADR in the exception list. Every ADR an exception names must
-    have a file in `docs/adr/` under root, so an entry cannot cite a decision that was never recorded or was
-    removed (AGENTS.md: nothing may cite an ADR number that has no file). A list item is refused, because the
+    in the gap list, `| E<n> | numbers |` naming an ADR in its owner's-agreement cell in the exception list. Every
+    ADR that cell names must be a regular file in `docs/adr/` under root, so an entry cannot cite a decision that
+    was never recorded or was removed (AGENTS.md: nothing may cite an ADR number that has no file); an ADR cited
+    only in another cell does not count. A list item is refused, because the
     check would otherwise skip it and a stale entry would pass unseen.
     """
     letter, _, needs_adr = LISTS[heading]
@@ -139,11 +140,14 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
     if not named or not all(re.fullmatch(r"\d+\.\d+\.\d+", part) for part in named):
         return f"{entry} does not name its CASA requirements as numbers"
     if needs_adr:
-        numbers = sorted(set(ADR_REFERENCE.findall(stripped)))
+        agreement = row[3] if len(row) > 3 else ""
+        numbers = sorted(set(ADR_REFERENCE.findall(agreement)))
         if not numbers:
             return f"{entry} names no ADR for the owner's agreement"
         for number in numbers:
-            if not any((root / "docs" / "adr").glob(f"{number.removeprefix('ADR-')}-*.md")):
+            # is_file follows a symlink, so a directory or a dangling link with an ADR's name does not count.
+            candidates = (root / "docs" / "adr").glob(f"{number.removeprefix('ADR-')}-*.md")
+            if not any(candidate.is_file() for candidate in candidates):
                 return f"{entry} names {number}, which has no file in docs/adr/"
     listed.update(named)
     return None
@@ -475,6 +479,37 @@ class CasaShapeCheckTests(unittest.TestCase):
 
                 # THEN the missing decision is reported, so a green check means the agreement is on file.
                 self.assertIn("exception E1 names ADR-9999, which has no file in docs/adr/", problems)
+
+    def test_an_exception_whose_adr_is_a_directory_or_a_dangling_link_is_reported(self) -> None:
+        # GIVEN a repository whose docs/adr/ holds ADR-0887 as a file, ADR-9998 as a directory and ADR-9997 as a
+        # symlink to nothing, and an E1 entry that names one of the last two.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        adr = root / "docs" / "adr"
+        adr.mkdir(parents=True)
+        (adr / "0887-recorded.md").write_text("# Recorded\n", encoding="utf-8")
+        (adr / "9998-a-directory.md").mkdir()
+        (adr / "9997-a-dangling-link.md").symlink_to(root / "missing.md")
+        for number in ("ADR-9998", "ADR-9997"):
+            with self.subTest(number=number):
+                text = sample(full_rows({"4.1.1": "Exception"}), [],
+                              [f"| E1 | 4.1.1 | the case | {number} | the risk |"])
+
+                # WHEN its shape is checked against that repository.
+                problems = document_problems(text, root)
+
+                # THEN the entry is reported: only a regular file records the owner's agreement.
+                self.assertIn(f"exception E1 names {number}, which has no file in docs/adr/", problems)
+
+    def test_an_exception_whose_adr_is_only_outside_the_agreement_cell_is_reported(self) -> None:
+        # GIVEN an E1 entry with an empty owner's-agreement cell and a recorded ADR cited in its risk cell.
+        text = sample(full_rows({"4.1.1": "Exception"}), [], ["| E1 | 4.1.1 | the case |  | ADR-0887 risk |"])
+
+        # WHEN its shape is checked against the repository.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN the missing agreement is reported, not satisfied by the citation in another cell.
+        self.assertIn("exception E1 names no ADR for the owner's agreement", problems)
 
     def test_an_exception_that_names_a_recorded_adr_passes(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 whose E1 entry names ADR-0887, which has a file.

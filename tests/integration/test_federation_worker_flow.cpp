@@ -962,7 +962,9 @@ SCENARIO("A federation worker started with its hardening off logs that at CRITIC
             SKIP("MEROVINGIAN_TEST_FEDERATION_WORKER is not defined");
         }
 
-        auto const tmp_dir = unique_temp_dir("merovingian-fed-worker-critical");
+        // A unique name, never a fixed one, in the shared temporary directory (docs/testing-standards.md).
+        auto const tmp_dir = merovingian::tests::unique_temporary_path("merovingian-fed-worker-critical", "");
+        std::filesystem::create_directories(tmp_dir);
         auto config = make_federation_worker_config(tmp_dir);
         REQUIRE_FALSE(config.federation_worker().apply_hardening);
         auto const config_path = tmp_dir / "merovingian.conf";
