@@ -130,7 +130,7 @@ using RoomServerAclProvider = std::function<bool(std::string_view room_id, std::
 // Why rules held outside the config refuse a server (an admin's scope-federation policy rule), empty when
 // they do not. See operator_policy_refusal.
 using ServerPolicyRefusalProvider = std::function<std::string(std::string_view server_name)>;
-// Optional probe for a PDU this server already stored (any status) in `room_id` (ADR-0285). The
+// Optional probe for a PDU this server already stored and judged in `room_id` (ADR-0285, ADR-0919). The
 // transaction handler asks it before verifying a PDU's signatures, so a re-sent PDU costs no key lookup,
 // and answers a hit as handled without invoking pdu_sink. Unset means every PDU goes on to the sink,
 // which still answers PduIngestionStatus::already_stored for a stored event.

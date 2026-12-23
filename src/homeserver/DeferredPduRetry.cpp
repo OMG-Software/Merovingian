@@ -188,9 +188,10 @@ auto retry_deferred_pdus(HomeserverRuntime& runtime, StopFlag const& stop) -> st
                 });
                 continue;
             }
-            if (database::find_event_status(runtime.database.persistent_store, row.event_id).has_value())
+            if (pdu_event_already_stored(runtime, row.room_id, row.event_id))
             {
-                // Stored by some other path (backfill) since it was retained.
+                // Stored by some other path (backfill) since it was retained. Not an outlier that still waits to be
+                // judged on this delivery (ADR-0919).
                 stored.push_back(row.event_id);
                 continue;
             }

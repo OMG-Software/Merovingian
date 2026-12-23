@@ -2616,9 +2616,10 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing an event fro
 // URL: ../../docs/matrix-v1.19-spec/server-server-api.md#rejection
 //
 // A rejected event must never be used as state. A malicious /state_ids
-// response can list an event that was previously rejected (for example one
-// that failed the state-before check); if the snapshot accepted it, item 1
-// would be reopened by another path. The whole snapshot must be rejected.
+// response can list an event that was previously rejected; if the snapshot
+// accepted it, item 1 would be reopened by another path. The whole snapshot
+// must be rejected. An event rejected only for the state before it is judged
+// again first (ADR-0918; test_peer_asserted_state_flow.cpp).
 SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously rejected event",
          "[pdu_ingestion][backfill][conformance]")
 {
@@ -2639,15 +2640,18 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
         auto const member_bob_id = room_id + ":member:bob";
         auto const auth_event_ids = std::vector<std::string>{create_id, pl_id, member_bob_id};
 
-        // Seed a topic event that was previously rejected. Its after-state is
-        // the genesis state, so it is mapped to the same state group as the
-        // genesis tip.
+        // Seed a topic event that was previously rejected for its own
+        // auth_events: they do not show that its sender is in the room. Such a
+        // rejection holds whatever the state before it was (ADR-0918). Its
+        // after-state is the genesis state, so it is mapped to the same state
+        // group as the genesis tip.
+        auto const topic_auth_event_ids = std::vector<std::string>{create_id, pl_id};
         auto topic_content = canonicaljson::Object{};
         topic_content.push_back(
             canonicaljson::make_member("topic", canonicaljson::Value{std::string{"rejected topic"}}));
         auto const rejected_topic_json =
             make_remote_event_json(room_id, "m.room.topic", std::string{}, "@bob:remote.example.org",
-                                   std::move(topic_content), {pl_id}, auth_event_ids, 4, 10);
+                                   std::move(topic_content), {pl_id}, topic_auth_event_ids, 4, 10);
         auto const rejected_topic_id =
             merovingian::federation::parse_inbound_pdu_envelope(rejected_topic_json, room_version)->event_id;
         runtime.database.persistent_store.events.push_back({rejected_topic_id,
@@ -2657,7 +2661,7 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
                                                             4U,
                                                             0U,
                                                             {pl_id},
-                                                            auth_event_ids,
+                                                            topic_auth_event_ids,
                                                             {},
                                                             "rejected"});
         auto const genesis_group =
@@ -2732,6 +2736,13 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
                     auto const group =
                         merovingian::database::find_event_state_group(runtime.database.persistent_store, mid_event_id);
                     REQUIRE(!group.has_value());
+                }
+
+                THEN("the rejected event stays rejected")
+                {
+                    auto const topic = runtime.database.persistent_store.events.find(rejected_topic_id);
+                    REQUIRE(topic != runtime.database.persistent_store.events.end());
+                    REQUIRE(topic->status == "rejected");
                 }
             }
 

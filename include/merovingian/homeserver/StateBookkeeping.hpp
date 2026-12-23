@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/MembershipProjection.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
@@ -56,6 +57,14 @@ namespace merovingian::homeserver
 // rest of that dead plumbing.
 [[nodiscard]] auto make_store_event_lookup(database::PersistentStore const& store) -> events::EventLookupFn;
 
+// Whether the state group rests on a list of state one peer gave (/state_ids), directly or by descent (ADR-0917). The
+// list proves that the signed events it names exist; it proves nothing about what is missing from it or how old an
+// entry is. The mark is the group ID's prefix `sa:`, so it is on disk, in the group's own row, on both backends and in a
+// worker's snapshot, with no column of its own. A group that holds a delta of a marked one counts as marked too: a
+// release that does not know the mark writes such groups after a downgrade.
+[[nodiscard]] auto state_group_is_asserted(database::PersistentStore const& store, std::string_view state_group_id)
+    -> bool;
+
 // State before an event = the state resolution of the states after each of
 // `prev_event_ids`: with a single prev_event this is that event's own
 // after-state, no resolution needed; with several it is
@@ -98,12 +107,16 @@ namespace merovingian::homeserver
 // events are both stored and (for soft-failed events) still take part in
 // state resolution when a later event references them.
 //
+// `asserted` says that `state_after` rests on a state one peer listed: the group is then a marked one of its own, never
+// an unmarked group that happens to hold the same state (ADR-0917). An event that already has a group with this state
+// and mark keeps it.
+//
 // Returns the state group id, or nullopt on a backend failure.
 [[nodiscard]] auto record_event_state_with_parent(
     database::PersistentStore& store, std::string_view room_id, std::string_view event_id,
     std::vector<std::string> const& prev_event_ids_for_extremities, std::optional<std::string> const& parent_group_id,
-    std::vector<database::PersistentStateGroupStateEntry> const& state_after, bool accepted = true)
-    -> std::optional<std::string>;
+    std::vector<database::PersistentStateGroupStateEntry> const& state_after, bool accepted = true,
+    bool asserted = false) -> std::optional<std::string>;
 
 // Records an event's post-state: creates or reuses a state group for
 // `state_after` — chained off `prev_event_ids.front()`'s own state group as
@@ -128,12 +141,38 @@ namespace merovingian::homeserver
 // The state before is kept as a group of its own and is the delta parent of `state_after`: a group the result already
 // names, or, after a fresh resolution, one stored now (`sb:<event_id>`, chained off a resolved group that holds no key
 // the resolution dropped where there is one) and remembered for those groups (ADR-0694). A rejected or non-state event
-// therefore adds no rows, and a later event naming the same groups neither resolves nor stores them again.
+// therefore adds no rows, and a later event naming the same groups neither resolves nor stores them again. The groups
+// are marked when `state_before` is asserted.
 [[nodiscard]] auto record_event_state(database::PersistentStore& store, std::string_view room_id,
                                       std::string_view event_id, std::vector<std::string> const& prev_event_ids,
                                       StateBeforeResult const& state_before,
                                       std::vector<database::PersistentStateGroupStateEntry> const& state_after,
                                       bool accepted = true) -> std::optional<std::string>;
+
+// The state to judge and place `event` on when a state one peer listed cannot be trusted to deny it (ADR-0918): the
+// room's current state, with the memberships and power levels of `event`'s own auth chain that are newer than it holds
+// and that the auth rules allow there (events::newer_facts_of_auth_chain). It holds nothing of the list, and everything
+// the hash-linked chain can say for the event. The result is asserted: it stands in for a state this server cannot
+// compute. Every other key, the join rules among them, has the value held here and no other.
+//
+// nullopt, and the event is not to be allowed on it, when the state holds an event for `event`'s own key that is newer
+// than `event`, or that may be: one only a list named, under a key whose events do not name the one they replace.
+[[nodiscard]] auto held_state_with_newer_facts(database::PersistentStore const& store, std::string_view room_id,
+                                               rooms::RoomVersionPolicy const& policy, canonicaljson::Value const& event,
+                                               std::string const& event_id,
+                                               std::vector<std::string> const& auth_event_ids)
+    -> std::optional<StateBeforeResult>;
+
+// `held` with the events a listed state has for the keys `event` is judged on, except those that are older for certain:
+// a membership or power-levels event the held one descends from. Two events of which neither descends from the other
+// are not ordered, and the events of other keys never tell (events::names_what_it_replaces). `event` must be allowed on
+// this too, before `held` may stand in for the list: what denied it there may be a fact, such as a ban, that `held`
+// does not know. It is no state of the room, and nothing is ever placed on it.
+[[nodiscard]] auto with_listed_auth_events(database::PersistentStore const& store,
+                                           rooms::RoomVersionPolicy const& policy, canonicaljson::Value const& event,
+                                           std::vector<database::PersistentStateGroupStateEntry> const& listed,
+                                           std::vector<database::PersistentStateGroupStateEntry> held)
+    -> std::vector<database::PersistentStateGroupStateEntry>;
 
 // Recomputes the room's current state as the state resolution over its
 // forward extremities' after-states (one extremity: that state directly, no

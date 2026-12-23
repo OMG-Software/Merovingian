@@ -967,8 +967,9 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     }
     // ADR-0285: an event main already stores was handled when it first arrived. Answered before
     // the signature is re-verified (no key lookup) and without touching pdu_sink, so a re-sent PDU
-    // has no side effect here. The frame's claim cannot do harm: "stored" only ever suppresses work,
-    // and the worker is told nothing it could not learn from the answer to a re-send.
+    // has no side effect here. An outlier that still has to be judged is not answered here (ADR-0919).
+    // The frame's claim cannot do harm: "stored" only ever suppresses work, and the worker is told
+    // nothing it could not learn from the answer to a re-send.
     if (!frame.event_id.empty() && pdu_event_already_stored(runtime, frame.room_id, frame.event_id))
     {
         return {federation::PduIngestionStatus::already_stored, "event already stored"};

@@ -71,6 +71,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A list of room state from one server can no longer make this server reject another server's ban or power-level
+  change for good. Some forged lists can still delay a ban (ADR-0917, ADR-0918).
+* A ban or other event that this server first fetched because another event named it now takes effect when its own
+  server delivers it. It was answered as handled and did nothing (ADR-0919).
 * Thousands of invented server names can no longer stop outbound federation: places and turns are shared by registered
   domain, and servers that never answered or fail now hold at most half of the queue (ADR-0891).
 * An invite that another server refuses no longer holds back messages, bans and receipts for that server. It is never
@@ -218,6 +222,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* A gap of 20 or more missed events can be closed again when the other server's list of state names an event that this
+  server had rejected only for the state before it (ADR-0918).
+* No list of state from another server is used when the state can be computed from stored events (ADR-0917).
 * `GET /notifications` no longer says `read: false` of a threaded event the user has read because the events before it
   on the page had used up the budget, and `limit=0` returns one notification, not an empty page (ADR-0923).
 * An event whose thread is not known because a read budget ended is no longer counted in the main timeline; the count

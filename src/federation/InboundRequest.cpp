@@ -4074,8 +4074,8 @@ namespace
                 {
                     continue;
                 }
-                // ADR-0285: a PDU already stored is answered as handled without being verified,
-                // so its sender's key is not fetched ahead either.
+                // ADR-0285: a PDU already stored and judged is answered as handled without being
+                // verified, so its sender's key is not fetched ahead either.
                 if (runtime.pdu_already_stored && !pdu.event_id.empty() && !pdu.room_id.empty() &&
                     runtime.pdu_already_stored(pdu.room_id, pdu.event_id))
                 {
@@ -4193,8 +4193,9 @@ namespace
                 continue;
             }
 
-            // A PDU this server already stored (in any status) was handled when it first
-            // arrived, so a re-send in another transaction is answered as handled. Spec:
+            // A PDU this server already stored was handled when it first arrived, so a re-send in
+            // another transaction is answered as handled. An outlier that still has to be judged
+            // is not such a PDU: the probe says no, and it goes on to the sink (ADR-0919). Spec:
             // server-server-api.md "PDU Processing Result" -- no `error` means the PDU "can
             // be considered successfully handled". It is not verified, authorised or stored
             // again and has no side effect (ADR-0285). The probe comes after the ACL check
