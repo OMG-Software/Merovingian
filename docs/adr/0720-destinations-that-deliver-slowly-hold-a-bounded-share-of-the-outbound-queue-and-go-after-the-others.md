@@ -51,6 +51,11 @@ destination is owed.
   queue; the slow share then stops it growing and the queue drains as the names deliver. Residual risk.
 * When other destinations are always ready, a slow one waits, which delays it further.
 
+Note, 2026-12-22: `slow_destinations_` is now a mark in the destination's record, the first burst to never-seen names
+keeps to the share of the destinations that are not proven, and a slow destination no longer waits behind the others
+without a limit:
+[ADR-0891](0891-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md).
+
 ## Pros and Cons of the Options
 
 ### Count a quarter-limit answer as a failure

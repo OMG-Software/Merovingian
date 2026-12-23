@@ -11,6 +11,7 @@
 #include <merovingian/database/DelayedEventOutcomeResult.hpp>
 #include <merovingian/database/DelayedEventStatus.hpp>
 #include <merovingian/database/DelayedEventStore.hpp>
+#include <merovingian/database/FederationDestinationStore.hpp>
 #include <merovingian/database/LiveKitDelegationStore.hpp>
 #include <merovingian/database/OAuthClientStoreResult.hpp>
 #include <merovingian/database/OAuthStore.hpp>
@@ -2075,6 +2076,47 @@ SCENARIO("PostgreSQL sticky events survive a reopen, keep the per-sender cap, an
                 REQUIRE_FALSE(again.store.sticky_events.contains("$bob-" + suffix));
                 REQUIRE(again.store.sticky_events.unexpired_count_of_sender(alice, 1'000) == 0U);
                 REQUIRE(db::delete_delayed_events_of_user(again.store, alice));
+            }
+        }
+    }
+}
+
+// ADR-0892: a destination the dispatch worker forgets must not come back at the next start.
+SCENARIO("PostgreSQL forgets the named federation destinations and keeps the others",
+         "[database][postgresql][integration][pg-behaviour][dispatch-destinations]")
+{
+    GIVEN("three stored destinations, one of them with a name that is no server name")
+    {
+        auto const uri = postgresql_uri();
+        if (uri.empty())
+        {
+            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
+            return;
+        }
+        auto opened = reopen(uri);
+        auto const suffix = unique_suffix();
+        auto const kept = "kept-" + suffix + ".example.org";
+        auto const gone = std::vector<std::string>{"gone-" + suffix + ".example.org", "o'no; server " + suffix};
+        for (auto const& name : {kept, gone.front(), gone.back()})
+        {
+            REQUIRE(db::store_federation_destination(opened.store, {name, "backoff", 500U, 600U, 7U}));
+        }
+
+        WHEN("two are forgotten and the store is reopened")
+        {
+            REQUIRE(db::forget_federation_destinations(opened.store, gone));
+            opened = {};
+            auto const reopened = reopen(uri);
+
+            THEN("only the third is still there")
+            {
+                auto const stored = [&reopened](std::string const& name) {
+                    return std::ranges::contains(reopened.store.federation_destinations, name,
+                                                 &db::PersistentFederationDestination::server_name);
+                };
+                REQUIRE(stored(kept));
+                REQUIRE_FALSE(stored(gone.front()));
+                REQUIRE_FALSE(stored(gone.back()));
             }
         }
     }

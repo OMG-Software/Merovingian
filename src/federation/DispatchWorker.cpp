@@ -3,27 +3,38 @@
 
 #include "merovingian/federation/DispatchWorker.hpp"
 
+#include "merovingian/database/FederationDestinationStore.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
+#include "merovingian/federation/DestinationDomain.hpp"
 #include "merovingian/federation/DiscoveryCachePolicy.hpp"
-#include "merovingian/federation/DispatchDestinationSnapshot.hpp"
+#include "merovingian/federation/DispatchDestinationRecord.hpp"
+#include "merovingian/federation/DispatchDomainRecord.hpp"
+#include "merovingian/federation/DispatchEvictionPlan.hpp"
+#include "merovingian/federation/DispatchQueueEntry.hpp"
+#include "merovingian/federation/DispatchTurn.hpp"
+#include "merovingian/federation/DispatchTurnState.hpp"
 #include "merovingian/federation/DispatchWorkerConfig.hpp"
 #include "merovingian/federation/DispatchWorkerSummary.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransactionResult.hpp"
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
+#include "merovingian/federation/Security.hpp"
 #include "merovingian/federation/ServerDiscovery.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
 
 #include <algorithm>
-#include <charconv>
+#include <array>
 #include <chrono>
+#include <functional>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -36,6 +47,41 @@ namespace
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
         observability::log_diagnostic("dispatch_worker", event, fields, severity);
+    }
+
+    // Why the bounds of the queue refuse a transaction. All but the first can be helped by making room.
+    constexpr auto destination_full = std::string_view{"destination queue share reached"};
+    constexpr auto queue_full = std::string_view{"queue depth limit reached"};
+    constexpr auto domain_full = std::string_view{"domain's queue share reached"};
+    constexpr auto domain_unproven_full =
+        std::string_view{"domain's share of the unproven destinations' share reached"};
+    constexpr auto unproven_share_full = std::string_view{"unproven destinations' share reached"};
+
+    // How long a class of transactions waits while others go before its turn comes (ADR-0891). An event for every
+    // server of a large room is delivered well within it, so ordinary load keeps the order of DispatchTurn.
+    constexpr auto turn_wait_ms = std::uint64_t{60'000U};
+
+    // How often the rows waiting for a place are looked at when no slot was given back: a destination's backoff can
+    // end, or its transactions pass, without one.
+    constexpr auto parked_look_interval_ms = std::uint64_t{1'000U};
+
+    auto log_rejected(DispatchQueueEntry const& entry, std::string_view reason) -> void
+    {
+        log_diagnostic("enqueue.rejected", {
+                                               {"transaction_id", entry.transaction.transaction_id, false},
+                                               {"destination",    entry.transaction.destination,    false},
+                                               {"reason",         std::string{reason},              false}
+        });
+    }
+
+    // The longest server name a destination may have. An ID is at most 255 bytes, its server name included.
+    constexpr auto max_destination_bytes = std::size_t{255U};
+
+    // Whether a transaction could ever be sent to `destination`. Discovery refuses an invalid name too, but only after
+    // the name has been queued, stored and remembered (ADR-0892).
+    [[nodiscard]] auto destination_is_valid(std::string_view destination) noexcept -> bool
+    {
+        return destination.size() <= max_destination_bytes && server_name_is_valid(destination);
     }
 
     [[nodiscard]] auto transaction_is_well_formed(OutboundTransaction const& transaction) noexcept -> bool
@@ -86,22 +132,62 @@ namespace
         std::this_thread::sleep_for(duration);
     }
 
-    // When a transaction was admitted, from the stamp `enqueue_batch` put in `origin_server_ts`; nullopt for a row
-    // without a usable one.
-    [[nodiscard]] auto admitted_at(OutboundTransaction const& transaction) noexcept -> std::optional<std::uint64_t>
+    // A 4xx other than 408 and 429 says no, and would say no again. The rule of an invite's direct offer (ADR-0293).
+    [[nodiscard]] auto is_final_refusal(OutboundTransactionResult const& result) noexcept -> bool
     {
-        auto const& text = transaction.origin_server_ts;
-        auto value = std::uint64_t{0U};
-        auto const parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-        if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+        return result.sent && result.http_status >= 400U && result.http_status < 500U && result.http_status != 408U &&
+               result.http_status != 429U;
+    }
+
+    [[nodiscard]] auto turn_of(DispatchQueueEntry const& entry,
+                               DispatchDestinationRecord const& record) noexcept -> DispatchTurn
+    {
+        auto const invite = !entry.send;
+        if (!invite && record.slow)
         {
-            return std::nullopt;
+            return DispatchTurn::slow;
         }
-        return value;
+        if (!invite && record.proven())
+        {
+            return DispatchTurn::proven;
+        }
+        if (record.answered())
+        {
+            return DispatchTurn::answered;
+        }
+        return tried_in_vain(entry, record) ? DispatchTurn::unanswered : DispatchTurn::untried;
+    }
+
+    // Adds `more` to the ascending `positions`, which stay ascending and without a repeat.
+    auto add_positions(std::vector<std::size_t>& positions, std::vector<std::size_t> const& more) -> void
+    {
+        if (more.empty())
+        {
+            return;
+        }
+        positions.insert(positions.end(), more.begin(), more.end());
+        std::ranges::sort(positions);
+        auto const repeats = std::ranges::unique(positions);
+        positions.erase(repeats.begin(), repeats.end());
+    }
+
+    // The positions of the transactions with one of `ids`, ascending.
+    [[nodiscard]] auto positions_of_ids(std::deque<DispatchQueueEntry> const& entries,
+                                        std::unordered_set<std::string> const& ids) -> std::vector<std::size_t>
+    {
+        auto positions = std::vector<std::size_t>{};
+        for (auto position = std::size_t{0U}; !ids.empty() && position < entries.size(); ++position)
+        {
+            if (ids.contains(entries[position].transaction.transaction_id))
+            {
+                positions.push_back(position);
+            }
+        }
+        return positions;
     }
 
     // Removes the entries at `positions`, which are ascending, in one pass.
-    auto erase_positions(std::deque<OutboundTransaction>& entries, std::vector<std::size_t> const& positions) -> void
+    auto erase_positions(std::deque<DispatchQueueEntry>& entries, std::vector<std::size_t> const& positions) -> void
     {
         auto next = positions.begin();
         auto kept = std::size_t{0U};
@@ -151,18 +237,29 @@ auto DispatchWorker::enqueue(OutboundTransaction transaction) -> bool
 auto DispatchWorker::enqueue_batch(std::vector<OutboundTransaction> batch) -> std::vector<bool>
 {
     auto accepted = std::vector<bool>(batch.size(), false);
-    // The batch's admissible members, as positions in `batch`. A transaction the shape or the policy refuses is
-    // refused alone, as before; only a failed commit refuses all that were admitted.
-    auto admitted = std::vector<std::size_t>{};
+    // The batch's admissible members, each with its position in `batch`. A transaction the shape or the policy refuses
+    // is refused alone, as before; only a failed commit refuses all that were admitted.
+    auto admissible = std::vector<std::pair<std::size_t, DispatchQueueEntry>>{};
     for (auto position = std::size_t{0U}; position < batch.size(); ++position)
     {
-        auto const& transaction = batch[position];
+        auto& transaction = batch[position];
         if (!transaction_is_well_formed(transaction))
         {
             log_diagnostic("enqueue.rejected", {
                                                    {"transaction_id", transaction.transaction_id, false},
                                                    {"destination",    transaction.destination,    false},
                                                    {"reason",         "transaction is malformed", false}
+            });
+            continue;
+        }
+        if (!destination_is_valid(transaction.destination))
+        {
+            // The name is not logged: it can be as long as the request that named it.
+            log_diagnostic("enqueue.rejected",
+                           {
+                               {"transaction_id",    transaction.transaction_id,                     false},
+                               {"destination_bytes", std::to_string(transaction.destination.size()), false},
+                               {"reason",            "destination is not a valid server name",       false}
             });
             continue;
         }
@@ -180,9 +277,10 @@ auto DispatchWorker::enqueue_batch(std::vector<OutboundTransaction> batch) -> st
                 continue;
             }
         }
-        admitted.push_back(position);
+        // Reads the body, so before mutex_ is taken.
+        admissible.emplace_back(position, make_dispatch_queue_entry(std::move(transaction)));
     }
-    if (admitted.empty())
+    if (admissible.empty())
     {
         return accepted;
     }
@@ -190,120 +288,125 @@ auto DispatchWorker::enqueue_batch(std::vector<OutboundTransaction> batch) -> st
         auto lock = std::lock_guard{mutex_};
         if (shutdown_requested_.load())
         {
-            for (auto const position : admitted)
+            for (auto const& [position, entry] : admissible)
             {
-                log_diagnostic("enqueue.rejected", {
-                                                       {"transaction_id", batch[position].transaction_id, false},
-                                                       {"destination",    batch[position].destination,    false},
-                                                       {"reason",         "worker is shutting down",      false}
-                });
+                log_rejected(entry, "worker is shutting down");
             }
             return accepted;
         }
-        // The bounds count the batch's own earlier members, which are not in the queue yet.
-        auto taken = std::vector<std::size_t>{};
-        auto taken_per_destination = std::unordered_map<std::string, std::size_t>{};
-        auto taken_failing = std::size_t{0U};
-        auto taken_slow = std::size_t{0U};
         auto const now = now_ms_();
-        for (auto const position : admitted)
+        // Older rows first, or a newer transaction would take the slot that one of them waits for.
+        if (parked_may_fit_ && !pending_replay_.empty())
         {
-            auto& transaction = batch[position];
-            if (config_.max_queue_depth != 0U && queue_.size() + taken.size() >= config_.max_queue_depth)
-            {
-                log_diagnostic("enqueue.rejected",
-                               {
-                                   {"transaction_id", transaction.transaction_id,                   false},
-                                   {"destination",    transaction.destination,                      false},
-                                   {"queue_depth",    std::to_string(queue_.size() + taken.size()), false},
-                                   {"reason",         "queue depth limit reached",                  false}
-                });
-                ++summary_.rejected;
-                continue;
-            }
-            auto const held = queued_per_destination_.find(transaction.destination);
-            auto const already_held = (held != queued_per_destination_.end() ? held->second : std::size_t{0U}) +
-                                      taken_per_destination[transaction.destination];
-            if (already_held >= effective_max_pending_per_destination(config_))
-            {
-                log_diagnostic("enqueue.rejected", {
-                                                       {"transaction_id", transaction.transaction_id,        false},
-                                                       {"destination",    transaction.destination,           false},
-                                                       {"reason",         "destination queue share reached", false}
-                });
-                ++summary_.rejected;
-                continue;
-            }
-            if (failing_destinations_.contains(transaction.destination))
-            {
-                if (failing_share_reached_locked(transaction.destination, now, taken_failing))
-                {
-                    log_diagnostic("enqueue.rejected", {
-                                                           {"transaction_id", transaction.transaction_id,            false},
-                                                           {"destination",    transaction.destination,               false},
-                                                           {"reason",         "failing destinations' share reached", false}
-                    });
-                    ++summary_.rejected;
-                    continue;
-                }
-                ++taken_failing;
-            }
-            if (slow_destinations_.contains(transaction.destination))
-            {
-                // C20: a destination that answers slowly keeps what it holds, but cannot take the queue.
-                if (slow_slots_ + taken_slow >= effective_max_pending_failing(config_))
-                {
-                    log_diagnostic("enqueue.rejected", {
-                                                           {"transaction_id", transaction.transaction_id,         false},
-                                                           {"destination",    transaction.destination,            false},
-                                                           {"reason",         "slow destinations' share reached", false}
-                    });
-                    ++summary_.rejected;
-                    continue;
-                }
-                ++taken_slow;
-            }
-            // The age limit reads this. The transaction's body carries its own timestamp, set when it is sent.
-            if (transaction.origin_server_ts.empty())
-            {
-                transaction.origin_server_ts = std::to_string(now);
-            }
-            ++taken_per_destination[transaction.destination];
-            taken.push_back(position);
+            std::ignore = top_up_replay_locked();
         }
-        if (taken.empty())
+        // Each admitted member takes its slots at once, so the bounds count it for the batch's later members. They are
+        // given back if it is not queued after all.
+        auto taken = std::vector<std::size_t>{};
+        auto given_room = std::vector<std::size_t>{};
+        auto refused = std::vector<DispatchQueueEntry const*>{};
+        auto const refuse = [this, &refused](DispatchQueueEntry const& entry, std::string_view reason) {
+            log_rejected(entry, reason);
+            ++summary_.rejected;
+            refused.push_back(&entry);
+        };
+        auto const give_back = [this, &admissible](std::vector<std::size_t> const& members) {
+            auto destinations = std::vector<std::string>{};
+            for (auto const member : members)
+            {
+                auto const& entry = admissible[member].second;
+                queued_slots_ -= entry.slots;
+                release_slots_locked(entry);
+                destinations.push_back(entry.transaction.destination);
+            }
+            forget_finished_locked(destinations);
+        };
+        auto plan = std::optional<DispatchEvictionPlan>{};
+        for (auto member = std::size_t{0U}; member < admissible.size(); ++member)
         {
-            return accepted;
+            auto& entry = admissible[member].second;
+            // Read by the age limit and by the order of an invite and its withdrawal, also after a restart, so no two
+            // are equal and none goes back with the clock. The transaction's body carries its own timestamp, set when
+            // it is sent.
+            if (entry.transaction.origin_server_ts.empty())
+            {
+                last_admitted_at_ = std::max(now, last_admitted_at_ + 1U);
+                entry.admitted_at = last_admitted_at_;
+                entry.transaction.origin_server_ts = std::to_string(last_admitted_at_);
+            }
+            auto refusal = admission_refusal_locked(entry, now);
+            if (!refusal.empty())
+            {
+                refusal = make_room_locked(entry, now, plan);
+                if (refusal.empty())
+                {
+                    given_room.push_back(member);
+                }
+            }
+            if (!refusal.empty())
+            {
+                refuse(entry, refusal);
+                continue;
+            }
+            take_slots_locked(entry);
+            taken.push_back(member);
+        }
+        if (plan.has_value() && !evict_locked(*plan, "made room for a destination without a place"))
+        {
+            // What was to go stays, so there is no room after all.
+            give_back(given_room);
+            for (auto const member : given_room)
+            {
+                std::erase(taken, member);
+                refuse(admissible[member].second, "failed to make room");
+            }
         }
         // One commit for the batch (ADR-0441): every row is durable before any can be sent, and a failure leaves
         // none of them in the database or the queue.
-        if (persistent_store_ != nullptr)
+        if (persistent_store_ != nullptr && !taken.empty())
         {
             auto rows = std::vector<database::PersistentFederationTransaction>{};
             rows.reserve(taken.size());
-            for (auto const position : taken)
+            for (auto const member : taken)
             {
-                rows.push_back(to_persistent_transaction(batch[position]));
+                rows.push_back(to_persistent_transaction(admissible[member].second.transaction));
             }
             if (!database::store_federation_transactions(*persistent_store_, std::move(rows)))
             {
-                for (auto const position : taken)
+                give_back(taken);
+                for (auto const member : taken)
                 {
-                    log_diagnostic("enqueue.rejected", {
-                                                           {"transaction_id", batch[position].transaction_id,  false},
-                                                           {"destination",    batch[position].destination,     false},
-                                                           {"reason",         "failed to persist transaction", false}
-                    });
+                    log_rejected(admissible[member].second, "failed to persist transaction");
+                    refused.push_back(&admissible[member].second);
                 }
-                return accepted;
+                taken.clear();
             }
         }
-        for (auto const position : taken)
+        // What they withdraw must not be delivered either, now that the withdrawal will not be.
+        std::ignore = drop_withdrawn_invites_locked(refused);
+        auto swapped = false;
+        for (auto const member : taken)
         {
+            auto& [position, entry] = admissible[member];
             accepted[position] = true;
-            push_queue_locked(std::move(batch[position]));
+            auto const& record = record_locked(entry.transaction.destination);
+            if (entry.send && record.oldest_parked_send.has_value())
+            {
+                // An older one of the same server waits for a place: it gets this one's, and this one waits in its
+                // stead, so the server's transactions keep their order and no more of them are parked than before.
+                queued_slots_ -= entry.slots;
+                release_slots_locked(entry);
+                park_locked(std::move(entry));
+                swapped = true;
+                continue;
+            }
+            insert_in_order_locked(std::move(entry));
             ++summary_.enqueued;
             ++summary_.pending;
+        }
+        if (swapped)
+        {
+            std::ignore = top_up_replay_locked();
         }
     }
     cv_.notify_all();
@@ -354,111 +457,395 @@ auto effective_max_pending_failing(DispatchWorkerConfig const& config) noexcept 
     return std::max<std::size_t>(effective_max_pending_per_destination(config), config.max_queue_depth / 2U);
 }
 
-auto DispatchWorker::push_queue_locked(OutboundTransaction transaction) -> void
+auto DispatchWorker::record_locked(std::string const& name) -> DispatchDestinationRecord&
 {
-    ++queued_per_destination_[transaction.destination];
-    if (failing_destinations_.contains(transaction.destination))
+    auto const [entry, added] = destinations_.try_emplace(name);
+    if (added)
     {
-        ++failing_slots_;
+        entry->second.state.server_name = name;
+        entry->second.domain = destination_domain(name);
     }
-    if (slow_destinations_.contains(transaction.destination))
+    return entry->second;
+}
+
+template <typename Change>
+auto DispatchWorker::change_record_locked(DispatchDestinationRecord& record, Change const& change) -> void
+{
+    auto& domain = domains_[record.domain];
+    limited_slots_ -= record.limited_slots();
+    slow_slots_ -= record.slow_slots();
+    domain.limited_slots -= record.limited_slots();
+    domain.slots -= record.held_slots();
+    std::invoke(change, record);
+    limited_slots_ += record.limited_slots();
+    slow_slots_ += record.slow_slots();
+    domain.limited_slots += record.limited_slots();
+    domain.slots += record.held_slots();
+    if (domain.slots == 0U)
     {
-        ++slow_slots_;
+        domains_.erase(record.domain);
     }
-    queue_.push_back(std::move(transaction));
+    parked_may_fit_ = true;
 }
 
-auto DispatchWorker::requeue_locked(OutboundTransaction transaction) -> void
+auto DispatchWorker::take_slots_locked(DispatchQueueEntry const& entry) -> void
 {
-    // The transaction kept its slot while it was in flight; it is not counted again. At the front:
-    // it was its destination's oldest, and stays so (next_ready_locked).
-    queue_.push_front(std::move(transaction));
+    change_record_locked(record_locked(entry.transaction.destination), [&entry](DispatchDestinationRecord& changed) {
+        (entry.send ? changed.send_slots : changed.invite_slots) += entry.slots;
+    });
+    queued_slots_ += entry.slots;
 }
 
-auto DispatchWorker::destination_at_share_locked(std::string const& destination) const -> bool
+auto DispatchWorker::release_slots_locked(DispatchQueueEntry const& entry) -> void
 {
-    auto const held = queued_per_destination_.find(destination);
-    return held != queued_per_destination_.end() && held->second >= effective_max_pending_per_destination(config_);
-}
-
-auto DispatchWorker::release_destination_slot_locked(std::string const& destination) -> void
-{
-    auto const held = queued_per_destination_.find(destination);
-    if (held == queued_per_destination_.end())
+    auto const found = destinations_.find(entry.transaction.destination);
+    if (found == destinations_.end())
     {
         return;
     }
-    if (failing_destinations_.contains(destination) && failing_slots_ > 0U)
-    {
-        --failing_slots_;
-    }
-    if (slow_destinations_.contains(destination) && slow_slots_ > 0U)
-    {
-        --slow_slots_;
-    }
-    if (held->second <= 1U)
-    {
-        slow_destinations_.erase(destination);
-        queued_per_destination_.erase(held);
-        return;
-    }
-    --held->second;
+    change_record_locked(found->second, [&entry](DispatchDestinationRecord& changed) {
+        auto& held = entry.send ? changed.send_slots : changed.invite_slots;
+        held -= std::min(held, entry.slots);
+        changed.slow = changed.slow && changed.send_slots > 0U;
+    });
 }
 
-auto DispatchWorker::set_slow_locked(std::string const& destination, bool slow) -> void
+auto DispatchWorker::list_invite_locked(DispatchQueueEntry const& entry) -> void
 {
-    auto const marked = slow_destinations_.contains(destination);
-    if (slow == marked)
+    if (!entry.send && !entry.memberships.empty())
     {
-        return;
+        record_locked(entry.transaction.destination)
+            .waiting_invites.emplace(entry.memberships.front(),
+                                     std::pair{entry.admitted_at, entry.transaction.transaction_id});
     }
-    auto const held = queued_per_destination_.find(destination);
-    auto const slots = held != queued_per_destination_.end() ? held->second : std::size_t{0U};
-    if (!slow)
-    {
-        slow_slots_ -= std::min(slow_slots_, slots);
-        slow_destinations_.erase(destination);
-        return;
-    }
-    if (slots == 0U)
-    {
-        return; // nothing queued to protect the queue from; and the set stays bounded by the destinations holding a
-                // slot
-    }
-    slow_slots_ += slots;
-    slow_destinations_.insert(destination);
 }
 
-auto DispatchWorker::failing_share_reached_locked(std::string const& destination, std::uint64_t now,
-                                                  std::size_t taken) const -> bool
+auto DispatchWorker::unlist_invite_locked(DispatchQueueEntry const& entry) -> void
 {
-    auto const failing = failing_destinations_.find(destination);
-    if (failing == failing_destinations_.end() || now >= failing->second)
+    auto const record = destinations_.find(entry.transaction.destination);
+    if (entry.send || entry.memberships.empty() || record == destinations_.end())
     {
-        // Past its backoff a destination is due a try, and only a try can show it has recovered.
-        return false;
+        return;
     }
-    return failing_slots_ + taken >= effective_max_pending_failing(config_);
+    auto& listed = record->second.waiting_invites;
+    auto const [first, last] = listed.equal_range(entry.memberships.front());
+    auto const same = std::find_if(first, last, [&entry](auto const& invite) {
+        return invite.second.second == entry.transaction.transaction_id;
+    });
+    if (same != last)
+    {
+        listed.erase(same);
+    }
 }
 
-auto DispatchWorker::discard_locked(std::vector<std::size_t> const& queued, std::vector<std::size_t> const& parked,
-                                    std::string_view reason) -> void
+auto DispatchWorker::insert_in_order_locked(DispatchQueueEntry entry) -> void
+{
+    list_invite_locked(entry);
+    auto const place = std::ranges::upper_bound(queue_, entry.admitted_at, {}, &DispatchQueueEntry::admitted_at);
+    queue_.insert(place, std::move(entry));
+}
+
+auto DispatchWorker::requeue_locked(DispatchQueueEntry entry) -> void
+{
+    // The transaction kept its slots while it was in flight; only the queue's own count takes them again. Before those
+    // with an equal stamp, which a row of an older version can have: it was its destination's oldest, and stays so.
+    queued_slots_ += entry.slots;
+    list_invite_locked(entry);
+    auto const place = std::ranges::lower_bound(queue_, entry.admitted_at, {}, &DispatchQueueEntry::admitted_at);
+    queue_.insert(place, std::move(entry));
+    ++summary_.pending;
+}
+
+auto DispatchWorker::requeue_durably_locked(DispatchQueueEntry entry) -> void
+{
+    // Persist the changed retry state before re-queuing. A persist failure
+    // is a hard failure: silently re-queuing would let durable retry
+    // state diverge from in-memory state, and on restart the older
+    // (or missing) durable row would replace the live one.
+    if (persistent_store_ != nullptr &&
+        !database::store_federation_transaction(*persistent_store_, to_persistent_transaction(entry.transaction)))
+    {
+        ++summary_.failed;
+        // Not for an invite: its row is still there, and out of the queue nothing would delete it when the invite is
+        // withdrawn (ADR-0890). An older retry count does no harm.
+        if (entry.send)
+        {
+            release_slots_locked(entry);
+            forget_finished_locked({entry.transaction.destination});
+            return;
+        }
+    }
+    requeue_locked(std::move(entry));
+}
+
+auto DispatchWorker::park_locked(DispatchQueueEntry entry) -> void
+{
+    auto& record = record_locked(entry.transaction.destination);
+    ++(entry.send ? record.parked_sends : record.parked_invites);
+    list_invite_locked(entry);
+    pending_replay_.push_back(std::move(entry));
+}
+
+auto DispatchWorker::unpark_locked(DispatchQueueEntry const& entry) -> void
+{
+    unlist_invite_locked(entry);
+    if (auto const found = destinations_.find(entry.transaction.destination); found != destinations_.end())
+    {
+        auto& parked = entry.send ? found->second.parked_sends : found->second.parked_invites;
+        parked -= std::min<std::size_t>(parked, 1U);
+        if (entry.send)
+        {
+            found->second.oldest_parked_send.reset();
+        }
+    }
+}
+
+auto DispatchWorker::find_oldest_parked_sends_locked() -> void
+{
+    for (auto const& row : pending_replay_)
+    {
+        if (row.send)
+        {
+            auto& record = record_locked(row.transaction.destination);
+            if (!record.oldest_parked_send.has_value())
+            {
+                record.oldest_parked_send = row.admitted_at;
+            }
+        }
+    }
+}
+
+auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry,
+                                              std::uint64_t now) const -> std::string_view
+{
+    auto const destination_share = effective_max_pending_per_destination(config_);
+    auto const limited_share = effective_max_pending_failing(config_);
+    auto const found = destinations_.find(entry.transaction.destination);
+    auto const unknown = DispatchDestinationRecord{};
+    auto const& record = found != destinations_.end() ? found->second : unknown;
+    auto const invite = !entry.send;
+    if ((invite ? record.invite_slots : record.send_slots) >= destination_share)
+    {
+        return destination_full;
+    }
+    auto const limited = invite || !record.proven();
+    // Past its backoff a destination that has answered before is due a try, and only a try can show it has recovered.
+    // One that has a transaction queued gets its try from that. An invite does not count: it may be waiting for this.
+    auto const due_a_try =
+        !invite && record.answered() && record.send_slots == 0U && now >= record.state.retry_after_ts;
+    // A domain may hold as many slots as are free, so however many server names it has, the others find room; and what
+    // it may hold shrinks as more domains fill the queue. The minimum lets a small queue be used at all.
+    auto const domain_minimum = std::max<std::size_t>(16U, destination_share / 8U);
+    auto const domain =
+        domains_.find(found != destinations_.end() ? record.domain : destination_domain(entry.transaction.destination));
+    if (domain != domains_.end())
+    {
+        auto const free_slots = [](std::size_t bound, std::size_t used) {
+            return bound - std::min(bound, used);
+        };
+        if (config_.max_queue_depth != 0U &&
+            domain->second.slots >= std::max(domain_minimum, free_slots(config_.max_queue_depth, queued_slots_)))
+        {
+            return domain_full;
+        }
+        if (limited && !due_a_try &&
+            domain->second.limited_slots >= std::max(domain_minimum, free_slots(limited_share, limited_slots_)))
+        {
+            return domain_unproven_full;
+        }
+    }
+    if (config_.max_queue_depth != 0U && queued_slots_ >= config_.max_queue_depth)
+    {
+        return queue_full;
+    }
+    if (limited && !due_a_try && limited_slots_ >= limited_share)
+    {
+        return unproven_share_full;
+    }
+    // C20: a destination that answers slowly keeps what it holds, but cannot take the queue.
+    if (!invite && record.slow && slow_slots_ >= limited_share)
+    {
+        return "slow destinations' share reached";
+    }
+    return {};
+}
+
+auto DispatchWorker::make_room_locked(DispatchQueueEntry const& newcomer, std::uint64_t now,
+                                      std::optional<DispatchEvictionPlan>& plan) -> std::string_view
+{
+    auto refusal = admission_refusal_locked(newcomer, now);
+    auto const& destination = newcomer.transaction.destination;
+    auto const found = destinations_.find(destination);
+    auto const known = found != destinations_.end();
+    if (known && found->second.held_slots() > 0U)
+    {
+        return refusal; // it has its place already
+    }
+    auto const domain = known ? found->second.domain : destination_domain(destination);
+    auto const answers = newcomer.send && known && found->second.proven();
+    if (!plan.has_value())
+    {
+        plan.emplace(queue_, destinations_, in_flight_destinations_);
+    }
+    auto victims = std::vector<std::size_t>{};
+    while (!refusal.empty())
+    {
+        auto victim = std::optional<std::size_t>{};
+        if (refusal == queue_full || refusal == unproven_share_full)
+        {
+            // A name that never answered has had its try once it has failed. To hold its place against one that has not
+            // would let names nobody runs keep new servers out for as long as they are retried.
+            victim = plan->take_tried_in_vain();
+            if (!victim.has_value() && answers)
+            {
+                victim = plan->take_unproven();
+            }
+            else if (!victim.has_value() && !domains_.contains(domain))
+            {
+                victim = plan->take_unproven_surplus(newcomer.slots);
+            }
+        }
+        else if (refusal != domain_full && refusal != domain_unproven_full)
+        {
+            break;
+        }
+        // The same within its domain, which has only its own share to give: a server there would otherwise be kept out
+        // by any number of names under the same domain. What was accepted for a server that answers is never given.
+        if (!victim.has_value())
+        {
+            victim = plan->take_tried_in_vain(domain);
+        }
+        if (!victim.has_value())
+        {
+            victim = plan->take_unproven(domain);
+        }
+        if (!victim.has_value())
+        {
+            break;
+        }
+        victims.push_back(*victim);
+        queued_slots_ -= queue_[*victim].slots;
+        release_slots_locked(queue_[*victim]);
+        refusal = admission_refusal_locked(newcomer, now);
+    }
+    if (!refusal.empty())
+    {
+        // Not enough: nobody loses a place for a newcomer that gets none.
+        for (auto const position : victims)
+        {
+            take_slots_locked(queue_[position]);
+        }
+        plan->keep(victims);
+    }
+    return refusal;
+}
+
+auto DispatchWorker::evict_locked(DispatchEvictionPlan const& plan, std::string_view reason) -> bool
+{
+    auto evicted = plan.taken();
+    // discard_locked gives the slots back itself, and only once the rows are gone.
+    for (auto const position : evicted)
+    {
+        take_slots_locked(queue_[position]);
+    }
+    return discard_locked(std::move(evicted), {}, reason);
+}
+
+auto DispatchWorker::forget_finished_locked(std::vector<std::string> const& destinations) -> void
+{
+    auto stored = std::vector<std::string>{};
+    for (auto const& name : destinations)
+    {
+        auto const found = destinations_.find(name);
+        if (found == destinations_.end() || found->second.has_work() || found->second.answered())
+        {
+            continue;
+        }
+        if (found->second.failing())
+        {
+            stored.push_back(name); // only an attempt stores a row
+        }
+        destinations_.erase(found);
+    }
+    delete_destination_rows_locked(stored);
+}
+
+auto DispatchWorker::forget_oldest_answered_locked() -> void
+{
+    auto idle = std::vector<std::pair<std::uint64_t, std::string_view>>{};
+    for (auto const& [name, record] : destinations_)
+    {
+        if (!record.has_work())
+        {
+            idle.emplace_back(record.state.last_success_ts, name);
+        }
+    }
+    if (idle.size() <= config_.max_remembered_destinations)
+    {
+        return;
+    }
+    auto const surplus = idle.size() - config_.max_remembered_destinations;
+    std::ranges::nth_element(idle, idle.begin() + static_cast<std::ptrdiff_t>(surplus));
+    auto names = std::vector<std::string>{};
+    names.reserve(surplus);
+    for (auto index = std::size_t{0U}; index < surplus; ++index)
+    {
+        names.emplace_back(idle[index].second);
+    }
+    for (auto const& name : names)
+    {
+        destinations_.erase(name);
+    }
+    delete_destination_rows_locked(names);
+}
+
+auto DispatchWorker::delete_destination_rows_locked(std::vector<std::string> const& names) -> void
+{
+    if (persistent_store_ == nullptr || names.empty())
+    {
+        return;
+    }
+    if (!database::forget_federation_destinations(*persistent_store_, names))
+    {
+        // Harmless until the next start, which finds the rows without work and tries again (replay_pending).
+        log_diagnostic("destination.forget_failed",
+                       {
+                           {"count", std::to_string(names.size()), false}
+        },
+                       observability::LogEventSeverity::warning);
+    }
+}
+
+auto DispatchWorker::discard_locked(std::vector<std::size_t> queued, std::vector<std::size_t> parked,
+                                    std::string_view reason) -> bool
 {
     if (queued.empty() && parked.empty())
     {
-        return;
+        return true;
     }
+    // A withdrawal does not go without the invite it withdraws, which would then be delivered.
+    auto withdrawn = std::unordered_set<std::string>{};
+    for (auto const position : queued)
+    {
+        add_withdrawn_locked(queue_[position], withdrawn);
+    }
+    for (auto const position : parked)
+    {
+        add_withdrawn_locked(pending_replay_[position], withdrawn);
+    }
+    add_positions(queued, positions_of_ids(queue_, withdrawn));
+    add_positions(parked, positions_of_ids(pending_replay_, withdrawn));
     if (persistent_store_ != nullptr)
     {
         auto ids = std::vector<std::string>{};
         ids.reserve(queued.size() + parked.size());
         for (auto const position : queued)
         {
-            ids.push_back(queue_[position].transaction_id);
+            ids.push_back(queue_[position].transaction.transaction_id);
         }
         for (auto const position : parked)
         {
-            ids.push_back(pending_replay_[position].transaction_id);
+            ids.push_back(pending_replay_[position].transaction.transaction_id);
         }
         // Same rule as a single drop: a row that could not be deleted would come back at the next start, so the
         // transactions stay, and the next pass tries again.
@@ -471,15 +858,29 @@ auto DispatchWorker::discard_locked(std::vector<std::size_t> const& queued, std:
                                {"reason", std::string{reason},        false}
             },
                            observability::LogEventSeverity::warning);
-            return;
+            return false;
         }
     }
+    auto destinations = std::vector<std::string>{};
+    destinations.reserve(queued.size() + parked.size());
     for (auto const position : queued)
     {
-        release_destination_slot_locked(queue_[position].destination);
+        queued_slots_ -= queue_[position].slots;
+        release_slots_locked(queue_[position]);
+        unlist_invite_locked(queue_[position]);
+        destinations.push_back(queue_[position].transaction.destination);
+    }
+    for (auto const position : parked)
+    {
+        unpark_locked(pending_replay_[position]);
+        destinations.push_back(pending_replay_[position].transaction.destination);
     }
     erase_positions(queue_, queued);
     erase_positions(pending_replay_, parked);
+    if (!parked.empty())
+    {
+        find_oldest_parked_sends_locked();
+    }
     summary_.dropped += queued.size() + parked.size();
     summary_.pending -= std::min<std::size_t>(summary_.pending, queued.size());
     log_diagnostic(
@@ -489,66 +890,30 @@ auto DispatchWorker::discard_locked(std::vector<std::size_t> const& queued, std:
             {"reason", std::string{reason},                           false}
     },
         observability::LogEventSeverity::warning);
+    forget_finished_locked(destinations);
+    return true;
 }
 
-auto DispatchWorker::shed_failing_over_share_locked() -> void
+auto DispatchWorker::shed_to_locked(std::size_t budget, std::string_view reason) -> void
 {
-    auto const budget = effective_max_pending_failing(config_);
-    if (failing_slots_ <= budget)
+    if (limited_slots_ <= budget)
     {
         return;
     }
-    // The largest number each failing destination may keep so that all of them fit: the small holders keep
-    // everything, and the budget left is divided among the rest.
-    auto holdings = std::vector<std::size_t>{};
-    holdings.reserve(failing_destinations_.size());
-    for (auto const& [name, retry_after] : failing_destinations_)
-    {
-        if (auto const held = queued_per_destination_.find(name); held != queued_per_destination_.end())
-        {
-            holdings.push_back(held->second);
-        }
-    }
-    std::ranges::sort(holdings);
-    auto keep = std::size_t{0U};
-    auto left = budget;
-    for (auto index = std::size_t{0U}; index < holdings.size(); ++index)
-    {
-        auto const share = left / (holdings.size() - index);
-        if (holdings[index] > share)
-        {
-            keep = share;
-            break;
-        }
-        left -= holdings[index];
-    }
     // Newest first, so each destination keeps the transactions it is retrying. What a peer misses it fetches itself
     // once it is reachable (prev_events, /get_missing_events).
-    auto excess = failing_slots_ - budget;
-    auto held_now = std::unordered_map<std::string_view, std::size_t>{};
-    auto queued = std::vector<std::size_t>{};
-    for (auto position = queue_.size(); position > 0U && excess > 0U; --position)
+    auto plan = DispatchEvictionPlan{queue_, destinations_, in_flight_destinations_};
+    while (limited_slots_ > budget)
     {
-        auto const& candidate = queue_[position - 1U];
-        if (!failing_destinations_.contains(candidate.destination))
+        auto const position = plan.take_unproven();
+        if (!position.has_value())
         {
-            continue;
+            break; // the rest is in flight
         }
-        auto const [held, first_seen] = held_now.try_emplace(candidate.destination, std::size_t{0U});
-        if (first_seen)
-        {
-            held->second = queued_per_destination_.find(candidate.destination)->second;
-        }
-        if (held->second <= keep)
-        {
-            continue;
-        }
-        --held->second;
-        --excess;
-        queued.push_back(position - 1U);
+        queued_slots_ -= queue_[*position].slots;
+        release_slots_locked(queue_[*position]);
     }
-    std::ranges::reverse(queued);
-    discard_locked(queued, {}, "failing destinations' share exceeded");
+    std::ignore = evict_locked(plan, reason);
 }
 
 auto DispatchWorker::sweep_aged_locked(std::uint64_t now) -> void
@@ -558,19 +923,17 @@ auto DispatchWorker::sweep_aged_locked(std::uint64_t now) -> void
         return;
     }
     next_age_sweep_ms_ = now + config_.age_sweep_interval_ms;
-    if (failing_destinations_.empty())
-    {
-        return;
-    }
-    auto const expired = [this, now](OutboundTransaction const& candidate) {
-        if (!failing_destinations_.contains(candidate.destination))
+    forget_oldest_answered_locked();
+    auto const expired = [this, now](DispatchQueueEntry const& candidate) {
+        auto const record = destinations_.find(candidate.transaction.destination);
+        if (candidate.send && (record == destinations_.end() || !record->second.failing()))
         {
             return false;
         }
-        auto const since = admitted_at(candidate);
+        auto const since = candidate.admitted_at;
         return since.has_value() && now > *since && now - *since > config_.max_failing_transaction_age_ms;
     };
-    auto const positions_of = [&expired](std::deque<OutboundTransaction> const& entries) {
+    auto const positions_of = [&expired](std::deque<DispatchQueueEntry> const& entries) {
         auto positions = std::vector<std::size_t>{};
         for (auto position = std::size_t{0U}; position < entries.size(); ++position)
         {
@@ -581,7 +944,7 @@ auto DispatchWorker::sweep_aged_locked(std::uint64_t now) -> void
         }
         return positions;
     };
-    discard_locked(positions_of(queue_), positions_of(pending_replay_), "past the failing transaction age limit");
+    std::ignore = discard_locked(positions_of(queue_), positions_of(pending_replay_), "past the age limit");
 }
 
 auto DispatchWorker::start() -> void
@@ -645,55 +1008,175 @@ auto DispatchWorker::join() -> void
     }
 }
 
-auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const -> std::optional<std::size_t>
+auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const
+    -> std::optional<std::pair<DispatchTurn, std::size_t>>
 {
-    auto held_back = std::set<std::string_view>{in_flight_destinations_.begin(), in_flight_destinations_.end()};
-    // C20: a destination that answers slowly goes after every other destination that is ready, so it cannot keep every
-    // thread busy while others wait. It still goes when nothing else is ready. Its later rows stay behind its oldest.
-    auto slow_fallback = std::optional<std::size_t>{};
+    // The two transactions of a class that may go next.
+    struct Candidates final
+    {
+        std::optional<std::size_t> longest_wait{};
+        std::pair<std::uint64_t, std::uint64_t> longest_wait_since{};
+        std::optional<std::size_t> latest{};
+        std::pair<std::uint64_t, std::optional<std::uint64_t>> latest_answer{};
+        std::uint64_t waiting_since{std::numeric_limits<std::uint64_t>::max()};
+    };
+    auto classes = std::array<Candidates, dispatch_turn_count>{};
+    auto const threads = std::max<std::size_t>(1U, config_.delivery_threads);
+    auto const others_in_flight =
+        static_cast<std::size_t>(std::ranges::count_if(in_flight_destinations_, [](auto const& in_flight) {
+            return in_flight.second;
+        }));
+    // A quarter of the threads is kept for the destinations that answer, or the others' attempts, each up to its whole
+    // time limit, could hold them all.
+    auto const others_may_go = others_in_flight < threads - threads / 4U;
+    // The queue is in the order of admission, so the first of a kind is the destination's oldest, and an invite that
+    // comes after a `/send` is newer: it waits, and never the other way round.
+    auto sends_seen = std::unordered_set<std::string_view>{};
+    auto invites_seen = std::unordered_set<std::string_view>{};
     for (auto position = std::size_t{0U}; position < queue_.size(); ++position)
     {
         auto const& candidate = queue_[position];
-        if (held_back.contains(candidate.destination))
+        auto const invite = !candidate.send;
+        if (sends_seen.contains(candidate.transaction.destination) ||
+            !(invite ? invites_seen : sends_seen).insert(candidate.transaction.destination).second ||
+            candidate.transaction.next_retry_ts > due_by ||
+            in_flight_destinations_.contains(candidate.transaction.destination))
         {
             continue;
         }
-        if (candidate.next_retry_ts <= due_by)
+        auto const& record = destinations_.find(candidate.transaction.destination)->second;
+        auto const admitted = candidate.admitted_at;
+        if (invite && record.oldest_parked_send.has_value() && *record.oldest_parked_send < admitted)
         {
-            if (!slow_destinations_.contains(candidate.destination))
-            {
-                return position;
-            }
-            if (!slow_fallback.has_value())
-            {
-                slow_fallback = position;
-            }
+            continue;
         }
-        held_back.insert(candidate.destination);
+        auto const turn = turn_of(candidate, record);
+        if (turn != DispatchTurn::proven && !others_may_go)
+        {
+            continue;
+        }
+        auto& turns = classes[std::to_underlying(turn)];
+        auto const ready_since = std::max(admitted.value_or(0U), candidate.transaction.next_retry_ts);
+        turns.waiting_since = std::min(turns.waiting_since, ready_since);
+        auto const wait =
+            std::pair{std::max(ready_since, domains_.find(record.domain)->second.last_turn_ms), ready_since};
+        if (!turns.longest_wait.has_value() || wait < turns.longest_wait_since)
+        {
+            turns.longest_wait = position;
+            turns.longest_wait_since = wait;
+        }
+        auto const answer = std::pair{record.state.last_success_ts, admitted};
+        if (!turns.latest.has_value() || answer > turns.latest_answer)
+        {
+            turns.latest = position;
+            turns.latest_answer = answer;
+        }
     }
-    return slow_fallback;
+    // While destinations that answer wait, the others get their turns on that many threads, not on all but that many: a
+    // few dead servers would otherwise delay every large room.
+    auto const proven_waits = classes[std::to_underlying(DispatchTurn::proven)].longest_wait.has_value();
+    auto chosen = std::optional<std::size_t>{};
+    auto chosen_since = std::uint64_t{0U};
+    for (auto index = std::size_t{0U}; index < classes.size(); ++index)
+    {
+        if (!classes[index].longest_wait.has_value())
+        {
+            continue;
+        }
+        auto const since = std::max(classes[index].waiting_since, turns_[index].last_ms);
+        // The first class with anything to send, unless a later one has waited too long for its turn; of several such
+        // the one that has waited longest.
+        auto const overdue = due_by >= since && due_by - since >= turn_wait_ms &&
+                             (!proven_waits || others_in_flight < std::max<std::size_t>(1U, threads / 4U));
+        if (!chosen.has_value() || (overdue && since < chosen_since))
+        {
+            chosen = index;
+            chosen_since = since;
+        }
+    }
+    if (!chosen.has_value())
+    {
+        return std::nullopt;
+    }
+    auto const& turns = classes[*chosen];
+    auto const waited_long = due_by >= turns.waiting_since && due_by - turns.waiting_since >= turn_wait_ms;
+    return std::pair{static_cast<DispatchTurn>(*chosen),
+                     waited_long && !turns_[*chosen].longest_wait_next ? *turns.latest : *turns.longest_wait};
 }
 
-auto DispatchWorker::take_next(OutboundTransaction& out, std::uint64_t due_by) -> bool
+auto DispatchWorker::add_withdrawn_locked(DispatchQueueEntry const& sending,
+                                          std::unordered_set<std::string>& ids) const -> void
+{
+    auto const record = destinations_.find(sending.transaction.destination);
+    if (!sending.send || record == destinations_.end())
+    {
+        return;
+    }
+    for (auto const& membership : sending.memberships)
+    {
+        auto const [first, last] = record->second.waiting_invites.equal_range(membership);
+        for (auto invite = first; invite != last; ++invite)
+        {
+            if (invite->second.first < sending.admitted_at)
+            {
+                ids.insert(invite->second.second);
+            }
+        }
+    }
+}
+
+auto DispatchWorker::drop_withdrawn_invites_locked(std::vector<DispatchQueueEntry const*> const& sendings) -> bool
+{
+    auto withdrawn = std::unordered_set<std::string>{};
+    for (auto const* sending : sendings)
+    {
+        add_withdrawn_locked(*sending, withdrawn);
+    }
+    return discard_locked(positions_of_ids(queue_, withdrawn), positions_of_ids(pending_replay_, withdrawn),
+                          "invite withdrawn before it was delivered");
+}
+
+auto DispatchWorker::take_next(DispatchQueueEntry& out, std::uint64_t due_by) -> bool
 {
     auto lock = std::lock_guard{mutex_};
-    auto const ready = next_ready_locked(due_by);
-    if (!ready.has_value())
+    auto const now = now_ms_();
+    if (!pending_replay_.empty() && (parked_may_fit_ || now >= next_parked_look_ms_))
     {
-        return false;
+        std::ignore = top_up_replay_locked();
     }
-    auto const position = queue_.begin() + static_cast<std::ptrdiff_t>(*ready);
-    out = std::move(*position);
-    queue_.erase(position);
-    in_flight_destinations_.insert(out.destination);
-    if (summary_.pending > 0U)
+    while (auto const ready = next_ready_locked(due_by))
     {
-        --summary_.pending;
+        auto const next = queue_.begin() + static_cast<std::ptrdiff_t>(ready->second);
+        auto const size_before = queue_.size();
+        // Before the transaction can go, and with nothing else in flight to its destination: an invite it withdraws
+        // can then never be delivered after it. The invite's row goes first, or a restart would bring it back.
+        if (next->send && !drop_withdrawn_invites_locked({&*next}))
+        {
+            next->transaction.next_retry_ts = now + compute_backoff(0U);
+            continue;
+        }
+        if (queue_.size() != size_before)
+        {
+            continue; // positions have changed
+        }
+        out = std::move(*next);
+        queue_.erase(next);
+        unlist_invite_locked(out);
+        queued_slots_ -= out.slots;
+        auto& turn = turns_[std::to_underlying(ready->first)];
+        turn.last_ms = now;
+        turn.longest_wait_next = !turn.longest_wait_next;
+        domains_.find(destinations_.find(out.transaction.destination)->second.domain)->second.last_turn_ms = now;
+        in_flight_destinations_.emplace(out.transaction.destination, ready->first != DispatchTurn::proven);
+        if (summary_.pending > 0U)
+        {
+            --summary_.pending;
+        }
+        // The next call looks at the parked rows, once for the slots freed here and for those the attempt frees.
+        parked_may_fit_ = true;
+        return true;
     }
-    // Removing an entry frees a slot under max_queue_depth — top up the
-    // active queue from any replay overflow that was parked at startup.
-    std::ignore = top_up_replay_locked();
-    return true;
+    return false;
 }
 
 DispatchWorker::InFlightSlot::InFlightSlot(DispatchWorker& worker, std::string destination) noexcept
@@ -711,81 +1194,64 @@ DispatchWorker::InFlightSlot::~InFlightSlot()
     worker_.cv_.notify_all();
 }
 
-auto DispatchWorker::find_or_create_destination(std::string_view server_name) -> FederationDestination&
-{
-    auto const existing =
-        std::ranges::find_if(destinations_, [server_name](DispatchDestinationSnapshot const& snapshot) {
-            return snapshot.server_name == server_name;
-        });
-    if (existing != destinations_.end())
-    {
-        return existing->state;
-    }
-    auto destination = FederationDestination{};
-    destination.server_name = std::string{server_name};
-    destinations_.push_back({std::string{server_name}, std::move(destination)});
-    return destinations_.back().state;
-}
-
 auto DispatchWorker::remember_destination_locked(FederationDestination const& destination) -> void
 {
-    find_or_create_destination(destination.server_name) = destination;
+    change_record_locked(record_locked(destination.server_name), [&destination](DispatchDestinationRecord& changed) {
+        changed.state = destination;
+        changed.slow = changed.slow && !changed.failing();
+    });
     if (persistent_store_ != nullptr)
     {
         std::ignore =
             database::store_federation_destination(*persistent_store_, to_persistent_destination(destination));
     }
-    auto const held = queued_per_destination_.find(destination.server_name);
-    auto const slots = held != queued_per_destination_.end() ? held->second : std::size_t{0U};
-    auto const failing = failing_destinations_.find(destination.server_name);
-    if (destination.consecutive_failures == 0U)
+    shed_to_locked(effective_max_pending_failing(config_), "unproven destinations' share exceeded");
+}
+
+auto DispatchWorker::drop_for_good(DispatchQueueEntry entry, std::string_view reason) -> void
+{
+    auto& transaction = entry.transaction;
+    log_diagnostic("transaction.dropped", {
+                                              {"transaction_id", transaction.transaction_id,              false},
+                                              {"destination",    transaction.destination,                 false},
+                                              {"retry_count",    std::to_string(transaction.retry_count), false},
+                                              {"reason",         std::string{reason},                     false}
+    });
+    // Hold the worker mutex while mutating durable state. The persistent
+    // store helpers mutate shared vectors in-place; enqueue/run_once also
+    // touch them under this same mutex, so without serialization the
+    // concurrent access is a data race. If the durable delete fails we
+    // surface the transaction as failed instead of dropping it cleanly,
+    // so the row survives in storage and is replayed next start.
+    auto lock = std::lock_guard{mutex_};
+    if (persistent_store_ != nullptr &&
+        !database::delete_federation_transaction(*persistent_store_, transaction.transaction_id))
     {
-        if (failing != failing_destinations_.end())
+        ++summary_.failed;
+        // An invite stays queued while its row does, or its withdrawal could go now and the row come back at the next
+        // start (ADR-0890).
+        if (!entry.send)
         {
-            failing_slots_ -= std::min(failing_slots_, slots);
-            failing_destinations_.erase(failing);
+            transaction.next_retry_ts = now_ms_() + compute_backoff(transaction.retry_count);
+            requeue_locked(std::move(entry));
+            return;
         }
-        return;
-    }
-    set_slow_locked(destination.server_name, false);
-    if (failing == failing_destinations_.end())
-    {
-        failing_slots_ += slots;
-        failing_destinations_.emplace(destination.server_name, destination.retry_after_ts);
     }
     else
     {
-        failing->second = destination.retry_after_ts;
+        ++summary_.dropped;
     }
-    shed_failing_over_share_locked();
+    release_slots_locked(entry);
+    forget_finished_locked({transaction.destination});
 }
 
-auto DispatchWorker::re_enqueue_with_backoff(OutboundTransaction transaction, std::uint64_t now_ts) -> void
+auto DispatchWorker::re_enqueue_with_backoff(DispatchQueueEntry entry, std::uint64_t now_ts) -> void
 {
+    auto& transaction = entry.transaction;
     transaction.retry_count += 1U;
     if (transaction.retry_count >= config_.max_retries)
     {
-        log_diagnostic("transaction.dropped", {
-                                                  {"transaction_id", transaction.transaction_id,              false},
-                                                  {"destination",    transaction.destination,                 false},
-                                                  {"retry_count",    std::to_string(transaction.retry_count), false},
-                                                  {"reason",         "max retries exhausted",                 false}
-        });
-        // Hold the worker mutex while mutating durable state. The persistent
-        // store helpers mutate shared vectors in-place; enqueue/run_once also
-        // touch them under this same mutex, so without serialization the
-        // concurrent access is a data race. If the durable delete fails we
-        // surface the transaction as failed instead of dropping it cleanly,
-        // so the row survives in storage and is replayed next start.
-        auto lock = std::lock_guard{mutex_};
-        release_destination_slot_locked(transaction.destination);
-        if (persistent_store_ != nullptr &&
-            !database::delete_federation_transaction(*persistent_store_, transaction.transaction_id))
-        {
-            ++summary_.failed;
-            return;
-        }
-        ++summary_.dropped;
+        drop_for_good(std::move(entry), "max retries exhausted");
         return;
     }
     transaction.next_retry_ts = now_ts + compute_backoff(transaction.retry_count);
@@ -797,19 +1263,7 @@ auto DispatchWorker::re_enqueue_with_backoff(OutboundTransaction transaction, st
     });
     {
         auto lock = std::lock_guard{mutex_};
-        // Persist the bumped retry state before re-queuing. A persist failure
-        // is a hard failure: silently re-queuing would let durable retry
-        // state diverge from in-memory state, and on restart the older
-        // (or missing) durable row would replace the live one.
-        if (persistent_store_ != nullptr &&
-            !database::store_federation_transaction(*persistent_store_, to_persistent_transaction(transaction)))
-        {
-            release_destination_slot_locked(transaction.destination);
-            ++summary_.failed;
-            return;
-        }
-        requeue_locked(std::move(transaction));
-        ++summary_.pending;
+        requeue_durably_locked(std::move(entry));
     }
     cv_.notify_one();
 }
@@ -825,19 +1279,20 @@ auto DispatchWorker::run_due(std::uint64_t due_by) -> bool
         auto lock = std::lock_guard{mutex_};
         sweep_aged_locked(now_ms_());
     }
-    auto transaction = OutboundTransaction{};
-    if (!take_next(transaction, due_by))
+    auto entry = DispatchQueueEntry{};
+    if (!take_next(entry, due_by))
     {
         return false;
     }
-    auto const in_flight = InFlightSlot{*this, transaction.destination};
-    attempt(std::move(transaction));
+    auto const in_flight = InFlightSlot{*this, entry.transaction.destination};
+    attempt(std::move(entry));
     return true;
 }
 
-auto DispatchWorker::wait_out_open_circuit(OutboundTransaction transaction, FederationDestination const& destination,
+auto DispatchWorker::wait_out_open_circuit(DispatchQueueEntry entry, FederationDestination const& destination,
                                            std::uint64_t now_ts) -> void
 {
+    auto& transaction = entry.transaction;
     log_diagnostic("transaction.circuit_open", {
                                                    {"transaction_id", transaction.transaction_id,              false},
                                                    {"destination",    transaction.destination,                 false},
@@ -848,35 +1303,28 @@ auto DispatchWorker::wait_out_open_circuit(OutboundTransaction transaction, Fede
     {
         auto lock = std::lock_guard{mutex_};
         ++summary_.failed;
-        // Same hard-failure rule as re_enqueue_with_backoff: persisting the
-        // updated next_retry_ts must succeed before we trust the in-memory
-        // queue entry to remain authoritative across a restart.
-        if (persistent_store_ != nullptr &&
-            !database::store_federation_transaction(*persistent_store_, to_persistent_transaction(transaction)))
-        {
-            release_destination_slot_locked(transaction.destination);
-            ++summary_.failed;
-            return;
-        }
-        requeue_locked(std::move(transaction));
-        ++summary_.pending;
+        requeue_durably_locked(std::move(entry));
     }
     cv_.notify_one();
 }
 
-auto DispatchWorker::attempt(OutboundTransaction transaction) -> void
+auto DispatchWorker::attempt(DispatchQueueEntry entry) -> void
 {
+    auto const& transaction = entry.transaction;
     auto const now = now_ms_();
+    // An invite says only good things about its destination (ADR-0890): one that fails is retried by its own backoff
+    // and leaves the circuit alone, which would hold back the transactions of a server that takes them.
+    auto const invite = !entry.send;
     auto destination = FederationDestination{};
     {
         auto lock = std::lock_guard{mutex_};
-        destination = find_or_create_destination(transaction.destination);
+        destination = destinations_[transaction.destination].state;
     }
     // Before discovery: a destination that is backing off takes no thread at all, so a peer whose
     // discovery stalls holds one only as often as its backoff allows.
     if (!destination_should_retry(destination, now))
     {
-        wait_out_open_circuit(std::move(transaction), destination, now);
+        wait_out_open_circuit(std::move(entry), destination, now);
         return;
     }
 
@@ -900,10 +1348,13 @@ auto DispatchWorker::attempt(OutboundTransaction transaction) -> void
         apply_outbound_result(destination, result, failed_at);
         {
             auto lock = std::lock_guard{mutex_};
-            remember_destination_locked(destination);
+            if (!invite)
+            {
+                remember_destination_locked(destination);
+            }
             ++summary_.failed;
         }
-        re_enqueue_with_backoff(std::move(transaction), failed_at);
+        re_enqueue_with_backoff(std::move(entry), failed_at);
         return;
     }
 
@@ -939,7 +1390,8 @@ auto DispatchWorker::attempt(OutboundTransaction transaction) -> void
         });
         // ADR-0354: answering just inside the deadline must not make a peer free to hold a thread for
         // every transaction it is sent.
-        if (finished_at > now && finished_at - now > config_.slow_attempt_ms)
+        auto const past_slow_limit = finished_at > now && finished_at - now > config_.slow_attempt_ms;
+        if (past_slow_limit && !invite)
         {
             apply_slow_success(destination, failures_before, finished_at);
             log_diagnostic("transaction.slow_success",
@@ -958,11 +1410,20 @@ auto DispatchWorker::attempt(OutboundTransaction transaction) -> void
         auto durable_drop_failed = false;
         {
             auto lock = std::lock_guard{mutex_};
-            remember_destination_locked(destination);
+            if (!invite || !past_slow_limit)
+            {
+                remember_destination_locked(destination);
+            }
             // C20: an answer that took more than a quarter of the slow limit marks the destination slow, a quicker one
             // clears it.
-            set_slow_locked(transaction.destination, destination.consecutive_failures == 0U && finished_at > now &&
-                                                         (finished_at - now) > config_.slow_attempt_ms / 4U);
+            if (!invite)
+            {
+                change_record_locked(destinations_[transaction.destination],
+                                     [this, now, finished_at](DispatchDestinationRecord& changed) {
+                                         changed.slow = !changed.failing() && finished_at > now &&
+                                                        finished_at - now > config_.slow_attempt_ms / 4U;
+                                     });
+            }
             if (persistent_store_ != nullptr &&
                 !database::delete_federation_transaction(*persistent_store_, transaction.transaction_id))
             {
@@ -971,48 +1432,64 @@ auto DispatchWorker::attempt(OutboundTransaction transaction) -> void
             }
             if (!durable_drop_failed)
             {
-                release_destination_slot_locked(transaction.destination);
+                release_slots_locked(entry);
                 ++summary_.delivered;
+                forget_finished_locked({transaction.destination});
             }
         }
         if (durable_drop_failed)
         {
-            re_enqueue_with_backoff(std::move(transaction), finished_at);
+            re_enqueue_with_backoff(std::move(entry), finished_at);
         }
+        return;
+    }
+    if (invite && is_final_refusal(result))
+    {
+        drop_for_good(std::move(entry), "the invite was refused");
         return;
     }
     {
         auto lock = std::lock_guard{mutex_};
-        remember_destination_locked(destination);
+        if (!invite)
+        {
+            remember_destination_locked(destination);
+        }
         ++summary_.failed;
     }
-    re_enqueue_with_backoff(std::move(transaction), finished_at);
+    re_enqueue_with_backoff(std::move(entry), finished_at);
 }
 
 auto DispatchWorker::top_up_replay_locked() -> std::size_t
 {
-    auto promoted = std::size_t{0U};
     auto const now = now_ms_();
-    // Look at each parked row at most once. A row whose destination is at its share goes to the
-    // back, so it does not hold up rows for other destinations.
-    for (auto remaining = pending_replay_.size(); remaining > 0U && !pending_replay_.empty(); --remaining)
+    auto const queued_before = queue_.size();
+    // A row that may not go yet keeps its place and does not hold up the rows behind it.
+    auto kept = std::deque<DispatchQueueEntry>{};
+    for (auto& row : pending_replay_)
     {
-        if (config_.max_queue_depth != 0U && queue_.size() >= config_.max_queue_depth)
+        if (!admission_refusal_locked(row, now).empty())
         {
-            break;
-        }
-        auto row = std::move(pending_replay_.front());
-        pending_replay_.pop_front();
-        if (destination_at_share_locked(row.destination) || failing_share_reached_locked(row.destination, now, 0U))
-        {
-            pending_replay_.push_back(std::move(row));
+            kept.push_back(std::move(row));
             continue;
         }
-        push_queue_locked(std::move(row));
-        ++summary_.enqueued;
-        ++summary_.pending;
-        ++promoted;
+        unpark_locked(row);
+        take_slots_locked(row);
+        list_invite_locked(row);
+        queue_.push_back(std::move(row));
     }
+    pending_replay_ = std::move(kept);
+    // Both parts are in the order of admission, so one pass puts all the new ones in their places.
+    std::ranges::inplace_merge(queue_, queue_.begin() + static_cast<std::ptrdiff_t>(queued_before), {},
+                               &DispatchQueueEntry::admitted_at);
+    auto const promoted = queue_.size() - queued_before;
+    summary_.enqueued += promoted;
+    summary_.pending += promoted;
+    if (promoted > 0U)
+    {
+        find_oldest_parked_sends_locked();
+    }
+    parked_may_fit_ = false;
+    next_parked_look_ms_ = now + parked_look_interval_ms;
     return promoted;
 }
 
@@ -1023,73 +1500,95 @@ auto DispatchWorker::replay_pending() -> std::size_t
         return 0U;
     }
     auto replayed = std::size_t{0U};
+    // Destinations whose stored state is of no more use: a name nothing can be sent to, and, below, one that never
+    // answered and has nothing queued.
+    auto useless_rows = std::vector<std::string>{};
+    // A row can outlive the policy it was queued under (ADR-0391), and one stored by an older version can name a
+    // destination that is no server name (ADR-0892). It will never be sent, so it goes.
+    auto excluded_rows = std::vector<std::string>{};
+    auto stored = std::vector<OutboundTransaction>{};
     {
         auto lock = std::lock_guard{mutex_};
         for (auto const& destination : persistent_store_->federation_destinations)
         {
-            auto existing =
-                std::ranges::find_if(destinations_, [&destination](DispatchDestinationSnapshot const& snapshot) {
-                    return snapshot.server_name == destination.server_name;
-                });
-            if (existing != destinations_.end())
+            if (!destination_is_valid(destination.server_name))
             {
-                existing->state = to_federation_destination(destination);
+                useless_rows.push_back(destination.server_name);
                 continue;
             }
-            destinations_.push_back({destination.server_name, to_federation_destination(destination)});
-        }
-        for (auto const& destination : persistent_store_->federation_destinations)
-        {
-            if (destination.consecutive_failures > 0U)
-            {
-                failing_destinations_.insert_or_assign(destination.server_name, destination.retry_after_ts);
-            }
+            change_record_locked(record_locked(destination.server_name),
+                                 [&destination](DispatchDestinationRecord& changed) {
+                                     changed.state = to_federation_destination(destination);
+                                 });
         }
         auto const now = now_ms_();
-        // A row can outlive the policy it was queued under (ADR-0391). It will never be sent, so it goes.
-        auto excluded_rows = std::vector<std::string>{};
         for (auto const& transaction : persistent_store_->federation_transactions)
         {
+            if (!destination_is_valid(transaction.server_name) ||
+                (config_.destination_refusal && !config_.destination_refusal(transaction.server_name).empty()))
+            {
+                excluded_rows.push_back(transaction.transaction_id);
+                continue;
+            }
             auto outbound = to_outbound_transaction(transaction);
             if (!transaction_is_well_formed(outbound))
             {
                 continue;
             }
-            if (config_.destination_refusal && !config_.destination_refusal(outbound.destination).empty())
-            {
-                excluded_rows.push_back(std::move(outbound.transaction_id));
-                continue;
-            }
-            if (outbound.origin_server_ts.empty())
+            auto const stamp = admission_stamp(outbound);
+            if (!stamp.has_value())
             {
                 outbound.origin_server_ts = std::to_string(now);
             }
-            if ((config_.max_queue_depth != 0U && queue_.size() >= config_.max_queue_depth) ||
-                destination_at_share_locked(outbound.destination) ||
-                failing_share_reached_locked(outbound.destination, now, 0U))
+            last_admitted_at_ = std::max(last_admitted_at_, stamp.value_or(now));
+            stored.push_back(std::move(outbound));
+        }
+    }
+    // Reads the bodies, so without mutex_.
+    auto rows = std::vector<DispatchQueueEntry>{};
+    rows.reserve(stored.size());
+    for (auto& transaction : stored)
+    {
+        rows.push_back(make_dispatch_queue_entry(std::move(transaction)));
+    }
+    {
+        auto lock = std::lock_guard{mutex_};
+        auto const now = now_ms_();
+        // PostgreSQL gives the rows back by transaction ID, which is random. Their order matters: an invite and the
+        // transaction that withdraws it (ADR-0890).
+        std::ranges::stable_sort(rows, {}, &DispatchQueueEntry::admitted_at);
+        for (auto& row : rows)
+        {
+            if (!admission_refusal_locked(row, now).empty())
             {
                 // Park overflow, and rows past their destination's share, in pending_replay_
                 // instead of stranding them in durable storage. top_up_replay_locked() pulls
                 // them in as in-flight work completes.
-                pending_replay_.push_back(std::move(outbound));
+                park_locked(std::move(row));
                 continue;
             }
-            push_queue_locked(std::move(outbound));
+            take_slots_locked(row);
+            insert_in_order_locked(std::move(row));
             ++summary_.enqueued;
             ++summary_.pending;
             ++replayed;
         }
-        for (auto const& transaction_id : excluded_rows)
+        find_oldest_parked_sends_locked();
+        if (!excluded_rows.empty())
         {
-            if (database::delete_federation_transaction(*persistent_store_, transaction_id))
-            {
-                ++summary_.dropped;
-            }
-            else
-            {
-                ++summary_.failed;
-            }
+            auto const deleted = database::delete_federation_transactions(*persistent_store_, excluded_rows);
+            (deleted ? summary_.dropped : summary_.failed) += excluded_rows.size();
         }
+        std::erase_if(destinations_, [&useless_rows](auto const& entry) {
+            if (entry.second.has_work() || entry.second.answered())
+            {
+                return false;
+            }
+            useless_rows.push_back(entry.first);
+            return true;
+        });
+        delete_destination_rows_locked(useless_rows);
+        forget_oldest_answered_locked();
     }
     cv_.notify_one();
     return replayed;

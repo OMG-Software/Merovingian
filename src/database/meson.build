@@ -18,6 +18,7 @@ database_sources = files(
   'StickyEventTable.cpp',
   'EventTable.cpp',
   'EventStateGroupTable.cpp',
+  'FederationDestinationStore.cpp',
   'ForwardExtremityTable.cpp',
   'LibraryVersions.cpp',
   'MigrationFiles.cpp',
