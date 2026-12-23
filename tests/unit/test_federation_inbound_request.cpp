@@ -7,6 +7,8 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/crypto/Ed25519Provider.hpp"
 #include "merovingian/crypto/Ed25519PublicKey.hpp"
 #include "merovingian/crypto/Ed25519SecretKeyHandle.hpp"
@@ -23,6 +25,8 @@
 #include "merovingian/events/Authorization.hpp"
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/events/EventSigner.hpp"
+#include "merovingian/federation/EduDispositionResult.hpp"
+#include "merovingian/federation/EduDispositionStatus.hpp"
 #include "merovingian/federation/FederationKeyRecord.hpp"
 #include "merovingian/federation/FederationProfile.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
@@ -5777,6 +5781,120 @@ SCENARIO("A number Canonical JSON cannot represent costs one PDU, not the transa
             {
                 REQUIRE(first.status == 403U);
                 REQUIRE(second.status == 429U);
+            }
+        }
+    }
+}
+
+// ADR-0910: a request this server has no memory to read now is not the sender's fault, so it is asked to try again.
+SCENARIO("A costly transaction is put off without blame while other documents hold the memory",
+         "[federation][send-transaction][memory-gate]")
+{
+    GIVEN("a peer with a bad-signature budget of one, and other documents that hold the whole parse memory")
+    {
+        auto const origin = std::string{"remote.example.org"};
+        auto const key_id = std::string{"ed25519:auto"};
+        auto const token = std::string{"busy-token"};
+        auto config = runtime_config();
+        config.max_transaction_bytes = std::size_t{20U} * 1024U * 1024U;
+        config.bad_signature_per_ip_rate = {1U, 60U};
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        merovingian::federation::upsert_remote(runtime, remote_for(origin, key_id, token));
+        auto zeros = std::string{"0"};
+        for (auto index = 0U; index < 300000U; ++index)
+        {
+            zeros += ",0";
+        }
+        auto const body = std::string{R"({"edus":[{"content":{"x":[)"} + zeros + R"(]},"edu_type":"m.x"}],"origin":")" +
+                          origin + R"(","origin_server_ts":1000,"pdus":[]})";
+        auto request = signed_request(origin, key_id, token, body);
+        request.remote_addr = "203.0.113.7";
+        auto& gate = merovingian::core::ParseMemoryGate::process_wide();
+        auto others = gate.try_acquire(merovingian::core::parse_memory_budget);
+        REQUIRE(others.has_value());
+
+        WHEN("its signature is to be checked, twice, and then again when the memory is free")
+        {
+            auto const first = merovingian::federation::handle_inbound_federation_request(runtime, request);
+            auto const second = merovingian::federation::verify_inbound_federation_signature(runtime, request);
+            others.reset();
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            THEN("it is told to try again, nothing is charged to it, and the retry is accepted")
+            {
+                REQUIRE(first.status == 503U);
+                REQUIRE(second.error.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+                REQUIRE(gate.held_bytes() == 0U);
+            }
+        }
+
+        WHEN("a worker is to read a transaction that main has verified")
+        {
+            request.signature_verified = true;
+            auto const refused = merovingian::federation::handle_inbound_federation_request(runtime, request);
+            others.reset();
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            THEN("it is told to try again, with no trust failure and no record that would answer the retry")
+            {
+                REQUIRE(refused.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+                REQUIRE(runtime.accepted_transactions.size() == 1U);
+            }
+        }
+
+        WHEN("the memory is gone when an EDU of a transaction is taken in, or the main process says so")
+        {
+            others.reset();
+            auto const said_by_main = GENERATE(false, true);
+            CAPTURE(said_by_main);
+            auto to_device = signed_request(
+                origin, key_id, token,
+                std::string{R"({"edus":[{"content":{"message_id":"m1","messages":{"x":[)"} + zeros +
+                    R"(]},"sender":"@a:remote.example.org","type":"m.room_key"},"edu_type":"m.direct_to_device"}],)" +
+                    R"("origin":")" + origin + R"(","origin_server_ts":1000,"pdus":[]})");
+            to_device.remote_addr = "203.0.113.7";
+            auto refuse = true;
+            auto taken_in = 0U;
+            runtime.edu_sink = [&](merovingian::federation::InboundEduEnvelope const&)
+                -> merovingian::federation::EduDispositionResult {
+                if (!refuse)
+                {
+                    ++taken_in;
+                    return {merovingian::federation::EduDispositionStatus::accepted, {}};
+                }
+                if (said_by_main)
+                {
+                    return {merovingian::federation::EduDispositionStatus::memory_unavailable, {}};
+                }
+                // As a sink that parses the content and does not look at the reason why that failed.
+                auto const all = gate.try_acquire(merovingian::core::parse_memory_budget);
+                std::ignore = merovingian::canonicaljson::parse_lossless("[" + zeros + "]");
+                return {merovingian::federation::EduDispositionStatus::accepted, {}};
+            };
+            auto const refused = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+            refuse = false;
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+
+            THEN("the sender is told to try again, and the retry delivers the EDU")
+            {
+                REQUIRE(refused.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(taken_in == 1U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
+
+        WHEN("main is to read the EDUs that a worker may relay for it")
+        {
+            THEN("it does not get an empty list, which would lose them")
+            {
+                REQUIRE_THROWS_AS(merovingian::federation::extract_transaction_edus(body), std::runtime_error);
+                others.reset();
+                REQUIRE(merovingian::federation::extract_transaction_edus(body).size() == 1U);
             }
         }
     }

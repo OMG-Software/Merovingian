@@ -31,6 +31,7 @@ Chosen option: "Keep at most `join_max_candidates` names, with the lock released
   for: a version 12 ID has none. The ID goes on into a join, which would store it.
 * An entry that is no valid server name, a repeat, and this server's own name are passed over and take no place, so an answer
   that starts with nonsense does not hide a resident behind it.
+* An answer of more than 65,536 JSON values is malformed (502). The 1 MiB of a real answer holds about 45,000.
 * The lists of servers this file builds are deduplicated with a hashed set.
 
 ### Rejected: 64 KiB

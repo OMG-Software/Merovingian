@@ -222,16 +222,19 @@ private:
     std::string key_material_{};
 };
 
-[[nodiscard]] auto signed_json_pdu(std::string const& origin, std::string const& key_id, std::string const& token)
-    -> std::string
+[[nodiscard]] auto signed_json_pdu(std::string const& origin, std::string const& key_id, std::string const& token,
+                                   std::string const& content = R"({"body":"hi","msgtype":"m.text"})",
+                                   std::uint64_t origin_server_ts = 1U) -> std::string
 {
     auto public_key = std::array<unsigned char, crypto_sign_PUBLICKEYBYTES>{};
     auto secret_key = std::array<unsigned char, crypto_sign_SECRETKEYBYTES>{};
     REQUIRE(derive_test_keypair(token, public_key, secret_key));
-    auto const event_json =
-        "{\"auth_events\":[],\"content\":{\"body\":\"hi\",\"msgtype\":\"m.text\"},\"depth\":1,\"hashes\":{\"sha256\":"
-        "\"hash\"},\"origin_server_ts\":1,\"prev_events\":[],\"room_id\":\"!room:example.org\",\"sender\":\"@alice:" +
-        origin + "\",\"type\":\"m.room.message\"}";
+    auto const event_json = "{\"auth_events\":[],\"content\":" + content +
+                            ",\"depth\":1,\"hashes\":{\"sha256\":"
+                            "\"hash\"},\"origin_server_ts\":" +
+                            std::to_string(origin_server_ts) +
+                            ",\"prev_events\":[],\"room_id\":\"!room:example.org\",\"sender\":\"@alice:" + origin +
+                            "\",\"type\":\"m.room.message\"}";
     auto const parsed = merovingian::canonicaljson::parse_lossless(event_json);
     auto const* policy = merovingian::rooms::find_room_version_policy("12");
     REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
@@ -819,6 +822,60 @@ SCENARIO("Homeserver routes signed inbound federation transactions through runti
                 // Spec SHOULD: all federation activity MUST be auditable for security review.
                 // Do NOT remove/change - an unsafe audit log indicates a policy bypass has occurred.
                 REQUIRE(merovingian::federation::federation_audit_is_safe(runtime.federation));
+            }
+        }
+    }
+}
+
+// A valid event of 64 KiB can hold about 32,000 values. A transaction refused whole for that would lose the events of
+// other rooms in it, which ADR-0398 and ADR-0908 forbid.
+SCENARIO("A transaction with many dense events gives a result for each of its events",
+         "[integration][federation][send-transaction][values]")
+{
+    GIVEN("a runtime with the default transaction size and a peer's transaction of 50 events, 19 of them dense")
+    {
+        auto config = federation_config();
+        config.security().federation.max_transaction_size =
+            merovingian::config::SecurityConfig{}.federation.max_transaction_size;
+        auto started = merovingian::homeserver::start_runtime(std::move(config));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const origin = std::string{"matrix.example.org"};
+        auto const key_id = std::string{"ed25519:auto"};
+        auto const token = std::string{"verify-token"};
+        merovingian::federation::upsert_remote(runtime.federation, remote_for(origin, key_id, token));
+        auto zeros = std::string{"0"};
+        for (auto index = 1U; index < 32000U; ++index)
+        {
+            zeros += ",0";
+        }
+        auto pdus = std::string{};
+        for (auto index = 0U; index < 50U; ++index)
+        {
+            pdus += index == 0U ? "" : ",";
+            pdus += index < 19U ? signed_json_pdu(origin, key_id, token, R"({"x":[)" + zeros + "]}", index + 1U)
+                                : signed_json_pdu(origin, key_id, token, R"({"body":"hi"})", index + 1U);
+        }
+        auto const target = std::string{"/_matrix/federation/v1/send/dense"};
+        auto const body = transaction_body(origin, pdus);
+        auto const authorization = federation_authorization(origin, key_id, token, "PUT", target, body);
+
+        WHEN("the signed transaction reaches the local router")
+        {
+            auto const response =
+                merovingian::homeserver::handle_local_http_request(runtime, {"PUT", target, authorization, body});
+
+            THEN("it is answered 200 with 50 results")
+            {
+                REQUIRE(response.status == 200U);
+                auto const parsed = merovingian::canonicaljson::parse_lossless(response.body);
+                REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
+                auto const* root = std::get_if<merovingian::canonicaljson::Object>(&parsed.value.storage());
+                REQUIRE(root != nullptr);
+                auto const* results = object_member_as_object(*root, "pdus");
+                REQUIRE(results != nullptr);
+                REQUIRE(results->size() == 50U);
+                REQUIRE(runtime.federation.remotes.front().trust.consecutive_failures == 0U);
             }
         }
     }

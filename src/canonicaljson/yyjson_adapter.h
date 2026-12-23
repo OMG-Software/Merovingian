@@ -47,6 +47,7 @@ extern "C"
     typedef int (*MerovingianYyjsonObjectCallback)(char const* key_data, size_t key_length,
                                                    MerovingianYyjsonValue* value, void* user_data);
 
+    // Both readers copy `data` into the document and never write to it, so it need not outlive the call.
     MerovingianYyjsonDoc* merovingian_yyjson_read_raw_numbers(char const* data, size_t length,
                                                               MerovingianYyjsonReadCode* error_code);
     // Parse JSON allowing floating-point and exponent notation. Numbers are
@@ -61,6 +62,8 @@ extern "C"
     // forbids; if the value is less than the input length, extra bytes
     // follow the top-level value and the parse must be rejected.
     size_t merovingian_yyjson_doc_bytes_read(MerovingianYyjsonDoc* document);
+    // Number of values in the document. A container counts as one, and so does each object key.
+    size_t merovingian_yyjson_doc_value_count(MerovingianYyjsonDoc* document);
     MerovingianYyjsonValueType merovingian_yyjson_value_type(MerovingianYyjsonValue* value);
     int merovingian_yyjson_bool_value(MerovingianYyjsonValue* value);
     char const* merovingian_yyjson_raw_data(MerovingianYyjsonValue* value, size_t* length);

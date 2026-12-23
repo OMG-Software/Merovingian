@@ -71,7 +71,9 @@ namespace
         return url;
     }
 
-    [[nodiscard]] auto build_authorization_header(OutboundCall const& call) -> std::string
+    // Nullopt when the request cannot be signed: this server is short of memory for a large body (ADR-0910), the body
+    // is not JSON, or the key is not usable.
+    [[nodiscard]] auto build_authorization_header(OutboundCall const& call) -> std::optional<std::string>
     {
         // X-Matrix authorization header per the Matrix federation spec. The
         // signature is produced through the same primitive the inbound
@@ -79,6 +81,10 @@ namespace
         auto signature =
             make_federation_signature(call.transaction.origin, call.transaction.destination, call.transaction.method,
                                       call.transaction.target, call.transaction.body, call.secret_key.bytes());
+        if (signature.empty())
+        {
+            return std::nullopt;
+        }
         auto header = std::string{"X-Matrix origin=\""};
         header += call.transaction.origin;
         header += "\",destination=\"";
@@ -269,6 +275,19 @@ auto destination_should_retry(FederationDestination const& destination, std::uin
 
 auto build_outbound_request(OutboundCall const& call) -> http::OutboundRequest
 {
+    auto authorization = build_authorization_header(call);
+    if (!authorization.has_value())
+    {
+        log_diagnostic("request.not_signed",
+                       {
+                           {"destination", call.transaction.destination, false},
+                           {"method",      call.transaction.method,      false},
+                           {"target",      call.transaction.target,      false}
+        },
+                       observability::LogEventSeverity::warning);
+        // Without a URL every client refuses it before any I/O, also at a caller that does not look.
+        return {};
+    }
     auto request = http::OutboundRequest{};
     request.method = call.transaction.method;
     request.url = build_url(call);
@@ -278,7 +297,7 @@ auto build_outbound_request(OutboundCall const& call) -> http::OutboundRequest
     request.total_timeout_seconds = call.total_timeout_seconds;
     request.trusted_ca_pem = call.trusted_ca_pem;
     request.max_response_body_bytes = call.max_response_body_bytes;
-    request.headers.push_back(http::OutboundHeader{"Authorization", build_authorization_header(call)});
+    request.headers.push_back(http::OutboundHeader{"Authorization", std::move(*authorization)});
     request.headers.push_back(http::OutboundHeader{"Content-Type", "application/json"});
     return request;
 }
@@ -324,6 +343,11 @@ auto perform_outbound_transaction(http::OutboundClient& client, OutboundCall con
     }
 
     auto const request = build_outbound_request(call);
+    if (request.url.empty())
+    {
+        // The destination was not asked, so its record stays as it is. The caller tries the transaction again.
+        return OutboundTransactionResult{false, std::uint16_t{0U}, std::string{}, std::string{"not_signed"}};
+    }
     auto const outcome = client.perform(request);
 
     auto result = OutboundTransactionResult{};

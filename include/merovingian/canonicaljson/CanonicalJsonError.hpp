@@ -11,6 +11,8 @@ enum class CanonicalJsonError : unsigned char
     duplicate_object_key,
     invalid_string,
     float_not_allowed,
+    invalid_number,
+    serialized_json_not_allowed,
 };
 
 } // namespace merovingian::canonicaljson

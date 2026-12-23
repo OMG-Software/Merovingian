@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "FederationSigningTestSupport.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransactionResult.hpp"
@@ -9,6 +11,8 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
+#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -478,6 +482,57 @@ SCENARIO("Outbound transaction respects the circuit breaker without any network 
                 REQUIRE(destination.consecutive_failures == before_failures);
                 REQUIRE(destination.retry_after_ts == before_retry_after);
                 REQUIRE(destination.state == "backoff");
+            }
+        }
+    }
+}
+
+// ADR-0910: a body that takes much memory cannot be signed while other documents hold the memory.
+SCENARIO("A request that cannot be signed is not sent and does not count against the destination",
+         "[federation][outbound][memory-gate]")
+{
+    GIVEN("a call with a costly body, and other documents that hold the whole parse memory")
+    {
+        auto const kp = sample_keypair();
+        auto call = make_sample_call(kp);
+        call.transaction.body = "{\"pdus\":[],\"x\":\"" + std::string(std::size_t{6U} * 1024U * 1024U, 'a') + "\"}";
+        auto& gate = merovingian::core::ParseMemoryGate::process_wide();
+        auto others = gate.try_acquire(merovingian::core::parse_memory_budget);
+        REQUIRE(others.has_value());
+
+        WHEN("the request is built, and built again when the memory is free")
+        {
+            auto const refused = merovingian::federation::build_outbound_request(call);
+            others.reset();
+            auto const built = merovingian::federation::build_outbound_request(call);
+
+            THEN("the first can go nowhere and carries no signature, and the second is signed")
+            {
+                REQUIRE(refused.url.empty());
+                REQUIRE(refused.headers.empty());
+                REQUIRE(built.url == "https://remote.example.org:8448/_matrix/federation/v1/send/txn123");
+                REQUIRE(std::ranges::any_of(built.headers, [](auto const& header) {
+                    return header.name == "Authorization" && header.value.find("sig=\"\"") == std::string::npos;
+                }));
+            }
+        }
+
+        WHEN("the transaction is attempted")
+        {
+            auto client = merovingian::http::OutboundClient{};
+            auto destination = merovingian::federation::FederationDestination{};
+            destination.server_name = "remote.example.org";
+            auto const result = merovingian::federation::perform_outbound_transaction(client, call, destination, 1000U);
+            auto const direct = client.perform(merovingian::federation::build_outbound_request(call));
+
+            THEN("it fails without an attempt and the destination keeps its record")
+            {
+                REQUIRE_FALSE(result.sent);
+                REQUIRE(result.error == "not_signed");
+                REQUIRE(result.http_status == 0U);
+                REQUIRE(destination.consecutive_failures == 0U);
+                REQUIRE(destination.retry_after_ts == 0U);
+                REQUIRE(direct.error == merovingian::http::OutboundError::invalid_url);
             }
         }
     }

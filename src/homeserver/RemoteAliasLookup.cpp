@@ -49,13 +49,17 @@ namespace
         return room_id.size() >= 2U && room_id.size() <= events::max_id_length_bytes && room_id.starts_with('!');
     }
 
+    // An answer of 1 MiB holds about 45,000 names of a real server's length (ADR-0915). Without a limit, one of tiny
+    // values would take some 40 times its size as a tree.
+    constexpr auto max_alias_answer_values = std::size_t{65536U};
+
     // The room and at most `max_servers` servers of a directory answer; nullopt when it lacks either member or
     // the room ID is none. An entry that is no server name, a repeat, or `our_server` is passed over and does not use
     // up a place. The parsed tree is freed before this returns.
     [[nodiscard]] auto parse_remote_alias(std::string_view body, std::string_view our_server,
                                           std::size_t max_servers) -> std::optional<RemoteAlias>
     {
-        auto const parsed = canonicaljson::parse_lossless(body);
+        auto const parsed = canonicaljson::parse_lossless(body, max_alias_answer_values);
         auto const* object = parsed.error == canonicaljson::ParseError::none
                                  ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
                                  : nullptr;

@@ -1,7 +1,10 @@
 canonicaljson_sources = files(
   'LibraryVersions.cpp',
   'ObjectMember.cpp',
+  'ParseMemory.cpp',
+  'ParseResult.cpp',
   'Parser.cpp',
+  'SerializedJson.cpp',
   'Serializer.cpp',
   'Signable.cpp',
   'Value.cpp',

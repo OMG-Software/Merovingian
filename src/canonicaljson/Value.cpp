@@ -5,6 +5,7 @@
 
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/RawNumber.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 
 #include <memory>
 #include <utility>
@@ -66,6 +67,11 @@ Value::Value(Object value)
 }
 
 Value::Value(RawNumber value)
+    : m_storage{std::move(value)}
+{
+}
+
+Value::Value(SerializedJson value)
     : m_storage{std::move(value)}
 {
 }

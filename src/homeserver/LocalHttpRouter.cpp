@@ -1476,6 +1476,8 @@ namespace
         std::size_t skipped_non_local{0U};
         // True when the per-EDU delivery cap was reached and the rest dropped.
         bool truncated{false};
+        // The content was not read: other documents hold the memory (ADR-0910). Nothing was stored.
+        bool memory_unavailable{false};
     };
 
     [[nodiscard]] auto is_active_local_user(HomeserverRuntime const& runtime, std::string_view user_id) -> bool
@@ -1573,9 +1575,10 @@ namespace
                                            std::string_view content_json) -> DirectToDeviceEnqueueResult
     {
         auto result = DirectToDeviceEnqueueResult{};
-        auto const parsed = canonicaljson::parse_lossless(std::string{content_json});
+        auto const parsed = canonicaljson::parse_lossless(content_json);
         if (parsed.error != canonicaljson::ParseError::none)
         {
+            result.memory_unavailable = parsed.error == canonicaljson::ParseError::memory_unavailable;
             return result;
         }
         auto const* root = std::get_if<canonicaljson::Object>(&parsed.value.storage());
@@ -2178,6 +2181,12 @@ namespace
             case federation::EduType::direct_to_device: {
                 auto const enqueue_result =
                     enqueue_direct_to_device_messages(*rt, envelope.origin, envelope.content_json);
+                if (enqueue_result.memory_unavailable)
+                {
+                    // Not accepted: these can be room keys, and the sender tries again (ADR-0910).
+                    return {federation::EduDispositionStatus::memory_unavailable,
+                            "no memory to read the direct_to_device content now"};
+                }
                 if (enqueue_result.dropped_oversized > 0U)
                 {
                     log_diagnostic("federation.edu.direct_to_device.oversized_dropped",

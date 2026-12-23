@@ -1684,6 +1684,8 @@ namespace
         case canonicaljson::ParseError::duplicate_object_key:
         case canonicaljson::ParseError::nesting_too_deep:
         case canonicaljson::ParseError::too_many_object_members:
+        case canonicaljson::ParseError::too_many_values:
+        case canonicaljson::ParseError::memory_unavailable:
             return false;
         }
         return false;

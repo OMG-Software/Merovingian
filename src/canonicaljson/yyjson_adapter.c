@@ -109,6 +109,11 @@ size_t merovingian_yyjson_doc_bytes_read(MerovingianYyjsonDoc* document)
     return document == NULL ? 0U : document->dat_read;
 }
 
+size_t merovingian_yyjson_doc_value_count(MerovingianYyjsonDoc* document)
+{
+    return document == NULL ? 0U : document->val_read;
+}
+
 MerovingianYyjsonValueType merovingian_yyjson_value_type(MerovingianYyjsonValue* value)
 {
     if (yyjson_is_null(value))

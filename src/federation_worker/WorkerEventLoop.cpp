@@ -308,6 +308,10 @@ namespace
         {
             result.status = federation::EduDispositionStatus::dropped_unknown_type;
         }
+        else if (status_str == "memory_unavailable")
+        {
+            result.status = federation::EduDispositionStatus::memory_unavailable;
+        }
         else
         {
             result.status = federation::EduDispositionStatus::rejected_invalid;
@@ -1026,7 +1030,8 @@ auto WorkerEventLoop::run() -> void
         auto const reply = channel_ptr->send_request(json_body, std::chrono::seconds{60});
         if (!reply.has_value())
         {
-            return {federation::EduDispositionStatus::rejected_invalid, "edu_ingest IPC timeout"};
+            // Main may have had no memory to read the frame (ADR-0910), so the EDU is not lost: the sender tries again.
+            return {federation::EduDispositionStatus::memory_unavailable, "edu_ingest got no answer from main"};
         }
         return deserialize_edu_ingest_result(*reply);
     };

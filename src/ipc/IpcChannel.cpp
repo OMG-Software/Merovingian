@@ -4,6 +4,7 @@
 #include "merovingian/ipc/IpcChannel.hpp"
 
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/crypto/IpcStreamCipher.hpp"
 #include "merovingian/ipc/FederationIpcFrames.hpp"
@@ -680,7 +681,7 @@ auto IpcChannel::reader_loop() -> void
         // are not UTF-8) is a problem with that one request, not with the channel: it fails
         // that request and the loop carries on. Only a failure of read_frame ends the channel
         // (ADR-0322).
-        auto const parsed = canonicaljson::parse_json(*frame);
+        auto parsed = canonicaljson::parse_json(*frame);
         auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
         if (parsed.error != canonicaljson::ParseError::none || obj == nullptr)
         {
@@ -709,10 +710,31 @@ auto IpcChannel::reader_loop() -> void
                     entry->cv.notify_one();
                 }
             }
+            else if (parsed.error == canonicaljson::ParseError::memory_unavailable && routing.id.has_value())
+            {
+                // A request this process has no memory to read now (ADR-0910). An empty frame, which read_frame never
+                // returns, makes the dispatch thread say so: the sender fails now and not at its timeout, and this
+                // thread never writes.
+                {
+                    auto const lk = std::lock_guard{dispatch_mu_};
+                    if (dispatch_queue_max_count_ > 0U && dispatch_queue_.size() >= dispatch_queue_max_count_)
+                    {
+                        healthy_.store(false);
+                        LOG_WARNING("ipc: dispatch queue flooded; marking channel unhealthy");
+                        break;
+                    }
+                    dispatch_queue_.emplace_back(*routing.id, std::string{});
+                }
+                dispatch_cv_.notify_one();
+            }
             continue;
         }
         auto const id = extract_uint64(*obj, "id").value_or(0U);
         auto const reply_to = extract_uint64(*obj, "reply_to");
+        auto const is_failure_notice = reply_to.has_value() && reply_is_failure_notice(*obj);
+        // Whoever gets the frame parses it again, and two trees of one frame need twice its memory (ADR-0910).
+        obj = nullptr;
+        parsed = canonicaljson::ParseResult{};
 
         if (reply_to.has_value())
         {
@@ -728,7 +750,7 @@ auto IpcChannel::reader_loop() -> void
                 {
                     // A reply that says the peer could not send the answer releases the waiter
                     // with no response, as a timeout would, but now (F-23).
-                    if (!reply_is_failure_notice(*obj))
+                    if (!is_failure_notice)
                     {
                         it->second->response = std::move(*frame);
                     }
@@ -794,6 +816,11 @@ auto IpcChannel::dispatcher_loop() -> void
             item = std::move(dispatch_queue_.front());
             dispatch_queue_.pop_front();
             dispatch_queue_bytes_ -= static_cast<std::uint64_t>(item.second.size());
+        }
+        if (item.second.empty())
+        {
+            send_response(item.first, failed_response_body);
+            continue;
         }
         // Invoked outside dispatch_mu_ so a long-running handler never blocks
         // the reader thread from queuing further request frames.

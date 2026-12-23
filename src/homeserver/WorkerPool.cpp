@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/IpcAuthKey.hpp"
 #include "merovingian/crypto/MasterKey.hpp"
@@ -451,7 +452,8 @@ namespace
         }
         if (type == "edu_ingest")
         {
-            return R"({"type":"edu_ingest_result","status":"rejected_invalid","reason":"main at per-channel in-flight cap"})";
+            // Not a rejection: the worker would answer 200, and a room key would be lost (ADR-0910).
+            return R"({"type":"edu_ingest_result","status":"memory_unavailable","reason":"main at per-channel in-flight cap"})";
         }
         if (type == "membership_template_ingest")
         {
@@ -538,6 +540,9 @@ namespace
             break;
         case federation::EduDispositionStatus::dropped_unknown_type:
             status_str = "dropped_unknown_type";
+            break;
+        case federation::EduDispositionStatus::memory_unavailable:
+            status_str = "memory_unavailable";
             break;
         }
         auto body = std::string{R"({"type":"edu_ingest_result","status":)"};
@@ -1097,11 +1102,20 @@ auto handle_edu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     // recipient's device without the key it needs to decrypt the
     // corresponding room event, with no error surfaced anywhere — the
     // transaction is still ack'd 200 to the sending server either way.
+    // Each step below parses the EDU. If one is refused for the memory that others hold (ADR-0910), the worker is told
+    // so, whatever the step made of it, and the sender of the transaction tries again.
+    auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
+    auto const answer = [refusals_before](federation::EduDispositionResult disposition) {
+        if (core::ParseMemoryGate::refusals_on_this_thread() != refusals_before)
+        {
+            disposition = {federation::EduDispositionStatus::memory_unavailable, "no memory to read the EDU now"};
+        }
+        return serialize_edu_ingest_result(disposition);
+    };
     auto const envelope = deserialize_edu_ingest(request_json);
     if (!envelope.has_value())
     {
-        return serialize_edu_ingest_result(
-            {federation::EduDispositionStatus::rejected_invalid, "edu_ingest envelope failed to parse"});
+        return answer({federation::EduDispositionStatus::rejected_invalid, "edu_ingest envelope failed to parse"});
     }
     // F-74 (ADR-0395): hash before taking the runtime lock; the digest is of the bytes the worker relayed.
     auto const digest = federation::edu_relay_digest(envelope->edu_type, envelope->content_json);
@@ -1120,8 +1134,8 @@ auto handle_edu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
             LOG_WARNING("edu_ingest refused: no matching live verified parent, or the EDU is not in its body "
                         "(or was already relayed); origin=" +
                         envelope->origin + " edu_type=" + envelope->edu_type);
-            return serialize_edu_ingest_result({federation::EduDispositionStatus::rejected_invalid,
-                                                "edu_ingest has no matching live verified parent"});
+            return answer({federation::EduDispositionStatus::rejected_invalid,
+                           "edu_ingest has no matching live verified parent"});
         }
         // F-21: the origin is the one main authenticated for this request (checked just above), so the admin's
         // policy rule is applied to it here: a rule added while the request was in flight still holds.
@@ -1140,7 +1154,7 @@ auto handle_edu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
             result.reason = "edu_sink not wired";
         }
     }
-    return serialize_edu_ingest_result(result);
+    return answer(std::move(result));
 }
 
 auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json) -> std::string
@@ -1820,8 +1834,17 @@ auto WorkerPool::handle(LocalHttpRequest const& request, std::string_view room_i
     // Ordinary/unsigned requests must not acquire an EDU-authorizing context.
     auto const verified_origin = request.sig_verified ? std::string_view{request.verified_origin} : std::string_view{};
     // F-74 (ADR-0395): the EDUs of the body main authenticated, so a relay can be bound to them.
-    auto edu_digests = verified_send_edu_digests(
-        request, std::max<std::uint32_t>(1U, runtime_.config.security().federation.max_transaction_edus));
+    auto edu_digests = std::vector<std::string>{};
+    try
+    {
+        edu_digests = verified_send_edu_digests(
+            request, std::max<std::uint32_t>(1U, runtime_.config.security().federation.max_transaction_edus));
+    }
+    catch (std::runtime_error const&)
+    {
+        // extract_transaction_edus had no memory to read the body (ADR-0910): the sender tries again.
+        return {503U, R"({"errcode":"M_UNAVAILABLE","error":"the server is busy with other large requests"})"};
+    }
     // GHSA-3p5v-vrg8-f545 (ADR-0595): the one claim or key/profile query relay this verified request may cause.
     auto relay_digests = verified_origin.empty()
                              ? std::vector<std::string>{}

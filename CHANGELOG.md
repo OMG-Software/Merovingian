@@ -71,6 +71,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A JSON document with more than 2^23 values is refused before memory is taken for it: a 64 MiB `send_join` answer of
+  tiny values took 2.1 GB, and three joins killed a server with 4 GiB (ADR-0908).
+* JSON documents that take much memory share 896 MiB for each process. A federation request that finds no room gets 503
+  and can be sent again; ordinary requests never need the budget (ADR-0910).
+* A federation request that this server cannot sign is no longer sent with an empty signature (ADR-0910).
+* A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
+  server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers
   each make a fixed number of database commits; one request could stop the server for a minute (ADR-0921).
 * One `PUT /room_keys/keys` or `PUT /room_keys/keys/{roomId}` holds at most 5,000 sessions, else `413 M_TOO_LARGE`

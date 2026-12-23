@@ -24,6 +24,8 @@ namespace merovingian::canonicaljson
 // serialized with a correct, shortest round-tripping representation) because
 // this is also used for ordinary, never-signed JSON responses that
 // legitimately contain floats (e.g. the m.tag `order` field, account data).
+// A tree holding a SerializedJson fails with serialized_json_not_allowed: its
+// text is not canonicalised, and this output is also stored and compared.
 [[nodiscard]] auto serialize_canonical(Value const& value) -> SerializeResult;
 // Signing/hashing-path serialization. Identical to serialize_canonical
 // except a Value tree containing any double fails closed with
@@ -33,5 +35,9 @@ namespace merovingian::canonicaljson
 // EventSigner.cpp, EventId.cpp, and any other code producing bytes that
 // will be hashed or Ed25519-signed.
 [[nodiscard]] auto serialize_canonical_strict(Value const& value) -> SerializeResult;
+// The body of a response, and nothing else. Identical to serialize_canonical,
+// except that a SerializedJson is written out byte for byte. The result is
+// valid JSON but not canonical, so it must never be hashed or signed.
+[[nodiscard]] auto serialize_response(Value const& value) -> SerializeResult;
 
 } // namespace merovingian::canonicaljson

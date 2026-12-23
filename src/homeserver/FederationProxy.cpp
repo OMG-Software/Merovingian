@@ -3,6 +3,7 @@
 
 #include "merovingian/homeserver/FederationProxy.hpp"
 
+#include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/core/Utf8.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
@@ -218,6 +219,9 @@ auto FederationProxy::handle(LocalHttpRequest const& request) -> LocalHttpRespon
         return handle_federation_http_request(runtime_, verified_request);
     }
 
+    // The routing below reads the rooms of a transaction from its body. When a parse is refused for the memory that
+    // others hold (ADR-0910), no room is found, and a worker with a stale copy of one could be chosen.
+    auto const refusals_before_routing = core::ParseMemoryGate::refusals_on_this_thread();
     if (federation_request_should_bypass_worker(verified_request))
     {
         observability::log_diagnostic("federation_proxy", "federation_proxy.bypass_worker",
@@ -253,6 +257,10 @@ auto FederationProxy::handle(LocalHttpRequest const& request) -> LocalHttpRespon
                 failed ? observability::LogEventSeverity::warning : observability::LogEventSeverity::debug);
             return handle_federation_http_request(runtime_, verified_request);
         }
+    }
+    if (core::ParseMemoryGate::refusals_on_this_thread() != refusals_before_routing)
+    {
+        return {503U, matrix_error("M_UNAVAILABLE", "the server is busy with other large requests; try again later")};
     }
     // The policy server is asked now, not earlier, so a request main answers itself is asked about once, by
     // handle_federation_http_request. The rule is read again: it may have changed since the check above.

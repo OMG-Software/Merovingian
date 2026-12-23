@@ -9,6 +9,8 @@
 // delivery, request/response pairing, and graceful shutdown.
 
 #include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/crypto/IpcAuthKey.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
@@ -2017,5 +2019,102 @@ SCENARIO("A frame that cannot be written ends the channel", "[ipc][channel][c44]
                 CHECK(pair.server->healthy());
             }
         }
+    }
+}
+
+// ADR-0910: a frame that takes much memory to read needs a permit. Without one the frame cannot be read, and its sender
+// used to wait out its whole timeout.
+SCENARIO("A request frame that cannot be read for want of memory fails its sender at once",
+         "[ipc][channel][memory-gate][request_response]")
+{
+    GIVEN("a channel pair, a request of 6 MiB, and other documents that hold the whole parse memory")
+    {
+        auto pair = make_channel_pair();
+        auto handled = std::atomic<std::size_t>{0U};
+        pair.server->set_request_handler([&pair, &handled](std::uint64_t id, std::string /*json*/) {
+            ++handled;
+            pair.server->send_response(id, R"({"type":"reply","ok":true})");
+        });
+        pair.server->start();
+        pair.client->start();
+        auto const large = R"({"type":"big","pad":")" + std::string(std::size_t{6U} * 1024U * 1024U, 'x') + R"("})";
+        auto others =
+            merovingian::core::ParseMemoryGate::process_wide().try_acquire(merovingian::core::parse_memory_budget);
+        REQUIRE(others.has_value());
+
+        WHEN("the client sends the large request with a long timeout")
+        {
+            auto first = std::async(std::launch::async, [&] {
+                return pair.client->send_request(large, std::chrono::seconds{60});
+            });
+            auto const released = first.wait_for(std::chrono::seconds{30}) == std::future_status::ready;
+
+            THEN("it fails long before its timeout and no handler sees it")
+            {
+                REQUIRE(released);
+                CHECK_FALSE(first.get().has_value());
+                CHECK(handled.load() == 0U);
+            }
+            AND_THEN("the channel is healthy, serves a small request meanwhile, and the large one when memory is free")
+            {
+                REQUIRE(released);
+                CHECK(pair.client->healthy());
+                CHECK(pair.server->healthy());
+                CHECK(pair.client->send_request(R"({"type":"ping"})", std::chrono::seconds{30}).has_value());
+                others.reset();
+                CHECK(pair.client->send_request(large, std::chrono::seconds{30}).has_value());
+                CHECK(handled.load() == 2U);
+            }
+        }
+
+        pair.server->stop();
+        pair.client->stop();
+    }
+}
+
+// Whoever gets a frame parses it again. If the reader still held its own tree then, one frame would take two permits.
+SCENARIO("A frame's permit is given back before its handler or its waiter gets the frame",
+         "[ipc][channel][memory-gate]")
+{
+    GIVEN("a channel pair whose handler notes the parse memory held when it is called, and answers with a costly frame")
+    {
+        // 300,000 values cost 26 MiB, and the tree takes long enough to free that a reader which kept it is caught.
+        auto values = std::string{"0"};
+        for (auto index = 0U; index < 300000U; ++index)
+        {
+            values += ",0";
+        }
+        auto const costly = R"({"type":"big","values":[)" + values + "]}";
+        auto const& gate = merovingian::core::ParseMemoryGate::process_wide();
+        auto pair = make_channel_pair();
+        auto most_at_handler = std::atomic<std::uint64_t>{0U};
+        pair.server->set_request_handler([&](std::uint64_t id, std::string /*json*/) {
+            most_at_handler = std::max(most_at_handler.load(), gate.held_bytes());
+            pair.server->send_response(id, costly);
+        });
+        pair.server->start();
+        pair.client->start();
+
+        WHEN("eight costly requests are sent one after the other")
+        {
+            auto answered = 0U;
+            auto most_at_waiter = std::uint64_t{0U};
+            for (auto round = 0U; round < 8U; ++round)
+            {
+                auto const reply = pair.client->send_request(costly, std::chrono::seconds{30});
+                most_at_waiter = std::max(most_at_waiter, gate.held_bytes());
+                answered += reply.has_value() ? 1U : 0U;
+            }
+
+            THEN("neither the handler nor the waiter ever finds a permit held")
+            {
+                CHECK(answered == 8U);
+                CHECK(most_at_handler.load() == 0U);
+                CHECK(most_at_waiter == 0U);
+            }
+        }
+
+        pair.server->stop();
+        pair.client->stop();
     }
 }
