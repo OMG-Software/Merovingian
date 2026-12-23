@@ -295,6 +295,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   a new test checks that a worker started with its hardening off logs that at CRITICAL itself (ADR-0894).
 * The CASA shape check now refuses an exception whose owner's-agreement cell names no ADR file in `docs/adr/`, so a
   green check means each owner agreement is on file. The worker-log test now fails if the worker hangs.
+* The federation worker tests now check that each config file write succeeded, and the worker-log test removes its
+  scratch directory.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 

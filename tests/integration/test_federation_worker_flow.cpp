@@ -200,6 +200,9 @@ auto write_file(std::filesystem::path const& path, std::string_view content) -> 
     auto stream = std::ofstream{path, std::ios::binary};
     REQUIRE(stream.is_open());
     stream << content;
+    // A short or failed write would leave a partial file for the worker to read (docs/testing-standards.md).
+    stream.close();
+    REQUIRE_FALSE(stream.fail());
 }
 
 [[nodiscard]] auto make_federation_worker_config(std::filesystem::path const& tmp) -> Config
@@ -965,6 +968,7 @@ SCENARIO("A federation worker started with its hardening off logs that at CRITIC
         // A unique name, never a fixed one, in the shared temporary directory (docs/testing-standards.md).
         auto const tmp_dir = merovingian::tests::unique_temporary_path("merovingian-fed-worker-critical", "");
         std::filesystem::create_directories(tmp_dir);
+        auto const cleanup = Fed10TempDirectory{tmp_dir};
         auto config = make_federation_worker_config(tmp_dir);
         REQUIRE_FALSE(config.federation_worker().apply_hardening);
         auto const config_path = tmp_dir / "merovingian.conf";
