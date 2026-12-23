@@ -23,6 +23,7 @@ Spec authority:
 | `SlidingSyncRequestLookups.cpp` | `SlidingSyncRequestLookups`: one per sliding sync request, learns the caller's joined, invited, knocked and departed rooms (own membership rows; `include_departed_rooms` decides which departed ones a list holds, ADR-0867), encryption and room type (state index), `m.direct`, favourites and read markers (the user's own receipt rows per room, through the receipt index, ADR-0737), and the `by_recency`/`by_name` keys per room (ADR-0666; `recency` reads at most 1000 rows and 128 KiB of their JSON, ADR-0655), each once; every list and `build_room_response` reads it (ADR-0665) |
 | `SlidingSyncRoomList.cpp` | Builds the ordered room list for a sliding sync response |
 | `SlidingSyncRoomBuilder.cpp` | Constructs per-room response data (timeline, state, heroes) |
+| `AccountDataEvent.cpp` | `AccountDataEvent`, a row of account data copied as text, and `account_data_event_json`, its JSON with the content as text; shared by `/sync`, sliding sync and `/initialSync` (ADR-0932) |
 | `SlidingSyncExtensions.cpp` | MSC4186 extensions (to_device, e2ee, account_data, typing, receipts) |
 | `RoomAccess.cpp` | `room_access_for()`: classifies a user's current membership of a room as joined / invited / none; `room_access_index()`: the same answer for all of a user's rooms in one pass |
 | `ReceiptVisibility.cpp` | `receipt_visible_to()`: the one rule deciding which viewers may see a stored receipt |
@@ -155,7 +156,9 @@ Lists also hold knocked, kicked and banned rooms, and left rooms the connection 
 ADR-0867). Their sort keys come from the membership row (`recency`), their name key is empty, a departed room counts as
 encrypted only if the encryption event predates the departure (`room_state_event_id` over the access from the user's own row, never a walk of the room's rows), and they are never passed to `build_room_response`: a
 knock is sent its stripped state, a departure `build_departed_room_response` (state as of the departure, the user's own
-membership events, never anything later, its timeline the newest `timeline_limit` of them), each once per membership
+membership events, never anything later, its timeline the newest `timeline_limit` of them; the state's types and
+keys come from `state_entries_after`, and only an event it uses is parsed, because a room's state has no byte limit),
+each once per membership
 change under `membership:<room_id>`, recorded at the membership row's own stream ordering as an invite's is; the response
 and the long-poll wake check both ask `sliding_membership_already_sent`. A knock's filters and name key read the stripped state it is sent: the invite record
 when it has one, else, for a room this server holds, the room's current state (`stripped_summary_event`). `rooms_seen`
@@ -198,7 +201,8 @@ covers a room new to the connection (ADR-0493). With no history it falls back to
 the scope through a hash set, never a scan per row. Room account data outside the scope does not wake a long poll. The
 floor a row is sent from is `account_data_floor_for` (`ExtensionScope.hpp`), which the long-poll check reads too, so
 turning the extension on or a room entering its scope answers a poll at once with what predates `pos`, and such a
-response sets `sent_on_scope_entry` and takes a `pos` page (ADR-0869).
+response sets `sent_on_scope_entry` and takes a `pos` page (ADR-0869). The extension only copies the rows
+(`AccountDataEvent`); the handler makes their JSON after it has let `runtime.mutex` go (ADR-0932).
 
 The receipts extension (MSC4551) sends a room entering its scope for the first time its initial receipts: the user's
 own and every user's on the events of its timeline in this response (`ExtensionScopeSource::timeline_event_ids`), and

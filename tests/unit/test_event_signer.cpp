@@ -8,6 +8,7 @@
 
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/crypto/Ed25519Provider.hpp"
@@ -29,6 +30,7 @@
 
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace
@@ -535,6 +537,43 @@ SCENARIO("attach_event_signature fails when the key ID has an empty server_name"
             THEN("attachment fails — empty server_name is invalid")
             {
                 REQUIRE(result.error != merovingian::canonicaljson::CanonicalJsonError::none);
+            }
+        }
+    }
+}
+
+SCENARIO("attach_event_signature refuses an event whose signatures are serialised text",
+         "[events][event-signer][attach-signature][error][adr-0909]")
+{
+    GIVEN("events that hold another server's signatures, or this server's, as serialised text")
+    {
+        REQUIRE(sodium_ready());
+        auto const key_id = merovingian::events::SigningKeyId{"example.org", "ed25519:auto"};
+        auto const text = [](std::string_view json) {
+            auto value = merovingian::canonicaljson::SerializedJson::from_text(std::string{json});
+            REQUIRE(value.has_value());
+            return merovingian::canonicaljson::Value{std::move(*value)};
+        };
+        auto const event_with = [](merovingian::canonicaljson::Value signatures) {
+            auto members = merovingian::canonicaljson::Object{};
+            members.push_back(merovingian::canonicaljson::make_member("signatures", std::move(signatures)));
+            return merovingian::canonicaljson::Value{std::move(members)};
+        };
+        auto nested = merovingian::canonicaljson::Object{};
+        nested.push_back(merovingian::canonicaljson::make_member("example.org", text(R"({"ed25519:old":"AAAA"})")));
+        auto const all_text = event_with(text(R"({"other.org":{"ed25519:1":"AAAA"}})"));
+        auto const server_text = event_with(merovingian::canonicaljson::Value{std::move(nested)});
+
+        WHEN("a signature is attached")
+        {
+            auto const first = merovingian::events::attach_event_signature(all_text, key_id, valid_sig_b64());
+            auto const second = merovingian::events::attach_event_signature(server_text, key_id, valid_sig_b64());
+
+            THEN("it is refused, and the signatures in the text are not dropped in silence")
+            {
+                REQUIRE(first.error == merovingian::canonicaljson::CanonicalJsonError::serialized_json_not_allowed);
+                REQUIRE(second.error == merovingian::canonicaljson::CanonicalJsonError::serialized_json_not_allowed);
+                REQUIRE(first.output.empty());
             }
         }
     }

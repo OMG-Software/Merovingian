@@ -1,4 +1,5 @@
 sync_sources = files(
+  'AccountDataEvent.cpp',
   'BundledAggregations.cpp',
   'DeviceListDelta.cpp',
   'EventReadBudget.cpp',

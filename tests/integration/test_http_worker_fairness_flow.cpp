@@ -735,6 +735,67 @@ SCENARIO("A kept-alive connection is closed after the per-connection lifetime ca
     }
 }
 
+// ADR-0937: each piece the peer takes gives the next write its whole time-out again, but not the response its deadline.
+SCENARIO("A client that reads a large response slowly is cut off at the response's deadline",
+         "[homeserver][http][integration][response-write][security][adr-0937]")
+{
+    GIVEN("a listener that gives a response 200 ms, and a user whose first sync is 7.5 MB")
+    {
+        auto const config = base_config();
+        auto runtime_result = merovingian::homeserver::start_client_server(config);
+        REQUIRE(runtime_result.started);
+        auto runtime = std::move(runtime_result.runtime);
+        auto const token = access_token_for(runtime, "alice");
+        for (auto index = 0; index < 30; ++index)
+        {
+            auto const target =
+                "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/org.pad" + std::to_string(index);
+            REQUIRE(merovingian::homeserver::handle_client_server_request(
+                        runtime, {"PUT", target, token, R"({"k":")" + std::string(250000U, 'x') + "\"}"})
+                        .response.status == 200U);
+        }
+        auto const request = "GET /_matrix/client/v3/sync?timeout=0 HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+                             token + "\r\n\r\n";
+        constexpr auto body_bytes = std::size_t{7500000U};
+        // Reads to the end, `pause` after each 64 KiB, and returns how much came.
+        auto const read_all = [&](std::uint16_t port, std::chrono::milliseconds pause) {
+            auto socket = connect_main(port);
+            REQUIRE(send_all(socket.fd(), request));
+            auto buffer = std::vector<char>(64U * 1024U);
+            auto received = std::size_t{0U};
+            for (auto count = ::recv(socket.fd(), buffer.data(), buffer.size(), 0); count > 0;
+                 count = ::recv(socket.fd(), buffer.data(), buffer.size(), 0))
+            {
+                received += static_cast<std::size_t>(count);
+                std::this_thread::sleep_for(pause);
+                if (received > body_bytes)
+                {
+                    // All of it is there, and a connection that is kept does not end.
+                    break;
+                }
+            }
+            return received;
+        };
+
+        WHEN("a client reads it with pauses, once within the deadline and once not")
+        {
+            auto ordinary = Listener{runtime, HttpServeTuning{}};
+            auto const in_time = read_all(ordinary.port(), 20ms);
+            auto tuning = HttpServeTuning{};
+            tuning.response_write_grace = 200ms;
+            tuning.response_min_bytes_per_second = 1024U * 1024U * 1024U;
+            auto strict = Listener{runtime, tuning};
+            auto const too_late = read_all(strict.port(), 20ms);
+
+            THEN("the response is whole in time, and ends early past the deadline though the client still reads")
+            {
+                REQUIRE(in_time > body_bytes);
+                REQUIRE(too_late < body_bytes);
+            }
+        }
+    }
+}
+
 SCENARIO("One client's stalled request holds only its own share of the workers; a trusted proxy is exempt",
          "[http-1][homeserver][http][integration][security]")
 {

@@ -1234,6 +1234,11 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
     {
         add_change(plan, "server.client_api.max_key_backup_versions_per_user");
     }
+    if (current.server().client_api.max_key_backup_bytes_per_user !=
+        next.server().client_api.max_key_backup_bytes_per_user)
+    {
+        add_change(plan, "server.client_api.max_key_backup_bytes_per_user");
+    }
     // Per-user stored data caps: filters, push rules and account data.
     if (current.server().client_api.max_filters_per_user != next.server().client_api.max_filters_per_user)
     {
@@ -1248,6 +1253,11 @@ auto build_reload_plan(Config const& current, Config const& next) -> ReloadPlan
         next.server().client_api.max_room_account_data_per_room)
     {
         add_change(plan, "server.client_api.max_room_account_data_per_room");
+    }
+    if (current.server().client_api.max_account_data_bytes_per_user !=
+        next.server().client_api.max_account_data_bytes_per_user)
+    {
+        add_change(plan, "server.client_api.max_account_data_bytes_per_user");
     }
     if (current.server().client_api.max_push_rules_per_user != next.server().client_api.max_push_rules_per_user)
     {

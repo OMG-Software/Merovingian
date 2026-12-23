@@ -275,7 +275,8 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `M_INVALID_PARAM`, never a 404. `GET /event_auth/{roomId}/{eventId}` returns the closure of the
    event's `auth_events` (not the event), behind the same origin-in-room gate as the other reads
    (rule 7). A chain longer than `max_event_auth_chain_events` is refused with 502 `M_TOO_LARGE`,
-   never answered with part of it (ADR-0284). The media download answers content too large to serve
+   never answered with part of it (ADR-0284). The same goes for a chain over `max_state_answer_event_bytes`
+   (ADR-0935). The media download answers content too large to serve
    with 502 `M_TOO_LARGE`; only the thumbnail has 413. `query/directory` has no room ID, so a worker
    relays it to main (`directory_query_ingest`).
 
@@ -325,7 +326,11 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    naming an event the store lacks or a rejected one. Never rebuild state from `prev_events` and `depth`: depth is the sender's, and a rejected state event
    with the largest depth would win its key. A cost that grows with the room's history is the defect; the cost is at most
    two group chains and the size of the state (`StateAtEvent::events_parsed`). The auth chain of `/state` and `/state_ids` is
-   at most `max_state_auth_chain_events` (65536) and a longer one is 502 `M_TOO_LARGE`, never cut (ADR-0364). The
+   at most `max_state_auth_chain_events` (65536) and a longer one is 502 `M_TOO_LARGE`, never cut (ADR-0364).
+   An answer that carries events (`/state`, `/event_auth`) holds at most `max_state_answer_event_bytes` (64 MiB) of stored
+   JSON over all its lists. The sum is taken from the stored sizes before any event is parsed, and more is refused in the
+   same way (ADR-0935). Then each event is parsed, written into a `canonicaljson::SerializedArrayWriter` and freed before
+   the next: never collect parsed events. The
    functions hold no static state, take no lock and return owned data; the caller guards the store. Read current state
    with `find_current_state_event_id` and `for_each_room_state_row`, never a scan of `store.state` (ADR-0344).
 

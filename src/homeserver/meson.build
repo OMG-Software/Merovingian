@@ -1,6 +1,7 @@
 homeserver_sources = files(
   'AppserviceDelivery.cpp',
   'AppserviceEphemeral.cpp',
+  'AnswerMemory.cpp',
   'AuthService.cpp',
   'ClientOutboundProxy.cpp',
   'ClientServerRuntime.cpp',
@@ -70,6 +71,8 @@ homeserver_sources = files(
   'RoomPower.cpp',
   'RoomPowerJudge.cpp',
   'StateContentCheck.cpp',
+  'StateEventRefs.cpp',
+  'StateEventRendering.cpp',
   'RoomResidency.cpp',
   'InvitePermission.cpp',
   'MutualRoomsToken.cpp',

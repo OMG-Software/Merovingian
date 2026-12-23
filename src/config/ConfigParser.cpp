@@ -226,6 +226,13 @@ namespace
                 add_parse_finding(findings, std::string{key}, "expected unsigned integer");
             }
         }
+        else if (key == "server.client_api.max_key_backup_bytes_per_user")
+        {
+            if (!parse_u32_value(value, server.client_api.max_key_backup_bytes_per_user))
+            {
+                add_parse_finding(findings, std::string{key}, "expected unsigned integer");
+            }
+        }
         // Per-user stored data caps: filters, account data and push rules.
         else if (key == "server.client_api.max_filters_per_user")
         {
@@ -244,6 +251,13 @@ namespace
         else if (key == "server.client_api.max_room_account_data_per_room")
         {
             if (!parse_u32_value(value, server.client_api.max_room_account_data_per_room))
+            {
+                add_parse_finding(findings, std::string{key}, "expected unsigned integer");
+            }
+        }
+        else if (key == "server.client_api.max_account_data_bytes_per_user")
+        {
+            if (!parse_u32_value(value, server.client_api.max_account_data_bytes_per_user))
             {
                 add_parse_finding(findings, std::string{key}, "expected unsigned integer");
             }

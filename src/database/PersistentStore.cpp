@@ -1494,6 +1494,7 @@ namespace
             digest.sum[index] += limbs[index];
         }
         ++digest.count;
+        digest.bytes += key_backup_session_bytes(session);
     }
 
     auto digest_remove(KeyBackupDigest& digest, PersistentKeyBackupSession const& session) -> void
@@ -1504,6 +1505,7 @@ namespace
             digest.sum[index] -= limbs[index];
         }
         --digest.count;
+        digest.bytes -= key_backup_session_bytes(session);
     }
 
     // The digest of a version computed from its rows (through the version index while it is in step).
@@ -1518,6 +1520,22 @@ namespace
             digest_add(digest, store.key_backup_sessions[position]);
         }
         return digest;
+    }
+
+    // The digest of a version for a reader: the stored one while its count is the version's session count, else
+    // computed from the rows, without storing the result (ADR-0673).
+    [[nodiscard]] auto read_backup_digest(PersistentStore const& store, std::string_view user_id,
+                                          std::string_view version) -> KeyBackupDigest
+    {
+        auto const key = backup_digest_key(user_id, version);
+        auto const stored = store.key_backup_digests.find(key);
+        if (store.key_backup_version_session_index.in_step(store.key_backup_sessions.size()) &&
+            stored != store.key_backup_digests.end() &&
+            stored->second.count == store.key_backup_version_session_index.count(key))
+        {
+            return stored->second;
+        }
+        return recompute_backup_digest(store, user_id, version);
     }
 
     // The stored digest of a version, healed first when it is not in step with the rows. Called by a writer BEFORE it
@@ -1545,6 +1563,12 @@ namespace
     }
 
 } // namespace
+
+auto key_backup_session_bytes(PersistentKeyBackupSession const& session) noexcept -> std::uint64_t
+{
+    return canonicaljson::json_string_bytes(session.room_id) + canonicaljson::json_string_bytes(session.session_id) +
+           session.json.size();
+}
 
 auto rebuild_key_indexes(PersistentStore& store) -> void
 {
@@ -6361,6 +6385,16 @@ auto count_user_key_backup_sessions(PersistentStore const& store, std::string_vi
     return total;
 }
 
+auto user_key_backup_bytes(PersistentStore const& store, std::string_view user_id) -> std::uint64_t
+{
+    auto total = std::uint64_t{0U};
+    for (auto const position : backup_version_positions(store, user_id))
+    {
+        total += read_backup_digest(store, user_id, store.key_backup_versions[position].version).bytes;
+    }
+    return total;
+}
+
 auto find_key_backup_session(PersistentStore const& store, std::string_view user_id, std::string_view version,
                              std::string_view room_id, std::string_view session_id) -> PersistentKeyBackupSession const*
 {
@@ -6371,19 +6405,7 @@ auto find_key_backup_session(PersistentStore const& store, std::string_view user
 auto key_backup_content_digest(PersistentStore const& store, std::string_view user_id, std::string_view version)
     -> std::string
 {
-    auto digest = KeyBackupDigest{};
-    auto const key = backup_digest_key(user_id, version);
-    auto const stored = store.key_backup_digests.find(key);
-    if (store.key_backup_version_session_index.in_step(store.key_backup_sessions.size()) &&
-        stored != store.key_backup_digests.end() &&
-        stored->second.count == store.key_backup_version_session_index.count(key))
-    {
-        digest = stored->second;
-    }
-    else
-    {
-        digest = recompute_backup_digest(store, user_id, version);
-    }
+    auto const digest = read_backup_digest(store, user_id, version);
     auto bytes = std::string(sizeof(digest.count) + sizeof(digest.sum), '\0');
     std::memcpy(bytes.data(), &digest.count, sizeof(digest.count));
     std::memcpy(bytes.data() + sizeof(digest.count), digest.sum.data(), sizeof(digest.sum));
@@ -7862,6 +7884,12 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
     return store.account_data[*position].content_json;
 }
 
+auto account_data_row_bytes(PersistentAccountData const& row) noexcept -> std::uint64_t
+{
+    return canonicaljson::json_string_bytes(row.room_id) + canonicaljson::json_string_bytes(row.event_type) +
+           row.content_json.size();
+}
+
 [[nodiscard]] auto store_account_data(PersistentStore& store, PersistentAccountData data) -> bool
 {
     if (data.user_id.empty() || data.event_type.empty() || data.content_json.size() > max_account_data_row_bytes)
@@ -7887,17 +7915,20 @@ namespace
 {
 
     // Stores `data` unless the user already holds `max_types` other types in the row's scope
-    // (global when room_id is empty, otherwise that one room). One pass over the in-memory rows
-    // both counts the types and finds the row to update, because the PUT paths run under
-    // runtime.mutex. A refusal writes nothing and allocates no sync stream position.
+    // (global when room_id is empty, otherwise that one room), or it grows the user's rows of every
+    // scope past `max_user_bytes`. One pass over the user's in-memory rows counts the types, sums the
+    // bytes and finds the row to update, because the PUT paths run under runtime.mutex. A refusal
+    // writes nothing and allocates no sync stream position.
     [[nodiscard]] auto store_account_data_within_scope_cap(PersistentStore& store, PersistentAccountData data,
-                                                           std::size_t max_types) -> CappedAccountDataStore
+                                                           std::size_t max_types, std::uint64_t max_user_bytes)
+        -> CappedAccountDataStore
     {
         if (data.content_json.size() > max_account_data_row_bytes)
         {
             return CappedAccountDataStore::too_large;
         }
         auto held_types = std::size_t{0U};
+        auto other_rows_bytes = std::uint64_t{0U};
         auto existing = std::optional<std::size_t>{};
         ensure_account_data_index(store);
         if (auto const* positions = indexed_account_data_positions(store, data.user_id); positions != nullptr)
@@ -7906,20 +7937,27 @@ namespace
             for (auto const index : *positions)
             {
                 auto const& row = store.account_data[index];
-                if (row.room_id != data.room_id)
-                {
-                    continue;
-                }
-                ++held_types;
-                if (row.event_type == data.event_type)
+                auto const in_scope = row.room_id == data.room_id;
+                held_types += in_scope ? 1U : 0U;
+                if (in_scope && row.event_type == data.event_type)
                 {
                     existing = index;
+                    continue;
                 }
+                other_rows_bytes += account_data_row_bytes(row);
             }
         }
         if (!existing.has_value() && held_types >= max_types)
         {
             return CappedAccountDataStore::over_cap;
+        }
+        // Only growth is refused, so a user already above the limit can still make rows smaller.
+        auto const new_bytes = account_data_row_bytes(data);
+        auto const old_bytes =
+            existing.has_value() ? account_data_row_bytes(store.account_data[*existing]) : std::uint64_t{0U};
+        if (new_bytes > old_bytes && other_rows_bytes + new_bytes > max_user_bytes)
+        {
+            return CappedAccountDataStore::over_bytes;
         }
         if (!persist_account_data_row(store, data))
         {
@@ -7939,23 +7977,36 @@ namespace
 } // namespace
 
 [[nodiscard]] auto store_global_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                        std::size_t max_global_types) -> CappedAccountDataStore
+                                                        std::size_t max_global_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore
 {
     if (data.user_id.empty() || data.event_type.empty() || !data.room_id.empty())
     {
         return CappedAccountDataStore::failed;
     }
-    return store_account_data_within_scope_cap(store, std::move(data), max_global_types);
+    return store_account_data_within_scope_cap(store, std::move(data), max_global_types, max_user_bytes);
 }
 
 [[nodiscard]] auto store_room_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                      std::size_t max_room_types) -> CappedAccountDataStore
+                                                      std::size_t max_room_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore
 {
     if (data.user_id.empty() || data.event_type.empty() || data.room_id.empty())
     {
         return CappedAccountDataStore::failed;
     }
-    return store_account_data_within_scope_cap(store, std::move(data), max_room_types);
+    return store_account_data_within_scope_cap(store, std::move(data), max_room_types, max_user_bytes);
+}
+
+[[nodiscard]] auto store_account_data_within_bytes(PersistentStore& store, PersistentAccountData data,
+                                                   std::uint64_t max_user_bytes) -> CappedAccountDataStore
+{
+    if (data.user_id.empty() || data.event_type.empty())
+    {
+        return CappedAccountDataStore::failed;
+    }
+    return store_account_data_within_scope_cap(store, std::move(data), std::numeric_limits<std::size_t>::max(),
+                                               max_user_bytes);
 }
 
 namespace

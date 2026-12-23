@@ -156,6 +156,36 @@ SCENARIO("A thread can tell that it was refused while it did something else", "[
     }
 }
 
+SCENARIO("Each gate has its own threshold and its own budget", "[core][parse-memory][adr-0932]")
+{
+    GIVEN("a gate of 100 MiB that asks for a permit above 2 MiB, and the two gates of the process")
+    {
+        auto gate = merovingian::core::ParseMemoryGate{100U * mib, 2U * mib};
+        auto& answers = merovingian::core::ParseMemoryGate::for_answers();
+        auto& parser = merovingian::core::ParseMemoryGate::process_wide();
+
+        WHEN("documents of 2 MiB and of one byte more are admitted, and an answer takes the whole budget for answers")
+        {
+            auto const small = gate.try_acquire(2U * mib);
+            auto const metered = gate.try_acquire((2U * mib) + 1U);
+            auto const whole = answers.try_acquire(merovingian::core::answer_memory_budget);
+            auto const refused = answers.try_acquire(merovingian::core::unmetered_answer_cost + 1U);
+            auto const parsed = parser.try_acquire(17U * mib);
+
+            THEN("only the larger one is counted, and the parser's budget is not touched")
+            {
+                REQUIRE(small.has_value());
+                REQUIRE(small->held_bytes() == 0U);
+                REQUIRE(metered.has_value());
+                REQUIRE(gate.held_bytes() == (2U * mib) + 1U);
+                REQUIRE(whole.has_value());
+                REQUIRE_FALSE(refused.has_value());
+                REQUIRE(parsed.has_value());
+            }
+        }
+    }
+}
+
 SCENARIO("Threads that ask at once never hold more than the budget", "[core][parse-memory]")
 {
     GIVEN("a gate with room for three of eight documents")

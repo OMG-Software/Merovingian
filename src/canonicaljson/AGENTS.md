@@ -11,7 +11,8 @@ Spec authority: ../../docs/matrix-v1.19-spec/appendices.md#canonical-json
 | `ParseMemory.cpp` | What a tree takes of the process while it lives: its share of `core::ParseMemoryGate`, and giving a large tree's memory back (glibc) |
 | `ParseResult.cpp` | The tree, its `ParseMemory` and the error; assignment frees in the right order |
 | `Serializer.cpp` | Serialize `Value` tree to canonical JSON bytes (sorted keys, no insignificant whitespace) |
-| `SerializedJson.cpp` | Finished JSON text inside a response tree, proved valid by the only two ways to make one |
+| `SerializedArrayWriter.cpp` | One JSON array for a response as text, element by element, with one element's tree alive at a time |
+| `SerializedJson.cpp` | Finished JSON text inside a response tree, proved valid by each of the only ways to make one |
 | `Signable.cpp` | Wraps a JSON object for signing — removes `signatures` and `unsigned` before hashing |
 | `Value.cpp` | `Value` variant type: null, bool, integer, float, string, array, object, raw number, serialised JSON |
 | `yyjson_adapter.c` | Thin C adapter over yyjson for raw parse speed |
@@ -32,6 +33,8 @@ Spec authority: ../../docs/matrix-v1.19-spec/appendices.md#canonical-json
 - `serialize_response` is for response bodies only. It alone writes a `SerializedJson`, whose text is valid JSON but not
   canonical. Never hash, sign or store its output as canonical, never let another serialiser accept `SerializedJson`, and
   never add a way to make one from unchecked text (ADR-0909).
+- A response that carries many stored events adds each to a `SerializedArrayWriter` and frees its tree before the next.
+  An `Array` of trees costs 23 to 64 times their text.
 - The parser refuses a document past `max_values_for(size)` values, before it allocates for it (ADR-0908). Do not add a
   parse path that skips the limit or lets a caller raise it, and do not lower it: a valid 64 KiB event holds up to
   32,000 values.

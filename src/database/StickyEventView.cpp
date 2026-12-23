@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <chrono>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <variant>
@@ -29,21 +30,25 @@ auto sticky_clock_now_ms(PersistentStore const& store) -> std::int64_t
 auto attach_sticky_remaining(PersistentStore const& store, std::string_view event_id,
                              canonicaljson::Object& client_event) -> void
 {
+    if (auto const remaining = sticky_remaining_of(store, event_id); remaining.has_value())
+    {
+        attach_sticky_remaining(*remaining, client_event);
+    }
+}
+
+auto sticky_remaining_of(PersistentStore const& store, std::string_view event_id) -> std::optional<std::int64_t>
+{
     if (store.sticky_events.size() == 0U)
     {
-        return;
+        return std::nullopt;
     }
     auto const now_ms = sticky_clock_now_ms(store);
     auto const* row = store.sticky_events.find(event_id, now_ms);
-    if (row == nullptr)
-    {
-        return;
-    }
-    auto const remaining = events::sticky_remaining_ms(row->expires_at_ms, now_ms);
-    if (!remaining.has_value())
-    {
-        return;
-    }
+    return row == nullptr ? std::nullopt : events::sticky_remaining_ms(row->expires_at_ms, now_ms);
+}
+
+auto attach_sticky_remaining(std::int64_t remaining_ms, canonicaljson::Object& client_event) -> void
+{
     auto unsigned_object = canonicaljson::Object{};
     auto* unsigned_member = static_cast<canonicaljson::ObjectMember*>(nullptr);
     for (auto& member : client_event)
@@ -70,9 +75,9 @@ auto attach_sticky_remaining(PersistentStore const& store, std::string_view even
         }
     }
     unsigned_object.push_back(
-        canonicaljson::make_member(std::string{events::sticky_remaining_field}, canonicaljson::Value{*remaining}));
+        canonicaljson::make_member(std::string{events::sticky_remaining_field}, canonicaljson::Value{remaining_ms}));
     unsigned_object.push_back(canonicaljson::make_member(std::string{events::unstable_sticky_remaining_field},
-                                                         canonicaljson::Value{*remaining}));
+                                                         canonicaljson::Value{remaining_ms}));
     if (unsigned_member != nullptr)
     {
         unsigned_member->value = std::make_unique<canonicaljson::Value>(std::move(unsigned_object));

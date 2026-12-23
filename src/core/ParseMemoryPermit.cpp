@@ -35,4 +35,13 @@ auto ParseMemoryPermit::held_bytes() const noexcept -> std::uint64_t
     return m_held;
 }
 
+auto ParseMemoryPermit::shrink_to(std::uint64_t bytes) noexcept -> void
+{
+    if (bytes < m_held)
+    {
+        m_gate.release(m_held - bytes);
+        m_held = bytes;
+    }
+}
+
 } // namespace merovingian::core

@@ -80,6 +80,12 @@ inline constexpr auto default_missing_events_limit = std::size_t{10U};
 // so this server never serves a chain it would refuse to read.
 inline constexpr auto max_state_auth_chain_events = std::size_t{65536U};
 
+// The most stored event JSON one `/state` or `/event_auth` answer may carry, in bytes, over all its lists. A larger
+// answer is refused (`RoomReadStatus::too_large`) before any event is parsed, and never cut (ADR-0935). 64 MiB is the
+// default of `security.federation.join_response_max_size`, the cap of a `send_join` answer, which carries the same two
+// lists. `/state_ids` has no such limit: it carries IDs only.
+inline constexpr auto max_state_answer_event_bytes = std::size_t{64U * 1024U * 1024U};
+
 // The limits a read-path resolution of the state before an event runs under. Only the auth-chain
 // walk is tighter than ingestion's: the per-group and total state caps already bound the rest by the
 // size of the answer, never by the room's history.
@@ -101,7 +107,8 @@ inline constexpr auto max_state_auth_chain_events = std::size_t{65536U};
 // learns nothing about the event). The state is `state_before_event` -- the fully resolved
 // state prior to the changes the event itself induces (SS API §GET /state/{roomId}), as this server
 // recorded it -- and comes back in `pdus` with the transitive auth-event closure of that state in
-// `auth_chain`, at most `max_state_auth_chain_events` long (a longer one is `too_large`). An
+// `auth_chain`, at most `max_state_auth_chain_events` long, and both together at most
+// `max_state_answer_event_bytes` of stored JSON (anything longer is `too_large`). An
 // `at_event_id` that is empty, unknown, not in `room_id` or without recorded state is `not_found`:
 // there is deliberately no fallback to the room's current state or to a walk of the graph.
 [[nodiscard]] auto build_state_response(database::PersistentStore const& store, std::string_view room_id,
@@ -115,8 +122,9 @@ inline constexpr auto max_event_auth_chain_events = std::size_t{10000U};
 // Builds the response for `GET /_matrix/federation/v1/event_auth/{roomId}/{eventId}` (SS API
 // "Retrieving events": "Retrieves the complete auth chain for a given event"): `{auth_chain: [PDU]}`,
 // the full PDUs of every event reachable through `auth_events`, transitively, without the event
-// itself. `origin` must pass `origin_may_read_room` (checked first, so a stranger learns nothing
-// about the event). An `event_id` that is empty, unknown or not in `room_id` is `not_found`.
+// itself, at most `max_state_answer_event_bytes` of stored JSON (more is `too_large`).
+// `origin` must pass `origin_may_read_room` (checked first, so a stranger learns nothing about the event). An
+// `event_id` that is empty, unknown or not in `room_id` is `not_found`.
 [[nodiscard]] auto build_event_auth_response(database::PersistentStore const& store, std::string_view room_id,
                                              std::string_view event_id, std::string_view origin) -> RoomReadResult;
 

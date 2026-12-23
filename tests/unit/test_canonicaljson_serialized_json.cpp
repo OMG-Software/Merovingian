@@ -8,6 +8,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/RawNumber.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
 #include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Signable.hpp"
@@ -21,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -51,6 +53,7 @@ namespace canonicaljson = merovingian::canonicaljson;
 // The factories are the only way in: neither a string nor nothing makes one.
 static_assert(!std::is_default_constructible_v<canonicaljson::SerializedJson>);
 static_assert(!std::is_constructible_v<canonicaljson::SerializedJson, std::string>);
+static_assert(!std::is_constructible_v<canonicaljson::SerializedJson, canonicaljson::SerializedArrayWriter&>);
 static_assert(std::is_nothrow_move_constructible_v<canonicaljson::Value>);
 } // namespace
 
@@ -368,6 +371,111 @@ SCENARIO("A reader of the tree sees serialised JSON as none of the JSON types", 
                 REQUIRE(std::get_if<canonicaljson::Array>(&storage) == nullptr);
                 REQUIRE(std::get_if<canonicaljson::Object>(&storage) == nullptr);
                 REQUIRE(std::get_if<canonicaljson::RawNumber>(&storage) == nullptr);
+            }
+        }
+    }
+}
+
+SCENARIO("An array written element by element is the text of the same array", "[canonicaljson][serialized-json]")
+{
+    GIVEN("elements of each kind, one of them serialised JSON")
+    {
+        auto elements = canonicaljson::Array{};
+        elements.push_back(canonicaljson::Value{std::string{"a \"quoted\" \xC3\xA9\n"}});
+        elements.push_back(event_with("content", spliced(R"({"z":1, "a":[]})")));
+        elements.push_back(canonicaljson::Value{});
+        elements.push_back(canonicaljson::Value{canonicaljson::Array{}});
+
+        WHEN("they are written with no size to reserve, too small a one and a large one")
+        {
+            auto const reserve = GENERATE(std::size_t{0U}, std::size_t{3U}, std::size_t{4096U});
+            CAPTURE(reserve);
+            auto writer = canonicaljson::SerializedArrayWriter{reserve};
+            for (auto const& element : elements)
+            {
+                REQUIRE(writer.append(element));
+            }
+            auto const written = writer.size();
+            auto const array = writer.finish();
+            auto const expected = canonicaljson::serialize_response(canonicaljson::Value{elements}, reserve);
+
+            THEN("the text is what serialize_response makes of the array, and the writer starts again empty")
+            {
+                REQUIRE(written == elements.size());
+                REQUIRE(array.text() == expected.output);
+                REQUIRE(expected.output == canonicaljson::serialize_response(canonicaljson::Value{elements}).output);
+                REQUIRE(writer.size() == 0U);
+                REQUIRE(writer.finish().text() == "[]");
+            }
+        }
+    }
+
+    GIVEN("a writer that is given nothing")
+    {
+        auto writer = canonicaljson::SerializedArrayWriter{};
+
+        WHEN("it is finished")
+        {
+            auto const array = writer.finish();
+
+            THEN("the array is empty, and valid")
+            {
+                REQUIRE(array.text() == "[]");
+            }
+        }
+    }
+}
+
+SCENARIO("An element the serialiser refuses leaves no trace in the array", "[canonicaljson][serialized-json][security]")
+{
+    GIVEN("elements with no JSON text, before, between and after good ones")
+    {
+        auto duplicate = canonicaljson::Object{};
+        duplicate.push_back(canonicaljson::make_member("a", canonicaljson::Value{}));
+        duplicate.push_back(canonicaljson::make_member("a", canonicaljson::Value{}));
+        auto writer = canonicaljson::SerializedArrayWriter{};
+
+        WHEN("all are offered")
+        {
+            auto const bad_first = writer.append(canonicaljson::Value{std::string{"\xFF"}});
+            auto const good_first = writer.append(canonicaljson::Value{std::int64_t{1}});
+            // Refused late: the serialiser has written a part of this one when it meets the bad member.
+            auto const bad_middle = writer.append(event_with("z", canonicaljson::Value{std::string{"\xFF"}}));
+            auto const bad_duplicate = writer.append(canonicaljson::Value{std::move(duplicate)});
+            auto const good_last = writer.append(canonicaljson::Value{true});
+            auto const bad_last = writer.append(canonicaljson::Value{std::numeric_limits<double>::quiet_NaN()});
+            auto const written = writer.size();
+            auto const array = writer.finish();
+
+            THEN("each is reported, and the array holds the good ones only")
+            {
+                REQUIRE_FALSE(bad_first);
+                REQUIRE_FALSE(bad_middle);
+                REQUIRE_FALSE(bad_duplicate);
+                REQUIRE_FALSE(bad_last);
+                REQUIRE(good_first);
+                REQUIRE(good_last);
+                REQUIRE(written == 2U);
+                REQUIRE(array.text() == "[1,true]");
+            }
+        }
+    }
+
+    GIVEN("a written array as the content of an event")
+    {
+        auto writer = canonicaljson::SerializedArrayWriter{};
+        REQUIRE(writer.append(canonicaljson::Value{std::int64_t{1}}));
+        auto const event = event_with("content", canonicaljson::Value{writer.finish()});
+
+        WHEN("the serialisers whose output is stored, hashed or signed are given it")
+        {
+            auto const canonical = canonicaljson::serialize_canonical(event);
+            auto const strict = canonicaljson::serialize_canonical_strict(event);
+
+            THEN("each refuses it, as any other serialised JSON")
+            {
+                REQUIRE(canonical.error == canonicaljson::CanonicalJsonError::serialized_json_not_allowed);
+                REQUIRE(strict.error == canonicaljson::CanonicalJsonError::serialized_json_not_allowed);
             }
         }
     }

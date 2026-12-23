@@ -1367,6 +1367,10 @@ auto rebuild_key_indexes(PersistentStore& store) -> void;
                                              std::string_view version) -> std::size_t;
 [[nodiscard]] auto count_user_key_backup_sessions(PersistentStore const& store, std::string_view user_id)
     -> std::size_t;
+// The bytes a session counts for: its JSON, and its room ID and session ID as an answer writes them (ADR-0931).
+[[nodiscard]] auto key_backup_session_bytes(PersistentKeyBackupSession const& session) noexcept -> std::uint64_t;
+// The bytes of all the user's sessions, over all versions. Reads one digest for each version, not the sessions.
+[[nodiscard]] auto user_key_backup_bytes(PersistentStore const& store, std::string_view user_id) -> std::uint64_t;
 [[nodiscard]] auto find_key_backup_session(PersistentStore const& store, std::string_view user_id,
                                            std::string_view version, std::string_view room_id,
                                            std::string_view session_id) -> PersistentKeyBackupSession const*;
@@ -1535,20 +1539,28 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
                                              std::string_view room_id, std::string_view event_type)
     -> std::optional<std::string>;
 
+// The bytes a row counts for: its content, and its room ID and type as an answer writes them (ADR-0931).
+[[nodiscard]] auto account_data_row_bytes(PersistentAccountData const& row) noexcept -> std::uint64_t;
+
 // Stores a global (room_id empty) account-data row unless it would give the user more than
-// `max_global_types` distinct global types (ADR-0173). A type the user already holds is always
-// updated. One pass over the in-memory rows both counts the user's types and finds the row to
-// update, because the PUT path runs under runtime.mutex. A refusal writes nothing and allocates
-// no sync stream position.
+// `max_global_types` distinct global types (ADR-0173), or would grow the user's account data, global
+// and of every room, past `max_user_bytes` (ADR-0931). A type the user already holds never counts as
+// new, and a row that gets no larger is always stored. One pass over the user's in-memory rows counts,
+// sums and finds the row to update, because the PUT path runs under runtime.mutex. A refusal writes
+// nothing and allocates no sync stream position.
 [[nodiscard]] auto store_global_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                        std::size_t max_global_types) -> CappedAccountDataStore;
+                                                        std::size_t max_global_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore;
 // Stores a room account-data row (room_id set) unless it would give the user more than
-// `max_room_types` distinct types in that room (ADR-0197). Same contract as the global form: a
-// type the user already holds in the room is always updated, one pass under runtime.mutex, and a
-// refusal writes nothing. Rows the server writes through store_account_data (m.tag,
-// m.fully_read) are counted but never refused.
+// `max_room_types` distinct types in that room (ADR-0197). Same contract as the global form. Rows the
+// server writes itself count for both limits; the type cap never refuses them.
 [[nodiscard]] auto store_room_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                      std::size_t max_room_types) -> CappedAccountDataStore;
+                                                      std::size_t max_room_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore;
+// Stores a row the server composes from a request of the user (m.tag, m.push_rules), global or of a room, under the
+// byte limit alone.
+[[nodiscard]] auto store_account_data_within_bytes(PersistentStore& store, PersistentAccountData data,
+                                                   std::uint64_t max_user_bytes) -> CappedAccountDataStore;
 // Sets the receipt `receipt` names by (room_id, receipt_type, user_id,
 // thread_id) to its event_id and ts, at a newly allocated sync stream
 // position written back into the stored row. The row is committed before the

@@ -90,6 +90,17 @@ public:
     {
         return rows_[position];
     }
+    // Where `row`, an iterator from this table, stands: operator[] with it gives the row until a row is removed.
+    [[nodiscard]] auto position_of(const_iterator row) const noexcept -> size_type
+    {
+        return static_cast<size_type>(row - rows_.cbegin());
+    }
+    // How often rows were removed. Whoever keeps positions without the lock that guards the table compares this before
+    // it uses them again: while it is the same, each position still names the same row (ADR-0936).
+    [[nodiscard]] auto removals() const noexcept -> std::uint64_t
+    {
+        return removals_;
+    }
     [[nodiscard]] auto front() const -> PersistentEvent const&
     {
         return rows_.front();
@@ -427,6 +438,7 @@ private:
     auto recompute_latest_ts(std::string_view room_id) -> void;
 
     std::vector<PersistentEvent> rows_{};
+    std::uint64_t removals_{0U};
     // event_id -> position in rows_.
     std::unordered_map<std::string, std::size_t, IdHash, std::equal_to<>> by_id_{};
     // Positions in rows_, by ascending (stream_ordering, position).

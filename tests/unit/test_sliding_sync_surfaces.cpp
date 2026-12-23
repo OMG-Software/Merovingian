@@ -3,6 +3,7 @@
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
@@ -609,10 +610,10 @@ SCENARIO("Sliding sync extensions build scoped to-device e2ee account-data recei
                         std::vector<std::string>{"signed_curve25519", "curve25519"});
 
                 REQUIRE(responses.account_data.has_value());
-                REQUIRE(responses.account_data->global_json.size() == 1U);
-                REQUIRE(responses.account_data->rooms_json.size() == 1U);
-                REQUIRE(responses.account_data->rooms_json.contains("!room-a:example.org"));
-                REQUIRE_FALSE(responses.account_data->rooms_json.contains("!room-b:example.org"));
+                REQUIRE(responses.account_data->global_events.size() == 1U);
+                REQUIRE(responses.account_data->room_events.size() == 1U);
+                REQUIRE(responses.account_data->room_events.contains("!room-a:example.org"));
+                REQUIRE_FALSE(responses.account_data->room_events.contains("!room-b:example.org"));
 
                 REQUIRE(responses.receipts.has_value());
                 REQUIRE(responses.receipts->rooms_json.size() == 1U);
@@ -681,10 +682,13 @@ SCENARIO("Sliding sync account_data extension delivers content holding fractiona
             THEN("the tag arrives with its order")
             {
                 REQUIRE(responses.account_data.has_value());
-                REQUIRE(responses.account_data->rooms_json.contains("!room-a:example.org"));
-                auto const& events = responses.account_data->rooms_json.at("!room-a:example.org");
+                REQUIRE(responses.account_data->room_events.contains("!room-a:example.org"));
+                auto const& events = responses.account_data->room_events.at("!room-a:example.org");
                 REQUIRE(events.size() == 1U);
-                auto const parsed = merovingian::canonicaljson::parse_json(events.front());
+                auto const parsed = merovingian::canonicaljson::parse_json(
+                    merovingian::canonicaljson::serialize_response(
+                        merovingian::sync::account_data_event_json(events.front()))
+                        .output);
                 REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
                 auto const* event = std::get_if<Object>(&parsed.value.storage());
                 REQUIRE(event != nullptr);

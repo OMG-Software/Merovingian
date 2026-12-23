@@ -5,6 +5,9 @@
 
 Technical Story: security audit run-1, several endpoints hold trees of stored events until the response is written.
 
+Amended 2026-12-22: `SerializedArrayWriter` is a third way to make a `SerializedJson`. It takes `Value`s only, writes each
+with `serialize_response`, and joins them into one array. It takes no text, so the rule below holds: nobody is trusted.
+
 ## Context and Problem Statement
 
 `/sync`, `/state`, `/members`, the key backup and the account data build a response as one tree of `Value`s. Each

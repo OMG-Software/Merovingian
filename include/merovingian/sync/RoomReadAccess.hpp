@@ -4,6 +4,7 @@
 
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentMembership.hpp"
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 
@@ -62,6 +63,12 @@ struct RoomReadAccess final
 [[nodiscard]] auto state_anchor_event(database::PersistentStore const& store, std::string_view room_id,
                                       RoomReadAccess const& access, std::optional<std::uint64_t> at)
     -> database::PersistentEvent const*;
+
+// The state recorded (ADR-0064 state group) for `event`, one entry for each (type, state key), or nullopt when it has
+// no state group or the group cannot be read (fail closed). The caller has decided the user may read it. The entries
+// say what each event is, so a reader that wants a few of them parses only those: a room's state has no byte limit.
+[[nodiscard]] auto state_entries_after(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
 
 // The IDs of the state events recorded (ADR-0064 state group) for `event`, or nullopt when it has no
 // state group or the group cannot be read (fail closed). The caller has decided the user may read it.

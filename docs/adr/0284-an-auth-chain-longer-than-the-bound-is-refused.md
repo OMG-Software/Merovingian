@@ -38,3 +38,7 @@ event in it into one response.
 
 * A server asking for the auth chain of an event in a room with more than 10000 auth events gets no
   chain at all from this server, where it used to get part of one.
+
+## Links
+
+* Refined by [ADR-0935](0935-a-federation-answer-of-whole-state-events-is-bounded-in-bytes.md)

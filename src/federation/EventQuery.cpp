@@ -6,8 +6,10 @@
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStickyEvent.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/Limits.hpp"
@@ -26,6 +28,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -195,6 +198,57 @@ namespace
     [[nodiscard]] auto not_found_result() -> RoomReadResult
     {
         return {RoomReadStatus::not_found, {}};
+    }
+
+    // Room for the object around the arrays of a `/state` or `/event_auth` answer: braces, keys and brackets.
+    constexpr auto state_answer_frame_bytes = std::size_t{64U};
+
+    using StoredEvents = std::vector<database::PersistentEvent const*>;
+
+    // The stored JSON of `events` in bytes.
+    [[nodiscard]] auto stored_bytes(StoredEvents const& events) -> std::size_t
+    {
+        return std::accumulate(events.begin(), events.end(), std::size_t{0U},
+                               [](std::size_t sum, database::PersistentEvent const* event) {
+                                   return sum + event->json.size();
+                               });
+    }
+
+    // Refuses an answer whose events are over `max_state_answer_event_bytes`, before any of them is parsed.
+    [[nodiscard]] auto state_answer_too_large(std::string_view log_event, std::string_view room_id,
+                                              std::string_view event_id, std::size_t bytes) -> bool
+    {
+        if (bytes <= max_state_answer_event_bytes)
+        {
+            return false;
+        }
+        log_diagnostic(log_event,
+                       {
+                           {"room_id",     std::string{room_id},                         false},
+                           {"event_id",    std::string{event_id},                        false},
+                           {"bytes",       std::to_string(bytes),                        false},
+                           {"bound_bytes", std::to_string(max_state_answer_event_bytes), false}
+        },
+                       observability::LogEventSeverity::warning);
+        return true;
+    }
+
+    // Adds one stored event whole. False when it does not parse. Its tree is gone on return: the trees of a whole
+    // state cost 23 to 64 times its text (ADR-0935).
+    [[nodiscard]] auto append_stored_event(canonicaljson::SerializedArrayWriter& events,
+                                           database::PersistentEvent const& event) -> bool
+    {
+        auto const value = parsed_value(event.json);
+        return value.has_value() && events.append(*value);
+    }
+
+    // The answer `response`, whose events are already text. `bytes` is about its size.
+    [[nodiscard]] auto state_answer(canonicaljson::Object response, std::size_t bytes) -> RoomReadResult
+    {
+        auto body = canonicaljson::serialize_response(canonicaljson::Value{std::move(response)}, bytes);
+        return body.error == canonicaljson::CanonicalJsonError::none
+                   ? RoomReadResult{RoomReadStatus::ok, std::move(body.output)}
+                   : not_found_result();
     }
 
     [[nodiscard]] auto malformed_result() -> RoomReadResult
@@ -919,24 +973,23 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
     // /get_missing_events): state events are part of the room's authorisation, and a joining or
     // catching-up server computes state and authorises events from them, so they are sent whole.
     // The origin_may_read_room gate above still applies. Filtering state would need an ADR.
-    auto pdus = canonicaljson::Array{};
+    auto state_events = StoredEvents{};
+    state_events.reserve(state.event_ids.size());
     // Seed IDs for the auth chain: every auth event named by a returned state
     // event. The transitive closure is computed once after the state is gathered.
     auto auth_seed_ids = std::vector<std::string>{};
     for (auto const& state_event_id : state.event_ids)
     {
-        // state_before_event checked that the event is held, in this room and has a body. One whose
-        // JSON does not parse makes the state unknown: a state with a hole in it is not served.
+        // state_before_event checked that the event is held, in this room and has a body.
         auto const* event = find_event(store, state_event_id);
-        auto value = event == nullptr ? std::nullopt : parsed_value(event->json);
-        if (!value.has_value())
+        if (event == nullptr)
         {
             return not_found_result();
         }
         auth_seed_ids.insert(auth_seed_ids.end(), event->auth_event_ids.begin(), event->auth_event_ids.end());
-        pdus.push_back(std::move(*value));
+        state_events.push_back(event);
     }
-    if (pdus.empty())
+    if (state_events.empty())
     {
         log_diagnostic("state_query.not_found", {
                                                     {"room_id", std::string{room_id}, false}
@@ -946,7 +999,6 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
     // auth_chain carries the full event bodies for the transitive auth closure
     // so a receiving server can authorize the returned state. Spec: SS API
     // GET /_matrix/federation/v1/state/{roomId}.
-    auto auth_chain = canonicaljson::Array{};
     auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events);
     append_implied_create_event(store, room_id, auth_ids);
     if (auth_ids.size() > max_state_auth_chain_events)
@@ -954,32 +1006,49 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
         log_state_auth_chain_too_large("state_query.too_large", room_id, at_event_id);
         return RoomReadResult{RoomReadStatus::too_large, {}};
     }
+    auto auth_events = StoredEvents{};
+    auth_events.reserve(auth_ids.size());
     for (auto const& auth_id : auth_ids)
     {
-        auto const* event = find_event(store, auth_id);
-        if (event == nullptr || event->json.empty())
+        if (auto const* event = find_event(store, auth_id); event != nullptr && !event->json.empty())
         {
-            continue;
+            auth_events.push_back(event);
         }
-        auto value = parsed_value(event->json);
-        if (!value.has_value())
+    }
+    auto const state_bytes = stored_bytes(state_events);
+    auto const auth_bytes = stored_bytes(auth_events);
+    if (state_answer_too_large("state_query.too_large", room_id, at_event_id, state_bytes + auth_bytes))
+    {
+        return RoomReadResult{RoomReadStatus::too_large, {}};
+    }
+    // One comma or bracket for each event, and one for the end.
+    auto pdus = canonicaljson::SerializedArrayWriter{state_bytes + state_events.size() + 1U};
+    for (auto const* event : state_events)
+    {
+        // An event that does not parse makes the state unknown: a state with a hole in it is not served.
+        if (!append_stored_event(pdus, *event))
         {
-            continue;
+            return not_found_result();
         }
-        auth_chain.push_back(std::move(*value));
+    }
+    auto auth_chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
+    for (auto const* event : auth_events)
+    {
+        // One that does not parse is left out, as one this server does not hold.
+        std::ignore = append_stored_event(auth_chain, *event);
     }
     auto const pdu_count = pdus.size();
     auto const auth_chain_count = auth_chain.size();
     auto response = canonicaljson::Object{};
-    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{std::move(auth_chain)}));
-    response.push_back(canonicaljson::make_member("pdus", canonicaljson::Value{std::move(pdus)}));
+    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{auth_chain.finish()}));
+    response.push_back(canonicaljson::make_member("pdus", canonicaljson::Value{pdus.finish()}));
     log_diagnostic("state_query.accepted", {
                                                {"room_id",    std::string{room_id},             false},
                                                {"pdus",       std::to_string(pdu_count),        false},
                                                {"auth_chain", std::to_string(auth_chain_count), false}
     });
-    auto body = serialize(std::move(response));
-    return body.empty() ? not_found_result() : RoomReadResult{RoomReadStatus::ok, std::move(body)};
+    return state_answer(std::move(response),
+                        state_bytes + auth_bytes + pdu_count + auth_chain_count + state_answer_frame_bytes);
 }
 
 auto build_event_auth_response(database::PersistentStore const& store, std::string_view room_id,
@@ -1021,29 +1090,36 @@ auto build_event_auth_response(database::PersistentStore const& store, std::stri
                        observability::LogEventSeverity::warning);
         return RoomReadResult{RoomReadStatus::too_large, {}};
     }
-    auto chain = canonicaljson::Array{};
+    auto auth_events = StoredEvents{};
+    auth_events.reserve(auth_ids.size());
     for (auto const& auth_id : auth_ids)
     {
         auto const* auth_event = find_event(store, auth_id);
-        if (auth_event == nullptr || auth_event->room_id != room_id || auth_event->json.empty())
+        if (auth_event != nullptr && auth_event->room_id == room_id && !auth_event->json.empty())
         {
-            continue;
+            auth_events.push_back(auth_event);
         }
-        if (auto value = parsed_value(auth_event->json); value.has_value())
-        {
-            chain.push_back(std::move(*value));
-        }
+    }
+    auto const auth_bytes = stored_bytes(auth_events);
+    if (state_answer_too_large("event_auth_query.too_large", room_id, event_id, auth_bytes))
+    {
+        return RoomReadResult{RoomReadStatus::too_large, {}};
+    }
+    auto chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
+    for (auto const* auth_event : auth_events)
+    {
+        // One that does not parse is left out, as one this server does not hold.
+        std::ignore = append_stored_event(chain, *auth_event);
     }
     auto const chain_count = chain.size();
     auto response = canonicaljson::Object{};
-    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{std::move(chain)}));
+    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{chain.finish()}));
     log_diagnostic("event_auth_query.accepted",
                    {
                        {"room_id",    std::string{room_id},        false},
                        {"auth_chain", std::to_string(chain_count), false}
     });
-    auto body = serialize(std::move(response));
-    return body.empty() ? not_found_result() : RoomReadResult{RoomReadStatus::ok, std::move(body)};
+    return state_answer(std::move(response), auth_bytes + chain_count + state_answer_frame_bytes);
 }
 
 auto build_state_ids_response(database::PersistentStore const& store, std::string_view room_id,

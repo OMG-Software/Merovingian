@@ -9,11 +9,14 @@
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/sync/EventReadBudget.hpp"
+#include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/RoomReadAccess.hpp"
+#include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSyncList.hpp"
+#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 #include "merovingian/sync/SlidingSyncRoomSubscription.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
 #include "merovingian/sync/UnreadEventOutcome.hpp"
-#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -1254,6 +1257,74 @@ SCENARIO("A late event the user may not see is not counted as unread", "[sync][r
                 REQUIRE(merovingian::sync::HistoryVisibility{store, "@alice:example.org"}.can_see(
                             store.events.back()) == false);
                 REQUIRE(count == 1U);
+            }
+        }
+    }
+}
+
+// Security audit M-08: the state of a room has no byte limit, so a reader that wants a few of its events takes their
+// type and state key from the recorded state and leaves the JSON of the others alone.
+SCENARIO("A departed room's state is read by its recorded types, and only the events the response uses are parsed",
+         "[sync][sliding-sync][room-builder][departed][room-state-bound][security]")
+{
+    GIVEN("a room alice left, whose recorded state holds a name, a topic and an event of another type")
+    {
+        constexpr auto room = std::string_view{"!room:example.org"};
+        constexpr auto alice = std::string_view{"@alice:example.org"};
+        auto store = merovingian::database::PersistentStore{};
+        append_event(store, "$name", room, R"({"type":"m.room.name","state_key":"","content":{"name":"Real"}})", 1U);
+        append_event(store, "$topic", room, R"({"type":"m.room.topic","state_key":"","content":{"topic":"t"}})", 2U);
+        // The JSON of a stored event never differs from its recorded key. Here it does, so that a reader that parses
+        // the event to learn its type gives itself away.
+        append_event(store, "$pad", room, R"({"type":"m.room.name","state_key":"","content":{"name":"Parsed"}})", 3U);
+        append_event(store, "$leave", room,
+                     R"({"type":"m.room.member","state_key":"@alice:example.org","content":{"membership":"leave"}})",
+                     4U);
+        auto const group = merovingian::database::create_or_reuse_state_group(
+            store, room, "sg:left", std::nullopt,
+            {
+                {std::string{}, "m.room.name",   std::string{},      "$name" },
+                {std::string{}, "m.room.topic",  std::string{},      "$topic"},
+                {std::string{}, "m.room.member", std::string{alice}, "$leave"},
+                {std::string{}, "x.pad",         "k",                "$pad"  },
+        });
+        REQUIRE(group.has_value());
+        REQUIRE(merovingian::database::set_event_state_group(store, "$leave", *group));
+        append_state(store, room, "m.room.member", alice, "$leave");
+        auto const access = merovingian::sync::RoomReadAccess{merovingian::sync::RoomReadKind::as_of, "$leave", 4U};
+        auto visibility = merovingian::sync::HistoryVisibility{store, alice};
+
+        WHEN("alice asks for the room's name event")
+        {
+            auto sub = merovingian::sync::SlidingSyncRoomSubscription{};
+            sub.required_state = {
+                {"m.room.name", ""}
+            };
+            auto const response =
+                merovingian::sync::build_departed_room_response(store, room, alice, sub, access, visibility, "DEVICE");
+
+            THEN("the room's name and the one requested event are those of the m.room.name entry")
+            {
+                REQUIRE(response.name == std::optional<std::string>{"Real"});
+                REQUIRE(response.required_state_json.size() == 1U);
+                REQUIRE(response.required_state_json.front().contains("$name"));
+            }
+        }
+
+        WHEN("alice asks for the entry of the other type")
+        {
+            auto sub = merovingian::sync::SlidingSyncRoomSubscription{};
+            sub.required_state = {
+                {"x.pad", "*"}
+            };
+            auto const response =
+                merovingian::sync::build_departed_room_response(store, room, alice, sub, access, visibility, "DEVICE");
+
+            THEN("that entry comes back, and the name does not change")
+            {
+                REQUIRE(response.name == std::optional<std::string>{"Real"});
+                REQUIRE(response.required_state_json.size() == 1U);
+                REQUIRE(response.required_state_json.front().contains("$pad"));
             }
         }
     }

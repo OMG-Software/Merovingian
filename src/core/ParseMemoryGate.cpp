@@ -12,8 +12,9 @@ namespace
 
 } // namespace
 
-ParseMemoryGate::ParseMemoryGate(std::uint64_t budget_bytes) noexcept
+ParseMemoryGate::ParseMemoryGate(std::uint64_t budget_bytes, std::uint64_t unmetered_bytes) noexcept
     : m_budget{budget_bytes}
+    , m_unmetered{unmetered_bytes}
 {
 }
 
@@ -23,9 +24,21 @@ auto ParseMemoryGate::process_wide() -> ParseMemoryGate&
     return gate;
 }
 
+auto ParseMemoryGate::for_answers() -> ParseMemoryGate&
+{
+    static auto gate = ParseMemoryGate{answer_memory_budget, unmetered_answer_cost};
+    return gate;
+}
+
+auto ParseMemoryGate::for_large_answers() -> ParseMemoryGate&
+{
+    static auto gate = ParseMemoryGate{large_answer_memory_budget, unmetered_answer_cost};
+    return gate;
+}
+
 auto ParseMemoryGate::try_acquire(std::uint64_t cost_bytes) -> std::optional<ParseMemoryPermit>
 {
-    if (cost_bytes <= unmetered_parse_cost)
+    if (cost_bytes <= m_unmetered)
     {
         return ParseMemoryPermit{*this, 0U};
     }

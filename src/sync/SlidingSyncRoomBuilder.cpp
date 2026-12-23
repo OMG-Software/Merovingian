@@ -9,6 +9,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/RedactionView.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
@@ -1178,16 +1179,16 @@ namespace
         return found == store.events.end() ? nullptr : &*found;
     }
 
-    // Whether the combined room config asks for a state entry of a departed room: a pair, a config, or a lazily loaded
-    // member. MSC4186 "Lazy loaded memberships": the senders of the timeline's events and the targets of its membership
-    // events, so `lazy_members` holds the user (every event in it is their own membership) and whoever sent each kept
-    // event: the kicker or banner, whose member event is read from the departure's state like the rest.
-    [[nodiscard]] auto departed_state_requested(SlidingSyncRoomSubscription const& sub, std::string_view user,
+    // Whether the combined room config asks for a state entry of a departed room: a pair (`pairs` is
+    // `sub.required_state` resolved for the user), a config, or a lazily loaded member. MSC4186 "Lazy loaded
+    // memberships": the senders of the timeline's events and the targets of its membership events, so `lazy_members`
+    // holds the user (every event in it is their own membership) and whoever sent each kept event: the kicker or
+    // banner, whose member event is read from the departure's state like the rest.
+    [[nodiscard]] auto departed_state_requested(SlidingSyncRoomSubscription const& sub,
+                                                std::vector<std::pair<std::string, std::string>> const& pairs,
                                                 std::unordered_set<std::string> const& lazy_members,
                                                 std::string_view event_type, std::string_view state_key) -> bool
     {
-        auto const pairs = resolve_required_state(sub.required_state, user, lazy_members,
-                                                  /*scope_lazy_to_timeline=*/true);
         if (state_event_matches_any(pairs, event_type, state_key))
         {
             return true;
@@ -1202,42 +1203,17 @@ namespace
                lazy_members.contains(std::string{state_key});
     }
 
-    // What a departed room's state event says of itself: its type, state key and, for the room's name or avatar,
-    // the value, read from one parse of its JSON.
-    struct DepartedStateEntry
-    {
-        std::string type{};
-        std::string state_key{};
-        std::optional<std::string> name_or_avatar{};
-    };
-
-    [[nodiscard]] auto departed_state_entry(std::string const& event_json) -> std::optional<DepartedStateEntry>
+    // The non-empty string at `content.<key>` of a stored event, or nullopt.
+    [[nodiscard]] auto non_empty_content_string(std::string const& event_json, std::string_view key)
+        -> std::optional<std::string>
     {
         auto const parsed = canonicaljson::parse_lossless(event_json);
         auto const* root = parsed.error == canonicaljson::ParseError::none ? as_object(parsed.value) : nullptr;
-        auto const* type_val = root == nullptr ? nullptr : find_member(*root, "type");
-        auto const* key_val = root == nullptr ? nullptr : find_member(*root, "state_key");
-        auto const* type = type_val == nullptr ? nullptr : as_string(*type_val);
-        auto const* key = key_val == nullptr ? nullptr : as_string(*key_val);
-        if (type == nullptr || key == nullptr)
-        {
-            return std::nullopt;
-        }
-        auto entry = DepartedStateEntry{*type, *key, std::nullopt};
-        auto const is_name = *type == "m.room.name";
-        if ((!is_name && *type != "m.room.avatar") || !key->empty())
-        {
-            return entry;
-        }
-        auto const* content_val = find_member(*root, "content");
+        auto const* content_val = root == nullptr ? nullptr : find_member(*root, "content");
         auto const* content = content_val == nullptr ? nullptr : as_object(*content_val);
-        auto const* value = content == nullptr ? nullptr : find_member(*content, is_name ? "name" : "url");
+        auto const* value = content == nullptr ? nullptr : find_member(*content, key);
         auto const* text = value == nullptr ? nullptr : as_string(*value);
-        if (text != nullptr && !text->empty())
-        {
-            entry.name_or_avatar = *text;
-        }
-        return entry;
+        return text == nullptr || text->empty() ? std::nullopt : std::optional<std::string>{*text};
     }
 
     // An event's `origin_server_ts`, or 0.
@@ -1298,20 +1274,25 @@ auto build_departed_room_response(database::PersistentStore const& store, std::s
         lazy_members.insert(ev->sender_user_id);
     }
     // The state as of the departure, never later (RoomReadAccess, ADR-0084): a lazily loaded kicker's member event too.
-    for (auto const& event_id :
-         room_state_event_ids(store, room_id, access, std::nullopt).value_or(std::vector<std::string>{}))
+    // The recorded entries say each event's type and state key, so only an event the response uses is parsed: the
+    // state has no byte limit (security audit M-08).
+    auto const* const anchor = state_anchor_event(store, room_id, access, std::nullopt);
+    auto const state = (anchor == nullptr ? std::nullopt : state_entries_after(store, *anchor))
+                           .value_or(std::vector<database::PersistentStateGroupStateEntry>{});
+    auto const pairs = resolve_required_state(sub.required_state, user, lazy_members, /*scope_lazy_to_timeline=*/true);
+    for (auto const& entry : state)
     {
-        auto const found = store.events.find(event_id);
-        auto const entry = found == store.events.end() ? std::nullopt : departed_state_entry(found->json);
-        if (!entry.has_value())
+        auto const found = store.events.find(entry.event_id);
+        if (found == store.events.end())
         {
             continue;
         }
-        if (entry->name_or_avatar.has_value())
+        auto const is_name = entry.event_type == "m.room.name";
+        if ((is_name || entry.event_type == "m.room.avatar") && entry.state_key.empty())
         {
-            (entry->type == "m.room.name" ? resp.name : resp.avatar) = entry->name_or_avatar;
+            (is_name ? resp.name : resp.avatar) = non_empty_content_string(found->json, is_name ? "name" : "url");
         }
-        if (!departed_state_requested(sub, user, lazy_members, entry->type, entry->state_key))
+        if (!departed_state_requested(sub, pairs, lazy_members, entry.event_type, entry.state_key))
         {
             continue;
         }

@@ -6,6 +6,8 @@
 #include "merovingian/canonicaljson/SerializeResult.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <vector>
 
@@ -38,6 +40,12 @@ namespace merovingian::canonicaljson
 // The body of a response, and nothing else. Identical to serialize_canonical,
 // except that a SerializedJson is written out byte for byte. The result is
 // valid JSON but not canonical, so it must never be hashed or signed.
-[[nodiscard]] auto serialize_response(Value const& value) -> SerializeResult;
+// `reserve_bytes` is the size the caller expects, for a large body: without it
+// the text grows by doubling. It never changes the result.
+[[nodiscard]] auto serialize_response(Value const& value, std::size_t reserve_bytes = 0U) -> SerializeResult;
+
+// How many bytes `text` takes as a JSON string, without the quotation marks: at most, for the count is one for all
+// control characters. An ID may hold them, and one byte of those is six in an answer (ADR-0931, ADR-0932).
+[[nodiscard]] auto json_string_bytes(std::string_view text) noexcept -> std::uint64_t;
 
 } // namespace merovingian::canonicaljson

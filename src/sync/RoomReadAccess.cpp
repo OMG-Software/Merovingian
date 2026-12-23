@@ -292,15 +292,21 @@ auto room_state_event_id(database::PersistentStore const& store, std::string_vie
     return std::string{*found};
 }
 
-auto state_event_ids_after(database::PersistentStore const& store, database::PersistentEvent const& event)
-    -> std::optional<std::vector<std::string>>
+auto state_entries_after(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
 {
     auto const group_id = database::find_event_state_group(store, event.event_id);
     if (!group_id.has_value())
     {
         return std::nullopt;
     }
-    auto const full_state = database::read_state_group_full_state(store, *group_id);
+    return database::read_state_group_full_state(store, *group_id);
+}
+
+auto state_event_ids_after(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<std::string>>
+{
+    auto const full_state = state_entries_after(store, event);
     if (!full_state.has_value())
     {
         return std::nullopt;

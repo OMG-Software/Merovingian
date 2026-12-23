@@ -67,6 +67,10 @@ struct ClientApiConfig final
     //     sessions it would add, so replacing a held session is always
     //     allowed. ADR-0606.
     //   - max_key_backup_versions_per_user: backup versions a user holds.
+    //   - max_key_backup_bytes_per_user: bytes of room ID, session ID and JSON
+    //     of all the sessions a user backs up, over all versions, the IDs as
+    //     JSON writes them. A request that adds no bytes is always allowed.
+    //     ADR-0931.
     //   - max_filters_per_user: stored sync filters per user.
     //   - max_global_account_data_per_user: global (non-room) account-data
     //     types per user; updating a type the user holds is always allowed.
@@ -76,6 +80,10 @@ struct ClientApiConfig final
     //     membership in; updating a held type is always allowed. The m.tag
     //     and m.fully_read rows the tags and read-marker APIs write count
     //     towards it but are never refused. ADR-0197.
+    //   - max_account_data_bytes_per_user: bytes of room ID, type and content
+    //     of all a user's account data, global and in every room, tags and
+    //     push rules included, ID and type as JSON writes them. A request
+    //     that makes a row no larger is always allowed. ADR-0931.
     //   - max_push_rules_per_user: user-defined push rules (created through
     //     PUT /pushrules/global/{kind}/{ruleId}, across all five kinds) per
     //     user; server-default rules are not counted and updating an existing
@@ -85,9 +93,11 @@ struct ClientApiConfig final
     std::uint32_t max_key_signatures_per_user{10000U};
     std::uint32_t max_key_backup_sessions_per_user{500000U};
     std::uint32_t max_key_backup_versions_per_user{100U};
+    std::uint32_t max_key_backup_bytes_per_user{268435456U};
     std::uint32_t max_filters_per_user{1000U};
     std::uint32_t max_global_account_data_per_user{1000U};
     std::uint32_t max_room_account_data_per_room{100U};
+    std::uint32_t max_account_data_bytes_per_user{8388608U};
     std::uint32_t max_push_rules_per_user{200U};
     // Security audit run-4 F-03 (ADR-0581): room aliases one user may have created through
     // PUT /directory/room and createRoom's `room_alias_name` (an application service is exempt),

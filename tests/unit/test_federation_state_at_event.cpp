@@ -131,6 +131,45 @@ auto ingest(db::PersistentStore& store, NewEvent const& event) -> void
     return std::ranges::find(ids, id) != ids.end();
 }
 
+// JSON of a state event that is exactly `bytes` long.
+[[nodiscard]] auto padded_state_event(std::string id, std::vector<std::string> prev, std::uint64_t depth,
+                                      std::size_t bytes) -> NewEvent
+{
+    auto event = NewEvent{std::move(id), "x.pad", std::nullopt, std::move(prev), depth, "accepted", R"({"p":""})"};
+    event.state_key = event.id;
+    auto const bare = event_json(event).size();
+    REQUIRE(bytes >= bare);
+    event.content = R"({"p":")" + std::string(bytes - bare, 'x') + R"("})";
+    return event;
+}
+
+// The room of room_with_creator with padded state events, so that the JSON of its whole state, the create event and
+// the join included, is `total_bytes` long, then the message $message, which names all of that state in `auth_events`.
+[[nodiscard]] auto room_with_state_bytes(std::size_t total_bytes) -> db::PersistentStore
+{
+    constexpr auto event_bytes = std::size_t{4U * 1024U * 1024U};
+    auto store = room_with_creator();
+    auto left = total_bytes - store.events[0].json.size() - store.events[1].json.size();
+    auto previous = std::string{"$join"};
+    auto auth = std::vector<std::string>{"$create", "$join"};
+    auto depth = std::uint64_t{3U};
+    while (left > 0U)
+    {
+        auto const size = left < 2U * event_bytes ? left : event_bytes;
+        auto id = "$pad" + std::to_string(depth);
+        ingest(store, padded_state_event(id, {previous}, depth, size));
+        auth.push_back(id);
+        previous = std::move(id);
+        left -= size;
+        ++depth;
+    }
+    auto message = make_event(message_event("$message", {previous}, depth));
+    message.auth_event_ids = std::move(auth);
+    store.events.push_back(message);
+    merovingian::tests::record_ingested_state(store, message);
+    return store;
+}
+
 } // namespace
 
 // Spec: SS API v1.19 GET /state_ids/{roomId}, GET /state/{roomId}: the state is "prior to considering
@@ -577,6 +616,98 @@ SCENARIO("The state at an event costs the same however long the room's history i
             {
                 REQUIRE(merged.known);
                 REQUIRE(merged.resolved);
+            }
+        }
+    }
+}
+
+// Security audit M-08 (ADR-0935): `auth_chain` and `pdus` are "the full set", so an answer that would be too long is
+// refused, never cut. The bound counts the stored JSON of the events the answer carries.
+SCENARIO("A federation answer of whole state events is bounded in bytes",
+         "[federation][events][state][state-at-event][event_auth][room-state-bound][security]")
+{
+    constexpr auto bound = fed::max_state_answer_event_bytes;
+
+    GIVEN("a room whose state is exactly as long as an answer may be")
+    {
+        auto const store = room_with_state_bytes(bound);
+        auto const events = store.events.size() - 1U;
+
+        WHEN("a server in the room asks for the state at the message, and for the message's auth chain")
+        {
+            auto const state = fed::build_state_response(store, room_id, "$message", origin);
+            auto const auth = fed::build_event_auth_response(store, room_id, "$message", origin);
+
+            THEN("both are answered whole")
+            {
+                // The events, a comma between two, and the object around them.
+                auto const commas = events - 1U;
+                REQUIRE(state.status == fed::RoomReadStatus::ok);
+                REQUIRE(state.body.size() ==
+                        bound + commas + std::string_view{R"({"auth_chain":[],"pdus":[]})"}.size());
+                REQUIRE(auth.status == fed::RoomReadStatus::ok);
+                REQUIRE(auth.body.size() == bound + commas + std::string_view{R"({"auth_chain":[]})"}.size());
+            }
+        }
+    }
+
+    GIVEN("a room whose state is one byte longer")
+    {
+        auto store = room_with_state_bytes(bound + 1U);
+
+        WHEN("a server in the room asks for the state at the message")
+        {
+            auto const state = fed::build_state_response(store, room_id, "$message", origin);
+            auto const ids = fed::build_state_ids_response(store, room_id, "$message", origin);
+
+            THEN("it is refused as too large with nothing of the state, and the event IDs are still answered")
+            {
+                REQUIRE(state.status == fed::RoomReadStatus::too_large);
+                REQUIRE(state.body.empty());
+                REQUIRE(ids.status == fed::RoomReadStatus::ok);
+            }
+        }
+
+        WHEN("it asks for the message's auth chain")
+        {
+            auto const auth = fed::build_event_auth_response(store, room_id, "$message", origin);
+
+            THEN("it is refused as too large with nothing of the chain")
+            {
+                REQUIRE(auth.status == fed::RoomReadStatus::too_large);
+                REQUIRE(auth.body.empty());
+            }
+        }
+
+        WHEN("one of its events does not parse either")
+        {
+            auto const* const broken = &*store.events.find("$pad3");
+            REQUIRE(db::replace_event_json(store, "$pad3", std::string(broken->json.size(), '{')));
+            auto const state = fed::build_state_response(store, room_id, "$message", origin);
+
+            THEN("the size decides, before any event is parsed")
+            {
+                REQUIRE(state.status == fed::RoomReadStatus::too_large);
+            }
+        }
+    }
+
+    GIVEN("a room whose state one event names twice, as state and as an authorisation event")
+    {
+        auto store = room_with_state_bytes(bound / 2U + 1U);
+        auto topic = make_event({"$topic", "m.room.topic", "", {"$message"}, 100U, "accepted", R"({"topic":"t"})"});
+        topic.auth_event_ids = store.events.find("$message")->auth_event_ids;
+        store.events.push_back(topic);
+        merovingian::tests::record_ingested_state(store, topic);
+        ingest(store, message_event("$after", {"$topic"}, 101U));
+
+        WHEN("the state after that event is asked for")
+        {
+            auto const state = fed::build_state_response(store, room_id, "$after", origin);
+
+            THEN("the events count in both lists they are sent in")
+            {
+                REQUIRE(state.status == fed::RoomReadStatus::too_large);
             }
         }
     }

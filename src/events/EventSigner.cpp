@@ -3,6 +3,7 @@
 
 #include "merovingian/events/EventSigner.hpp"
 
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/crypto/SigningService.hpp"
@@ -168,6 +169,23 @@ namespace
             canonicaljson::make_member(key_id.key_id, canonicaljson::Value{std::string{signature}}));
     }
 
+    // True when `signatures_value`, or `server_name`'s entry in it, is text that is already serialised. The two clones
+    // read an object only and would drop the signatures the text holds (ADR-0909).
+    [[nodiscard]] auto hides_signatures(canonicaljson::Value const* signatures_value, std::string_view server_name)
+        -> bool
+    {
+        if (signatures_value == nullptr)
+        {
+            return false;
+        }
+        auto const is_text = [](canonicaljson::Value const& value) {
+            return std::holds_alternative<canonicaljson::SerializedJson>(value.storage());
+        };
+        auto const* const signatures = std::get_if<canonicaljson::Object>(&signatures_value->storage());
+        auto const* const server = signatures == nullptr ? nullptr : object_member_value(*signatures, server_name);
+        return is_text(*signatures_value) || (server != nullptr && is_text(*server));
+    }
+
     auto upsert_signature(canonicaljson::Object& signatures, SigningKeyId const& key_id, std::string_view signature)
         -> void
     {
@@ -318,6 +336,10 @@ auto attach_event_signature(canonicaljson::Value const& event, SigningKeyId cons
     auto signed_object = canonicaljson::Object{};
     signed_object.reserve(object->size() + 1U);
     auto const* signatures_value = object_member_value(*object, "signatures");
+    if (hides_signatures(signatures_value, key_id.server_name))
+    {
+        return {{}, canonicaljson::CanonicalJsonError::serialized_json_not_allowed};
+    }
     for (auto const& member : *object)
     {
         if (member.key != "signatures")

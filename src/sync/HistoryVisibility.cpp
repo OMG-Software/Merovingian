@@ -5,6 +5,7 @@
 
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/PersistentStickyEvent.hpp"
 #include "merovingian/database/StickyEventView.hpp"
@@ -93,6 +94,12 @@ namespace
                 continue;
             }
             auto const* content = std::get_if<canonicaljson::Object>(&member.value->storage());
+            // Text that is already serialised hides the value. The strictest one stands for it, never the default
+            // (ADR-0909).
+            if (std::holds_alternative<canonicaljson::SerializedJson>(member.value->storage()))
+            {
+                return key == "history_visibility" ? std::optional<std::string>{"joined"} : std::nullopt;
+            }
             if (content == nullptr)
             {
                 return std::nullopt;

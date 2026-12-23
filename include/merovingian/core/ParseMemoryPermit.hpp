@@ -23,6 +23,8 @@ public:
 
     // What it holds of the budget; 0 for a document that needs no permit.
     [[nodiscard]] auto held_bytes() const noexcept -> std::uint64_t;
+    // Gives back what is held above `bytes`, when the document has become smaller. Never takes more.
+    auto shrink_to(std::uint64_t bytes) noexcept -> void;
 
 private:
     friend class ParseMemoryGate;

@@ -14,6 +14,8 @@ This is the largest and most complex module — read this file carefully before 
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
 | `HomeserverRuntime.cpp` | `HomeserverRuntime` — holds all live service references and runtime state; passed by reference to every handler |
+| `AnswerMemory.cpp` | `AnswerCost`, `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0937) |
+| `StateEventRefs.cpp`, `StateEventRendering.cpp` | The events an answer has chosen, and `append_state_events`, which writes them in batches without `runtime.mutex` (ADR-0936) |
 | `RuntimeMutex.cpp` | The recursive mutex guarding `HomeserverRuntime` (ADR-0002) |
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |
 | `RuntimeLockRelease.cpp` | `RuntimeLockRelease`: releases the runtime lock around blocking calls (see below) |
@@ -913,8 +915,11 @@ client, sender or remote server controls, and per-user rows that requests scan m
   type the user already holds (ADR-0173). `PUT /user/{userId}/rooms/{roomId}/account_data/{type}`
   is written only for a room the user holds a membership row in, and refuses a new type past
   `max_room_account_data_per_room` per room the same way (ADR-0197). Server-written rows (`m.tag`,
-  `m.fully_read`) go through `set_account_data` and are never refused by the type cap, but every account-data row,
-  theirs included, is refused past `database::max_account_data_row_bytes` (256 KiB, ADR-0339). `PUT .../tags/{tag}`
+  `m.fully_read`, `m.push_rules`) are never refused by the type cap, but every account-data row, theirs included, is
+  refused past `database::max_account_data_row_bytes` (256 KiB, ADR-0339). A row a client can make larger is also refused
+  with `400 M_TOO_LARGE` when it would grow the user's rows past `max_account_data_bytes_per_user` (ADR-0931): write it
+  with `set_account_data_within_bytes` or a capped writer. Only `m.fully_read`, one short row per room, uses
+  `set_account_data`. `PUT .../tags/{tag}`
   refuses a tag name over 255 bytes (400 `M_INVALID_PARAM`), a value over `max_tag_value_bytes` and a new tag past
   `max_tags_per_room` (400 `M_TOO_LARGE`).
 - `PUT /sendToDevice` names at most `ClientApiLimits::max_send_to_device_deliveries` (1000) local devices, a `*`
@@ -949,6 +954,17 @@ client, sender or remote server controls, and per-user rows that requests scan m
   an algorithm is judged against it. Any new per-device key material gets a cap the same way.
 - `POST /keys/signatures/upload` stores its signatures with `database::store_key_signatures` (one transaction) and counts the signer's rows with `for_each_signer_key_signature`; the merge into a published key reads `key_signatures_for_target_key` (run-3 C14, ADR-0672).
 - `PUT /room_keys/keys[...]` refuses a session over `max_uploaded_key_document_bytes` (16 KiB) with `400 M_TOO_LARGE` before the session-count check, and the backup's `etag` is `key_backup_etag`, a hash of the version and `database::key_backup_content_digest`; never rehash the sessions (run-3 C22, ADR-0673).
+- The same PUTs refuse, before any write, a request that adds bytes and would leave the user above
+  `max_key_backup_bytes_per_user` over all versions. One that only replaces held sessions may take a sixteenth more, so
+  that a better copy of a key is never refused for a few bytes; each refusal logs `key_backup.upload_refused` once, with
+  no key material (`key_backup_put_cap_refusal`, ADR-0931).
+- An answer with a user's stored account data or backup sessions is made in three steps: ask `acquire_answer_memory` for
+  the bytes of the rows, copy their text with `runtime.mutex` held, let the mutex go and only then make the JSON, one row's
+  tree at a time, as `SerializedJson`. Null is answered with `answer_memory_refusal` (429) before any state of the request is
+  recorded, the presence of a sync included: `apply_presence_of_served_sync` runs once nothing can refuse the sync any more. Once the
+  body is made and the tree is gone, `keep_memory_of_body` leaves the size of the body in the permit, which goes into
+  `LocalHttpResponse::memory` and is given back when the answer has been sent. A row that is not JSON is an empty value,
+  never an empty body (ADR-0932, ADR-0937).
 - `POST /keys/query` is refused whole with `413 M_TOO_LARGE` over the same cap and reads each requested local user's device keys with `database::for_each_user_device_key`, never by looping `device_keys` (run-3 C19, ADR-0671).
 - `POST /keys/claim` is refused whole with `413 M_TOO_LARGE` when it names more than `federation::max_key_request_entries` users plus devices, before any key is claimed, and merges a remote answer through a hash set of the users the response holds (run-3 C13, ADR-0670).
 - `POST /keys/claim` keeps a remote server's answer only for the users and devices asked of it

@@ -17,7 +17,7 @@ class Value;
 // of the JSON types.
 //
 // Splicing text into JSON is safe only if the text is one whole JSON value in valid UTF-8. So there is no way to make
-// one from text on trust: the two factories below are the only ones, and each proves it.
+// one from text on trust: the two factories below and SerializedArrayWriter are the only ones, and each proves it.
 class SerializedJson final
 {
 public:
@@ -34,6 +34,8 @@ public:
     [[nodiscard]] auto text() const noexcept -> std::string_view;
 
 private:
+    friend class SerializedArrayWriter;
+
     explicit SerializedJson(std::string text) noexcept;
 
     std::string m_text;

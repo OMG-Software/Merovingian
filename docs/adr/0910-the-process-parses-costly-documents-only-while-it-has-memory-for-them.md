@@ -17,7 +17,7 @@ holder that stops ordinary traffic?
 
 ## Decision Drivers
 
-* A host with 4 GiB and the default settings survives.
+* A host with 4 GiB and the default settings survives a flood of documents.
 * What counts is the memory a document takes. Its size says little: 2 to 1,000 bytes can stand for one value.
 * A refusal here is about this server, not about the document. The sender must try again, and must not be blamed.
 * Ordinary traffic never depends on what somebody else holds.
@@ -74,15 +74,23 @@ What stays below 16 MiB of cost, and so never meets the gate:
 | the largest client body, as text | 1 MiB | few | 3 MiB |
 | a frame between main and the worker | 5.3 MiB | few | 16 MiB |
 
-The memory on a host with 4 GiB and the default settings:
+The most these documents take, in MiB, with one worker as by default or the two that the example configuration sets
+(corrected 2026-12-22: the relay threads and the second worker were missing):
 
-| Part | Most |
-|---|---|
-| main: documents with a permit | 896 MiB |
-| main: 32 request threads with 16 MiB each | 512 MiB |
-| federation worker: documents with a permit | 896 MiB |
-| federation worker: 4 threads with 16 MiB each | 64 MiB |
-| together | 2.3 GiB |
+| Part | One worker | Two workers |
+|---|---|---|
+| main: documents with a permit | 896 | 896 |
+| main: 32 request threads with 16 MiB each | 512 | 512 |
+| each worker: documents with a permit | 896 | 1,792 |
+| each worker: 4 threads with 16 MiB each | 64 | 128 |
+| each worker: 32 relay threads with 16 MiB each | 512 | 1,024 |
+| together, no request in two rows | 2,368 | 3,328 |
+| together, all rows | 2,880 | 4,352 |
+
+A relay thread reads a body for a request thread of main, which waits and holds no document meanwhile, so the lower sum
+leaves the relay threads out. Both hold one only for a request that main gave up waiting for. The answers to clients come
+on top ([ADR-0932](0932-answers-with-a-users-stored-data-are-copied-as-text-and-share-a-budget-of-memory.md) has the
+whole sum, which is over 4 GiB).
 
 ### Positive Consequences
 

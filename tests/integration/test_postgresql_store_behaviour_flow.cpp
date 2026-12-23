@@ -848,6 +848,40 @@ SCENARIO("PostgreSQL key backup versions and sessions are deleted at the right s
             });
         };
 
+        // ADR-0931: the bytes of all versions, from the digests, are those of the rows.
+        auto const bytes_of = [&](db::PersistentStore const& store) {
+            auto bytes = std::uint64_t{0U};
+            for (auto const& row : store.key_backup_sessions)
+            {
+                bytes += row.user_id == user_id ? db::key_backup_session_bytes(row) : 0U;
+            }
+            return bytes;
+        };
+
+        WHEN("the store is reopened, a session is replaced and a version is deleted")
+        {
+            // An ID counts as an answer writes it: the control character is six bytes (ADR-0931).
+            auto const four = db::user_key_backup_bytes(opened.store, user_id);
+            REQUIRE(db::store_key_backup_session(opened.store, {user_id, "1", room_a, "\x01", "{}"}));
+            auto const before = db::user_key_backup_bytes(opened.store, user_id);
+            opened = {};
+            auto reopened = reopen(uri);
+            REQUIRE(before == four + room_a.size() + 6U + 2U);
+            REQUIRE(db::user_key_backup_bytes(reopened.store, user_id) == before);
+            REQUIRE(before == bytes_of(reopened.store));
+            REQUIRE(db::store_key_backup_session(reopened.store, {user_id, "1", room_a, "s1", R"({"k":12345})"}));
+            auto const replaced = db::user_key_backup_bytes(reopened.store, user_id);
+            REQUIRE(db::delete_key_backup_version(reopened.store, user_id, "1"));
+            auto const one = db::user_key_backup_bytes(reopened.store, user_id);
+
+            THEN("the user's bytes follow the rows")
+            {
+                REQUIRE(replaced == before + 4U);
+                REQUIRE(one == room_a.size() + 2U + 7U);
+                REQUIRE(one == bytes_of(reopened.store));
+            }
+        }
+
         WHEN("one session, then one room's sessions, are deleted and the store is reopened")
         {
             REQUIRE(db::delete_key_backup_session(opened.store, user_id, "1", room_a, "s1"));
@@ -950,7 +984,8 @@ SCENARIO("PostgreSQL presence and capped account data keep their numbers and fla
         WHEN("global account data fills a cap of two types, a third is refused, and a held type is updated")
         {
             auto const put = [&](std::string const& type, std::string const& content) {
-                return db::store_global_account_data_within_cap(opened.store, {user_id, "", type, content, 0U}, 2U);
+                return db::store_global_account_data_within_cap(opened.store, {user_id, "", type, content, 0U}, 2U,
+                                                                1048576U);
             };
             REQUIRE(put("org.a", R"({"v":1})") == db::CappedAccountDataStore::stored);
             REQUIRE(put("org.b", R"({"v":1})") == db::CappedAccountDataStore::stored);
@@ -969,11 +1004,34 @@ SCENARIO("PostgreSQL presence and capped account data keep their numbers and fla
             }
         }
 
+        WHEN("the rows of a reopened store fill the byte limit and one more byte is refused")
+        {
+            // A row counts its room ID, its type and its content: 5 + 7 bytes for each of these.
+            auto const put = [&](db::PersistentStore& store, std::string const& type, std::string const& content) {
+                return db::store_global_account_data_within_cap(store, {user_id, "", type, content, 0U}, 10U, 24U);
+            };
+            REQUIRE(put(opened.store, "org.a", R"({"v":1})") == db::CappedAccountDataStore::stored);
+            REQUIRE(put(opened.store, "org.b", R"({"v":1})") == db::CappedAccountDataStore::stored);
+            opened = {};
+            auto reopened = reopen(uri);
+            auto const larger = put(reopened.store, "org.a", R"({"v":12})");
+            auto const same = put(reopened.store, "org.a", R"({"v":2})");
+            auto again = reopen(uri);
+
+            THEN("the refusal wrote nothing and the row of the same size was replaced")
+            {
+                REQUIRE(larger == db::CappedAccountDataStore::over_bytes);
+                REQUIRE(same == db::CappedAccountDataStore::stored);
+                REQUIRE(db::find_account_data_content(again.store, user_id, "", "org.a") ==
+                        std::optional<std::string>{R"({"v":2})"});
+            }
+        }
+
         WHEN("room account data fills a cap of one type and a second type is refused")
         {
             auto const put = [&](std::string const& type) {
                 return db::store_room_account_data_within_cap(opened.store, {user_id, room_id, type, R"({"v":1})", 0U},
-                                                              1U);
+                                                              1U, 1048576U);
             };
             REQUIRE(put("org.tag") == db::CappedAccountDataStore::stored);
             auto const refused = put("org.other");

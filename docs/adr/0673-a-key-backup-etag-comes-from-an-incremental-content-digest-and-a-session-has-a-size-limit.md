@@ -1,6 +1,6 @@
 # A key backup's etag comes from an incremental content digest, and a backup session has a size limit
 
-* Status: accepted
+* Status: accepted; a per-user byte total exists since [ADR-0931](0931-one-user-stores-a-limited-number-of-bytes-of-account-data-and-of-key-backups.md) (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-11-12
 

@@ -156,6 +156,10 @@ auto install_test_per_user_rate_limit_engine(ClientServerRuntime& runtime) -> vo
 // the pass and makes no network call (the EDUs are queued). Returns how long the job sleeps before the next.
 auto run_presence_idle_sweep(ClientServerRuntime& runtime) -> std::chrono::milliseconds;
 [[nodiscard]] auto set_account_data(ClientServerRuntime& runtime, database::PersistentAccountData data) -> bool;
+// set_account_data for a row the server composes from a request of the user (m.tag, m.push_rules), refused when it
+// grows the user's account data past `limits.max_account_data_bytes_per_user` (ADR-0931), as the two forms below are.
+[[nodiscard]] auto set_account_data_within_bytes(ClientServerRuntime& runtime, database::PersistentAccountData data)
+    -> database::CappedAccountDataStore;
 // set_account_data for a global row, refused past `max_global_types` distinct types (ADR-0173).
 [[nodiscard]] auto set_global_account_data_within_cap(ClientServerRuntime& runtime,
                                                       database::PersistentAccountData data,

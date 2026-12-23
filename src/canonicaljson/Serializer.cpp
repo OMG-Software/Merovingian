@@ -362,9 +362,11 @@ namespace
         return CanonicalJsonError::invalid_string;
     }
 
-    [[nodiscard]] auto serialize_for(Value const& value, Purpose purpose) -> SerializeResult
+    [[nodiscard]] auto serialize_for(Value const& value, Purpose purpose, std::size_t reserve_bytes = 0U)
+        -> SerializeResult
     {
         auto output = std::string{};
+        output.reserve(reserve_bytes);
         if (auto const error = append_value(output, value, purpose); error != CanonicalJsonError::none)
         {
             return {{}, error};
@@ -431,9 +433,20 @@ auto serialize_canonical_strict(Value const& value) -> SerializeResult
     return serialize_for(value, Purpose::signed_data);
 }
 
-auto serialize_response(Value const& value) -> SerializeResult
+auto serialize_response(Value const& value, std::size_t reserve_bytes) -> SerializeResult
 {
-    return serialize_for(value, Purpose::response);
+    return serialize_for(value, Purpose::response, reserve_bytes);
+}
+
+auto json_string_bytes(std::string_view text) noexcept -> std::uint64_t
+{
+    auto bytes = std::uint64_t{0U};
+    for (auto const character : text)
+    {
+        // As append_escaped_string; the five control characters with a short form are counted as the others.
+        bytes += static_cast<unsigned char>(character) < 0x20U ? 6U : (character == '"' || character == '\\' ? 2U : 1U);
+    }
+    return bytes;
 }
 
 } // namespace merovingian::canonicaljson

@@ -33,7 +33,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `StoredRowRepair.cpp` | `stored_row_repairs`: the rules (a count and a DELETE each) both backends apply at every start, before a table is read, for rows of earlier versions that do harm once loaded (ADR-0899) |
 | `StickyEventRowText.cpp` | `parse_sticky_event_row` and `parse_sticky_duration_ms`, the strict readings both loaders use; a bad row is skipped and counted (`sticky_event_rows_skipped_at_load`), never repaired |
 | `OAuthStore.cpp` | The OAuth 2.0 store functions and their caps (`max_oauth_client_metadata_bytes` 16 KiB, `max_oauth_scope_bytes` 2048, `max_oauth_client_id_bytes` 128): insert-or-keep clients, the once-a-day touch, delete a set of clients, sessionless clients oldest first, and the session row's prepare/remember pair |
-| `EventTable.cpp` | `EventTable`, the in-memory mirror of the `events` table with its indexes by event ID, stream order, room and stream order, room and time, and relation target (ADR-0215, ADR-0300, ADR-0430, ADR-0435) |
+| `EventTable.cpp` | `EventTable`, the in-memory mirror of the `events` table with its indexes by event ID, stream order, room and stream order, room and time, and relation target (ADR-0215, ADR-0300, ADR-0430, ADR-0435). `position_of` names a row and `removals()` tells whether positions still hold (ADR-0936) |
 | `RedactionView.cpp` | Client-facing redaction presentation: adds `redacts` to `m.room.redaction` events and `redacted_because` under `unsigned` of redacted events (CSAZ-11) |
 | `PersistentServerSigningKey.cpp` | A stored server signing-key row; wipes the secret on destruction and on overwrite |
 | `PostgresqlConnection.cpp` | `PostgresqlConnection`: runs one prepared statement (binary `bytea` parameters) or a `BEGIN`/`COMMIT` transaction on its libpq connection, and judges whether an idle connection may be reused |
@@ -108,7 +108,8 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
     the rows when the batch is prepared, so they cannot drift from them. Remove in-memory rows with `erase_to_device_rows`,
     which moves the last row into the gap, so the vector has no order; a writer calls `sync_to_device_indexes` first.
     Never scan `to_device_messages` in a request. `store_account_data` and the capped writers refuse content over
-    `max_account_data_row_bytes` (ADR-0339).
+    `max_account_data_row_bytes` (ADR-0339). The capped writers and `store_account_data_within_bytes` also refuse a row
+    that grows the user's rows past a byte limit; they sum the user's own rows, found by the index (ADR-0931).
 
 12. **A client transaction record is keyed by its device, and only to-device records are pruned** (ADR-0380, ADR-0381).
     `find_client_txn_event_id` takes the device; `prune_to_device_client_txns` deletes records with `room_id` empty and
@@ -215,7 +216,10 @@ BLAKE2b hashes) for each (user, version). `append_backup_session`, `replace_back
 are the only places a backup session row appears, changes or goes, and each moves the digest, healing it first when its count
 differs from the version's session count; `rebuild_key_indexes` rebuilds all of them. Read the content identity through
 `key_backup_content_digest` (constant time while in step, a recomputation that stores nothing otherwise); the client etag is a
-hash of the version and that digest. A new writer of `key_backup_sessions` goes through those three functions.
+hash of the version and that digest. A new writer of `key_backup_sessions` goes through those three functions. The digest
+also holds the bytes of its sessions; `user_key_backup_bytes` adds those of a user's versions and reads no session
+(ADR-0931). `key_backup_session_bytes` and `account_data_row_bytes` say what a row counts, for the limit, the digest and a
+restart alike: names as JSON writes them, so a control character is six bytes.
 
 ## The relation index (ADR-0430)
 

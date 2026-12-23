@@ -789,3 +789,8 @@
 * [0922 - The context walks of one search share one budget, and an event filter holds at most 16 inner-wildcard patterns](0922-the-context-walks-of-one-search-share-one-budget-and-an-event-filter-holds-at-most-16-inner-wildcard-patterns.md)
 * [0923 - A page of notifications ends at two mebibytes of events and never guesses `read`](0923-a-page-of-notifications-ends-at-two-mebibytes-of-events-and-never-guesses-read.md)
 * [0924 - One send-to-device request names at most 256 remote servers that share no room with the sender](0924-one-send-to-device-request-names-at-most-256-remote-servers-that-share-no-room-with-the-sender.md)
+* [0931 - One user stores a limited number of bytes of account data and of key backups](0931-one-user-stores-a-limited-number-of-bytes-of-account-data-and-of-key-backups.md)
+* [0932 - Answers with a user's stored data are copied as text and share a budget of memory](0932-answers-with-a-users-stored-data-are-copied-as-text-and-share-a-budget-of-memory.md)
+* [0935 - A federation answer of whole state events is bounded in bytes and holds one event's tree at a time](0935-a-federation-answer-of-whole-state-events-is-bounded-in-bytes.md)
+* [0936 - An answer chooses its events under the mutex and writes them without it](0936-an-answer-chooses-its-events-under-the-mutex-and-writes-them-without-it.md)
+* [0937 - A response has one deadline and a user two costly answers](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md)

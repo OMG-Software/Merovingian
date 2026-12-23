@@ -45,7 +45,7 @@ SCENARIO("an account-data row over the row limit is refused whoever writes it",
         WHEN("an update of the held type is over the limit through the capped writer")
         {
             auto const outcome = merovingian::database::store_global_account_data_within_cap(
-                store, {"@alice:example.org", "", "m.a", oversized, 0U}, 10U);
+                store, {"@alice:example.org", "", "m.a", oversized, 0U}, 10U, 1048576U);
 
             THEN("it is refused as too large and the old row stays")
             {

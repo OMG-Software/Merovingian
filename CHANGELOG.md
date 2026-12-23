@@ -71,6 +71,18 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A user's account data holds at most 8 MiB and their key backups 256 MiB, in all rooms and versions together. One user
+  could store 250 MiB and 8 GiB of rows that the server keeps in memory (ADR-0931).
+* Account data and key backups are answered from their text, and no longer with every other request waiting. One full
+  backup took 1.9 GiB and stopped the server for 7 s (ADR-0932).
+* Answers with such data share a limited amount of memory. One more is answered with `429` and a time to wait, and a
+  sync refused in this way no longer shows the user as online (ADR-0932).
+* A request that finds no memory to read its JSON is answered with `429` or `503`, not as a broken request (ADR-0910).
+* Federation `/state` and `/event_auth` answer `502 M_TOO_LARGE` over 64 MiB of events, and `503` while there is no
+  memory for them (ADR-0935).
+* A client that reads a large answer slowly keeps only the body in memory, for 60 s and 1 s more for each 128 KiB, and
+  a user has at most two large answers at a time (ADR-0937).
+* Sliding sync parses only the events it uses of the state of a room the user left, not the whole state.
 * A list of room state from one server can no longer make this server reject another server's ban or power-level
   change for good. Some forged lists can still delay a ban (ADR-0917, ADR-0918).
 * A ban or other event that this server first fetched because another event named it now takes effect when its own
@@ -222,6 +234,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* Over TLS an answer of more than 1.9 MB is no longer cut off on a link of 1 Mbit/s (ADR-0937).
+* A stored row of account data or key backup that is not valid JSON no longer spoils the whole answer (ADR-0932).
 * A gap of 20 or more missed events can be closed again when the other server's list of state names an event that this
   server had rejected only for the state before it (ADR-0918).
 * No list of state from another server is used when the state can be computed from stored events (ADR-0917).
@@ -353,32 +367,36 @@ Version 1.1.3 is in progress: a LiveKit token service built into the server for 
 an exact `state_after` on `/sync`, and sticky events (MSC4354) for Element Call. It adds migrations 004
 (`livekit_delegations`) and 005 (`sticky_events`). After a restart, the first `state_after` sync of each room with news
 carries its whole state once. A SQLite server no longer refuses writes under sustained write load, and
-`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the
-upgrade is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear
-in lists with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue:
-turn the merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A
-configuration with `server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN
-server: set it to 86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a
-test binary run by hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways,
-identity servers, application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be
-reached, so check each before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be
-listed in `server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act
-before upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator
-needs a TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape
-token; migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be
-owned by the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or
-world-readable, writable or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit
-79. Registration tokens now expire and are minted by an administrator on the admin listener (migration 007,
-`registration_tokens`): remove `security.registration.token_file` before the upgrade, or the server refuses to start;
-then delete the old token file, which is no longer read. The server no longer starts on a PostgreSQL database whose
-encoding is not UTF8: check yours with `SHOW server_encoding` before the update, and move the data first if it is
-anything else (user manual, "PostgreSQL database encoding"). The first start deletes stored rows of earlier versions
-that can stop the server or a user's sync, so make a backup of the database before the update; on SQLite, stop every
-other program that uses the database first (user manual, "Rows the first start deletes"). A sync or search filter with
-more than 16 patterns that hold a `*` before their last character is no longer accepted, a stored one included: the
-client gets `400 M_INVALID_PARAM` and must upload a new filter. `security.federation.outbound_queue_capacity` now
-counts places of 32 KiB instead of transactions: a transaction with a larger body takes several places, so a server
-that raised or lowered the default of 4096 should check its value.
+`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
+is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
+with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
+merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
+`server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
+86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
+hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
+application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
+before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
+`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
+upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
+TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
+migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
+the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
+or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
+now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
+`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
+which is no longer read. The server no longer starts on a PostgreSQL database whose encoding is not UTF8: check yours
+with `SHOW server_encoding` before the update, and move the data first if it is anything else (user manual, "PostgreSQL
+database encoding"). The first start deletes stored rows of earlier versions that can stop the server or a user's sync,
+so make a backup of the database before the update; on SQLite, stop every other program that uses the database first
+(user manual, "Rows the first start deletes"). A sync or search filter with more than 16 patterns that hold a `*` before
+their last character is no longer accepted, a stored one included: the client gets `400 M_INVALID_PARAM` and must upload
+a new filter. `security.federation.outbound_queue_capacity` now counts places of 32 KiB instead of transactions: a
+transaction with a larger body takes several places, so a server that raised or lowered the default of 4096 should check
+its value. A user who already stores more account data (8 MiB) or key backups (256 MiB) than the new limits keeps it all
+and is refused only growth: raise `server.client_api.max_key_backup_bytes_per_user` before the update if a user has a
+backup of more than about 297,000 sessions. Large answers can now get `429` with a time to wait while others fill the
+memory set aside for them; on a host with 4 GiB of memory, set `federation.worker.shards=1`. A ban or other event that
+an earlier version rejected wrongly is repaired when another server lists it again.
 
 # Version 1.1.2
 

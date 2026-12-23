@@ -154,6 +154,8 @@ SCENARIO("E2EE key and filter caps default to bounded values and can be tuned", 
             REQUIRE(parsed.config.server().client_api.max_key_signatures_per_user == 10000U);
             REQUIRE(parsed.config.server().client_api.max_key_backup_sessions_per_user == 500000U);
             REQUIRE(parsed.config.server().client_api.max_key_backup_versions_per_user == 100U);
+            REQUIRE(parsed.config.server().client_api.max_key_backup_bytes_per_user == 268435456U);
+            REQUIRE(parsed.config.server().client_api.max_account_data_bytes_per_user == 8388608U);
             REQUIRE(parsed.config.server().client_api.max_filters_per_user == 1000U);
             REQUIRE(parsed.config.server().client_api.max_global_account_data_per_user == 1000U);
             REQUIRE(parsed.config.server().client_api.max_room_account_data_per_room == 100U);
@@ -174,6 +176,8 @@ SCENARIO("E2EE key and filter caps default to bounded values and can be tuned", 
                                                         "server.client_api.max_key_signatures_per_user=500\n"
                                                         "server.client_api.max_key_backup_sessions_per_user=1234\n"
                                                         "server.client_api.max_key_backup_versions_per_user=7\n"
+                                                        "server.client_api.max_key_backup_bytes_per_user=1048576\n"
+                                                        "server.client_api.max_account_data_bytes_per_user=134217728\n"
                                                         "server.client_api.max_filters_per_user=40\n"
                                                         "server.client_api.max_global_account_data_per_user=60\n"
                                                         "server.client_api.max_room_account_data_per_room=30\n"
@@ -196,6 +200,8 @@ SCENARIO("E2EE key and filter caps default to bounded values and can be tuned", 
                 REQUIRE(parsed.config.server().client_api.max_key_signatures_per_user == 500U);
                 REQUIRE(parsed.config.server().client_api.max_key_backup_sessions_per_user == 1234U);
                 REQUIRE(parsed.config.server().client_api.max_key_backup_versions_per_user == 7U);
+                REQUIRE(parsed.config.server().client_api.max_key_backup_bytes_per_user == 1048576U);
+                REQUIRE(parsed.config.server().client_api.max_account_data_bytes_per_user == 134217728U);
                 REQUIRE(parsed.config.server().client_api.max_filters_per_user == 40U);
                 REQUIRE(parsed.config.server().client_api.max_global_account_data_per_user == 60U);
                 REQUIRE(parsed.config.server().client_api.max_room_account_data_per_room == 30U);
@@ -213,9 +219,9 @@ SCENARIO("E2EE key and filter caps default to bounded values and can be tuned", 
 
             THEN("each cap is a restart-required change")
             {
-                REQUIRE(plan.changes().size() == 13U);
+                REQUIRE(plan.changes().size() == 15U);
                 REQUIRE(plan.reloadable_change_count() == 0U);
-                REQUIRE(plan.restart_required_change_count() == 13U);
+                REQUIRE(plan.restart_required_change_count() == 15U);
             }
         }
     }
@@ -316,6 +322,14 @@ SCENARIO("E2EE key and filter caps reject zero, malformed and excessive values",
             "server.client_api.max_key_backup_sessions_per_user=many\n",
             "server.client_api.max_key_backup_versions_per_user=0\n",
             "server.client_api.max_key_backup_versions_per_user=10001\n",
+            "server.client_api.max_key_backup_bytes_per_user=0\n",
+            "server.client_api.max_key_backup_bytes_per_user=1048575\n",
+            "server.client_api.max_key_backup_bytes_per_user=1073741825\n",
+            "server.client_api.max_key_backup_bytes_per_user=unlimited\n",
+            "server.client_api.max_account_data_bytes_per_user=0\n",
+            "server.client_api.max_account_data_bytes_per_user=1048575\n",
+            "server.client_api.max_account_data_bytes_per_user=134217729\n",
+            "server.client_api.max_account_data_bytes_per_user=unlimited\n",
             "server.client_api.max_key_signatures_per_user=1000001\n",
             "server.client_api.max_key_signatures_per_user=-1\n", "server.client_api.max_filters_per_user=0\n",
             "server.client_api.max_filters_per_user=100001\n", "server.client_api.max_global_account_data_per_user=0\n",
