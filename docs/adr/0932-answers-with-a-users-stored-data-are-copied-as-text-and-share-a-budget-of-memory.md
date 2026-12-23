@@ -69,12 +69,15 @@ default or the two that the example configuration sets:
 | each worker: documents with a permit | 896 | 1,792 |
 | each worker: 4 threads with documents of 16 MiB | 64 | 128 |
 | each worker: 32 relay threads with documents of 16 MiB | 512 | 1,024 |
-| together, no request in two rows | 4,071 | 5,031 |
-| together, all rows | 4,583 | 6,055 |
+| each process: free memory the allocator keeps, with four processors | 64 | 96 |
+| together, no request in two rows | 4,135 | 5,127 |
+| together, all rows | 4,647 | 6,151 |
 
 * A relay thread reads the body of a `PUT /send` or a `PUT /send_join` for a request thread of main, which waits for it
   and holds no document meanwhile. So these threads stand in place of main's 32, and the lower sum leaves their row out.
   Both can hold one only for a request that main gave up waiting for while the worker still reads it.
+* The allocator keeps about 1 MiB for each of up to eight arenas for each processor
+  ([ADR-0911](0911-the-allocator-s-thresholds-are-fixed-so-that-threads-do-not-keep-the-memory-of-large-documents.md)).
 * 272 MiB are the limit of ADR-0931 and the sixteenth that better copies of held sessions may take.
 
 **These sums are over 4 GiB**, with two workers in any case, and the rows of the store and the database come on top.
@@ -121,7 +124,9 @@ rough. These figures are from before the body was sent without a copy
   that `Retry-After` names succeeds.
 * Only account data and backup sessions are counted. The events of a `/sync` answer have their own limits.
 * The copies of a large backup are many small strings, which glibc would keep. `ParseMemory` gives them back to the
-  system after the answer is made. That takes some tenths of a second for the largest backup, without the mutex.
+  system after the answer is made, on every thread since ADR-0911. That takes some tenths of a second for the largest
+  backup, without the mutex. With both, a server that answered 24 times with a backup of 68 MB was at 132 MiB after
+  the third answer and after the last.
 
 ## Pros and Cons of the Options
 

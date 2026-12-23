@@ -51,6 +51,9 @@ Chosen option: 1, because a limit low enough to bound the memory of many documen
 * `ParseResult` holds a `ParseMemory`, declared before the tree and so destroyed after it. For an input of 4 MiB or
   more, and for every document that needed leave under ADR-0910, it calls `malloc_trim` on glibc. Elsewhere it does
   nothing: the other C libraries give memory back by themselves. Below that a trim would cost more than it is worth.
+  `malloc_trim` alone gives back only a part of the tree for any thread but the first;
+  [ADR-0911](0911-the-allocator-s-thresholds-are-fixed-so-that-threads-do-not-keep-the-memory-of-large-documents.md) does
+  the rest.
 * Whoever moves the tree out of a `ParseResult` keeps the `ParseMemory` alive for as long.
 
 ### Positive Consequences

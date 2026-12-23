@@ -71,6 +71,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* The server and the federation worker no longer keep the memory of large documents that they have read. On glibc that
+  could be more than 1 GiB on a server with four processors, outside every limit (ADR-0911).
 * A join over federation holds its place in the limit on calls to other servers to its end, and has one deadline. One
   client could take every request thread with joins to servers that never answer (ADR-0927).
 * Remote joins, knocks and leaves are also limited by account, not only by address. A few places are kept for leaves and

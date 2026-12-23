@@ -38,10 +38,10 @@
 #include "merovingian/homeserver/LocalDatabaseScope.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/PeriodicJob.hpp"
-#include "merovingian/homeserver/StickyEventPrune.hpp"
 #include "merovingian/homeserver/PushRetryJob.hpp"
 #include "merovingian/homeserver/RetentionSweep.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/StickyEventPrune.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
 #include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/Tls.hpp"
@@ -56,6 +56,7 @@
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/observability/LogLevel.hpp"
 #include "merovingian/observability/SingleLog.hpp"
+#include "merovingian/platform/AllocatorThresholds.hpp"
 #include "merovingian/platform/FileKind.hpp"
 #include "merovingian/platform/FileMetadataSupport.hpp"
 #include "merovingian/platform/HardeningSelfCheck.hpp"
@@ -85,7 +86,6 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-
 
 namespace
 {
@@ -1615,6 +1615,8 @@ auto main(int argc, char const* const* argv) -> int
         std::cerr << "merovingian-server: " << sigpipe.reason << '\n';
         return merovingian::bootstrap::to_int(merovingian::bootstrap::ExitCode::runtime_start_error);
     }
+
+    merovingian::platform::fix_allocator_thresholds();
 
     if (is_help_request(argc, argv))
     {

@@ -132,6 +132,15 @@
 #include <sys/types.h>
 #endif
 
+// Resident memory says nothing about the allocator under a sanitizer, which keeps freed memory on purpose.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define MEROVINGIAN_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define MEROVINGIAN_TEST_SANITIZED 1
+#endif
+#endif
+
 namespace
 {
 
@@ -5650,6 +5659,82 @@ SCENARIO("A real worker's transaction is tried again when main is at its in-flig
         pool.stop();
     }
 }
+
+#if defined(__GLIBC__) && !defined(MEROVINGIAN_TEST_SANITIZED)
+// ADR-0911: glibc would keep tens of MiB in the arena of every relay thread that has read a large transaction.
+SCENARIO("A real worker gives the memory of large transactions back to the system",
+         "[integration][federation-worker][send][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("one actual worker that has answered a small transaction")
+    {
+        auto server = CostlyTransaction{"memory-back"};
+        auto pool = WorkerPool{server.config.federation_worker(), server.runtime(), std::string{worker_binary_path()},
+                               server.config_path};
+        REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
+        auto const status_kib = [&pool](std::string const& name) {
+            auto status = std::ifstream{"/proc/" + std::to_string(pool.worker_pid(0U)) + "/status"};
+            auto word = std::string{};
+            auto kibibytes = std::size_t{0U};
+            while (status >> word)
+            {
+                if (word == name)
+                {
+                    status >> kibibytes;
+                    break;
+                }
+            }
+            return kibibytes;
+        };
+        auto const send = [&](std::string const& name, std::size_t values) {
+            auto body = std::string{R"({"origin":")"} + CostlyTransaction::origin +
+                        R"(","origin_server_ts":50,"pdus":[],"edus":[{"edu_type":"m.typing","content":{"room_id":")" +
+                        server.room_id + R"(","user_id":"@relay:)" + CostlyTransaction::origin +
+                        R"(","typing":true,"x":[0)";
+            for (auto index = std::size_t{1U}; index < values; ++index)
+            {
+                body += ",0";
+            }
+            auto request = make_fed_request("PUT", "/_matrix/federation/v1/send/" + name, body + "]}}]}");
+            request.verified_origin = CostlyTransaction::origin;
+            request.verified_key_id = tests::remote_room::remote_key_id;
+            request.sig_verified = true;
+            return pool.handle(request, server.room_id).status;
+        };
+        REQUIRE(send("small", 1U) == 200U);
+        auto const before = status_kib("VmRSS:");
+        REQUIRE(before != 0U);
+
+        WHEN("it answers sixteen transactions of two million values, one after the other")
+        {
+            auto accepted = std::size_t{0U};
+            for (auto index = 0U; index < 16U; ++index)
+            {
+                accepted += send("large" + std::to_string(index), 2'000'000U) == 200U ? 1U : 0U;
+            }
+            auto const highest = status_kib("VmHWM:");
+            // The last thread may still be freeing its request.
+            auto after = status_kib("VmRSS:");
+            constexpr auto most_kept_kib = std::size_t{12U} * 1024U;
+            auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (after > before + most_kept_kib && std::chrono::steady_clock::now() < give_up)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                after = status_kib("VmRSS:");
+            }
+
+            THEN("it took a lot of memory and has given it back")
+            {
+                CAPTURE(before, highest, after);
+                CHECK(accepted == 16U);
+                CHECK(highest > before + std::size_t{100U} * 1024U);
+                CHECK(after < before + most_kept_kib);
+            }
+        }
+        pool.stop();
+    }
+}
+#endif
 
 SCENARIO("FederationProxy does not route a transaction whose rooms it cannot read",
          "[integration][federation-proxy][send][memory-gate]")

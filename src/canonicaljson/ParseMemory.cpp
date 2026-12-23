@@ -3,8 +3,11 @@
 
 #include "merovingian/canonicaljson/ParseMemory.hpp"
 
-// Defines __GLIBC__ on glibc. musl and the BSDs have neither the macro nor malloc_trim.
+// The standard headers define __GLIBC__ on glibc. musl and the BSDs have neither the macro nor malloc_trim.
+#include <cstddef>
 #include <cstdlib>
+#include <new>
+#include <optional>
 #include <tuple>
 #include <utility>
 
@@ -14,6 +17,16 @@
 
 namespace merovingian::canonicaljson
 {
+namespace
+{
+
+#if defined(__GLIBC__)
+    // More than the 64 KiB from which glibc looks at the end of an arena, and less than any size that is a mapping of
+    // its own (128 KiB by default).
+    constexpr auto arena_trim_bytes = std::size_t{96U * 1024U};
+#endif
+
+} // namespace
 
 ParseMemory::ParseMemory(std::size_t input_bytes, std::optional<core::ParseMemoryPermit> permit) noexcept
     : m_permit{std::move(permit)}
@@ -57,6 +70,10 @@ auto ParseMemory::return_freed_memory() const noexcept -> void
     {
         // The result only says whether any memory was given back.
         std::ignore = malloc_trim(0U);
+        // malloc_trim gives back whole pages in the middle of every arena, and the free end of the first arena only. It
+        // also joins the small freed blocks to that end, which makes it larger. An arena gives its end back when a
+        // block of 64 KiB or more is freed in it, so free one here, where the tree was freed.
+        ::operator delete(::operator new(arena_trim_bytes, std::nothrow));
     }
 #endif
 }

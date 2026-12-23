@@ -777,6 +777,7 @@
 * [0908 - A parse refuses more values than its size allows, and gives a large tree back](0908-a-parse-refuses-more-values-than-its-size-allows-and-gives-a-large-tree-back.md)
 * [0909 - A response may carry serialised JSON, which no signature accepts](0909-a-response-may-carry-serialised-json-that-no-signature-accepts.md)
 * [0910 - The process parses costly documents only while it has memory for them](0910-the-process-parses-costly-documents-only-while-it-has-memory-for-them.md)
+* [0911 - The allocator's thresholds are fixed, so that threads do not keep the memory of large documents](0911-the-allocator-s-thresholds-are-fixed-so-that-threads-do-not-keep-the-memory-of-large-documents.md)
 * [0912 - A key query answers each named device once](0912-a-key-query-answers-each-named-device-once.md)
 * [0913 - Text in a client request target is UTF-8, and sync leaves out what it cannot serialise](0913-text-in-a-client-request-target-is-utf-8-and-sync-leaves-out-what-it-cannot-serialise.md)
 * [0914 - An ID a client chooses is at most 255 bytes before it is stored](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md)

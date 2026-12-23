@@ -9,20 +9,27 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
+#include "merovingian/platform/AllocatorThresholds.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
 #include <limits>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <tuple>
 #include <utility>
 #include <variant>
+
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 
 // Resident memory says nothing about the allocator under a sanitizer, which keeps freed memory on purpose.
 #if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
@@ -107,6 +114,15 @@ constexpr auto smallest_member_event = std::string_view{
     auto resident_pages = std::size_t{0U};
     statm >> total_pages >> resident_pages;
     return resident_pages * 4096U;
+}
+
+// To be called by a new thread before it measures. The thread takes over the arena of one that has ended. Whatever is
+// free and resident there would hide the growth, and would count as given back afterwards.
+auto give_back_free_memory_of_earlier_tests() -> void
+{
+    std::ignore = malloc_trim(0U);
+    // Freeing a block of this size makes the thread's own arena give back its end (ADR-0911).
+    ::operator delete(::operator new(std::size_t{96U} * 1024U));
 }
 
 // The highest resident memory since the last reset, in bytes.
@@ -509,35 +525,48 @@ SCENARIO("The value limit counts containers and object keys and nothing inside a
 SCENARIO("The memory of a large parse goes back to the system when its result is destroyed",
          "[canonicaljson][limits][memory]")
 {
-    GIVEN("a document of 16 MiB with 1.5 million values")
+    GIVEN("a document of 16 MiB with 3 million values, in a process that has fixed the allocator's thresholds")
     {
-        auto input = std::string{R"({"x":)"} + make_nested_groups(170000U) + R"(,"y":")";
+        auto input = std::string{R"({"x":)"} + make_nested_groups(340000U) + R"(,"y":")";
         input.append(std::size_t{16U} * 1024U * 1024U - input.size() - 2U, 'a');
         input += "\"}";
+        merovingian::platform::fix_allocator_thresholds();
+        constexpr auto at_least = std::size_t{100U} * 1024U * 1024U;
+        constexpr auto at_most_kept = std::size_t{4U} * 1024U * 1024U;
 
         WHEN("a thread that lives on parses it and drops the result")
         {
+            // A block that is newer than the tree and outlives it keeps the tree's memory in the middle of the arena.
+            // Without it the tree is the end of the arena. glibc gives back each of the two in a way of its own.
+            auto const keeps_a_newer_block = GENERATE(true, false);
+            CAPTURE(keeps_a_newer_block);
             auto error = merovingian::canonicaljson::ParseError::too_many_values;
             auto before = std::size_t{0U};
             auto during = std::size_t{0U};
             auto after = std::size_t{0U};
             // A thread of its own has its own allocator arena, as each request thread does.
             auto worker = std::thread{[&] {
+                give_back_free_memory_of_earlier_tests();
                 before = resident_bytes();
+                auto newer_block = std::string{};
                 {
                     auto const parsed = merovingian::canonicaljson::parse_lossless(input);
                     error = parsed.error;
                     during = resident_bytes();
+                    if (keeps_a_newer_block)
+                    {
+                        newer_block.assign(300U, 'k');
+                    }
                 }
                 after = resident_bytes();
             }};
             worker.join();
 
-            THEN("the thread keeps a small part of the tree's memory")
+            THEN("the thread keeps next to nothing of the tree's memory")
             {
                 REQUIRE(error == merovingian::canonicaljson::ParseError::none);
-                REQUIRE(during > before + std::size_t{64U} * 1024U * 1024U);
-                REQUIRE(after < before + std::size_t{16U} * 1024U * 1024U);
+                REQUIRE(during > before + at_least);
+                REQUIRE(after < before + at_most_kept);
             }
         }
 
@@ -547,6 +576,7 @@ SCENARIO("The memory of a large parse goes back to the system when its result is
             auto during = std::size_t{0U};
             auto after = std::size_t{0U};
             auto worker = std::thread{[&] {
+                give_back_free_memory_of_earlier_tests();
                 before = resident_bytes();
                 auto parsed = merovingian::canonicaljson::parse_lossless(input);
                 during = resident_bytes();
@@ -557,8 +587,8 @@ SCENARIO("The memory of a large parse goes back to the system when its result is
 
             THEN("the old tree was gone before its memory was given back, or it would still be resident")
             {
-                REQUIRE(during > before + std::size_t{64U} * 1024U * 1024U);
-                REQUIRE(after < before + std::size_t{16U} * 1024U * 1024U);
+                REQUIRE(during > before + at_least);
+                REQUIRE(after < before + at_most_kept);
             }
         }
     }
@@ -599,6 +629,7 @@ SCENARIO("No document takes more memory at its peak than it is charged", "[canon
             auto before = std::size_t{0U};
             auto peak = std::size_t{0U};
             auto worker = std::thread{[&] {
+                give_back_free_memory_of_earlier_tests();
                 reset_peak_resident_bytes();
                 before = resident_bytes();
                 auto const parsed = merovingian::canonicaljson::parse_lossless(input);

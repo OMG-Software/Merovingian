@@ -92,6 +92,12 @@ leaves the relay threads out. Both hold one only for a request that main gave up
 on top ([ADR-0932](0932-answers-with-a-users-stored-data-are-copied-as-text-and-share-a-budget-of-memory.md) has the
 whole sum, which is over 4 GiB).
 
+A process also keeps freed memory. Since
+[ADR-0911](0911-the-allocator-s-thresholds-are-fixed-so-that-threads-do-not-keep-the-memory-of-large-documents.md) that is
+about 1 MiB for each arena of the allocator, of which there are up to eight for each processor: 32 MiB for each process
+with four processors. Before, it was up to 1.4 GiB, and these sums did not hold for a server that had been running for a
+while.
+
 ### Positive Consequences
 
 * Any number of dense documents takes the memory of one of the largest.
