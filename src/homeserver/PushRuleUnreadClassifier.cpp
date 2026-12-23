@@ -5,9 +5,12 @@
 
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/events/Authorization.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
 #include "merovingian/push/PushRules.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
+#include "merovingian/sync/ParsedEvent.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/trust_safety/IgnoreList.hpp"
 
@@ -41,54 +44,70 @@ namespace
         return found == object.end() ? nullptr : std::get_if<canonicaljson::Object>(&found->value->storage());
     }
 
-    // current_join_start's answer without a walk of the events (ADR-0617): the user's member events, from the current
-    // one back through their recorded predecessors, to the last that is not a join. At most the unread budget of
-    // events are read: a join older than that is older than any row a count reads.
-    //
-    // A room with no current member row for the user (a row store written without state) is read from its newest
-    // rows instead, with the same budget.
-    [[nodiscard]] auto join_start_of_member_chain(database::PersistentStore const& store, std::string_view room_id,
-                                                  std::string_view user) -> std::optional<std::uint64_t>
+    // The transition the parsed `event` is, for a row already known to be accepted and of the room asked about.
+    [[nodiscard]] auto transition_of(canonicaljson::Value const& event, std::uint64_t stream_ordering,
+                                     std::string_view user) -> std::optional<std::pair<std::uint64_t, bool>>
     {
-        auto current = database::find_current_state_event_id(store, room_id, "m.room.member", user);
-        if (!current.has_value())
+        auto const* root = std::get_if<canonicaljson::Object>(&event.storage());
+        auto const* type = root == nullptr ? nullptr : string_field(*root, "type");
+        auto const* state_key = root == nullptr ? nullptr : string_field(*root, "state_key");
+        if (type == nullptr || *type != "m.room.member" || state_key == nullptr || *state_key != user)
         {
-            auto transitions = std::vector<std::pair<std::uint64_t, bool>>{};
-            auto const rows = store.events.room_in_stream_order(room_id);
-            auto examined = std::size_t{0U};
-            for (auto row = rows.end(); row != rows.begin() && examined < sync::max_unread_rows_examined;)
-            {
-                --row;
-                ++examined;
-                if (auto const transition = member_transition(*row, room_id, user); transition.has_value())
-                {
-                    transitions.push_back(*transition);
-                }
-            }
-            return join_start_from(std::move(transitions));
+            return std::nullopt;
         }
-        auto start = std::optional<std::uint64_t>{};
-        for (auto steps = std::size_t{0U}; current.has_value() && steps < sync::max_unread_rows_examined; ++steps)
+        auto const* content = object_field(*root, "content");
+        auto const* membership = content == nullptr ? nullptr : string_field(*content, "membership");
+        return std::pair{stream_ordering, membership != nullptr && *membership == "join"};
+    }
+
+    [[nodiscard]] auto names_member_event_of(std::string_view event_json, std::string_view user) noexcept -> bool
+    {
+        return event_json.find("m.room.member") != std::string_view::npos &&
+               event_json.find(user) != std::string_view::npos;
+    }
+
+    // The join start of a room with no current member row for the user (a row store written without state), from the
+    // room's newest rows, newest first, down to the first member event at or below `floor`.
+    [[nodiscard]] auto join_start_of_newest_rows(database::PersistentStore const& store, std::string_view room_id,
+                                                 std::string_view user, std::uint64_t floor,
+                                                 sync::EventReadBudget& reads) -> std::optional<std::uint64_t>
+    {
+        auto transitions = std::vector<std::pair<std::uint64_t, bool>>{};
+        auto const rows = store.events.room_in_stream_order(room_id);
+        auto examined = std::size_t{0U};
+        for (auto row = rows.end(); row != rows.begin() && examined < sync::max_unread_rows_examined;)
         {
-            auto const event = store.events.find(*current);
-            if (event == store.events.end())
+            --row;
+            ++examined;
+            auto const& event = *row;
+            if (event.status != "accepted")
             {
-                break;
+                continue;
             }
-            if (auto const transition = member_transition(*event, room_id, user); transition.has_value())
+            if (!reads.spend_search(event.json.size()))
             {
-                if (!transition->second)
+                return std::nullopt;
+            }
+            if (!names_member_event_of(event.json, user))
+            {
+                continue;
+            }
+            auto const parsed = reads.parse(event);
+            if (!parsed.has_value())
+            {
+                return std::nullopt;
+            }
+            if (auto const transition = transition_of(parsed.value(), event.stream_ordering, user);
+                transition.has_value())
+            {
+                transitions.push_back(*transition);
+                if (transition->first <= floor)
                 {
                     break;
                 }
-                start = transition->first;
             }
-            auto const* const step = database::find_state_transition(store, room_id, "m.room.member", user, *current);
-            current = step == nullptr || step->previous_event_id.empty()
-                          ? std::nullopt
-                          : std::optional<std::string>{step->previous_event_id};
         }
-        return start;
+        return join_start_from(std::move(transitions));
     }
 
 } // namespace
@@ -97,23 +116,13 @@ auto member_transition(database::PersistentEvent const& event, std::string_view 
     -> std::optional<std::pair<std::uint64_t, bool>>
 {
     // Only accepted membership changes moved the user: a rejected or soft-failed leave did not.
-    if (event.room_id != room_id || event.status != "accepted" ||
-        event.json.find("m.room.member") == std::string::npos || event.json.find(user) == std::string::npos)
+    if (event.room_id != room_id || event.status != "accepted" || !names_member_event_of(event.json, user))
     {
         return std::nullopt;
     }
     auto const parsed = canonicaljson::parse_lossless(event.json);
-    auto const* root = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-    auto const* type = root == nullptr ? nullptr : string_field(*root, "type");
-    auto const* state_key = root == nullptr ? nullptr : string_field(*root, "state_key");
-    if (parsed.error != canonicaljson::ParseError::none || type == nullptr || *type != "m.room.member" ||
-        state_key == nullptr || *state_key != user)
-    {
-        return std::nullopt;
-    }
-    auto const* content = object_field(*root, "content");
-    auto const* membership = content == nullptr ? nullptr : string_field(*content, "membership");
-    return std::pair{event.stream_ordering, membership != nullptr && *membership == "join"};
+    return parsed.error == canonicaljson::ParseError::none ? transition_of(parsed.value, event.stream_ordering, user)
+                                                           : std::nullopt;
 }
 
 auto current_join_start(database::PersistentStore const& store, std::string_view room_id, std::string_view user)
@@ -170,18 +179,26 @@ PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore con
 {
 }
 
-auto PushRuleUnreadClassifier::visible(database::PersistentEvent const& event) -> bool
+auto PushRuleUnreadClassifier::visible(database::PersistentEvent const& event, sync::EventReadBudget& reads) -> bool
 {
     // Ignoring Users: "the client will no longer receive events sent by that user", with the
-    // exception of state events. The sender is looked up first so the event JSON is parsed only
-    // for an ignored sender's event, and no event costs a store scan.
-    if (ignored_.contains(event.sender_user_id) &&
-        trust_safety::is_delivery_suppressed(ignored_, event.sender_user_id,
-                                             trust_safety::event_json_is_state_event(event.json)))
+    // exception of state events. The sender is looked up first, so only an ignored sender's event costs
+    // anything here, and an event whose text has no `state_key` costs a search and no parse: an ignored
+    // sender's large messages do not use up the reads of the others' (ADR-0904).
+    if (ignored_.contains(event.sender_user_id))
     {
-        return false;
+        if (!reads.spend_search(event.json.size()) || event.json.find("\"state_key\"") == std::string::npos)
+        {
+            return false;
+        }
+        if (!reads.spend_parse(event.json.size()) ||
+            trust_safety::is_delivery_suppressed(ignored_, event.sender_user_id,
+                                                 trust_safety::event_json_is_state_event(event.json)))
+        {
+            return false;
+        }
     }
-    return visibility_.get().can_see(event);
+    return visibility_.get().can_see(event, reads);
 }
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
@@ -195,14 +212,64 @@ PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore con
 {
 }
 
-auto PushRuleUnreadClassifier::counted_after(std::string_view room_id) -> std::optional<std::uint64_t>
+auto PushRuleUnreadClassifier::counted_after(std::string_view room_id, std::uint64_t floor,
+                                             sync::EventReadBudget& reads) -> std::optional<std::uint64_t>
 {
-    if (auto const cached = join_starts_.find(room_id); cached != join_starts_.end())
+    // A start found for a lower floor holds for a higher one.
+    if (auto const cached = join_starts_.find(room_id); cached != join_starts_.end() && cached->second.floor <= floor)
     {
-        return cached->second;
+        return cached->second.start;
     }
-    auto start = join_start_of_member_chain(store_.get(), room_id, user_);
-    join_starts_.emplace(std::string{room_id}, start);
+    auto const start = join_start(room_id, floor, reads);
+    if (reads.refused())
+    {
+        // Not known, so nothing is counted: a start read from part of the user's member events could be too low.
+        return std::nullopt;
+    }
+    join_starts_.insert_or_assign(std::string{room_id}, JoinStart{floor, start});
+    return start;
+}
+
+// current_join_start's answer without a walk of the events (ADR-0617): the user's member events, from the current one
+// back through their recorded predecessors, to the last that is not a join, or to the first join at or below `floor`.
+// So a user who has read the room costs one small parse, however often their profile changed. At most the unread budget
+// of events are read: a join older than that is older than any row a count reads.
+auto PushRuleUnreadClassifier::join_start(std::string_view room_id, std::uint64_t floor, sync::EventReadBudget& reads)
+    -> std::optional<std::uint64_t>
+{
+    auto const& store = store_.get();
+    auto current = database::find_current_state_event_id(store, room_id, "m.room.member", user_);
+    if (!current.has_value())
+    {
+        return join_start_of_newest_rows(store, room_id, user_, floor, reads);
+    }
+    auto start = std::optional<std::uint64_t>{};
+    for (auto steps = std::size_t{0U}; current.has_value() && steps < sync::max_unread_rows_examined; ++steps)
+    {
+        auto const* event = visibility_.get().find_event(*current);
+        if (event == nullptr)
+        {
+            break;
+        }
+        // Only accepted membership changes moved the user.
+        if (event->room_id == room_id && event->status == "accepted")
+        {
+            auto const membership = visibility_.get().membership_of(*current, reads);
+            if (reads.refused() || membership != std::optional<std::string>{"join"})
+            {
+                break;
+            }
+            start = event->stream_ordering;
+            if (*start <= floor)
+            {
+                break;
+            }
+        }
+        auto const* const step = database::find_state_transition(store, room_id, "m.room.member", user_, *current);
+        current = step == nullptr || step->previous_event_id.empty()
+                      ? std::nullopt
+                      : std::optional<std::string>{step->previous_event_id};
+    }
     return start;
 }
 
@@ -211,8 +278,8 @@ auto PushRuleUnreadClassifier::table_walks() const noexcept -> std::uint64_t
     return table_walks_;
 }
 
-auto PushRuleUnreadClassifier::classify(std::string_view room_id, canonicaljson::Value const& event)
-    -> sync::UnreadEventOutcome
+auto PushRuleUnreadClassifier::classify(std::string_view room_id, canonicaljson::Value const& event,
+                                        sync::EventReadBudget& reads) -> sync::UnreadEventOutcome
 {
     auto const* root = std::get_if<canonicaljson::Object>(&event.storage());
     auto const* sender = root == nullptr ? nullptr : string_field(*root, "sender");
@@ -220,8 +287,14 @@ auto PushRuleUnreadClassifier::classify(std::string_view room_id, canonicaljson:
     {
         return {};
     }
-    auto const& facts = room(room_id);
-    auto const context = push_evaluation_context(facts.push, user_, facts.display_name, *sender);
+    auto* facts = room(room_id, reads);
+    if (facts == nullptr)
+    {
+        return {};
+    }
+    auto const level = facts->user_levels.find(*sender);
+    auto& context = facts->context;
+    context.sender_power_level = level == facts->user_levels.end() ? facts->users_default_level : level->second;
     auto const result = evaluation_budget_.has_value()
                             ? push::evaluate_push_rules(ruleset_, event, context, evaluation_budget_->get())
                             : push::evaluate_push_rules(ruleset_, event, context);
@@ -238,89 +311,80 @@ auto PushRuleUnreadClassifier::evaluation_budget_exhausted() const noexcept -> b
     return evaluation_budget_.has_value() && evaluation_budget_->get().exhausted;
 }
 
-auto PushRuleUnreadClassifier::room(std::string_view room_id) -> RoomFacts const&
+auto PushRuleUnreadClassifier::room(std::string_view room_id, sync::EventReadBudget& reads) -> RoomFacts*
 {
     if (auto const cached = rooms_.find(room_id); cached != rooms_.end())
     {
-        return cached->second;
+        return &cached->second;
     }
-    ensure_room_sources();
-    auto const& store = store_.get();
-    auto const sources = room_sources_.find(room_id);
-    if (sources == room_sources_.end())
+    if (!profile_display_name_.has_value())
     {
-        // Not one of the user's rooms, so never counted: computed on its own, as before.
+        auto const profile = database::find_profile(store_.get(), user_);
+        profile_display_name_ = profile.has_value() ? profile->displayname : std::string{};
         ++table_walks_;
-        auto const members = static_cast<std::uint64_t>(
-            std::ranges::count_if(store.memberships, [room_id](database::PersistentMembership const& membership) {
-                return membership.room_id == room_id && membership.membership == "join";
-            }));
-        auto facts =
-            RoomFacts{push_room_facts(store, room_id, members), room_member_display_name(store, room_id, user_)};
-        return rooms_.emplace(std::string{room_id}, std::move(facts)).first->second;
     }
+    auto const sources = room_sources_of(room_id);
     // The same reads push_room_facts and room_member_display_name make, through the event index.
     auto& visibility = visibility_.get();
-    auto const event_value = [&visibility](std::optional<std::string> const& event_id) -> canonicaljson::Value {
+    auto const event_value = [&visibility, &reads](std::optional<std::string> const& event_id) -> canonicaljson::Value {
         auto const* event = event_id.has_value() ? visibility.find_event(*event_id) : nullptr;
-        if (event == nullptr)
-        {
-            return canonicaljson::Value{};
-        }
-        auto parsed = canonicaljson::parse_lossless(event->json);
-        return parsed.error == canonicaljson::ParseError::none ? std::move(parsed.value) : canonicaljson::Value{};
+        auto const parsed = event == nullptr ? sync::ParsedEvent{} : reads.parse(*event);
+        return parsed.has_value() ? parsed.value() : canonicaljson::Value{};
     };
     auto version = std::optional<std::string>{};
-    if (sources->second.create_event_id.has_value())
+    if (sources.create_event_id.has_value())
     {
-        auto const* create = visibility.find_event(*sources->second.create_event_id);
-        version = create == nullptr ? std::string{"1"} : stored_create_room_version(create->json);
+        auto const* create = visibility.find_event(*sources.create_event_id);
+        version = create == nullptr || !reads.spend_parse(create->json.size())
+                      ? std::string{"1"}
+                      : stored_create_room_version(create->json);
     }
-    auto facts =
-        RoomFacts{push_room_facts_from(event_value(sources->second.power_levels_event_id), version,
-                                       sources->second.joined_members),
-                  member_display_name_from(event_value(sources->second.member_event_id), profile_display_name_)};
-    return rooms_.emplace(std::string{room_id}, std::move(facts)).first->second;
+    auto const push_facts =
+        push_room_facts_from(event_value(sources.power_levels_event_id), version, sources.joined_members);
+    auto display_name = member_display_name_from(event_value(sources.member_event_id), *profile_display_name_);
+    if (reads.refused())
+    {
+        // Facts read in part would judge events by defaults the room replaced.
+        return nullptr;
+    }
+    auto facts = RoomFacts{};
+    facts.context = push_evaluation_context(push_facts, user_, std::move(display_name), {});
+    // events::extract_user_power_level, for every user at once: that reads the whole list for each sender.
+    facts.users_default_level =
+        events::extract_power_level_key(push_facts.power_levels, "users_default", 0, push_facts.level_encoding);
+    auto const* levels = std::get_if<canonicaljson::Object>(&push_facts.power_levels.storage());
+    auto const* content = levels == nullptr ? nullptr : object_field(*levels, "content");
+    auto const* users = content == nullptr ? nullptr : object_field(*content, "users");
+    if (users != nullptr)
+    {
+        for (auto const& member : *users)
+        {
+            if (auto const level = events::decode_power_level(*member.value, push_facts.level_encoding);
+                level.has_value())
+            {
+                facts.user_levels.emplace(member.key, *level);
+            }
+        }
+    }
+    return &rooms_.emplace(std::string{room_id}, std::move(facts)).first->second;
 }
 
-auto PushRuleUnreadClassifier::ensure_room_sources() -> void
+auto PushRuleUnreadClassifier::room_sources_of(std::string_view room_id) const -> RoomSources
 {
-    if (room_sources_built_)
-    {
-        return;
-    }
-    room_sources_built_ = true;
     auto const& store = store_.get();
-
-    // The user's rooms, from the user's own membership rows; then each of those rooms' joined members from the
-    // room's own rows, and its current power levels, create and the user's member event from the state index
-    // (ADR-0659). Nothing here reads a server-wide table.
-    database::for_each_user_membership_row(store, user_, [this](database::PersistentMembership const& membership) {
-        room_sources_.try_emplace(membership.room_id);
+    auto sources = RoomSources{};
+    database::for_each_room_membership_row(store, room_id, [&sources](database::PersistentMembership const& row) {
+        if (row.membership == "join")
+        {
+            ++sources.joined_members;
+        }
     });
-    ++table_walks_;
-    for (auto& [room_id, sources] : room_sources_)
-    {
-        auto joined = std::uint64_t{0U};
-        database::for_each_room_membership_row(store, room_id, [&joined](database::PersistentMembership const& row) {
-            if (row.membership == "join")
-            {
-                ++joined;
-            }
-        });
-        sources.joined_members = joined;
-        // The current event of each key: the state index holds one row per (room, type, state key), the row the old
-        // scan found first.
-        sources.power_levels_event_id =
-            database::find_current_state_event_id(store, room_id, "m.room.power_levels", "");
-        sources.create_event_id = database::find_current_state_event_id(store, room_id, "m.room.create", "");
-        sources.member_event_id = database::find_current_state_event_id(store, room_id, "m.room.member", user_);
-    }
-    ++table_walks_;
-
-    auto const profile = database::find_profile(store, user_);
-    profile_display_name_ = profile.has_value() ? profile->displayname : std::string{};
-    ++table_walks_;
+    // The current event of each key: the state index holds one row per (room, type, state key), the row the old
+    // scan found first.
+    sources.power_levels_event_id = database::find_current_state_event_id(store, room_id, "m.room.power_levels", "");
+    sources.create_event_id = database::find_current_state_event_id(store, room_id, "m.room.create", "");
+    sources.member_event_id = database::find_current_state_event_id(store, room_id, "m.room.member", user_);
+    return sources;
 }
 
 } // namespace merovingian::homeserver

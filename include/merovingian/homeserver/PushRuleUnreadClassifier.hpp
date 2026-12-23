@@ -8,6 +8,7 @@
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/push/PushEvaluationBudget.hpp"
 #include "merovingian/push/PushRuleset.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
 #include "merovingian/sync/UnreadEventOutcome.hpp"
@@ -32,12 +33,12 @@ namespace merovingian::homeserver
 // display name in it and the start of the user's current join are computed the first time the
 // room is asked about.
 //
-// Nothing per room walks a whole table (ADR-0207). The first room asked about builds, once, what
-// every room's facts need: one walk of the memberships (joined counts, the user's rooms), one of
-// the current state (each of the user's rooms' power levels, create and the user's member event),
-// and the user's profile; the events those name come from the visibility filter's event index.
-// The first counted_after() walks the events once for every room's join start. A room the user
-// holds no membership row in is never counted; asked about anyway, it is computed on its own.
+// Nothing per room walks a whole table (ADR-0207): a room's facts come from its own membership rows and the state
+// index, the first time an event of it is classified, and the events those name from the event index.
+//
+// Every event it parses is charged to the caller's budget first (ADR-0904): the user's member events back to the start
+// of the join, the state events that decide visibility, and the room's facts. An answer the budget cut short is the one
+// that counts least, and is not remembered.
 //
 // Events from a sender the user has ignored are not counted, as they are not delivered, except
 // state events (Ignoring Users, F-64); the list is read once at construction.
@@ -68,30 +69,35 @@ public:
     auto operator=(PushRuleUnreadClassifier&&) -> PushRuleUnreadClassifier& = delete;
     ~PushRuleUnreadClassifier() override = default;
 
-    [[nodiscard]] auto visible(database::PersistentEvent const& event) -> bool override;
+    [[nodiscard]] auto visible(database::PersistentEvent const& event, sync::EventReadBudget& reads) -> bool override;
 
-    [[nodiscard]] auto counted_after(std::string_view room_id) -> std::optional<std::uint64_t> override;
-    [[nodiscard]] auto classify(std::string_view room_id, canonicaljson::Value const& event)
-        -> sync::UnreadEventOutcome override;
+    [[nodiscard]] auto counted_after(std::string_view room_id, std::uint64_t floor, sync::EventReadBudget& reads)
+        -> std::optional<std::uint64_t> override;
+    // The first call for a room is charged for the room's facts. They are kept, so the room's power levels cost nothing
+    // for each further event, however large they are.
+    [[nodiscard]] auto classify(std::string_view room_id, canonicaljson::Value const& event,
+                                sync::EventReadBudget& reads) -> sync::UnreadEventOutcome override;
     // Makes every classify() draw its glob steps from `budget`, which must outlive the classifier, instead of a fresh
     // budget per event (C15). With the budget spent, an event is not counted (a glob that cannot be afforded does not
     // match), and the caller should stop (evaluation_budget_exhausted).
     auto use_evaluation_budget(push::PushEvaluationBudget& budget) noexcept -> void;
     [[nodiscard]] auto evaluation_budget_exhausted() const noexcept -> bool;
 
-    // Whole store tables walked so far: memberships, current state and profiles, each
-    // counted once per walk (the visibility filter's own indexes are not). It does not grow with
-    // the number of rooms asked about.
+    // Whole store tables walked so far: the profiles, once (the visibility filter's own indexes are not counted). It
+    // does not grow with the number of rooms asked about.
     [[nodiscard]] auto table_walks() const noexcept -> std::uint64_t;
 
 private:
     struct RoomFacts final
     {
-        PushRoomFacts push{};
-        std::string display_name{};
+        // For every event of the room but for its sender's power level, which classify() sets.
+        push::PushEvaluationContext context{};
+        // The power levels' `users`, each read once.
+        std::map<std::string, std::int64_t, std::less<>> user_levels{};
+        std::int64_t users_default_level{0};
     };
 
-    // What a room's facts are read from, gathered for all of the user's rooms at once.
+    // What a room's facts are read from.
     struct RoomSources final
     {
         std::uint64_t joined_members{0U};
@@ -100,8 +106,18 @@ private:
         std::optional<std::string> member_event_id{};
     };
 
-    [[nodiscard]] auto room(std::string_view room_id) -> RoomFacts const&;
-    auto ensure_room_sources() -> void;
+    // The start of the user's join of a room, as far as a caller that counts nothing at or below `floor` needs it.
+    struct JoinStart final
+    {
+        std::uint64_t floor{0U};
+        std::optional<std::uint64_t> start{};
+    };
+
+    // nullptr when `reads` refused.
+    [[nodiscard]] auto room(std::string_view room_id, sync::EventReadBudget& reads) -> RoomFacts*;
+    [[nodiscard]] auto join_start(std::string_view room_id, std::uint64_t floor, sync::EventReadBudget& reads)
+        -> std::optional<std::uint64_t>;
+    [[nodiscard]] auto room_sources_of(std::string_view room_id) const -> RoomSources;
 
     std::reference_wrapper<database::PersistentStore const> store_;
     std::string user_;
@@ -113,10 +129,9 @@ private:
     std::optional<sync::HistoryVisibility> owned_visibility_;
     std::reference_wrapper<sync::HistoryVisibility> visibility_;
     std::map<std::string, RoomFacts, std::less<>> rooms_{};
-    bool room_sources_built_{false};
-    std::map<std::string, RoomSources, std::less<>> room_sources_{};
-    std::string profile_display_name_{};
-    std::map<std::string, std::optional<std::uint64_t>, std::less<>> join_starts_{};
+    // Read on first use.
+    std::optional<std::string> profile_display_name_{};
+    std::map<std::string, JoinStart, std::less<>> join_starts_{};
     std::uint64_t table_walks_{0U};
     std::optional<std::reference_wrapper<push::PushEvaluationBudget>> evaluation_budget_{};
 };

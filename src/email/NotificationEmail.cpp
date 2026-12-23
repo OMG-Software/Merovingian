@@ -132,8 +132,9 @@ auto build_password_reset_email(PasswordResetEmail const& email) -> std::optiona
 
 auto build_unread_notification_email(UnreadNotificationEmail const& email) -> std::optional<std::string>
 {
-    if (email.unread_count == 0U || !is_safe_mailbox_address(email.from) || !is_safe_mailbox_address(email.to) ||
-        !is_header_safe_server_name(email.server_name) || !is_lower_hex(email.message_id_token))
+    if ((email.unread_count == 0U && !email.count_is_lower_bound) || !is_safe_mailbox_address(email.from) ||
+        !is_safe_mailbox_address(email.to) || !is_header_safe_server_name(email.server_name) ||
+        !is_lower_hex(email.message_id_token))
     {
         return std::nullopt;
     }
@@ -145,13 +146,21 @@ auto build_unread_notification_email(UnreadNotificationEmail const& email) -> st
     }
 
     auto const noun = email.unread_count == 1U ? std::string_view{"notification"} : std::string_view{"notifications"};
-    auto const summary =
+    // "3 unread notifications on example.org", "At least 3 unread ...", or, when a count that stopped early met none,
+    // no number at all: a count of 0 would say there is nothing to read.
+    auto const counted =
         std::to_string(email.unread_count) + " unread " + std::string{noun} + " on " + email.server_name;
+    auto const no_number = email.count_is_lower_bound && email.unread_count == 0U;
+    auto const subject = no_number                    ? "Unread notifications on " + email.server_name
+                         : email.count_is_lower_bound ? "At least " + counted
+                                                      : counted;
+    auto const sentence = no_number ? "You may have unread notifications on " + email.server_name
+                                    : (email.count_is_lower_bound ? "You have at least " : "You have ") + counted;
 
     auto message = std::string{};
     message += "From: " + email.from + "\r\n";
     message += "To: " + email.to + "\r\n";
-    message += "Subject: " + summary + "\r\n";
+    message += "Subject: " + subject + "\r\n";
     message += "Date: " + date + "\r\n";
     message += "Message-ID: <" + email.message_id_token + "@" + std::string{host} + ">\r\n";
     message += "MIME-Version: 1.0\r\n";
@@ -159,7 +168,7 @@ auto build_unread_notification_email(UnreadNotificationEmail const& email) -> st
     message += "Content-Transfer-Encoding: 7bit\r\n";
     message += "Auto-Submitted: auto-generated\r\n";
     message += "\r\n";
-    message += "You have " + summary + ".\r\n";
+    message += sentence + ".\r\n";
     message += "\r\n";
     message += "Open your Matrix client to read them. To stop these emails, turn off email\r\n";
     message += "notifications in your Matrix client's settings.\r\n";

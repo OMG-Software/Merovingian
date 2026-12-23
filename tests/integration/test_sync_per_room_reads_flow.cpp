@@ -12,9 +12,11 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/HomeserverRuntime.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -394,6 +396,69 @@ SCENARIO("stored filters and device-list changes are read for the caller only", 
                 REQUIRE(filter_rows <= 6U);
                 REQUIRE(device_rows >= 3U);
                 REQUIRE(device_rows <= 12U);
+            }
+        }
+    }
+}
+
+// Audit finding resource-exhaustion.sync.read-marker-walk-has-no-byte-budget (ADR-0904): a room's own byte budget is
+// not enough, since a user can be joined to a thousand rooms.
+SCENARIO("one /sync parses a bounded number of bytes for the unread counts of all its rooms",
+         "[sync][unread][security]")
+{
+    GIVEN("a user in thirty rooms, each with ten unread messages of 60,000 bytes")
+    {
+        constexpr auto message_bytes = std::size_t{60000U};
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto rooms = std::vector<std::string>{};
+        for (auto index = 0; index < 30; ++index)
+        {
+            rooms.push_back(create_room(runtime, token));
+        }
+        auto& store = runtime.homeserver.database.persistent_store;
+        for (auto const& room : rooms)
+        {
+            for (auto number = 0; number < 10; ++number)
+            {
+                auto event = db::PersistentEvent{};
+                event.event_id = "$large" + std::to_string(number) + room;
+                event.room_id = room;
+                event.sender_user_id = "@bob:other.example";
+                event.json = R"({"content":{"body":")" + std::string(message_bytes, 'x') +
+                             R"(","msgtype":"m.text"},"origin_server_ts":1,"room_id":")" + room +
+                             R"(","sender":"@bob:other.example","type":"m.room.message"})";
+                event.stream_ordering = hs::allocate_stream_ordering(runtime.homeserver.database);
+                store.events.push_back(std::move(event));
+            }
+        }
+
+        WHEN("an initial sync is made")
+        {
+            auto const body = sync_body(runtime, token, R"(?filter={"room":{"timeline":{"limit":1}}})");
+
+            THEN(
+                "the messages counted fit the request's budget, and the first room counted has its full share of eight")
+            {
+                REQUIRE(joined_rooms(body) != nullptr);
+                auto counted = std::size_t{0U};
+                auto most = std::int64_t{0};
+                for (auto const& room : rooms)
+                {
+                    auto const* joined = object_member_as_object(*joined_rooms(body), room);
+                    REQUIRE(joined != nullptr);
+                    auto const* unread = object_member_as_object(*joined, "unread_notifications");
+                    REQUIRE(unread != nullptr);
+                    auto const* count = merovingian::tests::int_member(*unread, "notification_count");
+                    REQUIRE(count != nullptr);
+                    counted += static_cast<std::size_t>(*count);
+                    most = std::max(most, *count);
+                }
+                REQUIRE(most == 8);
+                // 12 MiB, and 4 KiB for each room (ADR-0904).
+                REQUIRE(counted * message_bytes <= (12U * 1024U + 30U * 4U) * 1024U);
             }
         }
     }

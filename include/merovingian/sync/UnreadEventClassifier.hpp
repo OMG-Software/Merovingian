@@ -17,6 +17,8 @@ struct PersistentEvent;
 namespace merovingian::sync
 {
 
+class EventReadBudget;
+
 // Decides, for one user and one request, which events count towards unread notifications
 // (R15, ADR-0205). count_unread_by_thread() asks it about every unread event; the homeserver's
 // implementation (homeserver::PushRuleUnreadClassifier) evaluates the user's push rules. Build one
@@ -32,16 +34,22 @@ public:
     auto operator=(UnreadEventClassifier const&) -> UnreadEventClassifier& = delete;
     auto operator=(UnreadEventClassifier&&) -> UnreadEventClassifier& = delete;
 
-    // Only events after this stream position in `room_id` are counted; nullopt counts none.
-    [[nodiscard]] virtual auto counted_after(std::string_view room_id) -> std::optional<std::uint64_t> = 0;
+    // Each answer below may parse events the caller does not see, so it is charged to `reads` first (ADR-0904). When
+    // `reads` refuses, the answer is the one that counts least, and the caller stops: it asks `reads.refused()` after
+    // each call.
+
+    // Only events after this stream position in `room_id` are counted; nullopt counts none. The caller counts nothing
+    // at or below `floor`, so any position up to it may stand for an earlier one.
+    [[nodiscard]] virtual auto counted_after(std::string_view room_id, std::uint64_t floor, EventReadBudget& reads)
+        -> std::optional<std::uint64_t> = 0;
 
     // Whether the user may see `event` at all. An event the timeline withholds (history visibility,
     // a backfilled event from before the user's join) is never unread.
-    [[nodiscard]] virtual auto visible(database::PersistentEvent const& event) -> bool = 0;
+    [[nodiscard]] virtual auto visible(database::PersistentEvent const& event, EventReadBudget& reads) -> bool = 0;
 
     // What `event` (a client-format event object of `room_id`) counts as.
-    [[nodiscard]] virtual auto classify(std::string_view room_id, canonicaljson::Value const& event)
-        -> UnreadEventOutcome = 0;
+    [[nodiscard]] virtual auto classify(std::string_view room_id, canonicaljson::Value const& event,
+                                        EventReadBudget& reads) -> UnreadEventOutcome = 0;
 };
 
 } // namespace merovingian::sync

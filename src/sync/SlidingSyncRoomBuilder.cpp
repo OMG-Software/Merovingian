@@ -584,25 +584,42 @@ namespace
 auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
                             ReadMarkers const& markers, UnreadEventClassifier& unread) -> ThreadNotificationCounts
 {
+    auto budget = EventReadBudget{};
+    return count_unread_by_thread(store, room_id, user, markers, unread, budget);
+}
+
+auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
+                            ReadMarkers const& markers, UnreadEventClassifier& unread, EventReadBudget& budget)
+    -> ThreadNotificationCounts
+{
     auto counts = ThreadNotificationCounts{};
-    auto const counted_after = unread.counted_after(room_id);
-    if (!counted_after.has_value())
+    // Newest first, down to the marker or the start of the join, for at most the budget of rows (ADR-0617): nothing
+    // at or below that floor can be unread, and the room's history is never read. Nor is anything counted where the
+    // user's own events were not all read, since one of them may have read it (ADR-0904).
+    auto const rows = store.events.room_in_stream_order(room_id);
+    auto const read_up_to = std::max(markers.unthreaded, markers.incomplete_up_to);
+    if (rows.empty() || (*std::ranges::prev(rows.end())).stream_ordering <= read_up_to)
+    {
+        // Nothing newer: the start of the join need not be read either.
+        return counts;
+    }
+    // Sender-sized events are parsed in full and followed through up to three parents each, so the rows alone do not
+    // bound the work: every parse, the classifier's own included, is charged first (ADR-0655, ADR-0904).
+    budget.begin_room_walk(room_id);
+    auto const counted_after = unread.counted_after(room_id, read_up_to, budget);
+    if (!counted_after.has_value() || budget.refused())
     {
         return counts;
     }
-    // Newest first, down to the marker or the start of the join, for at most the budget of rows (ADR-0617): nothing
-    // at or below that floor can be unread, and the room's history is never read.
-    auto const rows = store.events.room_in_stream_order(room_id);
-    auto const floor = std::ranges::upper_bound(rows, std::max(markers.unthreaded, *counted_after), {},
+    auto const floor = std::ranges::upper_bound(rows, std::max(read_up_to, *counted_after), {},
                                                 &database::PersistentEvent::stream_ordering);
-    auto examined = std::size_t{0U};
-    // The JSON bytes this count may still parse (ADR-0655): sender-sized events are parsed in full and followed through
-    // up to three parents each, so the rows alone do not bound the work.
-    auto bytes_left = max_unread_bytes_parsed;
-    for (auto row = rows.end(); row > floor && examined < max_unread_rows_examined;)
+    for (auto row = rows.end(); row > floor;)
     {
         --row;
-        ++examined;
+        if (!budget.spend_row())
+        {
+            break;
+        }
         auto const& ev = *row;
         store.sync_unread_rows_examined.add(1U);
         if (ev.status != "accepted" || ev.sender_user_id == user)
@@ -611,38 +628,51 @@ auto count_unread_by_thread(database::PersistentStore const& store, std::string_
         }
         // Counted only if the timeline would show it: a backfilled event stored after the join is
         // judged by the state at the event, as /sync's timeline judges it.
-        if (!unread.visible(ev))
-        {
-            continue;
-        }
-        if (ev.json.size() > bytes_left)
+        auto const visible = unread.visible(ev, budget);
+        if (budget.refused())
         {
             break;
         }
-        bytes_left -= ev.json.size();
-        auto const parsed = canonicaljson::parse_lossless(ev.json);
-        if (parsed.error != canonicaljson::ParseError::none)
+        if (!visible)
         {
             continue;
         }
-        auto const* root = as_object(parsed.value);
+        auto const parsed = budget.parse(ev);
+        if (!parsed.has_value())
+        {
+            break;
+        }
+        auto const* root = as_object(parsed.value());
         if (root == nullptr)
         {
             continue;
         }
-        auto const outcome = unread.classify(room_id, parsed.value);
+        auto const outcome = unread.classify(room_id, parsed.value(), budget);
+        if (budget.refused())
+        {
+            break;
+        }
         if (!outcome.notify)
         {
             continue;
         }
-        auto thread_id = event_thread_id(store, *root, &bytes_left);
-        if (markers.covers(ev.stream_ordering, thread_id))
+        auto const thread_id = event_thread_id(store, *root, budget);
+        if (!thread_id.has_value())
+        {
+            // Not known to be unread: in the wrong thread it could be counted although the user has read it.
+            break;
+        }
+        if (markers.covers(ev.stream_ordering, *thread_id))
         {
             continue;
         }
-        auto& thread = counts.threads[std::move(thread_id)];
-        ++thread.notification_count;
-        thread.highlight_count += outcome.highlight ? 1U : 0U;
+        auto thread = counts.threads.find(*thread_id);
+        if (thread == counts.threads.end())
+        {
+            thread = counts.threads.try_emplace(std::string{*thread_id}).first;
+        }
+        ++thread->second.notification_count;
+        thread->second.highlight_count += outcome.highlight ? 1U : 0U;
     }
     return counts;
 }
@@ -812,8 +842,8 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
     // #417: counts are relative to the user's last READ RECEIPT, not the sync
     // position — "events the user hasn't read", not "events the client hasn't
     // synced".
-    auto const unread_counts =
-        count_unread_by_thread(store, room_id, user, lookups->read_markers(room_id), unread).total();
+    // Counted once per request: a list sorted by_notification_count has asked for the same number (ADR-0904).
+    auto const unread_counts = lookups->unread_counts(room_id, unread);
     resp.notification_count = unread_counts.notification_count;
     resp.highlight_count = unread_counts.highlight_count;
 
@@ -1317,6 +1347,12 @@ auto read_receipt_markers(homeserver::HomeserverRuntime const& /*rt*/, database:
                           std::string_view room_id, std::string_view user) -> ReadMarkers
 {
     return read_markers_for(store, room_id, user);
+}
+
+auto read_receipt_markers(homeserver::HomeserverRuntime const& /*rt*/, database::PersistentStore const& store,
+                          std::string_view room_id, std::string_view user, EventReadBudget& budget) -> ReadMarkers
+{
+    return read_markers_for(store, room_id, user, budget);
 }
 
 } // namespace merovingian::sync

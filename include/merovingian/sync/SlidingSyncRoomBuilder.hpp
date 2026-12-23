@@ -5,6 +5,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
@@ -102,7 +103,7 @@ namespace merovingian::sync
 // The timeline only ever contains events `visibility` lets the user see. `unread` is the
 // request's one classifier of unread events (R15), shared across rooms in the same way. The
 // overload above builds a filter and a classifier of its own for a single room. `lookups`, when given, is the request's
-// one SlidingSyncRequestLookups (ADR-0665), which answers the room's read markers and `is_dm` from what the request
+// one SlidingSyncRequestLookups (ADR-0665), which answers the room's unread counts and `is_dm` from what the request
 // already learned; without it the room builds its own.
 [[nodiscard]] auto build_room_response(
     homeserver::HomeserverRuntime const& rt, std::string_view room_id, std::string_view user,
@@ -143,6 +144,12 @@ namespace merovingian::sync
 [[nodiscard]] auto read_receipt_markers(homeserver::HomeserverRuntime const& rt, database::PersistentStore const& store,
                                         std::string_view room_id, std::string_view user) -> ReadMarkers;
 
+// As above, drawing on the `budget` that every room of the request shares (ADR-0904). A request that reads more than
+// one room uses this form.
+[[nodiscard]] auto read_receipt_markers(homeserver::HomeserverRuntime const& rt, database::PersistentStore const& store,
+                                        std::string_view room_id, std::string_view user, EventReadBudget& budget)
+    -> ReadMarkers;
+
 // The room's unread counts per thread: the events `markers` do not cover, after
 // `unread.counted_after(room_id)` and not sent by `user`, that `unread` classifies as
 // notifications, and of those the highlights (R15, ADR-0205). Spec: "Notifications are
@@ -151,6 +158,14 @@ namespace merovingian::sync
 [[nodiscard]] auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id,
                                           std::string_view user, ReadMarkers const& markers,
                                           UnreadEventClassifier& unread) -> ThreadNotificationCounts;
+
+// As above, drawing on the `budget` that every room of the request shares (ADR-0904). Where the budget ends the walk
+// the count is a lower bound: the newest events are counted and nothing older is. A request that counts more than one
+// room uses this form.
+[[nodiscard]] auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id,
+                                          std::string_view user, ReadMarkers const& markers,
+                                          UnreadEventClassifier& unread, EventReadBudget& budget)
+    -> ThreadNotificationCounts;
 
 // count_unread_by_thread()'s notifications, summed over threads. Used for both sliding sync
 // and the legacy /sync `unread_notifications.notification_count`.

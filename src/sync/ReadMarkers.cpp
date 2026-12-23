@@ -8,6 +8,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <limits>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -55,6 +59,39 @@ namespace
         return content != nullptr ? member_object(*content, "m.relates_to") : nullptr;
     }
 
+    // The relation of the stored event `event_id`: empty when `store` does not hold the event or cannot read it.
+    // nullptr when `budget` refused to read it. Parsed at most once per budget.
+    [[nodiscard]] auto stored_relation(database::PersistentStore const& store, std::string_view event_id,
+                                       EventReadBudget& budget) -> EventRelation const*
+    {
+        static auto const no_relation = EventRelation{};
+        if (auto const* known = budget.known_relation(event_id); known != nullptr)
+        {
+            return known;
+        }
+        auto const stored = store.events.find(event_id);
+        if (stored == store.events.end())
+        {
+            return &no_relation;
+        }
+        if (!budget.spend_parse(stored->json.size()))
+        {
+            return nullptr;
+        }
+        auto relation = EventRelation{};
+        auto const parsed = canonicaljson::parse_lossless(stored->json);
+        auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* relates_to =
+            parsed.error == canonicaljson::ParseError::none && object != nullptr ? relation_of(*object) : nullptr;
+        if (auto const* related_id = relates_to != nullptr ? member_string(*relates_to, "event_id") : nullptr;
+            related_id != nullptr)
+        {
+            auto const* rel_type = member_string(*relates_to, "rel_type");
+            relation = {*related_id, rel_type != nullptr && *rel_type == "m.thread"};
+        }
+        return &budget.remember_relation(event_id, std::move(relation));
+    }
+
 } // namespace
 
 auto ReadMarkers::covers(std::uint64_t stream_ordering, std::string_view thread_id) const noexcept -> bool
@@ -69,6 +106,13 @@ auto ReadMarkers::covers(std::uint64_t stream_ordering, std::string_view thread_
 
 auto read_markers_for(database::PersistentStore const& store, std::string_view room_id, std::string_view user)
     -> ReadMarkers
+{
+    auto budget = EventReadBudget{};
+    return read_markers_for(store, room_id, user, budget);
+}
+
+auto read_markers_for(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
+                      EventReadBudget& budget) -> ReadMarkers
 {
     // Spec: "Note that users can send both an m.read and m.read.private receipt, both of which are
     // capable of clearing notifications", and "the receipt which is more recent/ahead must be used".
@@ -109,83 +153,111 @@ auto read_markers_for(database::PersistentStore const& store, std::string_view r
     auto const rows = store.events.room_in_stream_order(room_id);
     auto const floor =
         std::ranges::upper_bound(rows, markers.unthreaded, {}, &database::PersistentEvent::stream_ordering);
-    auto examined = std::size_t{0U};
-    for (auto row = rows.end(); row > floor && examined < max_unread_rows_examined;)
+    budget.begin_room_walk(room_id);
+    for (auto row = rows.end(); row > floor;)
     {
         --row;
-        ++examined;
         auto const& event = *row;
+        if (!budget.spend_row())
+        {
+            markers.incomplete_up_to = event.stream_ordering;
+            break;
+        }
         store.sync_unread_rows_examined.add(1U);
         if (event.sender_user_id != user)
         {
             continue;
         }
-        auto thread_id = std::string{main_thread_id};
-        // Without either key the event is a non-state event in the main timeline; parse only when
-        // the text could hold a state_key or a relation.
-        if (event.json.find("\"state_key\"") != std::string::npos ||
-            event.json.find("\"m.relates_to\"") != std::string::npos)
+        auto const thread_id = thread_read_by_own_event(store, event, budget);
+        if (budget.refused())
         {
-            auto const parsed = canonicaljson::parse_lossless(event.json);
-            auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-            if (parsed.error != canonicaljson::ParseError::none || object == nullptr ||
-                member_value(*object, "state_key") != nullptr)
-            {
-                continue;
-            }
-            thread_id = event_thread_id(store, *object);
+            markers.incomplete_up_to = event.stream_ordering;
+            break;
         }
-        auto& position = markers.threads[thread_id];
+        if (!thread_id.has_value())
+        {
+            continue;
+        }
+        auto& position = markers.threads[*thread_id];
         position = std::max(position, event.stream_ordering);
     }
     return markers;
 }
 
-auto event_thread_id(database::PersistentStore const& store, canonicaljson::Object const& event,
-                     std::size_t* bytes_left) -> std::string
+auto thread_read_by_own_event(database::PersistentStore const& store, database::PersistentEvent const& event,
+                              EventReadBudget& budget) -> std::optional<std::string>
 {
-    // Parents are parsed into `parent`, which owns the object `current` points into while it is
-    // examined.
-    auto parent = canonicaljson::Value{};
-    auto const* current = &event;
+    if (!budget.spend_search(event.json.size()))
+    {
+        return std::nullopt;
+    }
+    // Without either key the event is a non-state event in the main timeline; parse only when the text could hold a
+    // state_key or a relation.
+    if (event.json.find("\"state_key\"") == std::string::npos &&
+        event.json.find("\"m.relates_to\"") == std::string::npos)
+    {
+        return std::string{main_thread_id};
+    }
+    if (!budget.spend_parse(event.json.size()))
+    {
+        return std::nullopt;
+    }
+    auto const parsed = canonicaljson::parse_lossless(event.json);
+    auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+    if (parsed.error != canonicaljson::ParseError::none || object == nullptr ||
+        member_value(*object, "state_key") != nullptr)
+    {
+        return std::nullopt;
+    }
+    auto const thread_id = event_thread_id(store, *object, budget);
+    return thread_id.has_value() ? std::optional<std::string>{*thread_id} : std::nullopt;
+}
+
+auto event_thread_id(database::PersistentStore const& store, canonicaljson::Object const& event) -> std::string
+{
+    auto unlimited = EventReadBudget{std::numeric_limits<std::size_t>::max()};
+    return std::string{event_thread_id(store, event, unlimited).value_or(main_thread_id)};
+}
+
+auto event_thread_id(database::PersistentStore const& store, canonicaljson::Object const& event,
+                     EventReadBudget& budget) -> std::optional<std::string_view>
+{
+    auto const* own = relation_of(event);
+    auto const* own_id = own != nullptr ? member_string(*own, "event_id") : nullptr;
+    if (own_id == nullptr)
+    {
+        return main_thread_id;
+    }
+    auto const* rel_type = member_string(*own, "rel_type");
+    auto related_id = std::string_view{*own_id};
+    auto is_thread = rel_type != nullptr && *rel_type == "m.thread";
     for (auto hop = std::size_t{0U};; ++hop)
     {
-        auto const* relation = relation_of(*current);
-        auto const* related_id = relation != nullptr ? member_string(*relation, "event_id") : nullptr;
-        if (related_id == nullptr || related_id->empty())
+        if (related_id.empty())
         {
-            return std::string{main_thread_id};
+            return main_thread_id;
         }
-        auto const* rel_type = member_string(*relation, "rel_type");
-        if (rel_type != nullptr && *rel_type == "m.thread")
+        // An event ID in a relation is as long as its sender likes, and it is compared and copied for every event that
+        // leads to it.
+        if (!budget.spend_search(related_id.size()))
         {
-            return *related_id;
+            return std::nullopt;
+        }
+        if (is_thread)
+        {
+            return related_id;
         }
         if (hop == max_thread_relation_hops)
         {
-            return std::string{main_thread_id};
+            return main_thread_id;
         }
-        auto const stored = store.events.find(*related_id);
-        if (stored == store.events.end())
+        auto const* parent = stored_relation(store, related_id, budget);
+        if (parent == nullptr)
         {
-            return std::string{main_thread_id};
+            return std::nullopt;
         }
-        if (bytes_left != nullptr)
-        {
-            if (stored->json.size() > *bytes_left)
-            {
-                return std::string{main_thread_id};
-            }
-            *bytes_left -= stored->json.size();
-        }
-        auto parsed = canonicaljson::parse_lossless(stored->json);
-        auto const* parent_object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        if (parsed.error != canonicaljson::ParseError::none || parent_object == nullptr)
-        {
-            return std::string{main_thread_id};
-        }
-        parent = std::move(parsed.value);
-        current = std::get_if<canonicaljson::Object>(&parent.storage());
+        related_id = parent->event_id;
+        is_thread = parent->is_thread;
     }
 }
 

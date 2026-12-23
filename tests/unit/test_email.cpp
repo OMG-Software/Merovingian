@@ -278,6 +278,45 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         }
     }
 
+    // ADR-0904: a count that stopped early is not the number of unread notifications.
+    GIVEN("a count of three that stopped early")
+    {
+        auto email = sample_email(3U);
+        email.count_is_lower_bound = true;
+        auto const message = build_unread_notification_email(email);
+
+        WHEN("the subject and body are read")
+        {
+            THEN("both say that there are at least three")
+            {
+                REQUIRE(message.has_value());
+                REQUIRE(header_block(*message).find("Subject: At least 3 unread notifications on example.org\r\n") !=
+                        std::string::npos);
+                REQUIRE(body_of(*message).find("You have at least 3 unread notifications on example.org.") !=
+                        std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("a count that stopped early at none")
+    {
+        auto email = sample_email(0U);
+        email.count_is_lower_bound = true;
+        auto const message = build_unread_notification_email(email);
+
+        WHEN("the subject and body are read")
+        {
+            THEN("neither gives a number")
+            {
+                REQUIRE(message.has_value());
+                REQUIRE(header_block(*message).find("Subject: Unread notifications on example.org\r\n") !=
+                        std::string::npos);
+                REQUIRE(body_of(*message).find("You may have unread notifications on example.org.") !=
+                        std::string::npos);
+            }
+        }
+    }
+
     GIVEN("exactly one unread notification")
     {
         auto const message = build_unread_notification_email(sample_email(1U));

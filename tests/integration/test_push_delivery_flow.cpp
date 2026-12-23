@@ -54,6 +54,7 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/push/PushGatewayClient.hpp"
+#include "merovingian/push/PushRetry.hpp"
 #include "merovingian/push/TestForcedPushGatewayResolution.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -3116,6 +3117,152 @@ SCENARIO("a delivery to a gateway host no longer allowed is dropped even while t
             {
                 REQUIRE(homeserver.push_retry_queue_ != nullptr);
                 CHECK(homeserver.push_retry_queue_->size() == 0U);
+            }
+        }
+    }
+}
+
+// Audit finding resource-exhaustion.push-badge.unread-walk-has-no-byte-budget (ADR-0904): a profile change sends to
+// several rooms under one hold of runtime.mutex, so the badges of all those events share one budget.
+SCENARIO("the push badges of one profile change share one byte budget", "[integration][push][push-badge][security]")
+{
+    GIVEN("bob, notified of member events, in three rooms with alice and with 2.4 MB of unread messages")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto& homeserver = started.runtime.homeserver;
+        homeserver.config.server().push.enabled = true;
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto rooms = std::vector<std::string>{};
+        for (auto index = 0; index < 3; ++index)
+        {
+            rooms.push_back(room_with_alice_and_bob(started.runtime, alice, bob));
+        }
+        auto const rule = merovingian::homeserver::handle_client_server_request(
+            started.runtime,
+            {"PUT", "/_matrix/client/v3/pushrules/global/override/members", bob,
+             R"({"conditions":[{"kind":"event_match","key":"type","pattern":"m.room.member"}],"actions":["notify"]})"});
+        REQUIRE(rule.response.status == 200U);
+
+        // An open circuit sends every delivery to the retry queue, where the test reads its count.
+        auto const gateway_host = std::string{"push.localhost.test"};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-profile-badge",
+                             "https://" + gateway_host + ":8448/_matrix/push/v1/notify");
+        REQUIRE(homeserver.push_gateway_breaker_ != nullptr);
+        REQUIRE(homeserver.push_retry_queue_ != nullptr);
+        auto const& push_config = homeserver.config.server().push;
+        for (auto failure = 0U; failure < push_config.gateway_failure_threshold; ++failure)
+        {
+            homeserver.push_gateway_breaker_->record(
+                gateway_host + ":8448", false, std::chrono::steady_clock::now(),
+                merovingian::push::GatewayCircuitBreakerPolicy{
+                    push_config.gateway_failure_threshold, std::chrono::seconds{push_config.gateway_cooldown_seconds}});
+        }
+
+        auto& store = homeserver.database.persistent_store;
+        for (auto number = 0; number < 40; ++number)
+        {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = "$large" + std::to_string(number);
+            event.room_id = rooms.front();
+            event.sender_user_id = "@alice:example.org";
+            event.json = R"({"content":{"body":")" + std::string(60000U, 'x') +
+                         R"(","msgtype":"m.text"},"origin_server_ts":1,"room_id":")" + rooms.front() +
+                         R"(","sender":"@alice:example.org","type":"m.room.message"})";
+            event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(homeserver.database);
+            store.events.push_back(std::move(event));
+        }
+
+        WHEN("alice changes her display name")
+        {
+            auto const changed = merovingian::homeserver::handle_client_server_request(
+                started.runtime, {"PUT", "/_matrix/client/v3/profile/%40alice%3Aexample.org/displayname", alice,
+                                  R"({"displayname":"Alice"})"});
+            REQUIRE(changed.response.status == 200U);
+            wait_for_background_tasks(homeserver);
+
+            THEN("bob is notified of all three events, and only the first carries a count")
+            {
+                auto const queued = homeserver.push_retry_queue_->take_due(
+                    std::chrono::steady_clock::now() + std::chrono::hours{1}, 100U);
+                REQUIRE(queued.size() == 3U);
+                REQUIRE(std::ranges::count_if(queued, [](merovingian::push::PushRetry const& retry) {
+                            return retry.notification.counts.unread.has_value();
+                        }) == 1);
+            }
+        }
+    }
+}
+
+// ADR-0904: whether a notification is read depends on its thread, and the thread on parents as large as their senders
+// like. Past the page's budget the thread is not known, so the notification is not reported as read.
+SCENARIO("GET /notifications parses a bounded number of bytes to find the threads of a page",
+         "[integration][push][notifications][security]")
+{
+    GIVEN("alice, who read the main timeline, and thirty replies of bob's, each to a message of 60,000 bytes")
+    {
+        constexpr auto parent_bytes = std::size_t{60000U};
+        constexpr auto replies = std::size_t{30U};
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+        auto& homeserver = started.runtime.homeserver;
+        auto& store = homeserver.database.persistent_store;
+        auto const add_event = [&](std::string const& event_id, std::string const& content) {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = event_id;
+            event.room_id = room_id;
+            event.sender_user_id = "@bob:example.org";
+            event.json = R"({"content":{)" + content + R"(,"msgtype":"m.text"},"origin_server_ts":1,"room_id":")" +
+                         room_id + R"(","sender":"@bob:example.org","type":"m.room.message"})";
+            event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(homeserver.database);
+            store.events.push_back(std::move(event));
+            return store.events.find(event_id)->stream_ordering;
+        };
+        for (auto number = std::size_t{0U}; number < replies; ++number)
+        {
+            std::ignore =
+                add_event("$parent" + std::to_string(number), R"("body":")" + std::string(parent_bytes, 'x') + R"(")");
+        }
+        for (auto number = std::size_t{0U}; number < replies; ++number)
+        {
+            auto const event_id = "$reply" + std::to_string(number);
+            auto const ordering = add_event(event_id, R"("body":"re","m.relates_to":{"event_id":"$parent)" +
+                                                          std::to_string(number) + R"(","rel_type":"m.reference"})");
+            store.notifications.push_back(
+                {"@alice:example.org", room_id, event_id, ordering, 1U, R"(["notify"])", std::string{}, false});
+        }
+        store.receipts.push_back(
+            {room_id, "m.read", "@alice:example.org", "$reply" + std::to_string(replies - 1U), 0U, 1U, "main"});
+
+        WHEN("alice lists her notifications")
+        {
+            auto const response = merovingian::homeserver::handle_client_server_request(
+                started.runtime, {"GET", "/_matrix/client/v3/notifications?limit=30", alice, {}});
+            REQUIRE(response.response.status == 200U);
+            auto const body = parse_object(response.response.body);
+            auto const* listed = object_member_as_array(body, "notifications");
+            REQUIRE(listed != nullptr);
+            auto read = std::vector<bool>{};
+            for (auto const& entry : *listed)
+            {
+                auto const* object = std::get_if<merovingian::canonicaljson::Object>(&entry.storage());
+                REQUIRE(object != nullptr);
+                auto const* flag = bool_member(*object, "read");
+                REQUIRE(flag != nullptr);
+                read.push_back(*flag);
+            }
+
+            THEN("every notification is listed, and those whose parent fits one mebibyte are read")
+            {
+                REQUIRE(read.size() == replies);
+                auto const known = static_cast<std::size_t>(std::ranges::count(read, true));
+                REQUIRE(known == 1024U * 1024U / (parent_bytes + 1000U));
+                REQUIRE(read.front());
+                REQUIRE_FALSE(read.back());
             }
         }
     }

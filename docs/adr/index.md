@@ -769,6 +769,7 @@
 * [0900 - A PostgreSQL database must have the encoding UTF8](0900-a-postgresql-database-must-have-the-encoding-utf8.md)
 * [0901 - The rows of one key upload, key claim or send-to-device request are one transaction](0901-the-rows-of-one-key-upload-key-claim-or-send-to-device-request-are-one-transaction.md)
 * [0902 - A hierarchy request parses 1 MiB, and its token names a place in the tree](0902-a-hierarchy-request-parses-1-mib-and-its-token-names-a-place-in-the-tree.md)
+* [0904 - The unread reads of one request share one byte budget, and an event whose thread is unknown is not counted](0904-the-unread-reads-of-one-request-share-one-byte-budget.md)
 * [0912 - A key query answers each named device once](0912-a-key-query-answers-each-named-device-once.md)
 * [0913 - Text in a client request target is UTF-8, and sync leaves out what it cannot serialise](0913-text-in-a-client-request-target-is-utf-8-and-sync-leaves-out-what-it-cannot-serialise.md)
 * [0914 - An ID a client chooses is at most 255 bytes before it is stored](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md)

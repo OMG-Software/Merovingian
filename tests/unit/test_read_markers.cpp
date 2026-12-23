@@ -5,6 +5,7 @@
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentReceipt.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
@@ -211,16 +212,21 @@ namespace
 class RecordingClassifier final : public merovingian::sync::UnreadEventClassifier
 {
 public:
-    [[nodiscard]] auto counted_after(std::string_view /*room_id*/) -> std::optional<std::uint64_t> override
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
     {
         return std::uint64_t{0U};
     }
-    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& event) -> bool override
+    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& event,
+                               merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
     {
         asked.insert(event.event_id);
         return true;
     }
-    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/)
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/,
+                                merovingian::sync::EventReadBudget& /*reads*/)
         -> merovingian::sync::UnreadEventOutcome override
     {
         return {true, false};

@@ -71,6 +71,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* The push badges of one event or profile change parse at most 2 MiB of events between them, each event once for all
+  recipients; large events and replies to them could hold the runtime lock for many seconds per message (ADR-0904).
+* The unread counts of one `/sync`, sliding sync or `GET /notifications` request parse at most 512 KiB for a room and
+  12 MiB for all, plus 4 KiB kept back for each room; past that, a count is a lower bound (ADR-0904).
+* That bound includes thread parents, power levels and the user's own membership and history visibility events, and a
+  sliding sync request counts a room once, not once for each list sorted by notification count (ADR-0904).
 * Storing a state event finds the row it replaces through the state index, no longer by reading the state of every room,
   so a large `send_join` answer cannot hold the server for minutes (ADR-0344).
 * An event is stored without the unverified signature entries and repeated references its rows cannot hold; one such
@@ -185,6 +191,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* An event whose thread is not known because a read budget ended is no longer counted in the main timeline; the count
+  stops there and stays a lower bound (ADR-0904).
+* An unread-notification email is no longer dropped when the count stopped early at 0; a lower bound is given as
+  "At least N unread notifications", or without a number (ADR-0904).
 * The openSUSE package now runs `%systemd_pre`, so the host's systemd preset policy applies to `merovingian.service` on
   install as it does on Fedora and RHEL; without it openSUSE never applied the policy.
 * `use_state_after`: a room forked at `since` now gets exactly what changed since what the client was told, read from an

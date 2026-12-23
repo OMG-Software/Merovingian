@@ -11,6 +11,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
@@ -40,18 +41,22 @@ constexpr auto byte_budget = std::size_t{524288U};
 class EveryMessageNotifies final : public sync::UnreadEventClassifier
 {
 public:
-    [[nodiscard]] auto counted_after(std::string_view /*room_id*/) -> std::optional<std::uint64_t> override
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
     {
         return 0U;
     }
 
-    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/)
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/,
+                                merovingian::sync::EventReadBudget& /*reads*/)
         -> sync::UnreadEventOutcome override
     {
         return {true, false};
     }
 
-    [[nodiscard]] auto visible(db::PersistentEvent const& /*event*/) -> bool override
+    [[nodiscard]] auto visible(db::PersistentEvent const& /*event*/, merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
     {
         return true;
     }
@@ -167,25 +172,33 @@ SCENARIO("following a relation to a large parent spends the byte budget", "[sync
 
         WHEN("the thread is looked up with room for the parent")
         {
-            auto bytes_left = std::size_t{100000U};
-            auto const thread = sync::event_thread_id(store, child, &bytes_left);
+            auto budget = sync::EventReadBudget{100000U};
+            auto const thread = sync::event_thread_id(store, child, budget);
 
             THEN("the parent is parsed and charged")
             {
                 REQUIRE(thread == "$root");
-                REQUIRE(bytes_left == 100000U - store.events.find("$parent")->json.size());
+                REQUIRE(budget.bytes_spent() >= store.events.find("$parent")->json.size());
+                REQUIRE_FALSE(budget.refused());
+            }
+            THEN("a second event with the same parent finds the thread without another parse of it")
+            {
+                auto const spent = budget.bytes_spent();
+                REQUIRE(sync::event_thread_id(store, child, budget) == "$root");
+                REQUIRE(budget.bytes_spent() - spent < 100U);
             }
         }
 
         WHEN("the thread is looked up with too little budget left for the parent")
         {
-            auto bytes_left = std::size_t{40000U};
-            auto const thread = sync::event_thread_id(store, child, &bytes_left);
+            auto budget = sync::EventReadBudget{40000U};
+            auto const thread = sync::event_thread_id(store, child, budget);
 
-            THEN("the parent is not parsed and the event is in the main timeline")
+            THEN("the parent is not parsed and the thread is not known, rather than the main timeline")
             {
-                REQUIRE(thread == "main");
-                REQUIRE(bytes_left == 40000U);
+                REQUIRE_FALSE(thread.has_value());
+                REQUIRE(budget.refused());
+                REQUIRE(budget.bytes_spent() < 100U);
             }
         }
 
@@ -194,6 +207,303 @@ SCENARIO("following a relation to a large parent spends the byte budget", "[sync
             THEN("the lookup is unchanged")
             {
                 REQUIRE(sync::event_thread_id(store, child) == "$root");
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Alice's own message of exactly `size` bytes, in the thread of `root`.
+auto add_own_thread_message(db::PersistentStore& store, std::string const& event_id, std::string const& root,
+                            std::size_t size, std::uint64_t ordering) -> void
+{
+    auto const relation = R"("m.relates_to":{"rel_type":"m.thread","event_id":")" + root + R"("},)";
+    store.events.push_back(
+        {event_id, std::string{room}, std::string{alice}, message_of_size(size, relation), 1U, ordering, {}, {}, {}});
+}
+
+} // namespace
+
+// Audit finding resource-exhaustion.sync.read-marker-walk-has-no-byte-budget (ADR-0904). Spec: client-server-api.md,
+// "Marking notifications as read": sending an event reads its thread up to itself.
+SCENARIO("the read-marker walk parses a bounded number of bytes", "[sync][unread][read-markers][security]")
+{
+    GIVEN("two hundred nearly maximum-size messages of the reader, each in a thread of its own")
+    {
+        auto store = db::PersistentStore{};
+        for (auto ordering = std::uint64_t{1U}; ordering <= 200U; ++ordering)
+        {
+            add_own_thread_message(store, "$own" + std::to_string(ordering), "$root" + std::to_string(ordering), 60000U,
+                                   ordering);
+        }
+
+        WHEN("the reader's markers are read")
+        {
+            auto const markers = sync::read_markers_for(store, room, alice);
+
+            THEN("only as many of the newest messages as fit the byte budget were parsed")
+            {
+                REQUIRE(markers.threads.size() <= byte_budget / 60000U);
+                REQUIRE(markers.threads.at("$root200") == 200U);
+            }
+        }
+    }
+
+    GIVEN("a message of bob's that the reader's own message reads, below more of the reader's than the budget holds")
+    {
+        auto store = db::PersistentStore{};
+        add_event(store, "$unseen", message_of_size(300U), 1U);
+        // Reads the main timeline up to itself, so bob's message is read.
+        store.events.push_back(
+            {"$own-main", std::string{room}, std::string{alice}, message_of_size(300U), 1U, 2U, {}, {}, {}});
+        for (auto ordering = std::uint64_t{3U}; ordering <= 52U; ++ordering)
+        {
+            add_own_thread_message(store, "$own" + std::to_string(ordering), "$root" + std::to_string(ordering), 60000U,
+                                   ordering);
+        }
+        add_event(store, "$new", message_of_size(300U), 53U);
+
+        WHEN("the room is counted from those markers")
+        {
+            auto classifier = EveryMessageNotifies{};
+            auto const markers = sync::read_markers_for(store, room, alice);
+            auto const counts = sync::count_unread_by_thread(store, room, alice, markers, classifier);
+
+            THEN("only bob's new message is unread: the count never exceeds the true one")
+            {
+                REQUIRE(counts.total().notification_count == 1U);
+            }
+        }
+    }
+}
+
+// Audit finding resource-exhaustion.sync.read-marker-walk-has-no-byte-budget (ADR-0904). Spec: client-server-api.md,
+// "Threaded read receipts": an event is in a thread through its parents, at most 3 hops away.
+SCENARIO("an unread count stops at an event whose thread it cannot afford to find", "[sync][unread][security]")
+{
+    GIVEN("a reply in a thread the reader has read, below unread messages that leave no room for its large parent")
+    {
+        auto store = db::PersistentStore{};
+        add_event(store, "$parent",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.thread","event_id":"$root"},)"), 1U);
+        add_event(store, "$reply",
+                  message_of_size(300U, R"("m.relates_to":{"rel_type":"m.reference","event_id":"$parent"},)"), 2U);
+        for (auto ordering = std::uint64_t{3U}; ordering <= 10U; ++ordering)
+        {
+            add_event(store, "$big" + std::to_string(ordering), message_of_size(60000U), ordering);
+        }
+        auto markers = sync::ReadMarkers{};
+        markers.threads["$root"] = 2U;
+
+        WHEN("the room is counted")
+        {
+            auto classifier = EveryMessageNotifies{};
+            auto const counts = sync::count_unread_by_thread(store, room, alice, markers, classifier);
+
+            THEN("the read reply is not counted as an unread message of the main timeline")
+            {
+                REQUIRE(counts.total().notification_count == 8U);
+            }
+        }
+    }
+
+    GIVEN("three large messages, each relating to the one before and the first to a thread, and 300 small replies")
+    {
+        auto store = db::PersistentStore{};
+        add_event(store, "$p1",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.thread","event_id":"$root"},)"), 1U);
+        add_event(store, "$p2",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.reference","event_id":"$p1"},)"), 2U);
+        add_event(store, "$p3",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.reference","event_id":"$p2"},)"), 3U);
+        for (auto ordering = std::uint64_t{4U}; ordering < 304U; ++ordering)
+        {
+            add_event(store, "$reply" + std::to_string(ordering),
+                      message_of_size(300U, R"("m.relates_to":{"rel_type":"m.annotation","event_id":"$p3"},)"),
+                      ordering);
+        }
+
+        WHEN("the room is counted")
+        {
+            auto classifier = EveryMessageNotifies{};
+            auto const counts = sync::count_unread_by_thread(store, room, alice, sync::ReadMarkers{}, classifier);
+
+            THEN("every message is counted in its thread, because each parent is parsed once")
+            {
+                REQUIRE(counts.threads.size() == 1U);
+                REQUIRE(counts.threads.at("$root").notification_count == 303U);
+            }
+        }
+    }
+}
+
+SCENARIO("a thousand replies to one large parent parse it once", "[sync][unread][read-markers][security]")
+{
+    GIVEN("three large messages related in a chain, and 900 small replies of the reader to the last one")
+    {
+        auto store = db::PersistentStore{};
+        add_event(store, "$p1",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.thread","event_id":"$root"},)"), 1U);
+        add_event(store, "$p2",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.reference","event_id":"$p1"},)"), 2U);
+        add_event(store, "$p3",
+                  message_of_size(60000U, R"("m.relates_to":{"rel_type":"m.reference","event_id":"$p2"},)"), 3U);
+        for (auto ordering = std::uint64_t{4U}; ordering < 904U; ++ordering)
+        {
+            store.events.push_back(
+                {"$reply" + std::to_string(ordering),
+                 std::string{room},
+                 std::string{alice},
+                 message_of_size(300U, R"("m.relates_to":{"rel_type":"m.annotation","event_id":"$p3"},)"),
+                 1U,
+                 ordering,
+                 {},
+                 {},
+                 {}});
+        }
+
+        WHEN("the reader's markers are read")
+        {
+            auto budget = sync::EventReadBudget{};
+            auto const markers = sync::read_markers_for(store, room, alice, budget);
+
+            THEN("every reply was read, for the bytes of the replies and one parse of each parent")
+            {
+                REQUIRE(markers.threads.size() == 1U);
+                REQUIRE(markers.threads.at("$root") == 903U);
+                REQUIRE(markers.incomplete_up_to == 0U);
+                REQUIRE(budget.bytes_spent() >= 900U * 300U + 3U * 60000U);
+                REQUIRE(budget.bytes_spent() <= byte_budget);
+            }
+        }
+    }
+}
+
+// The invariant: the work of one request is bounded, however many rooms it reads, and a
+// budget only ever lowers a count (ADR-0655, ADR-0904).
+SCENARIO("the unread reads of one request share one byte budget", "[sync][unread][security]")
+{
+    // As numbers, so a change to the constants is a change to this test: 12 MiB, and 4 KiB for each of the 61 rooms.
+    constexpr auto request_bytes = std::size_t{(12U * 1024U + 61U * 4U) * 1024U};
+
+    GIVEN("sixty rooms with ten large unread messages each, and then a room with three ordinary ones")
+    {
+        auto store = db::PersistentStore{};
+        auto ordering = std::uint64_t{0U};
+        auto const add_in = [&](std::string const& room_id, std::size_t size) {
+            ++ordering;
+            store.events.push_back({"$e" + std::to_string(ordering),
+                                    room_id,
+                                    std::string{bob},
+                                    message_of_size(size),
+                                    1U,
+                                    ordering,
+                                    {},
+                                    {},
+                                    {}});
+        };
+        auto const large_room = [](std::size_t number) {
+            return "!large" + std::to_string(number) + ":example.org";
+        };
+        for (auto number = std::size_t{0U}; number < 60U; ++number)
+        {
+            for (auto message = 0; message < 10; ++message)
+            {
+                add_in(large_room(number), 60000U);
+            }
+        }
+        for (auto message = 0; message < 3; ++message)
+        {
+            add_in("!small:example.org", 900U);
+        }
+
+        WHEN("one request counts every room")
+        {
+            auto budget = sync::EventReadBudget{};
+            auto classifier = EveryMessageNotifies{};
+            auto const count_in = [&](std::string const& room_id) {
+                auto const markers = sync::read_markers_for(store, room_id, alice, budget);
+                return sync::count_unread_by_thread(store, room_id, alice, markers, classifier, budget)
+                    .total()
+                    .notification_count;
+            };
+            auto const first = count_in(large_room(0U));
+            for (auto number = std::size_t{1U}; number < 60U; ++number)
+            {
+                REQUIRE(count_in(large_room(number)) <= first);
+            }
+            auto const small = count_in("!small:example.org");
+
+            THEN("no more than the request's bytes are parsed, and the first room has its full share")
+            {
+                REQUIRE(budget.bytes_spent() <= request_bytes);
+                REQUIRE(first == byte_budget / 60000U);
+            }
+            THEN("the room with a few ordinary messages still has its exact count")
+            {
+                REQUIRE(small == 3U);
+            }
+        }
+    }
+
+    GIVEN("a room where the reader answered in the main timeline and in a thread, with unread messages in both")
+    {
+        auto store = db::PersistentStore{};
+        auto const in_thread = std::string{R"("m.relates_to":{"rel_type":"m.thread","event_id":"$m1"},)"};
+        auto const on_reply = std::string{R"("m.relates_to":{"rel_type":"m.annotation","event_id":"$t3"},)"};
+        auto const add_own = [&](std::string const& event_id, std::string const& relation, std::uint64_t ordering) {
+            store.events.push_back({event_id,
+                                    std::string{room},
+                                    std::string{alice},
+                                    message_of_size(300U, relation),
+                                    1U,
+                                    ordering,
+                                    {},
+                                    {},
+                                    {}});
+        };
+        add_event(store, "$m1", message_of_size(300U), 1U);
+        add_event(store, "$m2", message_of_size(300U), 2U);
+        add_event(store, "$t3", message_of_size(300U, in_thread), 3U);
+        add_event(store, "$r4", message_of_size(300U, on_reply), 4U);
+        add_own("$own-thread5", on_reply, 5U);
+        add_event(store, "$t6", message_of_size(300U, in_thread), 6U);
+        add_own("$own-main7", {}, 7U);
+        add_event(store, "$r8", message_of_size(300U, on_reply), 8U);
+        add_event(store, "$m9", message_of_size(300U), 9U);
+
+        WHEN("it is counted with every byte and row budget from nothing to more than enough")
+        {
+            auto const count_with = [&](std::size_t bytes, std::size_t rows) {
+                auto budget = sync::EventReadBudget{bytes, rows};
+                auto classifier = EveryMessageNotifies{};
+                auto const markers = sync::read_markers_for(store, room, alice, budget);
+                return sync::count_unread_by_thread(store, room, alice, markers, classifier, budget);
+            };
+            auto const exact = count_with(1024U * 1024U, 1000U);
+
+            THEN("the full budget counts $t6 and $r8 in the thread, and $m9 in the main timeline")
+            {
+                REQUIRE(exact.threads.size() == 2U);
+                REQUIRE(exact.threads.at("$m1").notification_count == 2U);
+                REQUIRE(exact.threads.at("main").notification_count == 1U);
+            }
+            THEN("a smaller budget never counts more in any thread")
+            {
+                for (auto bytes = std::size_t{0U}; bytes <= 8000U; bytes += 50U)
+                {
+                    for (auto rows = std::size_t{0U}; rows <= 20U; ++rows)
+                    {
+                        for (auto const& [thread_id, counts] : count_with(bytes, rows).threads)
+                        {
+                            INFO("bytes " << bytes << ", rows " << rows << ", thread " << thread_id);
+                            REQUIRE(exact.threads.contains(thread_id));
+                            REQUIRE(counts.notification_count <= exact.threads.at(thread_id).notification_count);
+                        }
+                    }
+                }
             }
         }
     }

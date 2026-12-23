@@ -12,6 +12,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/push/PushRuleset.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
@@ -46,18 +47,22 @@ public:
     {
     }
 
-    [[nodiscard]] auto counted_after(std::string_view /*room_id*/) -> std::optional<std::uint64_t> override
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
     {
         return after_;
     }
 
-    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/)
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/,
+                                merovingian::sync::EventReadBudget& /*reads*/)
         -> merovingian::sync::UnreadEventOutcome override
     {
         return {true, false};
     }
 
-    [[nodiscard]] auto visible(db::PersistentEvent const& /*event*/) -> bool override
+    [[nodiscard]] auto visible(db::PersistentEvent const& /*event*/, merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
     {
         return true;
     }
@@ -225,7 +230,8 @@ SCENARIO("the start of a user's join comes from their member events, not a walk 
         {
             auto classifier =
                 merovingian::homeserver::PushRuleUnreadClassifier{store, alice, merovingian::push::PushRuleset{}};
-            auto const start = classifier.counted_after(room);
+            auto reads = merovingian::sync::EventReadBudget{};
+            auto const start = classifier.counted_after(room, 0U, reads);
 
             THEN("it is the join that began the current stay, found without walking a table")
             {
@@ -245,10 +251,11 @@ SCENARIO("the start of a user's join comes from their member events, not a walk 
         {
             auto classifier =
                 merovingian::homeserver::PushRuleUnreadClassifier{store, alice, merovingian::push::PushRuleset{}};
+            auto reads = merovingian::sync::EventReadBudget{};
 
             THEN("nothing counts")
             {
-                REQUIRE_FALSE(classifier.counted_after(room).has_value());
+                REQUIRE_FALSE(classifier.counted_after(room, 0U, reads).has_value());
             }
         }
     }
@@ -271,10 +278,11 @@ SCENARIO("the start of a user's join comes from their member events, not a walk 
         {
             auto classifier =
                 merovingian::homeserver::PushRuleUnreadClassifier{store, alice, merovingian::push::PushRuleset{}};
+            auto reads = merovingian::sync::EventReadBudget{};
 
             THEN("the room's own newest rows supply it")
             {
-                REQUIRE(classifier.counted_after(room) == std::optional<std::uint64_t>{7U});
+                REQUIRE(classifier.counted_after(room, 0U, reads) == std::optional<std::uint64_t>{7U});
             }
         }
     }

@@ -187,6 +187,7 @@
 #include "merovingian/push/UserPushRules.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 #include "merovingian/sync/DeviceListDelta.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/EventTypeFilter.hpp"
 #include "merovingian/sync/ExtStickyEventsRequest.hpp"
 #include "merovingian/sync/ExtensionScope.hpp"
@@ -7237,6 +7238,8 @@ namespace
         // R15 (ADR-0205): one push-rule classifier for the request's unread counts.
         auto unread_classifier =
             PushRuleUnreadClassifier{store, user, rt.limits.max_push_rules_per_user, history_visibility};
+        // What the read markers and unread counts of every room may read between them (ADR-0904).
+        auto unread_reads = sync::EventReadBudget{};
         // The request's own `unsigned.transaction_id` and `unsigned.membership` on every timeline event.
         auto viewer_unsigned = sync::ViewerEventUnsigned{store, history_visibility, user, device_id};
         // The RoomEventFilter's `limit` bounds each room's timeline, and a `limit` of 0 asks for none.
@@ -7490,8 +7493,9 @@ namespace
             // counts for each thread in this room ... keyed by thread root ID";
             // a thread with no notifications, or the whole object, may be omitted.
             auto const unread = sync::count_unread_by_thread(
-                store, room.room_id, user, sync::read_receipt_markers(rt.homeserver, store, room.room_id, user),
-                unread_classifier);
+                store, room.room_id, user,
+                sync::read_receipt_markers(rt.homeserver, store, room.room_id, user, unread_reads), unread_classifier,
+                unread_reads);
             auto const per_thread = filter.room.timeline.unread_thread_notifications;
             auto const main_thread = unread.threads.find(sync::main_thread_id);
             auto const room_counts =
@@ -20775,6 +20779,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         // Memoizes read_receipt_markers per room_id: a user can have many
         // notifications in the same room across one response, and the
         // receipt lookup scans every receipt the user has ever sent.
+        // Both share one byte budget each across the page (ADR-0904): the markers of its rooms, and the events and
+        // thread parents parsed to place each notification in its thread.
+        auto marker_reads = sync::EventReadBudget{};
+        auto thread_reads = sync::EventReadBudget{};
         auto read_markers_by_room = std::unordered_map<std::string, sync::ReadMarkers>{};
         auto const read_markers_for_room = [&](std::string const& room_id) -> sync::ReadMarkers const& {
             auto const cached = read_markers_by_room.find(room_id);
@@ -20783,7 +20791,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 return cached->second;
             }
             return read_markers_by_room
-                .emplace(room_id, sync::read_receipt_markers(rt.homeserver, store, room_id, *user))
+                .emplace(room_id, sync::read_receipt_markers(rt.homeserver, store, room_id, *user, marker_reads))
                 .first->second;
         };
 
@@ -20828,10 +20836,17 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     return notification.stream_ordering <= markers.unthreaded;
                 }
-                auto const parsed_event = canonicaljson::parse_lossless(event_it->json);
-                auto const* event_object = std::get_if<canonicaljson::Object>(&parsed_event.value.storage());
-                return event_object != nullptr &&
-                       markers.covers(notification.stream_ordering, sync::event_thread_id(store, *event_object));
+                // Past the budget the thread is not known, so the event is not known to be read (ADR-0904).
+                auto const parsed_event = thread_reads.parse(*event_it);
+                auto const* event_object = parsed_event.has_value()
+                                               ? std::get_if<canonicaljson::Object>(&parsed_event.value().storage())
+                                               : nullptr;
+                if (event_object == nullptr)
+                {
+                    return false;
+                }
+                auto const thread_id = sync::event_thread_id(store, *event_object, thread_reads);
+                return thread_id.has_value() && markers.covers(notification.stream_ordering, *thread_id);
             }();
 
             auto actions_parsed = canonicaljson::parse_lossless(notification.actions);

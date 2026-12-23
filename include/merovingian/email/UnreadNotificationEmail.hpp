@@ -21,6 +21,8 @@ struct UnreadNotificationEmail final
     // in the text and is the right-hand side of the Message-ID, without its port.
     std::string server_name{};
     std::uint32_t unread_count{0U};
+    // The count stopped early, so there may be more than `unread_count`, which may then be 0 (ADR-0904).
+    bool count_is_lower_bound{false};
     std::chrono::system_clock::time_point sent_at{};
     // 16 to 64 lowercase hex characters, unique per email: the left-hand side of the Message-ID.
     std::string message_id_token{};

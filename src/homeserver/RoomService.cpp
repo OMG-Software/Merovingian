@@ -8976,9 +8976,9 @@ namespace
     // itself). Safe to call under runtime.mutex, which send_event() already
     // holds when it calls this. Only the Push Gateway network calls happen
     // later, off the request path — see dispatch_push_deliveries.
-    [[nodiscard]] auto build_pending_push_deliveries(HomeserverRuntime& runtime, LocalRoom const& room,
-                                                     ComposedEvent const& composed, std::string_view sender,
-                                                     std::span<std::string const> extra_recipients = {})
+    [[nodiscard]] auto build_pending_push_deliveries(
+        HomeserverRuntime& runtime, LocalRoom const& room, ComposedEvent const& composed, std::string_view sender,
+        std::span<std::string const> extra_recipients = {}, PushBadgeBudget* shared_badge_budget = nullptr)
         -> std::vector<PendingPushDelivery>
     {
         auto deliveries = std::vector<PendingPushDelivery>{};
@@ -9071,8 +9071,10 @@ namespace
 
         // The history rows of every recipient this event notifies, committed together after the loop (ADR-0440).
         auto notified = std::vector<database::PersistentNotification>{};
-        // What the badges of every recipient of this event may spend between them (ADR-0608).
-        auto badge_budget = PushBadgeBudget{};
+        // What the badges of every recipient of this event may spend between them (ADR-0608). A caller that sends
+        // several events in one hold of runtime.mutex lends one budget for all of them (ADR-0904).
+        auto own_badge_budget = PushBadgeBudget{};
+        auto& badge_budget = shared_badge_budget != nullptr ? *shared_badge_budget : own_badge_budget;
         // Built on the first recipient with a pusher (see the check below).
         auto active_users = std::optional<std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>>{};
         auto recipients = room.members;
@@ -9698,11 +9700,14 @@ namespace
     // (`authenticated_admin_user`: an administrator's own session with a live second-factor step-up, never an
     // application service's assertion; ADR-0628, ADR-0887). Only then is the administrator override of a redaction
     // applied. A path with no request token (profile propagation, delayed events) never sets it.
+    // `shared_badge_budget`, when given, is what the push badges of every event sent in this hold of runtime.mutex may
+    // spend between them (ADR-0904).
     [[nodiscard]] auto send_event_as_user(HomeserverRuntime& runtime, std::string const& user_id,
                                           std::string_view room_id, std::string_view event_json,
                                           std::optional<std::int64_t> origin_server_ts,
                                           bool sender_holds_admin_authority = false,
-                                          std::optional<StickySendOptions> sticky = std::nullopt) -> OperationResult
+                                          std::optional<StickySendOptions> sticky = std::nullopt,
+                                          PushBadgeBudget* shared_badge_budget = nullptr) -> OperationResult
     {
         if (auto refusal = unsendable_room_refusal(runtime, user_id, room_id); refusal.has_value())
         {
@@ -9880,7 +9885,9 @@ namespace
         // build_pending_push_deliveries's doc comment), and fire the Push Gateway
         // API notifications off the request path for those with push.enabled and
         // a registered pusher (see dispatch_push_deliveries above).
-        if (auto deliveries = build_pending_push_deliveries(runtime, *room, *composed, user_id); !deliveries.empty())
+        if (auto deliveries =
+                build_pending_push_deliveries(runtime, *room, *composed, user_id, {}, shared_badge_budget);
+            !deliveries.empty())
         {
             dispatch_push_deliveries(runtime, std::move(deliveries));
         }
@@ -10021,6 +10028,8 @@ namespace
         auto const profile = database::find_profile(store, user_id);
         auto const event_json = serialize_own_join_event_json(store, user_id);
         auto outcome = ProfileWalkOutcome{};
+        // One hold of the lock, one badge budget, however many rooms it sends to (ADR-0904).
+        auto badge_budget = PushBadgeBudget{};
         for (outcome.next_room = first_room; outcome.next_room < runtime.database.rooms.size(); ++outcome.next_room)
         {
             if (budget.rooms == 0U || budget.member_events == 0U || budget.sends == 0U)
@@ -10055,7 +10064,8 @@ namespace
             }
             --budget.sends;
             auto const result = event_json.has_value()
-                                    ? send_event_as_user(runtime, user_id, room_id, *event_json, std::nullopt)
+                                    ? send_event_as_user(runtime, user_id, room_id, *event_json, std::nullopt, false,
+                                                         std::nullopt, &badge_budget)
                                     : make_operation_result(false, {}, "membership serialization failed");
             if (result.ok)
             {

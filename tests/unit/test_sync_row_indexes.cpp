@@ -21,6 +21,7 @@
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/push/PushRuleset.hpp"
 #include "merovingian/sync/DeviceListDelta.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -537,7 +538,8 @@ SCENARIO("the push-rule classifier reads the user's rooms and no server-wide tab
             auto const parsed = merovingian::canonicaljson::parse_lossless(
                 R"({"type":"m.room.message","sender":"@bob:example.org","content":{"msgtype":"m.text","body":"hi"}})");
             auto classifier = merovingian::homeserver::PushRuleUnreadClassifier{store, alice, 200U};
-            std::ignore = classifier.classify("!mine1:x", parsed.value);
+            auto reads = merovingian::sync::EventReadBudget{};
+            std::ignore = classifier.classify("!mine1:x", parsed.value, reads);
 
             THEN("only the user's rows and the user's rooms' rows were read")
             {

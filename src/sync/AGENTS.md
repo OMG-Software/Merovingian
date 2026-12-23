@@ -32,6 +32,7 @@ Spec authority:
 | `StickySelection.cpp` | `sticky_candidates_of_room` (a room's unexpired sticky rows that are accepted events of it and not withheld redactions, through the sticky table's room index) and `select_sticky_for_sync` (pure: bound, position, ignored senders, exclusions, limit; ADR-0855) |
 | `ViewerEventUnsigned.cpp` | `ViewerEventUnsigned`: adds the requesting user's `unsigned.membership` and, for the sending device, `unsigned.transaction_id` to a client event |
 | `ReadMarkers.cpp` | `ReadMarkers`, `read_markers_for()`, `event_thread_id()`: where a user has read up to, unthreaded and per thread; `event_relates_to()`: whether an event's relation chain reaches an event within 3 hops (ADR-0746) |
+| `EventReadBudget.cpp` | `EventReadBudget`: the bytes and rows the unread reads of one request, or the push badges of one lock hold, may spend, and the relation (`EventRelation`) of each thread parent they read (ADR-0904) |
 | `HistoryVisibility.cpp` | `HistoryVisibility`: the one per-request filter deciding which room events a user may see (Room History Visibility rules, state at the event, fail closed) |
 | `ResolvedState.cpp` | `resolved_state_at`, `resolved_state_changes`, `resolved_state_event_at`: a room's resolved state as of a sync position, the exact delta between two, and one key's value, rebuilt from the current state and `PersistentStore::state_change_log` (ADR-0827) |
 | `RoomReadAccess.cpp` | `room_read_access_for()` / `room_state_event_ids()`: the one predicate deciding which room state a user may read (current, as of departure, or none); the overload taking the user's own `PersistentMembership` row never walks the room's rows, and `room_state_event_id()` reads one key of that state by index |
@@ -285,7 +286,7 @@ redacted original gets no `m.replace`, and `latest_event` is the greatest `(dept
 
 Every unread count `/sync` and sliding sync report (`unread_notifications`, sliding
 sync's counts, the `by_notification_count` sort) is computed from
-`read_receipt_markers()` with `count_notifications()` / `count_highlights()`;
+`read_receipt_markers()` with `count_unread_by_thread()`;
 `GET /notifications` `read` asks the same markers (`ReadMarkers::covers()`). The
 push badge has a pass of its own (below). Spec: "the server is to partition the
 notification count to each thread". An unthreaded receipt covers every earlier
@@ -311,8 +312,7 @@ because a backfilled event from before the join is ordered after it. `visible()`
 false for a non-state event from a sender the user has ignored (Ignoring Users: the client
 no longer receives it; state events still count). The classifier resolves the user's
 `m.ignored_user_list` once, at construction (`trust_safety::resolve_ignored_users`), and
-`visible()` parses an event's JSON only when its sender is ignored, so this adds no per-event
-scan; /sync, sliding sync and the push badge all get it through the classifier.
+`visible()` searches an event's JSON only when its sender is ignored, and parses it only when it may be state; /sync, sliding sync and the push badge all get it through the classifier.
 
 Build one classifier per request and pass it to every count in that request
 (`/sync`, `compute_room_list`, `build_room_response`). It loads the user's rules
@@ -327,8 +327,8 @@ does not use `count_unread_by_thread()`: it runs under `runtime.mutex` for every
 recipient of every event, so it makes one walk of the events, newest first in
 stream order (`in_stream_order()`, ADR-0215), stops once every room is settled,
 visits at most 10000 rows and saturates at 1000 (ADR-0207). It applies the same
-rules through shared helpers (`member_transition`, `join_start_from`,
-`event_thread_id`, the classifier) and resolves receipt positions as
+rules through shared helpers (`thread_read_by_own_event`, `event_thread_id`, the
+classifier, its `counted_after()` included) and resolves receipt positions as
 `read_markers_for()` does; tests hold it equal to the walk whenever it is not
 capped. Change one, change both. Capped, it is a lower bound that never counts an
 event `/sync` would not. Its setup walks each table a fixed number of times
@@ -574,12 +574,29 @@ through `for_each_room_membership_row` and its receipts through `receipts_in_roo
 `processed_rooms` before any per-room work and the loop stops at `max_sync_rooms`. Tests prove cost with
 `state_rows_examined`, `membership_rows_examined` and `receipt_rows_examined`.
 
-## An unread count parses a bounded number of bytes (ADR-0655)
+## Unread reads parse a bounded number of bytes (ADR-0655, ADR-0904)
 
-`count_unread_by_thread` spends each classified event's JSON size, and `event_thread_id` each parent it parses, from
-`max_unread_bytes_parsed` (512 KiB); when the next event does not fit the count stops and is a lower bound, as at
-`max_unread_rows_examined`. Any new reader that parses sender-sized events per room takes a byte budget too. In
-`sync_json` the "nothing new" check for a room runs before its counts.
+`read_markers_for`, `count_unread_by_thread`, `event_thread_id`, the push badge and every call of the
+`UnreadEventClassifier` charge an `EventReadBudget` before each parse and each text search of an event, whatever they
+read it for: the event, a thread parent, the user's member events, the state behind `visible()`, the power levels (once
+for a room). One room gets at most `max_unread_bytes_parsed` (512 KiB) for all its walks, and `max_unread_rows_examined`
+(1000) rows for each; the rooms of a request share 512 KiB for each of them, up to 12 MiB, and 4 KiB are kept back for
+each room. ADR-0904 has the measurement behind the numbers. Rules:
+
+- One budget per request (`SlidingSyncRequestLookups` owns the one of a sliding sync request), one `PushBadgeBudget` per
+  hold of `runtime.mutex` for the badges. Never build one per room, or per event of a hold that sends several.
+- When a charge is refused, stop as capped and do not count the event you were reading. Never take an event whose thread
+  is not known for one of the main timeline: the user may have read it in its thread.
+- Never count an event at or below `ReadMarkers::incomplete_up_to`.
+- Start each walk with `begin_room_walk(room_id)`: that is what adds the room's bytes. Reads outside a walk have 1 MiB.
+- Ask `refused()` after each classifier call, before you use its answer: a refused `counted_after()` is not "never
+  joined", and a refused `visible()` is not "hidden". Never cache either.
+- `HistoryVisibility::can_see` without a budget decides timelines. Nothing a refused read left behind may change it.
+- A sliding sync request counts a room once, through `SlidingSyncRequestLookups::unread_counts`, whatever the number of
+  lists that sort by it.
+- The form of `event_thread_id` without a budget is for one or two events of a request.
+
+In `sync_json` the "nothing new" check for a room runs before its counts.
 
 ## Room reads that skip rows a reader may not see take an examination budget (ADR-0656)
 

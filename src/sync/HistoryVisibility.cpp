@@ -9,6 +9,7 @@
 #include "merovingian/database/PersistentStickyEvent.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/Limits.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/GroupLookup.hpp"
 #include "merovingian/sync/HistoryVisibilityValue.hpp"
 #include "merovingian/sync/StateGroupLookup.hpp"
@@ -54,16 +55,33 @@ namespace
         return type_matches && key_matches;
     }
 
-    // The string at `content.<key>` of a stored event's JSON.
-    [[nodiscard]] auto content_string_of(std::string_view event_json, std::string_view key)
+    // Lends `reads` to a filter for as long as this lives.
+    class LentBudget final
+    {
+    public:
+        LentBudget(EventReadBudget*& slot, EventReadBudget& reads) noexcept
+            : m_slot{slot}
+        {
+            m_slot = &reads;
+        }
+        ~LentBudget()
+        {
+            m_slot = nullptr;
+        }
+        LentBudget(LentBudget const&) = delete;
+        LentBudget(LentBudget&&) = delete;
+        auto operator=(LentBudget const&) -> LentBudget& = delete;
+        auto operator=(LentBudget&&) -> LentBudget& = delete;
+
+    private:
+        EventReadBudget*& m_slot;
+    };
+
+    // The string at `content.<key>` of a parsed event.
+    [[nodiscard]] auto content_string_of(canonicaljson::Value const& parsed, std::string_view key)
         -> std::optional<std::string>
     {
-        auto const parsed = canonicaljson::parse_lossless(event_json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return std::nullopt;
-        }
-        auto const* event = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* event = std::get_if<canonicaljson::Object>(&parsed.storage());
         if (event == nullptr)
         {
             return std::nullopt;
@@ -90,6 +108,14 @@ namespace
             return std::nullopt;
         }
         return std::nullopt;
+    }
+
+    // The string at `content.<key>` of a stored event's JSON.
+    [[nodiscard]] auto content_string_of(std::string_view event_json, std::string_view key)
+        -> std::optional<std::string>
+    {
+        auto const parsed = canonicaljson::parse_lossless(event_json);
+        return parsed.error == canonicaljson::ParseError::none ? content_string_of(parsed.value, key) : std::nullopt;
     }
 
     [[nodiscard]] auto event_is_withheld(database::PersistentEvent const& event) noexcept -> bool
@@ -191,7 +217,21 @@ auto HistoryVisibility::content_string(std::string_view event_id, std::string_vi
         return cached->second;
     }
     auto const* event = find_event(event_id);
-    auto value = event == nullptr ? std::nullopt : content_string_of(event->json, key);
+    auto value = std::optional<std::string>{};
+    if (event != nullptr && reads_ != nullptr)
+    {
+        auto const parsed = reads_->parse(*event);
+        if (!parsed.has_value())
+        {
+            // Not kept: the value is not known. can_see() answers "not visible" once a read was refused.
+            return std::nullopt;
+        }
+        value = content_string_of(parsed.value(), key);
+    }
+    else if (event != nullptr)
+    {
+        value = content_string_of(event->json, key);
+    }
     content_cache_.emplace(std::move(cache_key), value);
     return value;
 }
@@ -668,6 +708,43 @@ auto HistoryVisibility::can_see(database::PersistentEvent const& event) -> bool
         }
     }
     return false;
+}
+
+auto HistoryVisibility::can_see(database::PersistentEvent const& event, EventReadBudget& reads) -> bool
+{
+    if (event.status == "outlier" && !reads.spend_parse(event.json.size()))
+    {
+        return false; // can_see parses an outlier itself (ADR-0304)
+    }
+    auto const lent = LentBudget{reads_, reads};
+    auto const visible = can_see(event);
+    if (reads.refused())
+    {
+        // Something the answer depends on was not read: hidden (fail closed), and what was derived without it is
+        // dropped, because this filter also decides what the request's timelines show.
+        forget_room_of(event);
+        return false;
+    }
+    return visible;
+}
+
+auto HistoryVisibility::membership_of(std::string_view event_id, EventReadBudget& reads) -> std::optional<std::string>
+{
+    auto const lent = LentBudget{reads_, reads};
+    return content_string(event_id, "membership");
+}
+
+auto HistoryVisibility::forget_room_of(database::PersistentEvent const& event) -> void
+{
+    if (auto const group_id = state_group_of(event.event_id); group_id.has_value())
+    {
+        group_views_.erase(std::string{*group_id});
+    }
+    join_depths_.erase(event.room_id);
+    newest_join_ids_.erase(event.room_id);
+    join_ancestors_.erase(event.room_id);
+    departures_.erase(event.room_id);
+    membership_timelines_.erase(event.room_id);
 }
 
 auto HistoryVisibility::can_see_event_id(std::string_view event_id) -> bool

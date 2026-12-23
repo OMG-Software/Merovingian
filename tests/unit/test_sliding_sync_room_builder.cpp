@@ -8,6 +8,7 @@
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/SlidingSyncList.hpp"
 #include "merovingian/sync/SlidingSyncRoomSubscription.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
@@ -54,12 +55,15 @@ public:
     {
     }
 
-    [[nodiscard]] auto counted_after(std::string_view /*room_id*/) -> std::optional<std::uint64_t> override
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
     {
         return after_;
     }
 
-    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& event)
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& event,
+                                merovingian::sync::EventReadBudget& /*reads*/)
         -> merovingian::sync::UnreadEventOutcome override
     {
         ++calls_;
@@ -84,7 +88,9 @@ public:
         return {is_message, is_message && is_loud};
     }
 
-    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& /*event*/) -> bool override
+    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& /*event*/,
+                               merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
     {
         return true;
     }
