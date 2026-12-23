@@ -44,7 +44,8 @@ struct RuntimeFederationConfig final
     // Cap on concurrent make_join candidate probes and inbound sender-key fan-out.
     std::uint32_t join_parallelism{0U};
     // Overall wall-clock budget for the whole make_join race, independent of
-    // join_timeout_seconds (default 45s). 0 disables the deadline (unbounded wait).
+    // join_timeout_seconds (default 45s). With 0 the race ends only with the whole
+    // join, after three times join_timeout_seconds (ADR-0927).
     std::uint32_t join_race_deadline_seconds{0U};
     // Hard cap on the number of via-derived candidates actually raced (default 20).
     std::uint32_t join_max_candidates{0U};

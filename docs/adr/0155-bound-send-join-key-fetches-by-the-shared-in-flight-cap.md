@@ -60,3 +60,9 @@ Chosen option: `federation::resolve_join_state_key`.
   more 503 overload answers, which their senders retry.
 * This is the one admission path that waits. A caller must not hold the federation mutex when it calls
   it, and a waiting join still holds a thread.
+
+## Notes
+
+* 2026-12-22: [ADR-0927](0927-a-federated-join-holds-its-outbound-slot-to-the-end-and-has-one-deadline.md) gives a join one
+  deadline for the whole exchange, which both lists of the answer share, and starts no key fetch after it. Before, the
+  deadline was only looked at while a fetch waited for a slot.

@@ -10,6 +10,7 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/EduRelayContext.hpp"
+#include "../support/FreeParseMemory.hpp"
 #include "../support/IngestedStateFixture.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/LiveKitTestSupport.hpp"
@@ -5263,21 +5264,7 @@ SCENARIO("A federation worker on a SQLite server opens no database and cannot bl
 namespace
 {
 
-// Puts everything of the parse memory (ADR-0910) that is free now into `held`. Another document may be read at the same
-// moment and give its share back later, so a caller that needs the whole budget compares held_bytes().
-[[nodiscard]] auto take_free_parse_memory(std::optional<merovingian::core::ParseMemoryPermit>& held) -> bool
-{
-    auto& gate = merovingian::core::ParseMemoryGate::process_wide();
-    auto const taken = gate.held_bytes();
-    auto permit = taken < merovingian::core::parse_memory_budget
-                      ? gate.try_acquire(merovingian::core::parse_memory_budget - taken)
-                      : std::nullopt;
-    if (permit.has_value())
-    {
-        held.emplace(std::move(*permit));
-    }
-    return permit.has_value();
-}
+using merovingian::tests::take_free_parse_memory;
 
 // A main process that hosts a room, and a signed transaction for it from a remote member: one PDU, a typing EDU, and
 // a room key for a local device in an EDU so long that reading it, or a frame that carries it, needs a permit.

@@ -19,21 +19,34 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
 #include "merovingian/federation/DiscoveryCachePolicy.hpp"
+#include "merovingian/federation/DispatchWorker.hpp"
+#include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransaction.hpp"
+#include "merovingian/homeserver/BoundedOutboundLimits.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
-#include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/homeserver/OutboundAnswerTrust.hpp"
+#include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/http/OutboundRequest.hpp"
+#include "merovingian/http/OutboundResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <sodium.h>
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,11 +60,17 @@ public:
     // Calls that reached the network, across all three lookups.
     std::atomic<std::uint64_t> calls{0U};
     std::atomic<bool> reachable{true};
+    // How long the well-known fetch takes, unless the time it is given ends first, and that time.
+    std::atomic<std::uint32_t> well_known_ms{0U};
+    std::atomic<std::uint32_t> well_known_timeout_seconds{0U};
 
-    [[nodiscard]] auto fetch_well_known(std::string_view, std::uint32_t)
+    [[nodiscard]] auto fetch_well_known(std::string_view, std::uint32_t timeout_seconds)
         -> merovingian::federation::WellKnownServerResult override
     {
         ++calls;
+        well_known_timeout_seconds = timeout_seconds;
+        std::this_thread::sleep_for(std::chrono::milliseconds{
+            std::min(std::uint64_t{well_known_ms.load()}, std::uint64_t{timeout_seconds} * 1'000U)});
         return {};
     }
     [[nodiscard]] auto lookup_srv(std::string_view) -> std::vector<merovingian::federation::SrvRecord> override
@@ -168,6 +187,117 @@ SCENARIO("A join retried after its destination recovers is not refused by a reme
             {
                 REQUIRE_FALSE(retried.first);
                 REQUIRE(retried.second != "server discovery failed");
+            }
+        }
+    }
+}
+
+// ADR-0928. A PDU recovery's calls are limited to `backfill.timeout` each. Discovery and the request used to get that
+// time each, so one call could take twice its limit; its caller's limit on the whole recovery was then no limit.
+SCENARIO("Server discovery and the request share the time-out of one outbound call",
+         "[homeserver][federation][outbound][adr-0928][security]")
+{
+    GIVEN("a destination whose discovery takes more than a second, and a call that main can check by signature")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_runtime(runtime_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto network = std::make_unique<ScriptedDiscoveryNetwork>();
+        auto* const scripted = network.get();
+        scripted->well_known_ms = 1'100U;
+        runtime.discovery_network = std::move(network);
+        auto const key = merovingian::homeserver::ensure_runtime_server_signing_key(runtime);
+        REQUIRE(key.has_value());
+        auto request_timeout = std::optional<std::uint32_t>{};
+        runtime.test_worker_outbound_route = [&](merovingian::http::OutboundRequest const& request) {
+            request_timeout = request.total_timeout_seconds;
+            auto result = merovingian::http::OutboundResult{};
+            result.ok = true;
+            result.response.status = 200U;
+            result.response.body = "{}";
+            return result;
+        };
+        auto const transaction = merovingian::federation::OutboundTransaction{
+            .destination = "remote.example.org",
+            .method = "GET",
+            .target = "/_matrix/federation/v1/event/$e",
+            .origin = "local.example.org",
+            .body = {},
+        };
+        auto const secret = [&] {
+            return merovingian::core::SecretBuffer{runtime.database.signing_secret_key.bytes()};
+        };
+
+        WHEN("the call has thirty seconds")
+        {
+            auto const [ok, body] = merovingian::homeserver::perform_sync_outbound_call(
+                runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
+                transaction, key->key_id, secret(), "test.diagnostic", 30U);
+
+            THEN("the request gets what discovery left of them")
+            {
+                REQUIRE(ok);
+                REQUIRE(body == "{}");
+                // Half: a well-known server that takes twelve of thirty seconds is still heard.
+                REQUIRE(scripted->well_known_timeout_seconds > 12U);
+                REQUIRE(scripted->well_known_timeout_seconds <= 15U);
+                REQUIRE(request_timeout.has_value());
+                REQUIRE(*request_timeout > 0U);
+                REQUIRE(*request_timeout < 30U);
+            }
+        }
+
+        WHEN("the well-known host drops every packet and the call has two seconds")
+        {
+            scripted->well_known_ms = 60'000U;
+            auto const caller_has_deadline = GENERATE(false, true);
+            auto const call = merovingian::homeserver::perform_outbound_call(
+                runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
+                transaction, key->key_id, secret(), "test.diagnostic", caller_has_deadline ? 180U : 2U, 0U,
+                caller_has_deadline ? std::optional{merovingian::homeserver::BoundedOutboundLimits{
+                                          merovingian::homeserver::OutboundDeadline{2U}, std::chrono::seconds{1}}}
+                                    : std::nullopt);
+
+            THEN("discovery ends after half of them, and the server is asked on its federation port")
+            {
+                CAPTURE(caller_has_deadline, call.body);
+                CHECK(call.ok);
+                CHECK(scripted->well_known_timeout_seconds == 1U);
+                REQUIRE(request_timeout.has_value());
+                REQUIRE(*request_timeout == 1U);
+            }
+        }
+
+        WHEN("the call has a deadline and no time-out of its own")
+        {
+            auto const call = merovingian::homeserver::perform_outbound_call(
+                runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
+                transaction, key->key_id, secret(), "test.diagnostic", 0U, 0U,
+                merovingian::homeserver::BoundedOutboundLimits{merovingian::homeserver::OutboundDeadline{30U},
+                                                               std::chrono::seconds{1}});
+
+            THEN("the deadline limits the request, which is never sent without a limit")
+            {
+                REQUIRE(call.ok);
+                REQUIRE(request_timeout.has_value());
+                REQUIRE(*request_timeout > 0U);
+                REQUIRE(*request_timeout < 30U);
+            }
+        }
+
+        WHEN("the call has neither a deadline nor a time-out")
+        {
+            auto const call = merovingian::homeserver::perform_outbound_call(
+                runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
+                transaction, key->key_id, secret(), "test.diagnostic", 0U, 0U, std::nullopt);
+
+            THEN("discovery and the request each keep a limit of their own")
+            {
+                REQUIRE(call.ok);
+                REQUIRE(scripted->well_known_timeout_seconds ==
+                        merovingian::federation::dispatch_discovery_timeout_seconds);
+                REQUIRE(request_timeout == merovingian::federation::OutboundCall{}.total_timeout_seconds);
             }
         }
     }

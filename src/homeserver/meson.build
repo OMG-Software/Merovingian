@@ -92,6 +92,7 @@ homeserver_sources = files(
   'RemoteDeviceListScope.cpp',
   'SendJoinAnswer.cpp',
   'SendJoinAnswerAuthorization.cpp',
+  'SendJoinDependencies.cpp',
   'SendJoinPlanCache.cpp',
   'PublicRooms.cpp',
   'HomeserverRuntime.cpp',

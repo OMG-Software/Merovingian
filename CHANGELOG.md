@@ -71,6 +71,15 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A join over federation holds its place in the limit on calls to other servers to its end, and has one deadline. One
+  client could take every request thread with joins to servers that never answer (ADR-0927).
+* Remote joins, knocks and leaves are also limited by account, not only by address. A few places are kept for leaves and
+  rejected invites, so stalled joins cannot keep a user in a room (ADR-0927).
+* A join fetches the keys it depends on first, then those of the room's settings, so a room with many slow servers can
+  be joined and keeps its encryption and server ACL (ADR-0927).
+* A join frees the other server's answer, up to 64 MiB of text, before it verifies the events in it.
+* Finding a server and the request to it share one time limit. A call could take twice its limit (ADR-0928).
+* Events that arrive during a join share one time for the recovery of missing history (ADR-0929).
 * A user's account data holds at most 8 MiB and their key backups 256 MiB, in all rooms and versions together. One user
   could store 250 MiB and 8 GiB of rows that the server keeps in memory (ADR-0931).
 * Account data and key backups are answered from their text, and no longer with every other request waiting. One full
@@ -234,6 +243,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* Creating a direct chat no longer replaces the user's list of direct chats when the server has no memory to read it.
+* The list of threads leaves out a root event of an ignored user that cannot be redacted. It was sent as it was.
 * Over TLS an answer of more than 1.9 MB is no longer cut off on a link of 1 Mbit/s (ADR-0937).
 * A stored row of account data or key backup that is not valid JSON no longer spoils the whole answer (ADR-0932).
 * A gap of 20 or more missed events can be closed again when the other server's list of state names an event that this

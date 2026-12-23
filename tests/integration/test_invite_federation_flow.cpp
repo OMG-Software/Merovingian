@@ -9,6 +9,7 @@
 // URL:  ../../docs/matrix-v1.19-spec/server-server-api.md#inviting-to-a-room
 
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/JoiningThreads.hpp"
 #include "../support/TlsTestCertificate.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
@@ -41,6 +42,7 @@
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
@@ -475,22 +477,83 @@ SCENARIO("Rejecting a remote invite takes a client-outbound slot and gives it ba
         auto inviter = InvitingServer{runtime};
         auto const leave_target = "/_matrix/client/v3/rooms/" + std::string{bare_room_id_encoded} + "/leave";
 
-        WHEN("every client-outbound slot is held by another client")
+        WHEN("no ordinary slot is left for her, and none of the leave reserve")
         {
-            runtime.homeserver.client_outbound_proxy_policy.global_cap = 1U;
-            auto const held =
-                merovingian::homeserver::admit_client_outbound_proxy(runtime.homeserver, "another-client");
+            auto& homeserver = runtime.homeserver;
+            auto const of_her_own = GENERATE(true, false);
+            homeserver.client_outbound_proxy_policy.global_cap = 1U;
+            auto const held = merovingian::homeserver::admit_client_outbound_proxy(homeserver, "another-client");
             REQUIRE(held.has_value());
+            // Another leave of hers, or as many of other users as the reserve admits (ADR-0927).
+            auto leaves = std::vector<merovingian::homeserver::OutboundSlotShare>{};
+            auto const others = of_her_own ? 1U : homeserver.client_outbound_proxy_policy.leave_reserve_global_cap;
+            for (auto index = 0U; index < others; ++index)
+            {
+                auto slot = merovingian::homeserver::admit_leave_exchange(
+                    homeserver, "another-client", of_her_own ? alice.user_id : "@other" + std::to_string(index));
+                REQUIRE(slot.has_value());
+                leaves.push_back(std::move(*slot));
+            }
             auto const left = call(runtime, "POST", leave_target, alice.token, "{}");
 
             THEN("it is answered as the outbound limit answers, the inviter is not called and the invite stands")
             {
-                CAPTURE(left.response.body);
+                CAPTURE(of_her_own, left.response.body);
                 REQUIRE(left.response.status == 429U);
                 REQUIRE(left.response.body.find("M_LIMIT_EXCEEDED") != std::string::npos);
                 REQUIRE(membership_of(runtime, alice) == "invite");
                 auto pending = pollfd{inviter.acceptor.fd(), POLLIN, 0};
                 REQUIRE(::poll(&pending, 1, 0) == 0);
+            }
+        }
+
+        WHEN("other exchanges hold every slot, or hers all an account may have, and the inviting server accepts")
+        {
+            auto& homeserver = runtime.homeserver;
+            auto const by_others = GENERATE(true, false);
+            auto held = std::vector<merovingian::homeserver::OutboundSlotShare>{};
+            if (by_others)
+            {
+                homeserver.client_outbound_proxy_policy.global_cap = 1U;
+            }
+            auto const wanted = by_others ? 1U : homeserver.client_outbound_proxy_policy.per_client_cap;
+            for (auto index = 0U; index < wanted; ++index)
+            {
+                auto slots = merovingian::homeserver::admit_membership_exchange(
+                    homeserver, "198.51.100." + std::to_string(index), by_others ? "@bob" : alice.user_id);
+                REQUIRE(slots.has_value());
+                held.push_back(std::move(*slots));
+            }
+            auto reserved_during_exchange = std::uint32_t{0U};
+            auto captured = std::vector<std::string>{};
+            auto left = std::invoke([&] {
+                auto threads = merovingian::tests::JoiningThreads{};
+                threads.emplace_back([&] {
+                    auto pending = pollfd{inviter.acceptor.fd(), POLLIN, 0};
+                    if (::poll(&pending, 1, 30000) != 1)
+                    {
+                        return;
+                    }
+                    reserved_during_exchange = homeserver.leave_reserve_budget->active(alice.user_id);
+                    merovingian::tests::tls_mock::run_path_dispatch_tls_server(
+                        inviter.acceptor, *inviter.tls.context,
+                        {
+                            {"/make_leave/",
+                             merovingian::tests::tls_mock::json_http_response("200 OK",                 make_leave_template(alice))},
+                            {"/send_leave/", merovingian::tests::tls_mock::json_http_response("200 OK", "{}")                      }
+                    },
+                        &captured);
+                });
+                return call(runtime, "POST", leave_target, alice.token, "{}");
+            });
+
+            THEN("the invite is rejected in the leave reserve, whose slot is free afterwards (ADR-0927)")
+            {
+                CAPTURE(by_others, left.response.body);
+                REQUIRE(left.response.status == 200U);
+                REQUIRE(membership_of(runtime, alice) == "leave");
+                REQUIRE(reserved_during_exchange == 1U);
+                REQUIRE(homeserver.leave_reserve_budget->active() == 0U);
             }
         }
 

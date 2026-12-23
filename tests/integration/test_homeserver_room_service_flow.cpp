@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/FreeParseMemory.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
 // Error, boundary, and anomaly tests for room_service functions not covered
@@ -29,6 +30,8 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
@@ -675,6 +678,59 @@ SCENARIO("create_room with is_direct appends a second room to m.direct for the s
                 REQUIRE(rooms.size() == 2U);
                 REQUIRE(std::ranges::find(rooms, room1.value) != rooms.end());
                 REQUIRE(std::ranges::find(rooms, room2.value) != rooms.end());
+            }
+        }
+    }
+}
+
+// A row this large can only come from a version without max_account_data_row_bytes. Reading it needs a share of the parse
+// memory (ADR-0910), and a refusal there must not look like a broken row, which is replaced.
+SCENARIO("create_room keeps a large m.direct mapping when there is no memory to read it",
+         "[homeserver][rooms][dm][m.direct][memory-gate]")
+{
+    GIVEN("alice with a large stored mapping, and other documents that hold the parse memory")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_runtime(registration_enabled_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = merovingian::homeserver::register_local_user(runtime, "alice", "CorrectHorse7!",
+                                                                        merovingian::tests::registration_token);
+        REQUIRE(alice.ok);
+        auto const alice_login =
+            merovingian::homeserver::login_local_user(runtime, alice.value, "CorrectHorse7!", "ALICE_DEV");
+        REQUIRE(alice_login.ok);
+        auto const bob = merovingian::homeserver::register_local_user(runtime, "bob", "CorrectHorse7!",
+                                                                      merovingian::tests::registration_token);
+        REQUIRE(bob.ok);
+        auto options = merovingian::homeserver::CreateRoomOptions{};
+        options.is_direct = true;
+        options.invitees = {bob.value};
+        auto const first = merovingian::homeserver::create_room(runtime, alice_login.value, options);
+        REQUIRE(first.ok);
+        auto large = R"({")" + bob.value + R"(":[")" + first.value + R"("],"filler":[0)";
+        for (auto index = 0; index < 200'000; ++index)
+        {
+            large += ",0";
+        }
+        large += "]}";
+        auto& rows = runtime.database.persistent_store.account_data;
+        auto const row = std::ranges::find_if(rows, [&](merovingian::database::PersistentAccountData const& entry) {
+            return entry.user_id == alice.value && entry.event_type == "m.direct";
+        });
+        REQUIRE(row != rows.end());
+        row->content_json = large;
+        auto others = std::optional<merovingian::core::ParseMemoryPermit>{};
+        REQUIRE(merovingian::tests::take_free_parse_memory(others));
+
+        WHEN("alice creates another direct room with bob")
+        {
+            auto const second = merovingian::homeserver::create_room(runtime, alice_login.value, options);
+
+            THEN("the room exists and the mapping is as it was")
+            {
+                CHECK(second.ok);
+                CHECK((find_m_direct_content(runtime, alice.value) == large));
             }
         }
     }

@@ -28,9 +28,11 @@
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
+#include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
@@ -54,10 +56,12 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
+#include <poll.h>
 #include <sodium.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cstdint>
@@ -409,13 +413,45 @@ SCENARIO("A local user who meets a condition joins through another resident when
             });
         };
 
+        WHEN("that user already has as many exchanges as one account may have, from other addresses")
+        {
+            auto held = std::vector<merovingian::homeserver::OutboundSlotShare>{};
+            for (auto index = 0U; index < runtime.client_outbound_proxy_policy.per_client_cap; ++index)
+            {
+                auto slots = merovingian::homeserver::admit_membership_exchange(
+                    runtime, "198.51.100." + std::to_string(index), carol_reg.value);
+                REQUIRE(slots.has_value());
+                held.push_back(std::move(*slots));
+            }
+            auto const result =
+                merovingian::homeserver::join_room(runtime, carol_login.value, std::string{restricted_room},
+                                                   {std::string{resident_server}}, nullptr, "203.0.113.7");
+
+            THEN("it is refused as the outbound limit refuses, and the resident is not called (ADR-0927)")
+            {
+                CAPTURE(result.reason);
+                CHECK(result.status == 429U);
+                CHECK_FALSE(joined(carol_reg.value));
+                auto pending = pollfd{acceptor.fd(), POLLIN, 0};
+                CHECK(::poll(&pending, 1, 0) == 0);
+                CHECK(runtime.client_outbound_budget->active() == held.size());
+            }
+        }
+
         WHEN("the user who meets the condition joins, and the resident authorises and co-signs the join")
         {
+            auto slot_released_early = false;
             auto captured = std::vector<std::string>{};
             auto const responder = [&](std::string const& request) {
                 if (request.find("/make_join/") != std::string::npos)
                 {
                     return make_join_response(carol_reg.value, room);
+                }
+                // M-12: the last make_join worker may take a moment to end, so look for a while before calling it held.
+                for (auto look = 0; look < 100 && !slot_released_early; ++look)
+                {
+                    slot_released_early = runtime.client_outbound_budget->active() == 0U;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{5});
                 }
                 // Co-sign the join exactly as it was submitted.
                 return send_join_response(
@@ -434,6 +470,9 @@ SCENARIO("A local user who meets a condition joins through another resident when
                 CAPTURE(result.reason);
                 REQUIRE(result.ok);
                 REQUIRE(captured.size() == 2U);
+                // ADR-0927: the client's limit counts this join during send_join as well.
+                REQUIRE_FALSE(slot_released_early);
+                REQUIRE(runtime.client_outbound_budget->active() == 0U);
                 REQUIRE(captured[0].find("/make_join/") != std::string::npos);
                 REQUIRE(captured[1].find("/send_join/") != std::string::npos);
             }
@@ -454,6 +493,49 @@ SCENARIO("A local user who meets a condition joins through another resident when
                         std::string::npos);
                 // The stored copy is the co-signed one.
                 REQUIRE(event->json.find(R"("resident.example.org":{"ed25519:auto")") != std::string::npos);
+            }
+        }
+
+        WHEN("the join is co-signed with two keys, and the first fetch takes all the time the join has")
+        {
+            runtime.federation.config.join_race_deadline_seconds = 2U;
+            runtime.federation.config.join_timeout_seconds = 1U;
+            runtime.federation.config.join_state_key_parallelism = 1U;
+            auto fetches = std::atomic<std::size_t>{0U};
+            runtime.federation.remote_key_resolver =
+                [&](std::string_view, std::string_view)
+                -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+                ++fetches;
+                std::this_thread::sleep_for(std::chrono::milliseconds{4'100});
+                return std::nullopt;
+            };
+            auto captured = std::vector<std::string>{};
+            auto const responder = [&](std::string const& request) {
+                if (request.find("/make_join/") != std::string::npos)
+                {
+                    return make_join_response(carol_reg.value, room);
+                }
+                // The deadline of this join is fixed and the joining thread waits for this answer: a check that took
+                // its time from the setting instead of the deadline would now have three minutes.
+                runtime.federation.config.join_timeout_seconds = 180U;
+                auto const once = co_sign(request_body(request), resident_server, resident_key_id, resident_key_seed);
+                return send_join_response(co_sign(once, resident_server, "ed25519:second", resident_key_seed));
+            };
+            auto server = std::thread{[&] {
+                serve_resident(acceptor, *tls_context.context, 2U, responder, captured);
+            }};
+            auto const joiner = tls::ScopedThreadJoin{server};
+            auto const result = merovingian::homeserver::join_room(
+                runtime, carol_login.value, std::string{restricted_room}, {std::string{resident_server}});
+            server.join();
+
+            THEN("the second key is not asked for, and the join is refused (ADR-0927)")
+            {
+                CAPTURE(result.reason);
+                REQUIRE_FALSE(result.ok);
+                REQUIRE(captured.size() == 2U);
+                REQUIRE(fetches == 1U);
+                REQUIRE_FALSE(joined(carol_reg.value));
             }
         }
 

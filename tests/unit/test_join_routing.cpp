@@ -82,6 +82,40 @@ SCENARIO("parse_join_via_servers extracts server_name and via query parameters",
     }
 }
 
+SCENARIO("A long list of join servers keeps its order and names each server once", "[join][federation][routing][m12]")
+{
+    GIVEN("two thousand servers, each named twice")
+    {
+        auto expected = Servers{};
+        auto query = std::string{};
+        for (auto round = 0; round < 2; ++round)
+        {
+            for (auto index = 0; index < 2000; ++index)
+            {
+                auto const server = "s" + std::to_string(index) + ".example";
+                query += (query.empty() ? "via=" : "&via=") + server;
+                if (round == 0)
+                {
+                    expected.push_back(server);
+                }
+            }
+        }
+
+        WHEN("the query is read and the candidates are chosen")
+        {
+            auto const parsed = parse_join_via_servers(query);
+            auto repeated = expected;
+            repeated.insert(repeated.end(), expected.begin(), expected.end());
+
+            THEN("both lists hold every server once, in the order it was first named")
+            {
+                REQUIRE(parsed == expected);
+                REQUIRE(join_candidate_servers(repeated, "!abc:remote.example", "home.example") == expected);
+            }
+        }
+    }
+}
+
 SCENARIO("join_candidate_servers routes pre-v12 rooms by domain and v12 rooms by via (MSC4291)",
          "[join][federation][routing][room-version]")
 {

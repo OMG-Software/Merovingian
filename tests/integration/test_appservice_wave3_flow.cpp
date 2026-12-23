@@ -20,11 +20,13 @@
 #include "../support/TestAppservice.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/core/QueryParams.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/InviteRequest.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
+#include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
@@ -33,7 +35,10 @@
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/LocalRoom.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
+#include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/net/TcpAcceptor.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -1243,6 +1248,64 @@ SCENARIO("the bare third-party lookups run under the client-outbound budget",
             {
                 CHECK(answered.response.status == 200U);
                 CHECK(runtime.homeserver.client_outbound_budget->active() == 0U);
+            }
+        }
+    }
+}
+
+// ADR-0927: a remote join also takes a slot by account. An appservice acts for each of its users with one token and
+// from one place, so what is counted is the user it acts for.
+SCENARIO("an appservice's remote joins are limited for each user it acts for",
+         "[appservice][integration][federation][join][membership-exchange-slot][adr-0927][security]")
+{
+    GIVEN("an appservice with two virtual users, one of which has as many remote joins in flight as it may")
+    {
+        auto bridge = TestAppservice{};
+        bridge.id = "bridge";
+        bridge.users_regex = "@_bridge_.*";
+        auto started =
+            merovingian::homeserver::start_client_server(merovingian::tests::appservice_test_config({bridge}));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        register_virtual_user(runtime, bridge, "_bridge_busy");
+        register_virtual_user(runtime, bridge, "_bridge_idle");
+        auto const server = std::string{runtime.homeserver.config.server().server_name};
+        auto const user = [&server](std::string const& localpart) {
+            return "@" + localpart + ":" + server;
+        };
+        // Nothing listens there, so a join that is let through fails upstream.
+        auto closed = merovingian::net::TcpAcceptor{};
+        REQUIRE(closed.bind("127.0.0.1", 0U).ok);
+        runtime.homeserver.test_forced_outbound_resolution["unreachable.example.org"] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", closed.bound_port(), {"127.0.0.1"}, {}};
+        closed.close();
+        auto held = std::vector<merovingian::homeserver::OutboundSlotShare>{};
+        for (auto index = 0U; index < runtime.homeserver.client_outbound_proxy_policy.per_client_cap; ++index)
+        {
+            auto slots = merovingian::homeserver::admit_membership_exchange(
+                runtime.homeserver, "198.51.100." + std::to_string(index), user("_bridge_busy"));
+            REQUIRE(slots.has_value());
+            held.push_back(std::move(*slots));
+        }
+        auto const join_as = [&](std::string const& localpart) {
+            return call(
+                runtime, "POST",
+                "/_matrix/client/v3/join/%21room%3Aunreachable.example.org?via=unreachable.example.org&user_id=" +
+                    merovingian::core::percent_encode_path_component(user(localpart)),
+                bridge.as_token(), "{}", "192.0.2.10");
+        };
+
+        WHEN("it joins a remote room as each of them")
+        {
+            auto const busy = join_as("_bridge_busy");
+            auto const idle = join_as("_bridge_idle");
+
+            THEN("only the busy user is refused")
+            {
+                CAPTURE(busy.response.body, idle.response.body);
+                CHECK(busy.response.status == 429U);
+                CHECK(idle.response.status == 502U);
             }
         }
     }

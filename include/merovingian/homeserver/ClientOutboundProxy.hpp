@@ -4,6 +4,7 @@
 
 #include "merovingian/homeserver/ClientOutboundProxyPolicy.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 #include "merovingian/http/InFlightBudget.hpp"
 
@@ -34,6 +35,7 @@ inline constexpr std::chrono::seconds default_worker_ipc_margin{10};
     // Never zero: a zero cap would refuse every remote lookup on a tiny pool.
     policy.global_cap = std::max(1U, pool_threads / 2U);
     policy.per_client_cap = std::clamp(max_per_client, 1U, policy.global_cap);
+    policy.leave_reserve_global_cap = std::max(1U, pool_threads / 8U);
     policy.policy_server_global_cap = std::max(2U, pool_threads / 4U);
     policy.policy_server_per_surface_cap = std::max(1U, policy.policy_server_global_cap / 2U);
     return policy;
@@ -51,6 +53,20 @@ inline constexpr std::chrono::seconds default_worker_ipc_margin{10};
 // every exit path. Take it before releasing the runtime lock.
 [[nodiscard]] auto admit_client_outbound_proxy(HomeserverRuntime& runtime, std::string client_key)
     -> std::optional<http::InFlightBudget::Slot>;
+
+// admit_client_outbound_proxy for a join, a knock, a leave or the rejection of an invite that goes to a remote server
+// (ADR-0927). These can last for minutes, so each is also counted against the account that acts, `user_id`, with the
+// same per-client limit: an account that comes from many addresses gets no more of them than from one. An application
+// service is counted per user it acts for. The account's count adds nothing to the global one. nullopt when any limit
+// is reached. The slots go back when the last copy of the share is destroyed.
+[[nodiscard]] auto admit_membership_exchange(HomeserverRuntime& runtime, std::string client_key, std::string user_id)
+    -> std::optional<OutboundSlotShare>;
+
+// admit_membership_exchange for a leave or the rejection of an invite. A user must be able to do either while joins
+// hold every slot, so one that is refused there takes a slot of a reserve that nothing else uses, one for each account
+// (ADR-0927). nullopt only when both are full.
+[[nodiscard]] auto admit_leave_exchange(HomeserverRuntime& runtime, std::string client_key, std::string user_id)
+    -> std::optional<OutboundSlotShare>;
 
 // ADR-0306: admit_client_outbound_proxy, but waiting for a slot until `deadline` instead of giving up at
 // once. runtime.mutex is released (through `guard`) while it sleeps, so a waiting request never blocks
