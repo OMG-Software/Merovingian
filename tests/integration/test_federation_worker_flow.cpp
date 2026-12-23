@@ -202,7 +202,7 @@ auto write_file(std::filesystem::path const& path, std::string_view content) -> 
     stream << content;
     // A short or failed write would leave a partial file for the worker to read (docs/testing-standards.md).
     stream.close();
-    REQUIRE_FALSE(stream.fail());
+    REQUIRE(stream.good());
 }
 
 [[nodiscard]] auto make_federation_worker_config(std::filesystem::path const& tmp) -> Config
