@@ -71,6 +71,18 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers
+  each make a fixed number of database commits; one request could stop the server for a minute (ADR-0921).
+* One `PUT /room_keys/keys` or `PUT /room_keys/keys/{roomId}` holds at most 5,000 sessions, else `413 M_TOO_LARGE`
+  with nothing stored (ADR-0921).
+* The context walks of one `POST /search` share a budget of 40,000 rows and 4 MiB and judge each event once, and the
+  scan for matches reads at most 16 MiB; the walks had no limit (ADR-0922).
+* An event filter's `types` and `not_types` hold at most 16 patterns with a `*` before their last character, else
+  `400 M_INVALID_PARAM`; a long pattern no longer takes long to match (ADR-0922).
+* A page of `GET /notifications` ends at 2 MiB of event JSON and has a `next_token`: 1,000 events of 62 KB took more
+  than 2 GiB of memory (ADR-0923).
+* `PUT /sendToDevice` names at most 256 remote servers that share no room with the user, else `413 M_TOO_LARGE` with
+  nothing queued; one request could fill the queue that all users share (ADR-0924).
 * The push badges of one event or profile change parse at most 2 MiB of events between them, each event once for all
   recipients; large events and replies to them could hold the runtime lock for many seconds per message (ADR-0904).
 * The unread counts of one `/sync`, sliding sync or `GET /notifications` request parse at most 512 KiB for a room and
@@ -191,6 +203,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* `GET /notifications` no longer says `read: false` of a threaded event the user has read because the events before it
+  on the page had used up the budget, and `limit=0` returns one notification, not an empty page (ADR-0923).
 * An event whose thread is not known because a read budget ended is no longer counted in the main timeline; the count
   stops there and stays a lower bound (ADR-0904).
 * An unread-notification email is no longer dropped when the count stopped early at 0; a lower bound is given as
@@ -338,7 +352,9 @@ which is no longer read. The server no longer starts on a PostgreSQL database wh
 with `SHOW server_encoding` before the update, and move the data first if it is anything else (user manual, "PostgreSQL
 database encoding"). The first start deletes stored rows of earlier versions that can stop the server or a user's sync,
 so make a backup of the database before the update; on SQLite, stop every other program that uses the database first
-(user manual, "Rows the first start deletes").
+(user manual, "Rows the first start deletes"). A sync or search filter with more than 16 patterns that hold a `*`
+before their last character is no longer accepted, a stored one included: the client gets `400 M_INVALID_PARAM` and
+must upload a new filter.
 
 # Version 1.1.2
 

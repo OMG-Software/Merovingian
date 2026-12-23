@@ -3,10 +3,31 @@
 
 #include "merovingian/sync/TypePattern.hpp"
 
+#include <cstddef>
+#include <string>
 #include <string_view>
 
 namespace merovingian::sync
 {
+
+auto normalised_type_pattern(std::string_view pattern) -> std::string
+{
+    auto result = std::string{};
+    auto literals = std::size_t{0U};
+    for (auto const character : pattern)
+    {
+        if (character == '*' && !result.empty() && result.back() == '*')
+        {
+            continue;
+        }
+        if (character != '*' && ++literals > max_event_type_bytes)
+        {
+            return {};
+        }
+        result += character;
+    }
+    return result;
+}
 
 auto type_pattern_matches(std::string_view pattern, std::string_view event_type) noexcept -> bool
 {

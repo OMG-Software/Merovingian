@@ -293,3 +293,51 @@ SCENARIO("an answer from a remote server is checked against the users asked abou
         }
     }
 }
+
+// ADR-0901, ADR-0921: a commit for each key held the runtime lock for as many disk writes as the request names devices.
+SCENARIO("a key claim of a peer is one transaction and burns no key when any part of it is malformed",
+         "[federation][keys][claim][adr-0921]")
+{
+    GIVEN("a store with thirty real devices, each with one one-time key and a fallback key")
+    {
+        auto store = store_with_keys(30U);
+        auto named = std::string{};
+        for (auto index = 0; index < 30; ++index)
+        {
+            named += R"("@real)" + std::to_string(index) + R"(:example.org":{"DEV":"signed_curve25519"},)";
+        }
+
+        WHEN("the claim names all of them, and a user without a device")
+        {
+            auto const before = db::committed_transaction_count(store);
+            auto const response = fed::build_one_time_keys_claim_response(
+                store, R"({"one_time_keys":{)" + named + R"("@none:example.org":{"DEV":"signed_curve25519"}}})",
+                server);
+
+            THEN("each device's one-time key is handed out, in one transaction")
+            {
+                for (auto index = 0; index < 30; ++index)
+                {
+                    REQUIRE(response.find("@real" + std::to_string(index) +
+                                          R"(:example.org":{"DEV":{"signed_curve25519:K":{"key":"otk"}}})") !=
+                            std::string::npos);
+                }
+                REQUIRE(response.find("@none") == std::string::npos);
+                REQUIRE(store.one_time_keys.empty());
+                REQUIRE(db::committed_transaction_count(store) - before == 1U);
+            }
+        }
+
+        WHEN("the last entry of the claim names an algorithm that is not a string")
+        {
+            auto const response = fed::build_one_time_keys_claim_response(
+                store, R"({"one_time_keys":{)" + named + R"("@zed:example.org":{"DEV":7}}})", server);
+
+            THEN("the claim is refused and every one-time key is still stored")
+            {
+                REQUIRE(response.empty());
+                REQUIRE(store.one_time_keys.size() == 30U);
+            }
+        }
+    }
+}

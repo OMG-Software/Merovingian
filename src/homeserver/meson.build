@@ -74,6 +74,7 @@ homeserver_sources = files(
   'InvitePermission.cpp',
   'MutualRoomsToken.cpp',
   'SlidingSyncPosBinding.cpp',
+  'SearchContextReader.cpp',
   'SearchRoomIndex.cpp',
   'UserDirectorySearch.cpp',
   'StoredRoomVersion.cpp',

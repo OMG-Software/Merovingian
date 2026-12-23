@@ -775,3 +775,7 @@
 * [0914 - An ID a client chooses is at most 255 bytes before it is stored](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md)
 * [0915 - A join reads at most 1 MiB of a remote alias answer and keeps only the servers it may try](0915-a-join-reads-at-most-1-mib-of-a-remote-alias-answer-and-keeps-only-the-servers-it-may-try.md)
 * [0916 - A cross-signing upload without a JSON object is refused before its approval is taken](0916-a-cross-signing-upload-without-a-json-object-is-refused-before-its-approval-is-taken.md)
+* [0921 - One request commits a fixed number of times, and one key backup upload holds at most 5000 sessions](0921-one-request-commits-a-fixed-number-of-times-and-one-key-backup-upload-holds-at-most-5000-sessions.md)
+* [0922 - The context walks of one search share one budget, and an event filter holds at most 16 inner-wildcard patterns](0922-the-context-walks-of-one-search-share-one-budget-and-an-event-filter-holds-at-most-16-inner-wildcard-patterns.md)
+* [0923 - A page of notifications ends at two mebibytes of events and never guesses `read`](0923-a-page-of-notifications-ends-at-two-mebibytes-of-events-and-never-guesses-read.md)
+* [0924 - One send-to-device request names at most 256 remote servers that share no room with the sender](0924-one-send-to-device-request-names-at-most-256-remote-servers-that-share-no-room-with-the-sender.md)

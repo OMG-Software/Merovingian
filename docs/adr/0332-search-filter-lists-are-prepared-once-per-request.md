@@ -1,6 +1,6 @@
 # Search filter lists are prepared once per request
 
-* Status: accepted
+* Status: accepted; the rule that a search filter has no cap refined by [ADR-0922](0922-the-context-walks-of-one-search-share-one-budget-and-an-event-filter-holds-at-most-16-inner-wildcard-patterns.md): at most 16 inner-wildcard patterns in one event filter (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-11-03
 

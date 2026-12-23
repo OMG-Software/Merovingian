@@ -59,12 +59,14 @@ auto EventReadBudget::next_walk() -> void
         m_shares.insert_or_assign(std::exchange(m_walked_room, std::string{}), m_share);
     }
     m_refused = false;
+    m_cut_by_request = false;
     if (m_per_room)
     {
         m_rows_left += m_walks < request_unread_full_grant_walks ? unread_walk_grant_rows : unread_walk_late_grant_rows;
         ++m_walks;
     }
     m_walk_rows_left = std::min(m_rows_left, max_unread_rows_examined);
+    m_walk_has_all_rows = m_rows_left >= max_unread_rows_examined;
 }
 
 auto EventReadBudget::begin_room_walk(std::string_view room_id) -> void
@@ -72,6 +74,7 @@ auto EventReadBudget::begin_room_walk(std::string_view room_id) -> void
     next_walk();
     auto const known = m_shares.find(room_id);
     m_share = known == m_shares.end() ? new_room_share() : known->second;
+    m_walk_has_all_bytes = m_share.bytes_left >= max_unread_bytes_parsed;
     m_walked_room = room_id;
 }
 
@@ -79,12 +82,14 @@ auto EventReadBudget::begin_room_walk() -> void
 {
     next_walk();
     m_share = new_room_share();
+    m_walk_has_all_bytes = m_share.bytes_left >= max_unread_bytes_parsed;
 }
 
 auto EventReadBudget::spend_row() noexcept -> bool
 {
     if (m_walk_rows_left == 0U)
     {
+        m_cut_by_request = m_cut_by_request || !m_walk_has_all_rows;
         return false;
     }
     --m_walk_rows_left;
@@ -100,6 +105,8 @@ auto EventReadBudget::spend_parse(std::size_t json_bytes) noexcept -> bool
     if (json_bytes > m_share.bytes_left || from_reserve > m_share.reserve_left)
     {
         m_refused = true;
+        // What the room's own share still had room for was refused because the pool was used up.
+        m_cut_by_request = m_cut_by_request || !m_walk_has_all_bytes || json_bytes <= m_share.bytes_left;
         return false;
     }
     m_share.bytes_left -= json_bytes;
@@ -137,6 +144,11 @@ auto EventReadBudget::parse(database::PersistentEvent const& event) -> ParsedEve
 auto EventReadBudget::refused() const noexcept -> bool
 {
     return m_refused;
+}
+
+auto EventReadBudget::cut_by_request() const noexcept -> bool
+{
+    return m_cut_by_request;
 }
 
 auto EventReadBudget::bytes_spent() const noexcept -> std::size_t

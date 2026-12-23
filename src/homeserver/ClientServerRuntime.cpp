@@ -46,15 +46,18 @@
 #include "merovingian/crypto/Random.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/OAuthStore.hpp"
+#include "merovingian/database/OneTimeKeyClaim.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentAuditEvent.hpp"
 #include "merovingian/database/PersistentCrossSigningKey.hpp"
 #include "merovingian/database/PersistentDevice.hpp"
 #include "merovingian/database/PersistentDeviceListChange.hpp"
+#include "merovingian/database/PersistentFallbackKey.hpp"
 #include "merovingian/database/PersistentKeyBackupSession.hpp"
 #include "merovingian/database/PersistentKeyBackupVersion.hpp"
 #include "merovingian/database/PersistentMembership.hpp"
 #include "merovingian/database/PersistentNotification.hpp"
+#include "merovingian/database/PersistentOneTimeKey.hpp"
 #include "merovingian/database/PersistentPolicyRule.hpp"
 #include "merovingian/database/PersistentPresence.hpp"
 #include "merovingian/database/PersistentProfile.hpp"
@@ -146,6 +149,7 @@
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/homeserver/SearchContextReader.hpp"
 #include "merovingian/homeserver/SearchRoomIndex.hpp"
 #include "merovingian/homeserver/SlidingSyncPosBinding.hpp"
 #include "merovingian/homeserver/SlidingSyncRelevance.hpp"
@@ -493,77 +497,98 @@ namespace
         return servers;
     }
 
-    // Dispatch an EDU to all remote servers that have members in the given room.
-    // The EDU is wrapped in a federation transaction with empty PDUs. Returns the
+    // The outbound EDUs of one request. Each goes to one server as a federation transaction of its own, with no PDUs,
+    // and the dispatch worker takes them together: it makes one commit for each `max_transactions`, not one for each
+    // server (ADR-0441, ADR-0921). Call `flush` after the last `add`. The caller holds runtime.mutex.
+    class OutboundEduBatch final
+    {
+    public:
+        explicit OutboundEduBatch(HomeserverRuntime& runtime)
+            : m_runtime{runtime}
+        {
+            wire_federation_callbacks(runtime);
+        }
+
+        // One EDU for each of `destinations`. ADR-0391: nothing goes to a server the operator excludes, and that is not
+        // a failure of the caller's request, so such a server counts as neither queued nor refused.
+        auto add(std::span<std::string const> destinations, std::string_view edu_type,
+                 std::string_view edu_content_json) -> void
+        {
+            if (destinations.empty())
+            {
+                return;
+            }
+            // Build the transaction body through the shared federation helper so the EDU is
+            // keyed by "edu_type" per spec; a bare "type" key makes Synapse 500 the transaction.
+            auto const& server_name = m_runtime.config.server().server_name;
+            auto const body = federation::build_edu_transaction_body(server_name, edu_type, edu_content_json);
+            for (auto const& destination : destinations)
+            {
+                if (!federation::federation_server_policy(m_runtime.federation.config, destination).allowed)
+                {
+                    continue;
+                }
+                if (!body.has_value() || m_runtime.dispatch_worker == nullptr)
+                {
+                    ++m_refused;
+                    continue;
+                }
+                // One transaction ID per destination: it keys the durable queue row.
+                auto const tx_id = federation::make_federation_transaction_id();
+                auto transaction = federation::make_outbound_transaction(
+                    destination, "PUT", "/_matrix/federation/v1/send/" + tx_id, server_name, *body);
+                transaction.transaction_id = tx_id;
+                m_transactions.push_back(std::move(transaction));
+                if (m_transactions.size() >= max_transactions)
+                {
+                    flush();
+                }
+            }
+        }
+
+        // Hands what was added to the dispatch worker.
+        auto flush() -> void
+        {
+            if (m_transactions.empty())
+            {
+                return;
+            }
+            for (auto const accepted : m_runtime.dispatch_worker->enqueue_batch(std::exchange(m_transactions, {})))
+            {
+                ++(accepted ? m_queued : m_refused);
+            }
+        }
+
+        [[nodiscard]] auto queued() const noexcept -> std::size_t
+        {
+            return m_queued;
+        }
+
+        [[nodiscard]] auto refused() const noexcept -> std::size_t
+        {
+            return m_refused;
+        }
+
+    private:
+        // Each transaction holds its own copy of the EDU. A user with many devices in rooms with many servers would
+        // otherwise build tens of thousands of copies before the queue, which takes 4096, could refuse them.
+        static constexpr std::size_t max_transactions{512U};
+
+        HomeserverRuntime& m_runtime;
+        std::vector<federation::OutboundTransaction> m_transactions{};
+        std::size_t m_queued{0U};
+        std::size_t m_refused{0U};
+    };
+
+    // Dispatch an EDU to all remote servers that have members in the given room. Returns the
     // number of destinations the EDU was enqueued to.
     auto dispatch_outbound_edu(HomeserverRuntime& runtime, LocalRoom const& room, std::string_view edu_type,
                                std::string_view edu_content_json) -> std::size_t
     {
-        wire_federation_callbacks(runtime);
-        if (runtime.dispatch_worker == nullptr)
-        {
-            return 0U;
-        }
-        auto const destinations = remote_servers_in_room(runtime, room);
-        if (destinations.empty())
-        {
-            return 0U;
-        }
-        auto const& server_name = runtime.config.server().server_name;
-        // Build the transaction body through the shared federation helper so the EDU is
-        // keyed by "edu_type" per spec; a bare "type" key makes Synapse 500 the transaction.
-        auto const tx_body_opt = federation::build_edu_transaction_body(server_name, edu_type, edu_content_json);
-        if (!tx_body_opt.has_value())
-        {
-            return 0U;
-        }
-        auto const& tx_body = *tx_body_opt;
-        auto enqueued = std::size_t{0U};
-        for (auto const& destination : destinations)
-        {
-            // One transaction ID per destination: it keys the durable queue row.
-            auto const tx_id = federation::make_federation_transaction_id();
-            auto target = "/_matrix/federation/v1/send/" + tx_id;
-            auto transaction = federation::make_outbound_transaction(destination, "PUT", target, server_name, tx_body);
-            transaction.transaction_id = tx_id;
-            if (runtime.dispatch_worker->enqueue(std::move(transaction)))
-            {
-                ++enqueued;
-            }
-        }
-        return enqueued;
-    }
-
-    // Dispatch a single EDU to a specific remote server without needing a
-    // room — used for m.direct_to_device and m.device_list_update delivery
-    // where the destinations are known from user IDs rather than room membership.
-    auto dispatch_edu_to_server(HomeserverRuntime& runtime, std::string_view destination, std::string_view edu_type,
-                                std::string_view edu_content_json) -> bool
-    {
-        // ADR-0391: nothing goes to a server the operator excludes, and that is not a failure of the caller's
-        // request. PUT /sendToDevice lists no error for it, so a message to such a server is answered 200.
-        if (!federation::federation_server_policy(runtime.federation.config, destination).allowed)
-        {
-            return true;
-        }
-        wire_federation_callbacks(runtime);
-        if (runtime.dispatch_worker == nullptr)
-        {
-            return false;
-        }
-        // Shared builder keys the EDU by "edu_type" per the federation spec.
-        auto const& server_name = runtime.config.server().server_name;
-        auto const tx_body = federation::build_edu_transaction_body(server_name, edu_type, edu_content_json);
-        if (!tx_body.has_value())
-        {
-            return false;
-        }
-        auto const tx_id = federation::make_federation_transaction_id();
-        auto target = "/_matrix/federation/v1/send/" + tx_id;
-        auto transaction =
-            federation::make_outbound_transaction(std::string{destination}, "PUT", target, server_name, *tx_body);
-        transaction.transaction_id = tx_id;
-        return runtime.dispatch_worker->enqueue(std::move(transaction));
+        auto edus = OutboundEduBatch{runtime};
+        edus.add(remote_servers_in_room(runtime, room), edu_type, edu_content_json);
+        edus.flush();
+        return edus.queued();
     }
 
     // Collect all unique remote server names across every room that user_id is
@@ -619,17 +644,17 @@ namespace
         {
             return;
         }
-        for (auto const& destination : destinations)
+        auto edus = OutboundEduBatch{runtime};
+        edus.add(destinations, "m.presence", content);
+        edus.flush();
+        if (edus.refused() > 0U)
         {
-            if (!dispatch_edu_to_server(runtime, destination, "m.presence", content))
-            {
-                log_diagnostic("presence.outbound.refused",
-                               {
-                                   {"actor",       state.user_id, false},
-                                   {"destination", destination,   false}
-                },
-                               observability::LogEventSeverity::warning);
-            }
+            log_diagnostic("presence.outbound.refused",
+                           {
+                               {"actor",   state.user_id,                  false},
+                               {"refused", std::to_string(edus.refused()), false}
+            },
+                           observability::LogEventSeverity::warning);
         }
     }
 
@@ -662,13 +687,12 @@ namespace
         // owner's cross-signing signatures, or the remote side caches the
         // device as not verified by its owner.
         auto const batch = federation::build_device_list_update_batch(store, user_id, only_device, stream_id);
+        auto edus = OutboundEduBatch{rt.homeserver};
         for (auto const& entry : batch.entries)
         {
-            for (auto const& destination : destinations)
-            {
-                std::ignore = dispatch_edu_to_server(rt.homeserver, destination, "m.device_list_update", entry.content);
-            }
+            edus.add(destinations, "m.device_list_update", entry.content);
         }
+        edus.flush();
     }
 
     // Send an m.signing_key_update EDU announcing user_id's current master and
@@ -688,10 +712,9 @@ namespace
         {
             return;
         }
-        for (auto const& destination : destinations)
-        {
-            std::ignore = dispatch_edu_to_server(rt.homeserver, destination, "m.signing_key_update", *content);
-        }
+        auto edus = OutboundEduBatch{rt.homeserver};
+        edus.add(destinations, "m.signing_key_update", *content);
+        edus.flush();
     }
 
     // The members of `before` (device IDs `user_id` owned when a request began) that the device table
@@ -759,7 +782,7 @@ namespace
         }
         auto& store = rt.homeserver.database.persistent_store;
         auto previous = std::vector<std::int64_t>{};
-        auto refused = std::size_t{0U};
+        auto edus = OutboundEduBatch{rt.homeserver};
         for (auto const& device_id : device_ids)
         {
             auto stream_id = std::int64_t{0};
@@ -777,7 +800,7 @@ namespace
                         {"reason",  "the sync stream counter is full", false}
                 },
                     observability::LogEventSeverity::warning);
-                return;
+                break;
             }
             auto const content =
                 federation::build_device_deleted_update_content(user_id, device_id, stream_id, previous);
@@ -786,20 +809,15 @@ namespace
             {
                 continue;
             }
-            for (auto const& destination : destinations)
-            {
-                if (!dispatch_edu_to_server(rt.homeserver, destination, "m.device_list_update", *content))
-                {
-                    ++refused;
-                }
-            }
+            edus.add(destinations, "m.device_list_update", *content);
         }
-        if (refused > 0U)
+        edus.flush();
+        if (edus.refused() > 0U)
         {
             log_diagnostic("device_list.deletion_refused",
                            {
-                               {"user_id", std::string{user_id},    false},
-                               {"refused", std::to_string(refused), false}
+                               {"user_id", std::string{user_id},           false},
+                               {"refused", std::to_string(edus.refused()), false}
             },
                            observability::LogEventSeverity::warning);
         }
@@ -10205,19 +10223,16 @@ namespace
                                            std::string_view device_id) noexcept -> std::map<std::string, std::size_t>
     {
         auto counts = std::map<std::string, std::size_t>{};
-        for (auto const& key : rt.homeserver.database.persistent_store.one_time_keys)
-        {
-            if (key.user_id != user || key.device_id != device_id)
-            {
-                continue;
-            }
-            // Matrix key IDs are "algorithm:key_id"; the algorithm prefix
-            // determines which counter the client sees in /keys/upload.
-            auto const colon = key.key_id.find(':');
-            auto const algorithm =
-                (colon == std::string_view::npos) ? std::string{"unknown"} : std::string{key.key_id.substr(0U, colon)};
-            ++counts[algorithm];
-        }
+        database::for_each_device_one_time_key(
+            rt.homeserver.database.persistent_store, user, device_id,
+            [&counts](database::PersistentOneTimeKey const& key) {
+                // Matrix key IDs are "algorithm:key_id"; the algorithm prefix
+                // determines which counter the client sees in /keys/upload.
+                auto const colon = key.key_id.find(':');
+                auto const algorithm = (colon == std::string_view::npos) ? std::string{"unknown"}
+                                                                         : std::string{key.key_id.substr(0U, colon)};
+                ++counts[algorithm];
+            });
         return counts;
     }
 
@@ -10387,6 +10402,10 @@ namespace
     auto constexpr max_uploaded_key_object_bytes = std::size_t{4096U};
     // device_keys, a cross-signing key, or one signed key of a signature upload, as serialised for storage.
     auto constexpr max_uploaded_key_document_bytes = std::size_t{16384U};
+    // The sessions one PUT /room_keys/keys may upload, over all its rooms. They are stored in one transaction with
+    // runtime.mutex held, so their number bounds how long every other request waits (ADR-0921). Clients send 100 to 200
+    // at a time, and a real session is over 500 bytes, so a 1 MiB body holds about 2,000 of them at most.
+    auto constexpr max_key_backup_sessions_per_upload = std::size_t{5000U};
 
     // Empty when every member of an `one_time_keys` or `fallback_keys` object has an acceptable key ID and
     // value, else a short reason for the first that does not. A null member is left to
@@ -10484,15 +10503,10 @@ namespace
                                                    std::string_view device_id, canonicaljson::Object const& keys)
         -> bool
     {
-        auto const& stored = rt.homeserver.database.persistent_store.one_time_keys;
         auto held = std::set<std::string_view>{};
-        for (auto const& key : stored)
-        {
-            if (key.user_id == user && key.device_id == device_id)
-            {
-                held.insert(key.key_id);
-            }
-        }
+        database::for_each_device_one_time_key(
+            rt.homeserver.database.persistent_store, user, device_id,
+            [&held](database::PersistentOneTimeKey const& key) { held.insert(key.key_id); });
         auto added = std::set<std::string_view>{};
         for (auto const& member : keys)
         {
@@ -10515,13 +10529,11 @@ namespace
         -> bool
     {
         auto algorithms = std::set<std::string_view>{};
-        for (auto const& key : rt.homeserver.database.persistent_store.fallback_keys)
-        {
-            if (key.user_id == user && key.device_id == device_id)
-            {
+        database::for_each_device_fallback_key(
+            rt.homeserver.database.persistent_store, user, device_id,
+            [&algorithms](database::PersistentFallbackKey const& key) {
                 algorithms.insert(database::fallback_key_algorithm(key.key_id));
-            }
-        }
+            });
         auto const held = algorithms.size();
         for (auto const& member : keys)
         {
@@ -10530,32 +10542,28 @@ namespace
         return algorithms.size() > held && algorithms.size() > rt.limits.max_fallback_keys_per_device;
     }
 
-    [[nodiscard]] auto store_key_object_members(ClientServerRuntime& rt, std::string_view user,
-                                                std::string_view device_id, canonicaljson::Object const& object,
-                                                bool fallback) -> bool
+    // The rows (`PersistentOneTimeKey` or `PersistentFallbackKey`) of the uploaded `keys`, in their order; none when
+    // the upload has no such member. nullopt when a value cannot be written as canonical JSON.
+    template <typename Row>
+    [[nodiscard]] auto uploaded_key_rows(std::string_view user, std::string_view device_id,
+                                         canonicaljson::Object const* keys) -> std::optional<std::vector<Row>>
     {
-        for (auto const& member : object)
+        auto rows = std::vector<Row>{};
+        if (keys == nullptr)
         {
-            if (member.value == nullptr)
-            {
-                return false;
-            }
-            auto const payload = serialized_value(*member.value);
+            return rows;
+        }
+        rows.reserve(keys->size());
+        for (auto const& member : *keys)
+        {
+            auto payload = member.value == nullptr ? std::nullopt : serialized_value(*member.value);
             if (!payload.has_value())
             {
-                return false;
+                return std::nullopt;
             }
-            auto& store = rt.homeserver.database.persistent_store;
-            auto const ok = fallback ? database::store_fallback_key(
-                                           store, {std::string{user}, std::string{device_id}, member.key, *payload})
-                                     : database::store_one_time_key(
-                                           store, {std::string{user}, std::string{device_id}, member.key, *payload});
-            if (!ok)
-            {
-                return false;
-            }
+            rows.push_back({std::string{user}, std::string{device_id}, member.key, std::move(*payload)});
         }
-        return true;
+        return rows;
     }
 
     // Why an uploaded `device_keys` object was refused: `reason` is empty for an acceptable one.
@@ -10722,6 +10730,14 @@ namespace
                            "fallback key " + reason + " (device signing key " + device_signing_key_id + ")");
             }
         }
+        auto one_time_rows = uploaded_key_rows<database::PersistentOneTimeKey>(
+            user, device_id, object_member_object(*object, "one_time_keys"));
+        auto fallback_rows = uploaded_key_rows<database::PersistentFallbackKey>(
+            user, device_id, object_member_object(*object, "fallback_keys"));
+        if (!one_time_rows.has_value() || !fallback_rows.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "a one-time or fallback key is not canonical JSON");
+        }
         if (device_keys_object != nullptr)
         {
             auto normalized_device_keys = *device_keys_object;
@@ -10742,19 +10758,10 @@ namespace
                 return err(500U, "M_UNKNOWN", "device key persistence failed");
             }
         }
-        if (auto const* keys = object_member_object(*object, "one_time_keys"); keys != nullptr)
+        // One transaction for every key of the upload, not one for each key (ADR-0901).
+        if (!database::store_uploaded_keys(store, std::move(*one_time_rows), std::move(*fallback_rows)))
         {
-            if (!store_key_object_members(rt, user, device_id, *keys, false))
-            {
-                return err(500U, "M_UNKNOWN", "one-time key persistence failed");
-            }
-        }
-        if (auto const* keys = object_member_object(*object, "fallback_keys"); keys != nullptr)
-        {
-            if (!store_key_object_members(rt, user, device_id, *keys, true))
-            {
-                return err(500U, "M_UNKNOWN", "fallback key persistence failed");
-            }
+            return err(500U, "M_UNKNOWN", "one-time and fallback key persistence failed");
         }
         // Device key uploads change the device identity that other users
         // track; notify every local user who shares a room with this user.
@@ -11289,7 +11296,8 @@ namespace
         // so a single federation call is made per destination.
         auto remote_by_server = std::map<std::string, canonicaljson::Object>{};
 
-        auto users = canonicaljson::Object{};
+        // Remote users are sorted to their servers; every claim on a local device is made in one transaction below.
+        auto claims = std::vector<database::OneTimeKeyClaim>{};
         for (auto const& user_request : *requests)
         {
             auto const* requested_devices = std::get_if<canonicaljson::Object>(&user_request.value->storage());
@@ -11297,26 +11305,10 @@ namespace
             {
                 return err(400U, "M_BAD_JSON", "one_time_keys values must be device maps");
             }
-
-            // Route remote users to their home server.
             auto const user_server = std::string{auth::user_id_server_name(user_request.key)};
-            if (!user_server.empty() && user_server != local_server)
-            {
-                // Copy the device→algorithm map for the remote request.
-                auto device_alg_copy = canonicaljson::Object{};
-                for (auto const& de : *requested_devices)
-                {
-                    if (auto const* alg = std::get_if<std::string>(&de.value->storage()))
-                    {
-                        device_alg_copy.push_back(json_member(de.key, json_str(*alg)));
-                    }
-                }
-                remote_by_server[user_server].push_back(
-                    json_member(user_request.key, json_obj(std::move(device_alg_copy))));
-                continue;
-            }
-
-            auto devices = canonicaljson::Object{};
+            auto const is_remote = !user_server.empty() && user_server != local_server;
+            // The device→algorithm map of the remote request.
+            auto remote_devices = canonicaljson::Object{};
             for (auto const& device_request : *requested_devices)
             {
                 auto const* algorithm = std::get_if<std::string>(&device_request.value->storage());
@@ -11324,29 +11316,53 @@ namespace
                 {
                     return err(400U, "M_BAD_JSON", "one_time_keys entries must name a key algorithm");
                 }
-                auto keys = canonicaljson::Object{};
-                auto claimed = database::claim_one_time_key(store, user_request.key, device_request.key, *algorithm);
-                if (claimed.has_value())
+                if (is_remote)
                 {
-                    keys.push_back(json_member(claimed->key_id, json_embed_raw(claimed->json)));
+                    remote_devices.push_back(json_member(device_request.key, json_str(*algorithm)));
                 }
                 else
                 {
-                    auto const fallback =
-                        database::find_fallback_key(store, user_request.key, device_request.key, *algorithm);
-                    if (fallback.has_value())
-                    {
-                        keys.push_back(json_member(fallback->key_id, json_embed_raw(fallback->json)));
-                    }
+                    claims.push_back({user_request.key, device_request.key, *algorithm});
+                }
+            }
+            if (is_remote)
+            {
+                remote_by_server[user_server].push_back(
+                    json_member(user_request.key, json_obj(std::move(remote_devices))));
+            }
+        }
+
+        // One transaction for the request, not one for each key (ADR-0901).
+        auto const claimed_keys = database::claim_one_time_keys(store, claims);
+
+        // The claims stand in the order of the request, so one user's devices are neighbours.
+        auto users = canonicaljson::Object{};
+        for (auto position = std::size_t{0U}; position < claims.size();)
+        {
+            auto const& user_id = claims[position].user_id;
+            auto devices = canonicaljson::Object{};
+            for (; position < claims.size() && claims[position].user_id == user_id; ++position)
+            {
+                auto const& claim = claims[position];
+                auto keys = canonicaljson::Object{};
+                if (auto const& claimed = claimed_keys[position]; claimed.has_value())
+                {
+                    keys.push_back(json_member(claimed->key_id, json_embed_raw(claimed->json)));
+                }
+                else if (auto const fallback =
+                             database::find_fallback_key(store, claim.user_id, claim.device_id, claim.algorithm);
+                         fallback.has_value())
+                {
+                    keys.push_back(json_member(fallback->key_id, json_embed_raw(fallback->json)));
                 }
                 if (!keys.empty())
                 {
-                    devices.push_back(json_member(device_request.key, json_obj(std::move(keys))));
+                    devices.push_back(json_member(claim.device_id, json_obj(std::move(keys))));
                 }
             }
             if (!devices.empty())
             {
-                users.push_back(json_member(user_request.key, json_obj(std::move(devices))));
+                users.push_back(json_member(user_id, json_obj(std::move(devices))));
             }
         }
 
@@ -11485,6 +11501,58 @@ namespace
         }
         return SendToDevicePathParts{core::percent_decode_path_component(event_type),
                                      core::percent_decode_path_component(txn_id)};
+    }
+
+    // The remote servers one PUT /sendToDevice may name that are strangers to the sender: none of the users it names
+    // there shares a joined room with them. Each server takes a place in the outbound queue that all users share (4096
+    // places), and a client can name any server. The others are not counted: every message the user sends to that room
+    // goes to them anyway, and some clients send the key of a room to all its members in one request (ADR-0924).
+    constexpr auto max_send_to_device_strangers = std::size_t{256U};
+    // The membership rows of the named users that are read to tell. The body names the users, and others decide how many
+    // rooms each is in. Enough for a room of 5,000 servers whose users are in 20 rooms each; a server that is left when
+    // they are used up counts as a stranger.
+    constexpr auto max_stranger_check_rows = std::size_t{100000U};
+
+    // Whether more than max_send_to_device_strangers of the servers in `named` (server to its named users) are strangers
+    // to `sender`. Reads nothing for a request of no more servers than that, and stops once the answer is known.
+    template <typename NamedUsers>
+    [[nodiscard]] auto names_too_many_strangers(database::PersistentStore const& store, std::string_view sender,
+                                                std::map<std::string, NamedUsers> const& named) -> bool
+    {
+        if (named.size() <= max_send_to_device_strangers)
+        {
+            return false;
+        }
+        auto rooms = std::unordered_set<std::string_view>{};
+        database::for_each_user_membership_row(store, sender, [&rooms](database::PersistentMembership const& row) {
+            if (row.membership == "join")
+            {
+                rooms.insert(row.room_id);
+            }
+        });
+        auto rows_read = std::size_t{0U};
+        auto const shares_a_room = [&](auto const& named_user) {
+            auto shares = false;
+            if (rows_read < max_stranger_check_rows)
+            {
+                database::for_each_user_membership_row(
+                    store, named_user.first, [&](database::PersistentMembership const& row) {
+                        ++rows_read;
+                        shares = shares || (row.membership == "join" && rooms.contains(row.room_id));
+                    });
+            }
+            return shares;
+        };
+        auto strangers = std::size_t{0U};
+        for (auto const& [server, users] : named)
+        {
+            strangers += std::ranges::any_of(users, shares_a_room) ? 0U : 1U;
+            if (strangers > max_send_to_device_strangers)
+            {
+                return true;
+            }
+        }
+        return false;
     }
 
     // Deliver a to-device message to every named target user/device pair.
@@ -11627,12 +11695,25 @@ namespace
                 }
                 else if (rt.homeserver.federation.config.enabled)
                 {
+                    // A name that is no server name can never be reached either: discarded, and it takes no place.
+                    if (!federation::server_name_is_valid(user_server))
+                    {
+                        continue;
+                    }
                     remote_messages[user_server][user_entry.key][device_entry.key] = *content;
                 }
                 // With federation disabled a remote recipient can never be
                 // reached: discard it like an unknown local recipient rather
                 // than fail the request, which the client would retry forever.
             }
+        }
+
+        // ADR-0924: refused before anything is queued or stored, so the client can split the request.
+        if (names_too_many_strangers(device_store, sender, remote_messages))
+        {
+            return err(413U, "M_TOO_LARGE",
+                       "a sendToDevice request may address at most " + std::to_string(max_send_to_device_strangers) +
+                           " remote servers whose users share no room with you");
         }
 
         // R02: remote first, then local. The EDUs go out before anything local is
@@ -11657,6 +11738,10 @@ namespace
             {
                 return err(500U, "M_UNKNOWN", "The to-device message could not be queued for a remote server");
             }
+            // One batch, so one commit, for the request (ADR-0921). A server the queue refuses does not hold back the
+            // others: what was queued for them stays queued, the request answers 500, and the retry is harmless as
+            // above.
+            auto edus = OutboundEduBatch{rt.homeserver};
             for (auto& [server, user_map] : remote_messages)
             {
                 auto messages_obj = canonicaljson::Object{};
@@ -11675,11 +11760,16 @@ namespace
                 edu_content.push_back(json_member("type", json_str(std::string{event_type})));
                 edu_content.push_back(json_member("messages", json_obj(std::move(messages_obj))));
                 auto const edu_body = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(edu_content)});
-                if (edu_body.error != canonicaljson::CanonicalJsonError::none ||
-                    !dispatch_edu_to_server(rt.homeserver, server, "m.direct_to_device", edu_body.output))
+                if (edu_body.error != canonicaljson::CanonicalJsonError::none)
                 {
                     return err(500U, "M_UNKNOWN", "The to-device message could not be queued for a remote server");
                 }
+                edus.add({&server, 1U}, "m.direct_to_device", edu_body.output);
+            }
+            edus.flush();
+            if (edus.refused() > 0U)
+            {
+                return err(500U, "M_UNKNOWN", "The to-device message could not be queued for a remote server");
             }
         }
 
@@ -12900,6 +12990,11 @@ namespace
 
     constexpr std::size_t kSearchDefaultPageLimit = 10U;
 
+    // The event JSON one search may parse to find its matches, beside `max_search_events_scanned` rows (ADR-0922). It
+    // holds the default 10,000 rows at 1.6 KB each, more than ordinary messages need, and takes about 0.3 s to parse.
+    // Without it, rows of 62 KB would make the same scan parse 600 MB.
+    constexpr std::size_t kSearchScanBytes = 16U * 1024U * 1024U;
+
     struct SearchMatch final
     {
         database::PersistentEvent const* event{nullptr};
@@ -13124,91 +13219,77 @@ namespace
         return out;
     }
 
-    // Builds the "context" object for one search result: events_before/after
-    // (bounded by request.before_limit/after_limit, filtered the same way
-    // GET /context filters events_before/events_after -- the RoomEventFilter
-    // type/sender predicates and the ignore list; the matched event itself is
-    // never subject to either), optionally per-sender profile info (in
-    // practice each sender's *current* profile, not a point-in-time
-    // snapshot -- see capability-gaps.md), and start/end pagination tokens in
-    // the same plain stream-ordering format /messages produces.
+    // What the contexts of one search answer share: a neighbour of many matches is built once, and a sender's profile
+    // is looked up once.
+    struct SearchContextParts final
+    {
+        std::unordered_map<database::PersistentEvent const*, canonicaljson::Value> events{};
+        std::unordered_map<std::string, std::optional<database::PersistentProfile>> profiles{};
+    };
+
+    // Builds the "context" object for one search result: events_before/after (bounded by
+    // request.before_limit/after_limit, filtered the same way GET /context filters events_before/events_after --
+    // the RoomEventFilter type/sender predicates, the ignore list and the history visibility; the matched event
+    // itself is never subject to these), optionally per-sender profile info (in practice each sender's *current*
+    // profile, not a point-in-time snapshot -- see capability-gaps.md), and start/end pagination tokens in the same
+    // plain stream-ordering format /messages produces.
     //
     // `room_index` holds the target's room's timeline, built once for the whole page (SearchRoomIndex, F-31,
     // ADR-0333): ADR-0064 phase B2 pages search context through the timeline the same as GET /context, so a
     // rejected or soft-failed event is excluded there. `target` itself is a search match, and the match-scan
     // loop already excludes those statuses, so it is always present.
+    //
+    // `reader` holds the one budget of the request's contexts (ADR-0922). Once it is spent, `start` and `end` stand at
+    // the last row looked at, and the client goes on from there with GET /messages.
     [[nodiscard]] auto build_search_event_context(ClientServerRuntime const& rt,
                                                   database::PersistentEvent const& target, SearchRequest const& request,
-                                                  SearchRoomIndex const& room_index,
-                                                  std::unordered_set<std::string> const& ignored_senders,
-                                                  sync::HistoryVisibility& visibility,
-                                                  sync::BundledAggregations& aggregations) -> canonicaljson::Value
+                                                  SearchRoomIndex const& room_index, SearchContextReader& reader,
+                                                  sync::BundledAggregations& aggregations, SearchContextParts& parts)
+        -> canonicaljson::Value
     {
         auto const& store = rt.homeserver.database.persistent_store;
         auto const entries = room_index.timeline(target.room_id);
-        // A target the index does not hold (it should) has no neighbours: both loops start at their end.
         auto const target_position = room_index.position_of(target);
-        auto const before_start = target_position.value_or(0U);
-        auto const after_start = target_position.has_value() ? *target_position + 1U : entries.size();
+        // A target the index does not hold (it should) has no neighbours.
+        auto const none = SearchContextReader::Side{{}, target.stream_ordering};
+        auto const before =
+            target_position.has_value() ? reader.before(entries, *target_position, request.before_limit) : none;
+        auto const after =
+            target_position.has_value() ? reader.after(entries, *target_position, request.after_limit) : none;
 
-        auto events_before = canonicaljson::Array{};
-        auto start_token = std::to_string(target.stream_ordering);
         auto senders_in_context = std::unordered_set<std::string>{};
-        for (auto i = before_start; i > 0U && events_before.size() < request.before_limit; --i)
-        {
-            auto const* candidate = entries[i - 1U];
-            if (!request.prepared_filter.event_passes(stored_event_type(*candidate), candidate->sender_user_id))
+        auto const events_of = [&](SearchContextReader::Side const& side) {
+            auto events = canonicaljson::Array{};
+            for (database::PersistentEvent const& event : side.events)
             {
-                continue;
+                auto known = parts.events.find(&event);
+                if (known == parts.events.end())
+                {
+                    known = parts.events.emplace(&event, aggregations.apply(event, client_event_with_id(store, event)))
+                                .first;
+                }
+                events.push_back(known->second);
+                senders_in_context.insert(event.sender_user_id);
             }
-            if (withheld_as_ignored(ignored_senders, *candidate))
-            {
-                continue;
-            }
-            // Room History Visibility (CSAZ-3): a match's context holds only events the user
-            // may see, like GET /context.
-            if (!visibility.can_see(*candidate))
-            {
-                continue;
-            }
-            events_before.push_back(aggregations.apply(*candidate, client_event_with_id(store, *candidate)));
-            senders_in_context.insert(candidate->sender_user_id);
-            start_token = std::to_string(candidate->stream_ordering);
-        }
-
-        auto events_after = canonicaljson::Array{};
-        auto end_token = std::to_string(target.stream_ordering);
-        for (auto i = after_start; i < entries.size() && events_after.size() < request.after_limit; ++i)
-        {
-            auto const* candidate = entries[i];
-            if (!request.prepared_filter.event_passes(stored_event_type(*candidate), candidate->sender_user_id))
-            {
-                continue;
-            }
-            if (withheld_as_ignored(ignored_senders, *candidate))
-            {
-                continue;
-            }
-            if (!visibility.can_see(*candidate))
-            {
-                continue;
-            }
-            events_after.push_back(aggregations.apply(*candidate, client_event_with_id(store, *candidate)));
-            senders_in_context.insert(candidate->sender_user_id);
-            end_token = std::to_string(candidate->stream_ordering);
-        }
+            return events;
+        };
 
         auto members = canonicaljson::Object{};
-        members.push_back(json_member("start", json_str(start_token)));
-        members.push_back(json_member("events_before", json_arr(std::move(events_before))));
-        members.push_back(json_member("events_after", json_arr(std::move(events_after))));
-        members.push_back(json_member("end", json_str(end_token)));
+        members.push_back(json_member("start", json_str(std::to_string(before.token))));
+        members.push_back(json_member("events_before", json_arr(events_of(before))));
+        members.push_back(json_member("events_after", json_arr(events_of(after))));
+        members.push_back(json_member("end", json_str(std::to_string(after.token))));
         if (request.include_profile)
         {
             auto profile_info = canonicaljson::Object{};
             for (auto const& sender : senders_in_context)
             {
-                if (auto const profile = database::find_profile(store, sender); profile.has_value())
+                auto known = parts.profiles.find(sender);
+                if (known == parts.profiles.end())
+                {
+                    known = parts.profiles.emplace(sender, database::find_profile(store, sender)).first;
+                }
+                if (auto const& profile = known->second; profile.has_value())
                 {
                     auto info = canonicaljson::Object{};
                     if (!profile->avatar_url.empty())
@@ -13239,10 +13320,11 @@ namespace
     // /messages already reads per room, just summed across every such room,
     // which is exactly the spec's defined search scope, and
     // uses only cheap field comparisons (no JSON parsing). From the resume
-    // point, at most `max_search_events_scanned` candidates are JSON-parsed
-    // and text-matched per request -- the genuinely expensive step -- and the
-    // scan also stops early once a full page of matches has been collected.
-    // Matches beyond either limit are left for a later page via `next_batch`.
+    // point, at most `max_search_events_scanned` candidates and
+    // `kSearchScanBytes` of their JSON are parsed and text-matched per request
+    // -- the genuinely expensive step -- and the scan also stops early once a
+    // full page of matches has been collected. Matches beyond any of these
+    // limits are left for a later page via `next_batch`.
     [[nodiscard]] auto search_room_events_json(ClientServerRuntime const& rt, std::string_view user_id,
                                                SearchRequest const& request, std::optional<std::uint64_t> resume_before)
         -> std::string
@@ -13364,70 +13446,88 @@ namespace
         }
 
         auto matches = std::vector<SearchMatch>{};
-        auto examined = std::size_t{0U};
-        auto index = start_index;
-        auto last_examined_ordering = std::optional<std::uint64_t>{};
-        for (; index < candidates.size(); ++index)
-        {
-            if (matches.size() >= request.page_limit || examined >= rt.limits.max_search_events_scanned)
+        auto scan_reads = sync::EventReadBudget{kSearchScanBytes, rt.limits.max_search_events_scanned};
+        // Adds `candidate` to the matches when it is one. False when the budget ended before that was known.
+        auto const examine = [&](database::PersistentEvent const& candidate) -> bool {
+            auto const parsed = scan_reads.parse(candidate);
+            if (!parsed.has_value())
             {
-                break;
+                return false;
             }
-            auto const* candidate = candidates[index];
-            ++examined;
-            last_examined_ordering = candidate->stream_ordering;
-
-            auto const parsed = canonicaljson::parse_lossless(candidate->json);
-            auto const* event_obj = parsed.error == canonicaljson::ParseError::none
-                                        ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
-                                        : nullptr;
+            auto const* event_obj = std::get_if<canonicaljson::Object>(&parsed.value().storage());
             if (event_obj == nullptr)
             {
-                continue;
+                return true;
             }
             auto const* type = string_member(*event_obj, "type");
             if (type == nullptr || (*type != "m.room.message" && *type != "m.room.name" && *type != "m.room.topic"))
             {
-                continue;
+                return true;
             }
             // RoomEventFilter types/not_types/senders/not_senders -- silently
             // ignoring this would return matches the caller explicitly
             // excluded.
-            if (!request.prepared_filter.event_passes(*type, candidate->sender_user_id))
+            if (!request.prepared_filter.event_passes(*type, candidate.sender_user_id))
             {
-                continue;
+                return true;
             }
-            if (withheld_as_ignored(ignored_senders, *candidate))
+            if (withheld_as_ignored(ignored_senders, candidate))
             {
-                continue;
+                return true;
             }
             auto const* content_val = object_member(*event_obj, "content");
             auto const* content_obj =
                 content_val != nullptr ? std::get_if<canonicaljson::Object>(&content_val->storage()) : nullptr;
             if (content_obj == nullptr)
             {
-                continue;
+                return true;
             }
             if (request.contains_url.has_value())
             {
                 auto const has_url = string_member(*content_obj, "url") != nullptr;
                 if (has_url != *request.contains_url)
                 {
-                    continue;
+                    return true;
                 }
             }
             auto const rank = search_event_rank(*type, *content_obj, request.key_mask, matcher);
             if (!rank.has_value())
             {
-                continue;
+                return true;
             }
             // Checked last: only an event that would be returned costs an access and a
             // visibility lookup.
-            if (room_access(candidate->room_id) == nullptr || !visibility.can_see(*candidate))
+            if (room_access(candidate.room_id) == nullptr)
             {
-                continue;
+                return true;
             }
-            matches.push_back(SearchMatch{candidate, *rank});
+            auto const visible = visibility.can_see(candidate, scan_reads);
+            if (scan_reads.refused())
+            {
+                return false;
+            }
+            if (visible)
+            {
+                matches.push_back(SearchMatch{&candidate, *rank});
+            }
+            return true;
+        };
+        auto index = start_index;
+        auto last_examined_ordering = std::optional<std::uint64_t>{};
+        for (; index < candidates.size(); ++index)
+        {
+            if (matches.size() >= request.page_limit || scan_reads.refused() || !scan_reads.spend_row())
+            {
+                break;
+            }
+            auto const& candidate = *candidates[index];
+            // An event the budget could not pay for is left to the next page, where it comes first. There it is passed
+            // over whatever it costs, so that every page gets further.
+            if (!examine(candidate) && last_examined_ordering.has_value())
+            {
+                break;
+            }
+            last_examined_ordering = candidate.stream_ordering;
         }
 
         auto const more_remaining = index < candidates.size();
@@ -13497,6 +13597,9 @@ namespace
             }
         }
         auto const room_index = SearchRoomIndex{store, context_rooms};
+        // One budget and one set of built events for the contexts of the whole page (ADR-0922).
+        auto context_reader = SearchContextReader{request.prepared_filter, ignored_senders, visibility};
+        auto context_parts = SearchContextParts{};
 
         auto results = canonicaljson::Array{};
         auto rooms_in_page = std::vector<std::string>{};
@@ -13519,8 +13622,8 @@ namespace
             if (request.context_requested)
             {
                 result_members.push_back(
-                    json_member("context", build_search_event_context(rt, event, request, room_index, ignored_senders,
-                                                                      visibility, aggregations)));
+                    json_member("context", build_search_event_context(rt, event, request, room_index, context_reader,
+                                                                      aggregations, context_parts)));
             }
             results.push_back(json_obj(std::move(result_members)));
         }
@@ -15414,7 +15517,31 @@ namespace
         return database::store_key_signatures(store, std::move(rows)) && stored;
     }
 
-    // PUT /_matrix/client/v3/room_keys/keys/{roomId}: stores the sessions of one room.
+    // Adds to `rows` the sessions of one room that the backup should store: those it does not hold, and those that
+    // replace the held one under key_backup_offer_replaces. False when a session is not canonical JSON.
+    [[nodiscard]] auto collect_key_backup_rows(database::PersistentStore const& store, std::string_view user,
+                                               std::string_view version, std::string const& room_id,
+                                               canonicaljson::Object const& sessions,
+                                               std::vector<database::PersistentKeyBackupSession>& rows) -> bool
+    {
+        for (auto const& session : sessions)
+        {
+            auto const session_json = canonicaljson::serialize_canonical(*session.value);
+            if (session_json.error != canonicaljson::CanonicalJsonError::none)
+            {
+                return false;
+            }
+            auto offered = database::PersistentKeyBackupSession{std::string{user}, std::string{version}, room_id,
+                                                                session.key, session_json.output};
+            if (!key_backup_session_is_kept(store, offered))
+            {
+                rows.push_back(std::move(offered));
+            }
+        }
+        return true;
+    }
+
+    // PUT /_matrix/client/v3/room_keys/keys/{roomId}: stores the sessions of one room in one transaction.
     [[nodiscard]] auto store_room_key_backup_room(ClientServerRuntime& rt, std::string_view user,
                                                   LocalHttpRequest const& req, std::string_view version) -> bool
     {
@@ -15434,22 +15561,10 @@ namespace
         {
             return false;
         }
-        auto stored = true;
-        for (auto const& session : *sessions)
-        {
-            auto const serialized = canonicaljson::serialize_canonical(*session.value);
-            if (serialized.error != canonicaljson::CanonicalJsonError::none)
-            {
-                stored = false;
-                continue;
-            }
-            if (!store_key_backup_session_by_rules(
-                    store, {std::string{user}, std::string{version}, path->room_id, session.key, serialized.output}))
-            {
-                stored = false;
-            }
-        }
-        return stored;
+        auto rows = std::vector<database::PersistentKeyBackupSession>{};
+        // One transaction: a failed write stores none of the sessions and the request answers 500.
+        return collect_key_backup_rows(store, user, version, path->room_id, *sessions, rows) &&
+               database::store_key_backup_sessions(store, std::move(rows));
     }
 
     // PUT /_matrix/client/v3/room_keys/keys: stores every session of the body in one transaction.
@@ -15478,20 +15593,9 @@ namespace
             {
                 return false;
             }
-            for (auto const& session : *sessions)
+            if (!collect_key_backup_rows(store, user, version, room.key, *sessions, sessions_to_store))
             {
-                auto const session_json = canonicaljson::serialize_canonical(*session.value);
-                if (session_json.error != canonicaljson::CanonicalJsonError::none)
-                {
-                    return false;
-                }
-                auto offered = database::PersistentKeyBackupSession{std::string{user}, std::string{version}, room.key,
-                                                                    session.key, session_json.output};
-                if (key_backup_session_is_kept(store, offered))
-                {
-                    continue;
-                }
-                sessions_to_store.push_back(std::move(offered));
+                return false;
             }
         }
         // One transaction: a failed write stores none of the batch and the request answers 500.
@@ -16179,6 +16283,42 @@ namespace
         return false;
     }
 
+    // How many sessions a PUT of backup sessions names. A body that does not parse names none: the store step refuses
+    // it.
+    [[nodiscard]] auto key_backup_put_session_count(auth::KeyApiEndpoint endpoint, LocalHttpRequest const& req)
+        -> std::size_t
+    {
+        auto const sessions_in = [](canonicaljson::Object const& holder) {
+            auto const* const sessions = object_member_as_object(holder, "sessions");
+            return sessions == nullptr ? std::size_t{0U} : sessions->size();
+        };
+        if (endpoint != auth::KeyApiEndpoint::put_room_key_backup_room &&
+            endpoint != auth::KeyApiEndpoint::put_room_key_backup_batch)
+        {
+            return endpoint == auth::KeyApiEndpoint::put_room_key_backup ? 1U : 0U;
+        }
+        auto const body = parsed_json_object(req.body);
+        if (!body.has_value())
+        {
+            return 0U;
+        }
+        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
+        {
+            return sessions_in(*body);
+        }
+        auto count = std::size_t{0U};
+        if (auto const* const rooms = object_member_as_object(*body, "rooms"); rooms != nullptr)
+        {
+            for (auto const& room : *rooms)
+            {
+                auto const* const holder =
+                    room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
+                count += holder == nullptr ? 0U : sessions_in(*holder);
+            }
+        }
+        return count;
+    }
+
     // ADR-0606: true when a PUT of sessions would leave the user holding more than
     // `max_key_backup_sessions_per_user`. Counts only the sessions the request would ADD: one already held in this
     // version is replaced (or kept) in place, so re-uploading a backup is never refused. Each offered session costs
@@ -16285,6 +16425,12 @@ namespace
         {
             return wrong_room_keys_version_response(rt.homeserver.database.persistent_store, user);
         }
+        if (key_backup_put_session_count(route.endpoint, req) > max_key_backup_sessions_per_upload)
+        {
+            return err(413U, "M_TOO_LARGE",
+                       "one request may upload at most " + std::to_string(max_key_backup_sessions_per_upload) +
+                           " key backup sessions");
+        }
         if (key_backup_put_has_overlong_id(route.endpoint, req))
         {
             return err(400U, "M_INVALID_PARAM",
@@ -16309,6 +16455,11 @@ namespace
         }
         return resp(200U, room_keys_update_response(rt.homeserver.database.persistent_store, user, session_ver));
     }
+
+    // The event JSON one page of GET /notifications may parse and hold: its events, and the thread parents its `read`
+    // flags need (ADR-0923). A parsed event takes many times its JSON in memory until the answer is written, and a page
+    // of 1,000 rows of 62 KB took more than 2 GiB. A page of 1,000 ordinary messages fits.
+    constexpr auto max_notifications_page_event_bytes = std::size_t{2U * 1024U * 1024U};
 
     // The answer to a device display name over `ClientApiLimits::max_device_display_name_bytes` (F-05, ADR-0582).
     constexpr auto device_display_name_too_large_reason = std::string_view{"the device display name is too long"};
@@ -20773,26 +20924,72 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         auto limit = std::min<std::size_t>(50U, rt.limits.max_notifications_page_size);
         if (auto const parsed = parse_u64(core::query_parameter(req.target, "limit")); parsed.has_value())
         {
-            limit = static_cast<std::size_t>(std::min<std::uint64_t>(*parsed, rt.limits.max_notifications_page_size));
+            // At least one: an empty page with a `next_token` would send the client round in a circle.
+            limit = static_cast<std::size_t>(
+                std::clamp<std::uint64_t>(*parsed, 1U, std::max(rt.limits.max_notifications_page_size, 1U)));
         }
 
+        // The read markers of one room. `cut_short`: other rooms of this page had used up rows or bytes that this room
+        // needed.
+        struct RoomReadMarkers final
+        {
+            sync::ReadMarkers markers{};
+            bool cut_short{false};
+        };
         // Memoizes read_receipt_markers per room_id: a user can have many
         // notifications in the same room across one response, and the
         // receipt lookup scans every receipt the user has ever sent.
-        // Both share one byte budget each across the page (ADR-0904): the markers of its rooms, and the events and
-        // thread parents parsed to place each notification in its thread.
+        // Their reads share one byte budget across the page (ADR-0904).
         auto marker_reads = sync::EventReadBudget{};
-        auto thread_reads = sync::EventReadBudget{};
-        auto read_markers_by_room = std::unordered_map<std::string, sync::ReadMarkers>{};
-        auto const read_markers_for_room = [&](std::string const& room_id) -> sync::ReadMarkers const& {
+        auto read_markers_by_room = std::unordered_map<std::string, RoomReadMarkers>{};
+        auto const read_markers_for_room = [&](std::string const& room_id) -> RoomReadMarkers const& {
             auto const cached = read_markers_by_room.find(room_id);
             if (cached != read_markers_by_room.end())
             {
                 return cached->second;
             }
+            auto markers = sync::read_receipt_markers(rt.homeserver, store, room_id, *user, marker_reads);
             return read_markers_by_room
-                .emplace(room_id, sync::read_receipt_markers(rt.homeserver, store, room_id, *user, marker_reads))
+                .emplace(room_id, RoomReadMarkers{std::move(markers), marker_reads.cut_by_request()})
                 .first->second;
+        };
+        // What the page parses of its events and of the parents that place them in their threads (ADR-0923).
+        auto page_reads = sync::EventReadBudget{max_notifications_page_event_bytes};
+        // Whether the user has read the event of `notification`; nullopt when the budgets ended before that was known.
+        auto const read_flag = [&](database::PersistentNotification const& notification,
+                                   database::PersistentEvent const& event) -> std::optional<bool> {
+            auto const stream_ordering = notification.stream_ordering;
+            auto const& [markers, cut_short] = read_markers_for_room(notification.room_id);
+            if (stream_ordering <= markers.unthreaded)
+            {
+                return true;
+            }
+            if (!markers.threads.empty())
+            {
+                auto const parsed_event = page_reads.parse(event);
+                if (!parsed_event.has_value())
+                {
+                    return std::nullopt;
+                }
+                if (auto const* object = std::get_if<canonicaljson::Object>(&parsed_event.value().storage());
+                    object != nullptr)
+                {
+                    auto const thread_id = sync::event_thread_id(store, *object, page_reads);
+                    if (!thread_id.has_value())
+                    {
+                        return std::nullopt;
+                    }
+                    if (markers.covers(stream_ordering, *thread_id))
+                    {
+                        return true;
+                    }
+                }
+            }
+            if (cut_short && stream_ordering <= markers.incomplete_up_to)
+            {
+                return std::nullopt;
+            }
+            return false;
         };
 
         auto array = canonicaljson::Array{};
@@ -20830,24 +21027,16 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             // row, so it always reflects the latest receipt. A threaded receipt
             // covers only its own thread, so the event's thread is resolved
             // when the user has one in this room.
-            auto const& markers = read_markers_for_room(notification.room_id);
-            auto const read = [&]() {
-                if (notification.stream_ordering <= markers.unthreaded || markers.threads.empty())
-                {
-                    return notification.stream_ordering <= markers.unthreaded;
-                }
-                // Past the budget the thread is not known, so the event is not known to be read (ADR-0904).
-                auto const parsed_event = thread_reads.parse(*event_it);
-                auto const* event_object = parsed_event.has_value()
-                                               ? std::get_if<canonicaljson::Object>(&parsed_event.value().storage())
-                                               : nullptr;
-                if (event_object == nullptr)
-                {
-                    return false;
-                }
-                auto const thread_id = sync::event_thread_id(store, *event_object, thread_reads);
-                return thread_id.has_value() && markers.covers(notification.stream_ordering, *thread_id);
-            }();
+            auto const read = read_flag(notification, *event_it);
+            // ADR-0923: the page ends before the first notification its bytes cannot pay for, or whose `read` they
+            // cannot settle, so the flag is never a guess. The next page starts there with a budget of its own. The
+            // first of a page is always returned: one event and its three parents are far below the budget.
+            auto const paid = page_reads.spend_parse(event_it->json.size());
+            if ((!read.has_value() || !paid) && !array.empty())
+            {
+                next_token = std::to_string(notification.stream_ordering);
+                break;
+            }
 
             auto actions_parsed = canonicaljson::parse_lossless(notification.actions);
             auto actions_value = actions_parsed.error == canonicaljson::ParseError::none
@@ -20858,7 +21047,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 json_member("actions", std::move(actions_value)),
                 json_member("event", client_event_with_id(store, *event_it)),
                 json_member("profile_tag", json_str(notification.profile_tag)),
-                json_member("read", json_bool(read)),
+                json_member("read", json_bool(read.value_or(false))),
                 json_member("room_id", json_str(notification.room_id)),
                 json_member("ts", json_int(static_cast<std::int64_t>(notification.ts))),
             }));
@@ -24574,6 +24763,14 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (!parsed_request.has_value())
         {
             return dispatch_err(req, rt, 400U, "M_BAD_JSON", "search_categories.room_events is malformed");
+        }
+        // ADR-0922: such a pattern is tried against every event the search judges.
+        if (parsed_request->prepared_filter.inner_wildcard_patterns() > sync::max_inner_wildcard_patterns)
+        {
+            return dispatch_err(req, rt, 400U, "M_INVALID_PARAM",
+                                "filter types and not_types may hold at most " +
+                                    std::to_string(sync::max_inner_wildcard_patterns) +
+                                    " patterns with a '*' before their last character");
         }
         if (parsed_request->search_term.empty())
         {

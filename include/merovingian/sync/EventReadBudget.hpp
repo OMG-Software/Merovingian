@@ -84,6 +84,10 @@ public:
 
     // True once this walk was refused a parse or a search.
     [[nodiscard]] auto refused() const noexcept -> bool;
+    // True once this walk was refused a row, a parse or a search while it had less than one room's bounds, because the
+    // walks before it had used up what the request had. The same walk with a budget of its own could read on; one that
+    // reached the room's own bounds could not.
+    [[nodiscard]] auto cut_by_request() const noexcept -> bool;
     // Bytes charged in total: a test proves the bound by count, not by time.
     [[nodiscard]] auto bytes_spent() const noexcept -> std::size_t;
 
@@ -120,6 +124,9 @@ private:
     std::string m_walked_room{};
     std::map<std::string, RoomShare, std::less<>> m_shares{};
     bool m_refused{false};
+    bool m_walk_has_all_rows{true};
+    bool m_walk_has_all_bytes{true};
+    bool m_cut_by_request{false};
     std::map<std::string, EventRelation, std::less<>> m_relations{};
     std::map<std::string, canonicaljson::Value, std::less<>> m_kept{};
 };

@@ -1,6 +1,6 @@
 # The unread reads of one request share one byte budget, and an event whose thread is unknown is not counted
 
-* Status: accepted
+* Status: accepted; the budget of `GET /notifications` and its `read: false` for an unknown thread superseded by [ADR-0923](0923-a-page-of-notifications-ends-at-two-mebibytes-of-events-and-never-guesses-read.md) (2026-12-22)
 * Date: 2026-12-22
 
 Technical Story: audit findings resource-exhaustion.push-badge.unread-walk-has-no-byte-budget,

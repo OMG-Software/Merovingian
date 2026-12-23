@@ -508,3 +508,76 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
         }
     }
 }
+
+// ADR-0923: a page of notifications ends where its budget cut a room's walk short, and must not end for a room that
+// reached its own limit: a new page would read no further, and would be asked for again and again.
+SCENARIO("a budget tells a walk the request cut short from one that reached its room's own limit",
+         "[sync][unread][read-markers][security][adr-0923]")
+{
+    GIVEN("the budget of one request")
+    {
+        auto budget = merovingian::sync::EventReadBudget{};
+
+        WHEN("the first room's walk asks for more bytes than one room may read")
+        {
+            budget.begin_room_walk("!first:example.org");
+            REQUIRE(budget.spend_parse(merovingian::sync::max_unread_bytes_parsed));
+
+            THEN("it is refused, and not because of the request")
+            {
+                REQUIRE_FALSE(budget.spend_parse(1U));
+                REQUIRE(budget.refused());
+                REQUIRE_FALSE(budget.cut_by_request());
+            }
+        }
+
+        WHEN("the rooms before a room have used up the bytes all rooms share")
+        {
+            auto const full_rooms =
+                merovingian::sync::request_unread_pool_bytes / merovingian::sync::max_unread_bytes_parsed;
+            for (auto room = std::size_t{0U}; room < full_rooms; ++room)
+            {
+                budget.begin_room_walk("!room" + std::to_string(room) + ":example.org");
+                REQUIRE(budget.spend_parse(merovingian::sync::max_unread_bytes_parsed));
+            }
+            budget.begin_room_walk("!last:example.org");
+
+            THEN("a parse past the room's reserve is refused because of the request")
+            {
+                REQUIRE_FALSE(budget.cut_by_request());
+                REQUIRE_FALSE(budget.spend_parse(merovingian::sync::unread_room_reserve_bytes + 1U));
+                REQUIRE(budget.cut_by_request());
+            }
+        }
+    }
+
+    GIVEN("a budget of rows for one and a half rooms")
+    {
+        constexpr auto one_room = merovingian::sync::max_unread_rows_examined;
+        auto budget = merovingian::sync::EventReadBudget{1024U, one_room + one_room / 2U};
+        auto const rows_of_a_walk = [&budget] {
+            auto rows = std::size_t{0U};
+            budget.begin_room_walk();
+            while (budget.spend_row())
+            {
+                ++rows;
+            }
+            return rows;
+        };
+
+        WHEN("two rooms are walked to the end")
+        {
+            auto const first_rows = rows_of_a_walk();
+            auto const first_cut = budget.cut_by_request();
+            auto const second_rows = rows_of_a_walk();
+
+            THEN("the first ends at its own limit, and the second because of the request")
+            {
+                REQUIRE(first_rows == one_room);
+                REQUIRE_FALSE(first_cut);
+                REQUIRE(second_rows == one_room / 2U);
+                REQUIRE(budget.cut_by_request());
+            }
+        }
+    }
+}

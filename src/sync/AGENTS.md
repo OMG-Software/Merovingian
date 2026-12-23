@@ -609,7 +609,11 @@ or `end` token is the last row examined. Never copy a room's events into a vecto
 Each list (`types`, `not_types`, `senders`, `not_senders`, `rooms`, `not_rooms`, `event_fields`) holds at most
 `max_filter_list_entries` (100). `filter_list_cap_problem` finds an over-cap list in an uploaded, inline or stored filter;
 `GET /sync`, `/messages`, `/context` and the upload call it and answer 400 `M_INVALID_PARAM`. The lenient parsers do
-not refuse, and a new endpoint that matches a filter's lists against rows with a plain scan calls it too.
+not refuse, and a new endpoint that matches a filter's lists against rows with a plain scan calls it too. It also refuses
+more than `max_inner_wildcard_patterns` (16) patterns with a `*` before their last character in one event filter;
+`POST /search`, whose lists have no cap, asks `PreparedRoomEventFilter::inner_wildcard_patterns` for the same (ADR-0922).
+Pass every `types` / `not_types` entry of a client through `normalised_type_pattern` where the filter is parsed: it bounds
+what one match costs, and an entry that can match nothing must stay in its list, because an empty list matches everything.
 
 
 ## Which joined rooms a classic sync serves (ADR-0658)
