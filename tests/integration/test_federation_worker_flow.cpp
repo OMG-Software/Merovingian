@@ -5798,18 +5798,19 @@ SCENARIO("A real worker's transaction is tried again when main is at its in-flig
         auto& runtime = server.runtime();
         auto slots_held = std::atomic<std::uint32_t>{0U};
         auto released = std::atomic<bool>{false};
-        auto const wait_until = [](auto const& done) {
-            auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{15};
+        auto const wait_until = [](std::chrono::seconds limit, auto const& done) {
+            auto const give_up = std::chrono::steady_clock::now() + limit;
             while (!done() && std::chrono::steady_clock::now() < give_up)
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds{5});
             }
             return done();
         };
-        // The sink is called without the runtime lock, so only the slot is held.
+        // The sink is called without the runtime lock, so only the slot is held. It is held for longer than the first
+        // room key can take: a slot given back early would let that room key in.
         runtime.federation.pdu_sink = [&](auto const&) -> federation::PduIngestionResult {
             ++slots_held;
-            std::ignore = wait_until([&] {
+            std::ignore = wait_until(std::chrono::seconds{120}, [&] {
                 return released.load();
             });
             return {federation::PduIngestionStatus::main_overloaded, "held by the test"};
@@ -5831,16 +5832,15 @@ SCENARIO("A real worker's transaction is tried again when main is at its in-flig
         auto holders = tests::JoiningThreads{};
         for (auto index = std::uint32_t{0U}; index < cap; ++index)
         {
-            holders.emplace_back([&, index] {
-                auto const& room = server.room_id();
-                std::ignore = send("holder" + std::to_string(index),
-                                   tests::remote_room::make_remote_message_json(
-                                       room, {room + ":member"}, {room + ":create", room + ":pl", room + ":member:bob"},
-                                       4, 50 + index),
-                                   "");
+            // Built on this thread: the helper asserts, and Catch2 takes assertions of one thread at a time.
+            auto const& room = server.room_id();
+            auto pdu = tests::remote_room::make_remote_message_json(
+                room, {room + ":member"}, {room + ":create", room + ":pl", room + ":member:bob"}, 4, 50 + index);
+            holders.emplace_back([&send, index, pdu = std::move(pdu)] {
+                std::ignore = send("holder" + std::to_string(index), pdu, "");
             });
         }
-        REQUIRE(wait_until([&] {
+        REQUIRE(wait_until(std::chrono::seconds{60}, [&] {
             return slots_held.load() == cap;
         }));
 

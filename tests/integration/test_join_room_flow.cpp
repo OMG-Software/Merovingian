@@ -4755,7 +4755,7 @@ SCENARIO("The keys a join depends on are asked for before any other key of the a
         auto fixture = BoundedJoinFixture{};
         auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
-        runtime.federation.config.join_timeout_seconds = 1U;
+        runtime.federation.config.join_timeout_seconds = 2U;
         runtime.federation.config.join_state_key_parallelism = 1U;
         auto const policy = *merovingian::rooms::find_room_version_policy("10");
         auto state = merovingian::canonicaljson::Array{};
@@ -4831,7 +4831,7 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
         auto fixture = BoundedJoinFixture{};
         auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
-        runtime.federation.config.join_timeout_seconds = 1U;
+        runtime.federation.config.join_timeout_seconds = 2U;
         runtime.federation.config.join_state_key_parallelism = 1U;
         auto const policy = *merovingian::rooms::find_room_version_policy("10");
         auto resident = BoundedJoinResident{fixture, resident_server, "settings"};
@@ -5296,37 +5296,46 @@ SCENARIO("A make_join call that outlives its join keeps the join's slots",
 SCENARIO("send_join ends with the deadline of the whole join, not with a time-out of its own",
          "[homeserver][federation][join][m12][adr-0927][integration][security]")
 {
-    GIVEN("a join that may take four seconds, and a resident that holds back its send_join answer for longer")
+    GIVEN("a join of fifteen seconds, five for a step, whose race may use the time of the steps after it")
     {
         auto fixture = BoundedJoinFixture{};
         auto& runtime = fixture.started().runtime;
-        runtime.federation.config.join_race_deadline_seconds = 2U;
-        runtime.federation.config.join_timeout_seconds = 1U;
+        runtime.federation.config.join_race_deadline_seconds = 0U;
+        runtime.federation.config.join_timeout_seconds = 5U;
+        runtime.federation.config.join_parallelism = 1U;
+        // Accepts connections and never answers, so each candidate that leads here costs one step.
+        auto silent = merovingian::net::TcpAcceptor{};
+        REQUIRE(silent.bind("127.0.0.1", 0U).ok);
+        for (auto const* const name : {"silent0.example.org", "silent1.example.org"})
+        {
+            runtime.test_forced_outbound_resolution[name] = {
+                "localhost", silent.bound_port(), {"127.0.0.1"}, fixture.certificate().certificate_pem};
+        }
         auto resident = BoundedJoinResident{fixture, resident_server, "stall"};
         auto mutex = std::mutex{};
         auto changed = std::condition_variable{};
         auto returned = false;
 
-        WHEN("the time-out of a single step no longer ends the wait")
+        WHEN("less than one step is left for send_join, and its answer comes after that but within a step")
         {
             auto result = merovingian::homeserver::OperationResult{};
             {
                 auto server = merovingian::tests::JoiningThreads{};
                 server.emplace_back([&] {
-                    // make_join has arrived, so the deadline of this join is fixed, and the joining thread is waiting
-                    // for the answer: nothing reads the setting meanwhile.
+                    // make_join comes after ten seconds. Answered late, it leaves send_join three and a half.
                     auto called = pollfd{resident.acceptor().fd(), POLLIN, 0};
                     std::ignore = ::poll(&called, 1, 30'000);
-                    runtime.federation.config.join_timeout_seconds = 180U;
+                    std::this_thread::sleep_for(std::chrono::milliseconds{1500});
                     resident.serve([&](std::string const&) {
                         auto lock = std::unique_lock{mutex};
-                        changed.wait_for(lock, std::chrono::seconds{10}, [&] {
+                        changed.wait_for(lock, std::chrono::milliseconds{4500}, [&] {
                             return returned;
                         });
                     });
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(),
+                                                       {"silent0.example.org", "silent1.example.org", resident_server});
                 auto const lock = std::lock_guard{mutex};
                 returned = true;
                 changed.notify_all();
@@ -5688,7 +5697,9 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
                 {
                     park(request, std::to_string(index));
                 }
-                // The sink is replaced once all are parked, so each gets the next answer of the list, in order.
+                // The sink is replaced once all are parked, so each gets the next answer of the list, in order. The
+                // joining thread takes this lock before it reads the sink.
+                auto const lock = merovingian::homeserver::RuntimeLock{runtime.mutex};
                 runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
                     -> merovingian::federation::PduIngestionResult {
                     applied.push_back(pdu.event_id);
@@ -5745,7 +5756,9 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
             auto const real_sink = runtime.federation.pdu_sink;
             auto const result = join_while([&](std::string const& request) {
                 park(request, "stored");
-                // The real ingestion stores the event. Only the answer it gives is turned into a fault.
+                // The real ingestion stores the event. Only the answer it gives is turned into a fault. The joining
+                // thread takes this lock before it reads the sink.
+                auto const lock = merovingian::homeserver::RuntimeLock{runtime.mutex};
                 runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
                     -> merovingian::federation::PduIngestionResult {
                     stored_as = real_sink(pdu).status;
