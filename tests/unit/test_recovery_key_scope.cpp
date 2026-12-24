@@ -258,6 +258,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
     GIVEN("a discovery cache in front of a server whose .well-known request is not answered")
     {
         auto network = MuteWellKnown{};
+        // The cache's millisecond clock stands still, so no entry expires. Only a waiting request moves now().
         auto cache = CachedServerDiscovery{network, 60000U,
                                            [] {
                                                return std::uint64_t{1U};
@@ -298,6 +299,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("an ordinary lookup waits, and its result serves everybody, as it always has")
             {
                 CHECK(ordinary(6U));
+                // An ordinary result carries no mark of a wait in vain, so it serves a longer wait too.
                 CHECK(hurried(9U));
                 CHECK(ordinary(30U));
                 CHECK(network.waited() == Waits{5U, 6U});
@@ -306,6 +308,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
 
         WHEN("a call waited nine seconds, one less than event delivery does")
         {
+            // Event delivery waits ten seconds, so a result after nine is still not good enough for it.
             REQUIRE(hurried(9U));
 
             THEN("one that would wait for ten or more waits")
@@ -347,6 +350,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("a remembered failure serves it like any other")
             {
                 network.has_address() = false;
+                // An ordinary failure is remembered without its wait, so no wait is too long to be served it.
                 CHECK(!cache.discover("b.example", 5U).discovery_allowed);
                 CHECK(!cache
                            .discover_until("b.example", 30U, network.now() + 1h,
@@ -384,6 +388,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
         WHEN("another call discovers the server at the same time, and waits longer")
         {
             network.meanwhile() = [&] {
+                // The inner call runs while the outer one still waits, so the outer one stores its result last.
                 CHECK(hurried(6U));
             };
             REQUIRE(hurried(3U));
@@ -437,6 +442,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
 
         WHEN("the time ends with the SRV record")
         {
+            // The SRV lookup alone takes longer than the four seconds there are.
             network.srv_takes() = 5s;
             auto const result = cache.discover_until("a.example", 1U, network.now() + 4s);
 
@@ -520,6 +526,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
 
         WHEN("a request to that place is answered")
         {
+            // Most of the lifetime of 60 seconds passes before the proof arrives.
             clock += 50000U;
             cache.confirm("a.example", used);
 
@@ -532,6 +539,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
 
             THEN("the result does not live longer for it")
             {
+                // The entry is now 60 seconds old: confirming it did not make it any younger.
                 clock += 10000U;
                 CHECK(longer());
                 CHECK(network.waited() == Waits{1U, 30U});
@@ -543,6 +551,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
             network.meanwhile() = [&] {
                 cache.confirm("a.example", used);
             };
+            // The proof arrives while this request waits, so the entry has no wait in vain left when it is stored.
             REQUIRE(cache.discover_until("a.example", 2U, network.now() + 1h).discovery_allowed);
 
             THEN("what that lookup finds does not take the proof back")
@@ -554,6 +563,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
 
         WHEN("the request went to another place than the one that is remembered")
         {
+            // Another host, another port or another certificate name: each alone makes it another place.
             auto const differs = GENERATE(0, 1, 2);
             if (differs == 0)
             {

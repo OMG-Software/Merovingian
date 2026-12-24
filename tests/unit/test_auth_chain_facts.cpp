@@ -297,6 +297,8 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
             }
         }
 
+        // Depth and time are written by the sender, so the far greater ones claimed below must not make her levels
+        // newer.
         WHEN("an event names levels she made from the promotion, with a greater depth and time")
         {
             std::ignore = room.add("$seized", levels_key(), carol(),
@@ -332,6 +334,7 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
         std::ignore = room.add("$ban", member_key(bob()), admin(), R"({"membership":"ban"})",
                                {"$create", "$admin", "$levels", "$bob"}, 10U);
         room.held()["m.room.member|" + bob()] = "$ban";
+        // The first new join does not descend from the held ban. The second does, but a banned user may not join.
         std::ignore = room.add("$again", member_key(bob()), bob(), R"({"membership":"join"})",
                                {"$create", "$levels", "$public", "$bob"}, 20U);
         std::ignore = room.add("$over_ban", member_key(bob()), bob(), R"({"membership":"join"})",
@@ -365,6 +368,7 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
     GIVEN("join rules in the chain, with a greater depth and time than the held one")
     {
         auto room = Room{version};
+        // Join rules do not name what they replace, so nothing in the events shows which of two rules is newer.
         std::ignore = room.add("$closed", rules_key(), admin(), R"({"join_rule":"invite"})",
                                {"$create", "$admin", "$levels"}, 1U);
         room.held()["m.room.join_rules|"] = "$closed";

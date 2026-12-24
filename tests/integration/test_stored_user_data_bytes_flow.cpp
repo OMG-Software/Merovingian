@@ -216,11 +216,13 @@ SCENARIO("a user's account data may hold a limited number of bytes over all room
         {
             held += row.room_id.size() + row.event_type.size() + row.content_json.size();
         }
+        // A row counts its room ID, type and content. A new global `org.n` row with 100 bytes of content takes 105.
         runtime.limits.max_account_data_bytes_per_user = held + 105U;
 
         WHEN("new rows that would take one byte more than is left are stored")
         {
             auto const before = rows.size();
+            // Each takes 106: a new global row, a room row whose room ID makes up the difference, and a grown row.
             auto const global = put("org.n", 101U);
             auto const in_room = put("org.n", 101U - room_id.size(), room_id);
             auto const larger = put("org.g", 1106U);
@@ -238,6 +240,7 @@ SCENARIO("a user's account data may hold a limited number of bytes over all room
         WHEN("a new row takes exactly what is left, and then one more is stored")
         {
             auto const fits = put("org.n", 100U);
+            // Once nothing is left, even a row of 9 bytes is too large: a one-letter type and the smallest content.
             auto const over = put("o", 8U);
 
             THEN("the first is stored and the second is refused")
@@ -384,6 +387,7 @@ SCENARIO("a user's key backups may hold a limited number of bytes over all versi
                                   R"(,"forwarded_count":0,"is_verified":)" + (better ? "true" : "false") + R"(,"k":")";
                 return head + std::string(size - head.size() - 2U, 'x') + "\"}";
             };
+            // A sixteenth of 1000 bytes is 62: two sessions grown by 31 bytes each use all of it.
             REQUIRE(put_batch({
                                   {"s1", session(false, 500U - ids)},
                                   {"s2", session(false, 500U - ids)}

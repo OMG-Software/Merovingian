@@ -480,6 +480,7 @@ SCENARIO("No destination waits behind names that stall for as long as there are 
                                           client,
                                           [&](std::string_view server_name) {
                                               order.emplace_back(server_name);
+                                              // 10 s of discovery and 30 s of attempt: the most one try takes.
                                               now += 40'000U;
                                               return std::optional<federation::ServerDiscoveryResult>{};
                                           },
@@ -494,6 +495,7 @@ SCENARIO("No destination waits behind names that stall for as long as there are 
         while (order.size() < 200U && (order.empty() || order.back() != server) && worker.run_once())
         {
         }
+        // 1000 stands for no turn at all, so that every bound below fails for a server that never gets one.
         return order.empty() || order.back() != server ? std::size_t{1000U} : order.size();
     };
     auto const knows = [&store](std::string const& name, std::uint64_t last_success) {
@@ -521,6 +523,7 @@ SCENARIO("No destination waits behind names that stall for as long as there are 
 
             THEN("the domain gets half of the queue, and the server its turn after two attempts at most")
             {
+                // The names are proven, so it is the bound of their domain that stops them: no more than is still free.
                 REQUIRE(held == 32U);
                 REQUIRE(honest);
                 REQUIRE(attempts_until(worker, "honest.example") <= 3U);
@@ -548,6 +551,8 @@ SCENARIO("No destination waits behind names that stall for as long as there are 
 
             THEN("it does not wait for them all")
             {
+                // Its later success gives it the turn: once the class has waited 60 s, every other turn of it goes
+                // to the destination that answered most recently.
                 REQUIRE(attempts_until(worker, "honest.example") <= 6U);
             }
         }
@@ -576,6 +581,7 @@ SCENARIO("No destination waits behind names that stall for as long as there are 
 
             THEN("its turn comes although they have answered before and it has not")
             {
+                // Its class goes after theirs. It gets a turn because a class that has waited 60 s goes first.
                 REQUIRE(attempts_until(worker, "new.example") <= 6U);
             }
         }
@@ -756,11 +762,13 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
         {
             std::ignore = worker.enqueue(transaction_for(evil(index), 0U));
         }
+        // The domain is stopped at 16 slots, although places of the share are still free.
         auto const held = worker.summary().pending;
 
         WHEN("a server of that domain that was never contacted gets a transaction, and then a second")
         {
             auto const first = worker.enqueue(transaction_for("honest.shared.example", 0U));
+            // Room is made only for a destination that holds nothing, so the second gets none.
             auto const second = worker.enqueue(transaction_for("honest.shared.example", 1U));
 
             THEN("the first takes a place of its own domain, not of another, and the second gets none")
@@ -791,7 +799,9 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
         WHEN("the server gets a transaction while they are all proven, again once one stalled, and the names twenty "
              "more")
         {
+            // All forty are proven here, and what was accepted for a proven server is not given to another.
             auto const too_early = worker.enqueue(transaction_for("honest.shared.example", 0U));
+            // The name that now fails is no longer proven, so its place can be given.
             REQUIRE(worker.run_once());
             auto const honest = worker.enqueue(transaction_for("honest.shared.example", 1U));
             for (auto index = std::size_t{0U}; index < 20U; ++index)
@@ -815,6 +825,7 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
         {
             REQUIRE(knows(name, start_ms - 1U));
         }
+        // Of 40 slots the two hold 20, as many as are free, which is the bound of their domain.
         auto config = config_with_depth(40U);
         auto worker = federation::DispatchWorker{std::move(config),
                                                  client,
@@ -852,6 +863,7 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
         auto worker = make_worker();
         for (auto port = std::size_t{0U}; port < 40U; ++port)
         {
+            // A port makes another server name, but not another network.
             std::ignore = worker.enqueue(transaction_for("203.0.113.5:" + std::to_string(1000U + port), 0U));
         }
         auto const held = worker.summary().pending;
@@ -978,6 +990,7 @@ SCENARIO("Sixteen requests to servers that never answer leave the queue to the o
 
             THEN("they are no more than half of the 128 MiB the queue may hold, and the server is admitted")
             {
+                // A body takes a slot for each 32 KiB it starts, so 2048 slots hold 64 MiB at most, whatever its size.
                 REQUIRE(bytes > 0U);
                 REQUIRE(bytes <= 64U * 1024U * 1024U);
                 REQUIRE(worker.enqueue(transaction_for("live0.example", 0U)));
@@ -1145,6 +1158,7 @@ SCENARIO("What was accepted for a server that answers is not given to another",
             auto accepted = std::size_t{0U};
             for (auto index = std::size_t{0U}; index < 300U; ++index)
             {
+                // Each finds its domain at its bound. Such a domain gives only its own, and all it holds is proven.
                 accepted += worker.enqueue(transaction_for("x" + std::to_string(index) + ".big.example", 0U)) ? 1U : 0U;
             }
 
@@ -1185,7 +1199,9 @@ SCENARIO("What was accepted for a server that answers is not given to another",
 
         WHEN("a third server that answers gets a transaction of four slots, for which the three are not enough room")
         {
+            // The domain holds 31 slots and the queue has 13 free, so the domain is far above its bound.
             auto large = transaction_for("third.shared.example", 0U);
+            // Three slots of padding and the JSON around it start a fourth: one more than the three names hold.
             large.body = R"({"pad":")" + std::string(3U * federation::dispatch_slot_body_bytes, 'x') + R"("})";
             auto const third = worker.enqueue(std::move(large));
 
@@ -1223,6 +1239,7 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
     auto opened = merovingian::database::open_persistent_store();
     REQUIRE(opened.ok);
     auto const knows = [&opened](std::string const& name, std::uint32_t failures) {
+        // Both kinds answered before. One with failures is also in a backoff that ends a day from now.
         return merovingian::database::store_federation_destination(
             opened.store,
             {name, failures == 0U ? "ok" : "backoff", failures == 0U ? 0U : start_ms + day_ms, start_ms, failures});
@@ -1292,6 +1309,7 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
             auto restarted = make_worker();
             REQUIRE(restarted.replay_pending() == 2048U);
             auto const live_accepted = restarted.enqueue_batch(std::move(live));
+            // The live ones take the half that was free, so the queue is full.
             REQUIRE(std::ranges::count(live_accepted, true) == 2048);
             auto const accepted = restarted.enqueue(transaction_for("other.shared.example", 0U));
 
@@ -1321,6 +1339,7 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
 
         WHEN("another server there that never answered gets a transaction")
         {
+            // With the share full a domain may hold its minimum, 32 slots, so this one is above its bound.
             auto const accepted = worker.enqueue(transaction_for("honest.shared.example", 0U));
 
             THEN("it gets the place of one of them")
@@ -1364,6 +1383,8 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
 
             THEN("the batch's own members count: they get places until both groups hold half of the share")
             {
+                // The group that answered before gives one slot for each new name until both hold 1024. After that the
+                // other group is not smaller, and each of its domains holds one slot only, which it keeps.
                 REQUIRE(std::ranges::count(accepted, true) == 256);
                 auto kept = std::ptrdiff_t{0};
                 for (auto server = std::size_t{0U}; server < 5U; ++server)

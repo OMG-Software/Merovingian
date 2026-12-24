@@ -162,6 +162,7 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
     {
         auto moved =
             std::vector<canonicaljson::RawNumber>{canonicaljson::RawNumber{"1234567890123456789012345678901234567890"}};
+        // The number is longer than the small string buffer, so the move takes its storage and leaves an empty token.
         auto const kept = std::move(moved.front());
         // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved): the emptied token is what is tested.
         auto tokens = std::vector<std::string>{moved.front().token};

@@ -868,6 +868,7 @@ SCENARIO("The operator review route and the client review route share one implem
             {
                 REQUIRE(via_client.status == 200U);
                 REQUIRE(via_operator.status == 200U);
+                // The rule is keyed by the decoded room ID, without the query string.
                 auto const client_rule = find_rule("room:!one:example.org");
                 auto const operator_rule = find_rule("room:!two:example.org");
                 REQUIRE(client_rule != rules().end());
@@ -895,6 +896,7 @@ SCENARIO("The operator review route and the client review route share one implem
                                  world.admin)
                                 .status == 200U);
                 }
+                // `user` is no target type on either route, so neither accepts just any string.
                 REQUIRE(send(world.runtime(), "POST", "/_merovingian/admin/review/user/abc", world.admin).status ==
                         400U);
                 REQUIRE(send(world.runtime(), "POST", "/_matrix/client/v3/admin/safety/review/user/abc", world.admin)
@@ -930,6 +932,7 @@ SCENARIO("The operator review route and the client review route share one implem
 
         WHEN("a malformed body is sent through each route")
         {
+            // `[1]` is valid JSON, but not the object the routes ask for.
             auto const via_client =
                 send(world.runtime(), "POST", "/_matrix/client/v3/admin/safety/review/room/r", world.admin, "[1]");
             auto const via_operator =

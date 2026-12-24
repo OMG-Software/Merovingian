@@ -877,6 +877,7 @@ SCENARIO("PostgreSQL key backup versions and sessions are deleted at the right s
             THEN("the user's bytes follow the rows")
             {
                 REQUIRE(replaced == before + 4U);
+                // Only the session of version 2 is left: its room ID, the two bytes of "s9" and the seven of its data.
                 REQUIRE(one == room_a.size() + 2U + 7U);
                 REQUIRE(one == bytes_of(reopened.store));
             }
@@ -958,6 +959,7 @@ SCENARIO("PostgreSQL presence and capped account data keep their numbers and fla
 
         WHEN("presence is upserted twice and the store is reopened")
         {
+            // Every value differs between the two writes, so a reload that keeps any of the first is seen.
             REQUIRE(db::upsert_presence(opened.store, {0U, user_id, "online", "first", 10, true, 0}));
             REQUIRE(db::upsert_presence(opened.store, {0U, user_id, "unavailable", "second", 4200, false, 0}));
             opened = {};
@@ -1008,6 +1010,7 @@ SCENARIO("PostgreSQL presence and capped account data keep their numbers and fla
         {
             // A row counts its room ID, its type and its content: 5 + 7 bytes for each of these.
             auto const put = [&](db::PersistentStore& store, std::string const& type, std::string const& content) {
+                // The limit of 24 is exactly two such rows, so one byte more in either of them goes over it.
                 return db::store_global_account_data_within_cap(store, {user_id, "", type, content, 0U}, 10U, 24U);
             };
             REQUIRE(put(opened.store, "org.a", R"({"v":1})") == db::CappedAccountDataStore::stored);

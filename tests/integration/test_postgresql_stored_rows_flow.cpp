@@ -344,6 +344,7 @@ SCENARIO("PostgreSQL rows that harm the server are removed when the store is ope
         auto const longest = std::string(255U, 'l');
         // One repeated letter compresses, so the index takes a name far over its row limit, as the attack used.
         auto const too_long = std::string(100'000U, 'x');
+        // This is 128 characters but 256 bytes, so only a limit counted in bytes removes it.
         auto too_many_bytes = std::string{};
         for (auto index = 0; index < 128; ++index)
         {
@@ -372,6 +373,7 @@ SCENARIO("PostgreSQL rows that harm the server are removed when the store is ope
         destination("lately.example.org", "0", recent);
         destination("quiet.example.org", "0", old);
         destination("queued.example.org", old, old);
+        // A retry time that is not a number cannot be judged, so this row stays although the server never answered.
         destination("unreadable.example.org", "abc", "");
         transaction("long", too_long, recent, "0");
         transaction("queued", "queued.example.org", old, "4");

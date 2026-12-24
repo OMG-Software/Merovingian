@@ -533,6 +533,7 @@ SCENARIO("Rejecting a remote invite takes a client-outbound slot and gives it ba
                     {
                         return;
                     }
+                    // Read the reserve once the leave has connected: its slot is held only while the exchange runs.
                     reserved_during_exchange = homeserver.leave_reserve_budget->active(alice.user_id);
                     merovingian::tests::tls_mock::run_path_dispatch_tls_server(
                         inviter.acceptor, *inviter.tls.context,

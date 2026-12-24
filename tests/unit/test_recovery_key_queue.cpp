@@ -109,6 +109,7 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             queue.push("a.example", "ed25519:1", "o.example", start);
             queue.push("A.example", "ed25519:2", "o.example", start);
             auto const item = queue.take(start);
+            // The first lookup is still under way, and the name counts as queued until done() is called.
             queue.push("a.example", "ed25519:3", "p.example", start);
 
             THEN("it is one lookup")
@@ -147,6 +148,7 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
 
             THEN("it is made a little later, as the brief one it was")
             {
+                // This server's own limits refused it, so it would be refused again if it were tried at once.
                 CHECK(queue.waiting());
                 CHECK(!queue.take(start).has_value());
                 auto const again = queue.take(start + RecoveryKeyQueue::retry_delay);
@@ -164,6 +166,7 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             queue.push("slow" + std::to_string(number) + ".example", key_id, "o.example", start);
         }
         auto slow = std::vector<RecoveryKeyQueue::Item>{};
+        // All four are taken at once, one for each lookup thread, before any of them uses up its time.
         for (auto item = queue.take(start); item.has_value(); item = queue.take(start))
         {
             slow.push_back(*item);
@@ -190,6 +193,7 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
 
             THEN("one of them is a long one")
             {
+                // A second long one waits for as long as a name still waits for its first lookup.
                 CHECK(thorough == 1);
             }
         }
@@ -221,6 +225,7 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
         {
             queue.push("s" + std::to_string(number) + ".example", key_id, "evil.example", start);
         }
+        // Its name is queued a second after the other five, so age alone would put it last.
         queue.push("a.example", key_id, "good.example", start + 1s);
 
         WHEN("three threads take one each at the same time")
@@ -249,6 +254,7 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
         queue.done(taken_other, Result::needs_longer, start);
         queue.push("g1.example", key_id, "good.example", start);
         queue.push("e1.example", key_id, "evil.example", start + 1s);
+        // A third domain's name already needs longer. It runs while the other two finish their brief lookups.
         auto const other_longer = queue.take(start + 1s);
         auto const first = queue.take(start + 1s);
         auto const second = queue.take(start + 1s);
@@ -258,6 +264,7 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
         REQUIRE(taken_first.server_name == "g1.example");
         auto const& taken_second = merovingian::tests::require_value(second);
         REQUIRE(taken_second.server_name == "e1.example");
+        // g1 needs longer a second before e1 does, so it has waited longer for a thorough turn.
         queue.done(taken_first, Result::needs_longer, start + 11s);
         queue.done(taken_second, Result::needs_longer, start + 12s);
 
@@ -267,6 +274,7 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
             auto const brief = queue.take(start + 13s);
             auto const& taken_brief = merovingian::tests::require_value(brief);
             REQUIRE(taken_brief.patience == Patience::brief);
+            // Brief and thorough turns are counted apart, so neither a running nor an ended brief one counts here.
             auto const has_ended = GENERATE(false, true);
             if (has_ended)
             {
@@ -341,6 +349,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
         WHEN("its names lie below one name of the shared domain, and any server delivers its events")
         {
             auto const after = asked_after("honest.nom.li", "o.example", [&next](auto& queue, int, auto now) {
+                // Twenty new names a second are far more than four lookup threads can get through.
                 for (auto count = 0; count < 20; ++count)
                 {
                     queue.push("x" + std::to_string(next++) + ".evil.nom.li", key_id, "o.example", now);
@@ -358,6 +367,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
             auto const after = asked_after("honest.nom.li", "o.example", [&next](auto& queue, int second, auto now) {
                 for (auto count = 0; count < 20; ++count)
                 {
+                    // A new server of evil.example delivers them each second, yet all count as one delivering domain.
                     queue.push("evil" + std::to_string(next++) + ".nom.li", key_id,
                                "m" + std::to_string(second) + ".evil.example", now);
                 }
@@ -404,6 +414,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
             auto const after = asked_after("honest.example", "good.example", [&next](auto& queue, int, auto now) {
                 for (auto count = 0; count < 10; ++count)
                 {
+                    // Names below honest.example from the attacker's server count against that server first.
                     auto const name = "s" + std::to_string(next++);
                     queue.push(name + ".honest.example", key_id, "evil.example", now);
                     queue.push(name + ".m.example", key_id, "good.example", now);
@@ -432,6 +443,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
                                        "g" + std::to_string(number % 100) + ".example", now);
                         }
                     },
+                    // A different lead each round, so that the honest name arrives at another point of the turns.
                     600 + 7 * round);
                 asked += after.has_value() ? 1 : 0;
             }
@@ -456,6 +468,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked after them, 10 seconds for each")
             {
+                // One thread is for thorough lookups. The other three need about 170 s for fifty domains of 10 s each.
                 CHECK(merovingian::tests::require_value(after) <= 5min);
             }
         }
@@ -464,6 +477,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
     GIVEN("a queue that is full of the names of one domain")
     {
         auto queue = RecoveryKeyQueue{};
+        // Twice as many as are kept, so the later ones find the queue full and are left out.
         for (auto number = std::size_t{0U}; number < 2U * RecoveryKeyQueue::max_brief; ++number)
         {
             queue.push("n" + std::to_string(number) + ".evil.example", key_id, "o.example", start);
@@ -483,6 +497,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
                 CHECK(asked.size() == RecoveryKeyQueue::max_brief);
                 CHECK(asked.contains("a.example"));
                 CHECK(asked.contains("n0.evil.example"));
+                // n127 was the last to find room, so it is the newest its domain holds.
                 CHECK(!asked.contains("n" + std::to_string(RecoveryKeyQueue::max_brief - 1U) + ".evil.example"));
             }
         }

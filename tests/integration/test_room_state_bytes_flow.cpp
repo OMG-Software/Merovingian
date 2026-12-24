@@ -189,6 +189,7 @@ SCENARIO("a sync carries the whole state of every room, and its memory is asked 
         auto const rooms = std::vector<std::string>{create_room(runtime, token), create_room(runtime, token)};
         pad_state(runtime, token, rooms[0], "a");
         pad_state(runtime, token, rooms[1], "b");
+        // A to-device message is delivered once, so it shows that a refused sync takes nothing from the queue.
         REQUIRE(hs::push_to_device_message(
             runtime, {0U, "@alice:example.org", "@alice:example.org", "DEVICE1", "org.example.note", R"({"n":1})"}));
         // Few enough timeline events that the padding is in the state.
@@ -235,6 +236,7 @@ SCENARIO("a sync carries the whole state of every room, and its memory is asked 
             auto holder = gate.try_acquire(merovingian::core::answer_memory_budget);
             REQUIRE(holder.has_value());
             auto const refused = call(runtime, token, "GET", sync_target(parameters));
+            // Only the create event of each room: so small an answer needs no memory permit (ADR-0936).
             auto const few =
                 call(runtime, token, "GET",
                      sync_target("&filter=" +
@@ -887,6 +889,7 @@ SCENARIO("a sync that begins at an event on two branches resolves nothing for it
             send(runtime, token, room_id, R"({"type":"org.example.kept","state_key":"","content":{"n":"kept"}})");
         auto const topic =
             send(runtime, token, room_id, R"({"type":"m.room.topic","state_key":"","content":{"topic":"one"}})");
+        // The next event sent names both `kept` and the latest event as its `prev_events`.
         fork_at(runtime, room_id, kept);
         auto const sync = [&](int limit) {
             return call(

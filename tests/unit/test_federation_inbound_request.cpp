@@ -4617,6 +4617,8 @@ SCENARIO("One domain uses at most half of what recoveries may resolve while anot
             THEN("it is forgotten, and not before")
             {
                 auto const whole = GENERATE(false, true);
+                // After 90 seconds the window they asked in is the previous one; after 120 a whole window has had no
+                // asker.
                 pass(whole ? 120 : 90);
                 CHECK(given("evil.example", 8) == (whole ? 7 : 3));
             }
@@ -4634,6 +4636,7 @@ SCENARIO("One domain uses at most half of what recoveries may resolve while anot
                 RecoveryKeyServers::process().finish("mute.example", RecoveryKeyServers::Outcome::timed_out,
                                                      std::chrono::seconds{3}, now);
             }
+            // A limit of no lookups in flight stands for a server that already runs as many as it may.
             runtime.config.key_resolution_max_in_flight = paused ? 16U : 0U;
             REQUIRE_FALSE(
                 merovingian::federation::resolve_verification_key(runtime, {}, "mute.example", "ed25519:a").key);
@@ -5812,6 +5815,7 @@ SCENARIO("event_auth answers a chain at the bound whole and refuses a longer one
         auto request = signed_request(origin, key_id, token, "");
         request.method = "GET";
         request.target = "/_matrix/federation/v1/event_auth/%21long%3Aexample.org/%24over%3Aexample.org";
+        // The signature covers the method and the target, so it is made again after they change.
         request.signature = merovingian::federation::make_federation_signature(
             request.origin, request.destination, request.method, request.target, request.body,
             merovingian::federation::test::keypair_from_seed(token).secret_key);
@@ -6026,10 +6030,12 @@ SCENARIO("A costly transaction is put off without blame while other documents ho
         auto const token = std::string{"busy-token"};
         auto config = runtime_config();
         config.max_transaction_bytes = std::size_t{20U} * 1024U * 1024U;
+        // With room for one bad signature, any charge for a refusal would show in the requests that follow it.
         config.bad_signature_per_ip_rate = {1U, 60U};
         auto runtime = merovingian::federation::make_federation_runtime_state(config);
         merovingian::federation::upsert_remote(runtime, remote_for(origin, key_id, token));
         auto zeros = std::string{"0"};
+        // So many values cost far more to parse than what is admitted without a permit.
         for (auto index = 0U; index < 300000U; ++index)
         {
             zeros += ",0";

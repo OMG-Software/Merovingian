@@ -1317,10 +1317,13 @@ SCENARIO("A silent server does not keep the others that share its account from b
     GIVEN("four servers of different owners under a suffix the table does not know, one of which is silent")
     {
         auto fixture = LimitsFixture{};
+        // One second keeps the wait for the silent server short.
         fixture.runtime().federation.config.backfill_timeout_seconds = 1U;
         auto const silent = fixture.unfillable("silent.com.es");
         fixture.servers().silent().insert(silent.event_id);
         REQUIRE(fixture.ingest(silent) == PduIngestionStatus::deferred);
+        // The wait in vain makes the account costly for names that have not answered, so no request recovers for them.
+        // The PDUs below are therefore retained, and only the retry job fills their gaps.
         auto pdus = std::vector<InboundPduEnvelope>{};
         for (auto const* origin : {"a.com.es", "b.com.es", "c.com.es"})
         {
@@ -1337,6 +1340,8 @@ SCENARIO("A silent server does not keep the others that share its account from b
                 CHECK(std::ranges::all_of(pdus, [&fixture](InboundPduEnvelope const& pdu) {
                     return fixture.stored(pdu.event_id);
                 }));
+                // The silent name is paused, but a pause never covers its account, so the other three still have their
+                // turns.
                 auto const row = tests::require_value(fixture.retained(silent.event_id));
                 CHECK(row.attempts == 0U);
             }
@@ -1349,6 +1354,7 @@ SCENARIO("A silent server does not keep the others that share its account from b
         fixture.runtime().federation.config.backfill_timeout_seconds = 1U;
         REQUIRE(fixture.ingest(fixture.fillable("a.com.es")) == PduIngestionStatus::accepted);
         auto const send_without_time = [&fixture](InboundPduEnvelope const& pdu) {
+            // A request with no time left gets no place, so the PDU is retained and nothing is learnt about its server.
             auto const spent = homeserver::PduRecoveryScope{homeserver::PduRecoveryScope::Work::inbound_request,
                                                             std::chrono::steady_clock::now()};
             REQUIRE(fixture.ingest(pdu) == PduIngestionStatus::deferred);
@@ -1411,6 +1417,7 @@ SCENARIO("A silent server does not keep the others that share its account from b
             auto& rows = fixture.runtime().database.persistent_store.deferred_pdus;
             auto const row = std::ranges::find(rows, first_time.event_id, &database::PersistentDeferredPdu::event_id);
             REQUIRE(row != rows.end());
+            // A name that has not answered goes first only when it has waited ten minutes longer than one that has.
             row->received_at_ms -= std::chrono::milliseconds{std::chrono::minutes{11}}.count();
             fixture.retry();
 
@@ -1483,6 +1490,8 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
         WHEN("a PDU arrives whose history needs a new key of it, and the queued lookups are made")
         {
             REQUIRE(fixture.ingest(pdu) == PduIngestionStatus::deferred);
+            // The recovery waits for less than the four seconds the key server needs, so this first lookup finds
+            // nothing.
             REQUIRE(fixture.keys_asked().size() == 1U);
             auto wakes = 0;
             fixture.runtime().deferred_pdu_retry_wake = [&wakes] {
@@ -1526,6 +1535,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
         {
             auto stop = homeserver::StopFlag{};
             auto const slow = std::exchange(fixture.runtime().federation.remote_key_resolver, {});
+            // The stop is requested in the middle of the first lookup, as a shutdown during it would be.
             fixture.runtime().federation.remote_key_resolver = [&stop, &slow](std::string_view server,
                                                                               std::string_view key_id) {
                 stop.request_stop();

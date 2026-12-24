@@ -237,6 +237,7 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             auto const message = build_unread_notification_email(email);
 
+            // SMTP allows CR and LF only as a pair, and servers differ in how they read a lone one.
             THEN("it is a US-ASCII message whose every line ends in CRLF")
             {
                 REQUIRE(message.has_value());
@@ -342,6 +343,7 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             auto const message = build_unread_notification_email(email);
 
+            // A colon may not stand in the domain part of a Message-ID that is written as a plain name.
             THEN("the Message-ID names the host without the port")
             {
                 REQUIRE(message.has_value());

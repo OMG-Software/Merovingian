@@ -706,6 +706,7 @@ SCENARIO("A costly document is parsed only while the process has memory for it",
 
             THEN("its memory is counted for as long as the tree lives")
             {
+                // Dense events cost many times their text, so a count of the text alone would fall far short of this.
                 REQUIRE(held_by_result > dense.size() * std::uint64_t{20U});
                 REQUIRE(held_after_move == held_by_result);
                 REQUIRE(gate.held_bytes() == 0U);
@@ -763,6 +764,7 @@ SCENARIO("A costly document is parsed only while the process has memory for it",
             ordinary_transaction += "0]";
             auto const ordinary = merovingian::canonicaljson::parse_lossless(ordinary_transaction);
             // Long text takes three times its size and hardly any values.
+            // At three times its size, 6 MiB of text needs a permit and 5 MiB stays below the cost that needs none.
             auto const long_text = "\"" + std::string(std::size_t{6U} * 1024U * 1024U, 'a') + "\"";
             auto const lossless_text = merovingian::canonicaljson::parse_lossless(long_text);
             auto const json_text = merovingian::canonicaljson::parse_json(long_text);

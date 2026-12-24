@@ -108,6 +108,7 @@ SCENARIO("a state event written from a reference has the client form every other
         {
             std::ignore = store_event(store, "$old", state_json("m.room.topic", "", 1U));
             make_current(store, "m.room.topic", "", "$old");
+            // It takes the same place in the state, so the store records that it replaced $old.
             auto const& event = *store_event(store, "$new", state_json("m.room.topic", "", 2U));
             make_current(store, "m.room.topic", "", "$new");
             auto refs = hs::StateEventRefs{};
@@ -151,6 +152,7 @@ SCENARIO("a state event written from a reference has the client form every other
         }
         WHEN("it is sticky")
         {
+            // The clock stands at 10 s and the event stays sticky until 12.5 s, hence the 2500 ms below.
             store.test_sticky_clock_ms = 10'000;
             auto const& event = *store_event(store, "$sticky", state_json("org.example.sticky", "", 1U));
             REQUIRE(db::record_sticky_event(store, {"$sticky", room, alice, 10'000, 12'500}, {60U, 1000U}, 10'000)
@@ -170,6 +172,7 @@ SCENARIO("a state event written from a reference has the client form every other
             auto const& event = *store_event(store, "$topic", state_json("m.room.topic", "", 100U));
             auto refs = hs::StateEventRefs{};
             refs.add(store, event, "m.room.topic", "");
+            // The list holds a position and no copy, so what is written is the row as it is at that time.
             redact(store, "$topic", "m.room.topic");
 
             THEN("the text is the redacted form")
@@ -184,6 +187,7 @@ SCENARIO("a state event written from a reference has the client form every other
         {
             auto refs = hs::StateEventRefs{};
             refs.add(store, *store_event(store, "$a", state_json("org.example.a", "", 1U)), "org.example.a", "");
+            // The JSON of $b stops in the middle of its object, so it cannot be parsed.
             refs.add(store, *store_event(store, "$b", R"({"type":)"), "org.example.b", "");
             refs.add(store, *store_event(store, "$c", state_json("org.example.c", "", 1U)), "org.example.c", "");
 

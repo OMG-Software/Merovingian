@@ -218,6 +218,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
 
             THEN("every way to write one IPv4 address is the same account")
             {
+                // A resolver reads each as 1.2.3.4, whatever its trailing dot, its number of parts or their base.
                 for (auto const* name : {"1.2.3.4", "1.2.3.4.:8448", "1.2.772", "16909060", "1.2.3.0x4", "0x01020304",
                                          "0X01020304:8448", "0x1.0x2.0x3.0x4"})
                 {
@@ -252,6 +253,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
         {
             THEN("it waits for the place that all addresses share")
             {
+                // 0xcb007109 and the mapped form write 203.0.113.9 another way. The last is a true IPv6 address.
                 for (auto const* name : {"203.0.113.9", "0xcb007109", "[::ffff:203.0.113.9]", "[2001:db8::1]"})
                 {
                     CAPTURE(name);
@@ -274,6 +276,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
             auto const before = ledger.try_begin("[2001:db8::1]", Work::retry_job, places, timeout, start);
             auto const view_before = ledger.view("[2001:db8::1]", start);
             ledger.finish("203.0.113.9", Work::inbound_request, Outcome::out_of_time, seconds{5}, start + seconds{5});
+            // The failure pauses the address whose recovery ran out of time, and no other.
             auto const after = ledger.try_begin("[2001:db8::1]", Work::retry_job, places, timeout, start + seconds{5});
 
             THEN("it waits for the place, and is not paused")
@@ -289,6 +292,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
     {
         auto ledger = PduRecoveryLedger{};
         REQUIRE(recover(ledger, "0xcb007109:8448", Outcome::in_time, seconds{0}, start)); // 203.0.113.9
+        // A silent neighbour in the same /24 does not take away the trust the network has.
         REQUIRE(recover(ledger, "203.0.113.8", Outcome::out_of_time, seconds{5}, start));
         REQUIRE(recover(ledger, "203.0.11.3", Outcome::out_of_time, seconds{5}, start + seconds{5}));
         REQUIRE(recover(ledger, "203.0.114.9", Outcome::out_of_time, seconds{5}, start + seconds{10}));

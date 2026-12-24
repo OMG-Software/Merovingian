@@ -417,6 +417,7 @@ SCENARIO("An invite is never delivered after the event that withdrew it",
         WHEN("the database refuses to delete the first invite")
         {
             database::force_next_persist_failures(scripted.store(), 1U);
+            // A delete that fails puts the withdrawal back with a backoff of its own, so nothing at all goes yet.
             auto const attempts = scripted.run_all_due();
             auto const kept = has_row(scripted.store(), "first");
             scripted.wait(backoff_limit_ms);
@@ -807,7 +808,9 @@ SCENARIO("Invites hold at most the share of the destinations that do not answer"
                 REQUIRE(worker.run_once());
             }
             now += backoff_limit_ms;
+            // dead0 has its invite queued already, so nobody makes room for a second one.
             auto const dead = worker.enqueue(invite("late", "dead0.example", "@v:dead0.example"));
+            // An invite is not proven, whoever it goes to, so this one needs the place of a failed one.
             auto const live = worker.enqueue(invite("live", std::string{peer}, "@bob:peer.example.org"));
 
             THEN("the invites keep to half of the queue, one that failed in vain makes room for the server that has "
@@ -818,6 +821,7 @@ SCENARIO("Invites hold at most the share of the destinations that do not answer"
                 REQUIRE(!dead);
                 REQUIRE(live);
                 REQUIRE(worker.summary().pending == 32U);
+                // Sixteen is one destination's whole share, and the other half of the queue still takes all of it.
                 for (auto index = std::size_t{0U}; index < 16U; ++index)
                 {
                     REQUIRE(worker.enqueue(sending("s" + std::to_string(index), std::string{peer})));
@@ -871,6 +875,7 @@ SCENARIO("Invites hold at most the share of the destinations that do not answer"
 
         WHEN("more than a day has passed")
         {
+            // Past the age limit of a day, and past the minute after which the queue is walked for it again.
             now += 24U * 60U * 60U * 1000U + 60U * 1000U + 1U;
             std::ignore = worker.run_once();
 

@@ -791,6 +791,7 @@ SCENARIO("Large events the user is not notified of do not suppress the email abo
                 store.events.push_back(std::move(event));
             }
         };
+        // Forty events of 60,000 bytes are far more than the bytes the unread count may read in one room (ADR-0904).
         auto const add_noise = [&add_noise_to, &fixture]() {
             add_noise_to(fixture.room_id, "$noise", 40, 60000U);
         };

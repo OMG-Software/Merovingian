@@ -228,6 +228,7 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         auto& runtime = started.runtime;
         auto network = std::make_unique<ScriptedDiscoveryNetwork>();
         auto* const scripted = network.get();
+        // The time-outs are in whole seconds, so discovery takes over one to leave the request less than 30.
         scripted->well_known_ms() = 1'100U;
         runtime.discovery_network = std::move(network);
         auto const key =
@@ -275,6 +276,7 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         {
             scripted->well_known_ms() = 60'000U;
             auto const caller_has_deadline = GENERATE(false, true);
+            // With a caller's deadline the call's own time-out is 180 s, so the shorter deadline must be what binds.
             auto const call = merovingian::homeserver::perform_outbound_call(
                 runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
                 transaction, key.key_id, secret(), "test.diagnostic", caller_has_deadline ? 180U : 2U, 0U,

@@ -1322,6 +1322,7 @@ struct JoinerBroadcast final
                     "\",\"state_key\":\"" + remote_user + "\",\"type\":\"m.room.member\"}";
 
     auto result = JoinerBroadcast{};
+    // Only the commits of accepting the join are counted; the set-up above commits many times.
     auto const before = merovingian::database::committed_transaction_count(store);
     auto capture = std::optional<merovingian::tests::ConsoleLogCapture>{std::in_place};
     auto const accepted = homeserver.federation.membership_acceptor(

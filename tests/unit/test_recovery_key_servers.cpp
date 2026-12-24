@@ -43,6 +43,7 @@ SCENARIO("A key server that does not answer is asked ever more rarely", "[federa
                 for (auto count = 0; count < 10; ++count)
                 {
                     CAPTURE(count);
+                    // Held back one millisecond before the pause ends, and asked when it ends: each length is exact.
                     CHECK(servers.try_begin("silent.example", now + pause - 1ms) == Decision::paused);
                     now += pause;
                     REQUIRE(servers.try_begin("silent.example", now) == Decision::ask);
@@ -68,6 +69,7 @@ SCENARIO("A key server that does not answer is asked ever more rarely", "[federa
         {
             for (auto count = 0; count < 3; ++count)
             {
+                // The pause of the first failure still runs, so these reports neither lengthen it nor count.
                 servers.finish("silent.example", Outcome::timed_out, waited, now);
             }
 
@@ -127,6 +129,7 @@ SCENARIO("A key server that does not answer is asked ever more rarely", "[federa
 
         WHEN("it gave its keys, but not the one that was needed")
         {
+            // The keys arrive after the other lookup began, at `now`, so its failure says nothing.
             servers.answered("rotated.example", now + 1s);
             servers.gave_nothing("rotated.example", now, now + 2s);
 

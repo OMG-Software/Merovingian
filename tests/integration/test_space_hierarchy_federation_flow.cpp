@@ -611,6 +611,7 @@ SCENARIO("A page reads one oversized remote answer at most, however deep in remo
         link_child(runtime, alice, space, remote_id(1));
 
         constexpr auto levels = 4;
+        // Each answer is larger than max_hierarchy_state_bytes, so reading one spends all that a page may read.
         auto const answer = [&remote_id](int level) {
             auto const link = R"({"content":{"via":["remote.example.org"]},"origin_server_ts":1,)"
                               R"("sender":"@r:remote.example.org","type":"m.space.child","state_key":")" +
@@ -846,6 +847,7 @@ SCENARIO("A room whose only server uses up the time of a page is asked for again
             deadline_seconds = usual_deadline;
             auto const next = next_of(first);
             auto remote = RemoteServer{runtime, {{"remotespace", remote_space}}};
+            // The slow server's name now leads to the server that answers.
             resolutions[slow_server] = resolutions.at(std::string{remote_server});
             auto const second = hierarchy(runtime, alice, space, "?from=" + next);
 

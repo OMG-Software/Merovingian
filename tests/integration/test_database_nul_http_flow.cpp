@@ -795,6 +795,8 @@ SCENARIO("A request target that does not decode to UTF-8 is refused on every rou
             {
                 for (auto const& route : routes)
                 {
+                    // The last value is the byte itself and not an escape of it, so a check made only while decoding
+                    // escapes misses it.
                     for (auto const* bad : {"%FF", "%ED%A0%80", "%C3", "\xFF"})
                     {
                         auto const target = route.prefix + bad + route.suffix;
@@ -805,6 +807,7 @@ SCENARIO("A request target that does not decode to UTF-8 is refused on every rou
                     }
                 }
                 CHECK((nul_business_snapshot(store) == before));
+                // The snapshot leaves out these two tables, so they are checked on their own.
                 CHECK(store.to_device_messages.empty());
                 CHECK(store.account_data.empty());
             }
@@ -824,6 +827,7 @@ SCENARIO("A request target that does not decode to UTF-8 is refused on every rou
             }
         }
 
+        // A check that refused every byte above 0x7F would pass all the refusals above.
         WHEN("the text is valid UTF-8 beyond ASCII")
         {
             auto const sent = call("PUT", client + "/sendToDevice/org.example.caf%C3%A9/%F0%9F%94%91", to_device_body);
@@ -905,6 +909,7 @@ SCENARIO("A path component that is stored as part of a key is at most 255 bytes"
             std::string errcode{"M_INVALID_PARAM"};
             std::uint16_t accepted{200U};
         };
+        // The limit is on the decoded part, so `length` is counted before percent-encoding.
         auto const target_of = [](Part const& part, std::size_t length) {
             return part.prefix +
                    merovingian::core::percent_encode_path_component(
@@ -925,6 +930,8 @@ SCENARIO("A path component that is stored as part of a key is at most 255 bytes"
             auto const parts = std::vector<Part>{
                 {"PUT", client + "/sendToDevice/", "m.", "", "/t1", to_device},
                 {"PUT", client + "/sendToDevice/m.x/", "t", "", "", to_device},
+                // An event type or state key that is too long is answered as an event over its size limits, not as a
+                // bad parameter.
                 {"PUT", in_room + "/send/", "org.", "", "/t2", text, 413U, "M_TOO_LARGE"},
                 {"PUT", in_room + "/send/m.room.message/", "t", "", "", text},
                 {"PUT", in_room + "/redact/", "$", "", "/t3", "{}"},
@@ -937,6 +944,7 @@ SCENARIO("A path component that is stored as part of a key is at most 255 bytes"
                 {"PUT", client + "/user/" + owner.value + "/rooms/" + room.value + "/tags/", "u.", "", "", "{}"},
                 {"PUT", client + "/pushrules/global/override/", "r", "", "", R"({"actions":[],"conditions":[]})"},
                 {"PUT", client + "/directory/room/", "#", ":example.org", "", R"({"room_id":")" + room.value + R"("})"},
+                // No room has these made-up IDs, so a 404 shows that the request passed the length check.
                 {"POST", client + "/join/", "!", ":example.org", "", "{}", 400U, "M_INVALID_PARAM", 404U},
                 {"POST", client + "/join/", "#", ":example.org", "", "{}"},
                 {"POST", client + "/rooms/", "!", ":example.org", "/join", "{}", 400U, "M_INVALID_PARAM", 404U},

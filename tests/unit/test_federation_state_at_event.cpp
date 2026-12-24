@@ -788,6 +788,7 @@ SCENARIO("A federation answer of whole state events is bounded in bytes",
 
     GIVEN("a room with 9 MiB of state while other work holds the memory for what other servers send")
     {
+        // An answer needs a permit for twice its text, and twice 9 MiB is more than what is admitted without one.
         auto store = room_with_state_bytes(std::size_t{9U} * 1024U * 1024U);
         auto& budget = merovingian::core::ParseMemoryGate::process_wide();
         auto held = budget.try_acquire(merovingian::core::parse_memory_budget);
@@ -797,6 +798,8 @@ SCENARIO("A federation answer of whole state events is bounded in bytes",
         {
             auto const* const broken = &*store.events.find("$pad3");
             auto const whole = broken->json;
+            // A damaged event would spoil an answer that read it, so a refusal as busy shows that the size was judged
+            // first.
             REQUIRE(db::replace_event_json(store, "$pad3", std::string(whole.size(), '{')));
             auto const state = fed::build_state_response(store, room_id, "$message", origin);
             auto const auth = fed::build_event_auth_response(store, room_id, "$message", origin);

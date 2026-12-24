@@ -439,6 +439,7 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
             THEN("no more than the request's bytes are parsed, and the first room has its full share")
             {
                 REQUIRE(budget.bytes_spent() <= request_bytes);
+                // Eight messages of 60000 bytes fit the limit of one room, far below that of the request.
                 REQUIRE(first == byte_budget / 60000U);
             }
             THEN("the room with a few ordinary messages still has its exact count")
@@ -475,6 +476,7 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
                 add_in(read_room(number), 60000U);
             }
         }
+        // The receipt is at the newest event of the thirty rooms. The message in !last comes after it.
         auto markers = sync::ReadMarkers{};
         markers.threads.emplace(std::string{sync::main_thread_id}, ordering);
         add_in("!last:example.org", 60000U);
@@ -546,6 +548,7 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
             }
             THEN("a smaller budget never counts more in any thread")
             {
+                // Steps smaller than one event, so that a budget also runs out between any two events.
                 for (auto bytes = std::size_t{0U}; bytes <= 8000U; bytes += 50U)
                 {
                     for (auto rows = std::size_t{0U}; rows <= 20U; ++rows)

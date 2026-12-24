@@ -1656,6 +1656,7 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
             auto const banned = fixture.current("m.room.member", bob());
             auto const list = list_is_thin ? thin(old_state) : old_state;
             auto known = fixture.state();
+            // The new events cite the membership from before the ban, so their own auth events allow them.
             known["m.room.member|" + bob()] = old_state.at("m.room.member|" + bob());
             auto const hidden = fixture.message_on_list(list, known, true);
             auto const shown =

@@ -1133,6 +1133,7 @@ SCENARIO("A federated join or knock takes a client-outbound slot and gives it ba
 
         WHEN("the account already has as many exchanges as one client may have, each from another address")
         {
+            // Each exchange has its own address and the global budget has room, so only the account's limit is reached.
             auto held = std::vector<merovingian::homeserver::OutboundSlotShare>{};
             for (auto index = 0U; index < runtime.client_outbound_proxy_policy.per_client_cap; ++index)
             {
@@ -3990,6 +3991,7 @@ SCENARIO("A join by a remote alias uses only as much of the directory's server l
                               canonicaljson_array_to_string(chain.events()) + "}");
 
             auto servers = std::string{"17"};
+            // Entries that are no server name come first: they must not use up the places a join may try (ADR-0915).
             for (auto index = 0; index < 30; ++index)
             {
                 servers += R"(,"no server name )" + std::to_string(index) + "\"";
@@ -4025,6 +4027,7 @@ SCENARIO("A join by a remote alias uses only as much of the directory's server l
         WHEN("the answer is short but holds more values than any real one")
         {
             auto servers = std::string{R"("first.example.net")"};
+            // Each zero is one value, so the list passes 65,536 values while the answer is still far below 1 MiB.
             for (auto index = 0U; index < 65'536U; ++index)
             {
                 servers += ",0";
@@ -4083,6 +4086,7 @@ SCENARIO("A join by a remote alias uses only as much of the directory's server l
                         merovingian::tests::tls_mock::run_one_shot_tls_server(directory, *tls_context.context,
                                                                               response);
                     }};
+                    // The test takes the mutex itself, because the lookup expects a caller that holds it.
                     auto guard = merovingian::homeserver::RuntimeLock{runtime.mutex};
                     auto const alias = merovingian::homeserver::look_up_remote_alias(
                         runtime, guard, directory_server, std::string{"#room:"} + directory_server, 10U);
@@ -4272,12 +4276,14 @@ SCENARIO("A room whose state holds many dense events can be joined over federati
                                    room_id + R"(","sender":")" + bob +
                                    R"(","depth":3,"prev_events":[],"auth_events":[],"content":{"membership":"join"}})",
                                chain.member_auth());
+        // A dense event is some 64 KiB of `[0,0,...]`, about 32,000 values: as many as one valid event holds.
         auto zeros = std::string{"0"};
         for (auto index = 1U; index < 32000U; ++index)
         {
             zeros += ",0";
         }
         auto const dense_content = R"({"x":[)" + zeros + "]}";
+        // A text event is as large and holds few values. It brings the third case to about 20 MB.
         auto const text_content = R"({"x":")" + std::string(64000U, 'a') + "\"}";
         auto state = chain.events();
         for (auto index = std::size_t{0U}; index < dense_events + text_events; ++index)
@@ -4312,6 +4318,7 @@ SCENARIO("A room whose state holds many dense events can be joined over federati
             {
                 CAPTURE(result.reason);
                 REQUIRE(result.ok);
+                // A join may succeed and leave events out, so the stored state is counted.
                 auto const lock = std::lock_guard{runtime.mutex};
                 auto const stored =
                     std::ranges::count_if(runtime.database.persistent_store.state, [&](auto const& row) {
@@ -4574,6 +4581,7 @@ SCENARIO("Joins that wait for send_join count against their client's and their a
                         ++returned;
                         changed.notify_all();
                     });
+                    // Each join waits in send_join or has returned before the next starts: the first `cap` get through.
                     auto lock = std::unique_lock{mutex};
                     changed.wait(lock, [&] {
                         return waiting_in_send_join + returned == index + 1U;
@@ -4953,6 +4961,7 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
             {"m.room.history_visibility", R"({"history_visibility":"joined"})"            },
             {"m.room.topic",              R"({"topic":"x"})"                              },
         }));
+        // The topic protects nothing. It is the control: its loss must not stop the join (ADR-0942).
         auto const protects = type != "m.room.topic";
         auto const settings_server = std::string{"second.example.org"};
         auto const admin = "@admin:" + settings_server;
@@ -4996,6 +5005,7 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
                                    resident.chain().member_auth()) +
                 "}");
         auto settings_key_known = false;
+        // Every other server's key is the resident's test key. Only the second server can be made to give none.
         runtime.federation.remote_key_resolver =
             [&](std::string_view server_name,
                 std::string_view) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
@@ -5040,6 +5050,7 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
             AND_WHEN("the client tries again when it does")
             {
                 settings_key_known = true;
+                // The failed fetch is remembered for a while, so forget it for the second join to ask again.
                 runtime.federation.key_resolution_failures.clear();
                 auto const second = protects ? join() : result;
 
@@ -5654,6 +5665,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
             return merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
         };
         auto parked = std::vector<std::string>{};
+        // This runs before the resident sends its send_join answer, so the join is still open and the PDU waits.
         auto const park = [&](std::string const& request, std::string const& body) {
             auto const pdu = message_after_join(resident, request, body);
             REQUIRE(runtime.federation.pdu_sink(pdu).status == PduIngestionStatus::deferred);
@@ -5675,6 +5687,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
                 {
                     park(request, std::to_string(index));
                 }
+                // The sink is replaced once all are parked, so each gets the next answer of the list, in order.
                 runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
                     -> merovingian::federation::PduIngestionResult {
                     applied.push_back(pdu.event_id);
@@ -5700,6 +5713,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
             auto const result = join_while([&](std::string const& request) {
                 park(request, "lost");
                 auto const lock = merovingian::homeserver::RuntimeLock{runtime.mutex};
+                // Fill the room's retained set with PDUs of other servers, so that the parked one finds no place.
                 for (auto count = std::size_t{0U}; count < merovingian::database::max_deferred_pdus_per_room; ++count)
                 {
                     auto const number = std::to_string(count);
@@ -5730,6 +5744,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
             auto const real_sink = runtime.federation.pdu_sink;
             auto const result = join_while([&](std::string const& request) {
                 park(request, "stored");
+                // The real ingestion stores the event. Only the answer it gives is turned into a fault.
                 runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
                     -> merovingian::federation::PduIngestionResult {
                     stored_as = real_sink(pdu).status;
