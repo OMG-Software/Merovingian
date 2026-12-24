@@ -14,7 +14,8 @@ This is the largest and most complex module — read this file carefully before 
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
 | `HomeserverRuntime.cpp` | `HomeserverRuntime` — holds all live service references and runtime state; passed by reference to every handler |
-| `AnswerMemory.cpp` | `AnswerCost`, `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0936, ADR-0937) |
+| `AnswerCost.cpp` | `AnswerCost`: what an answer with stored JSON will take at its peak, and the size to expect of its body (ADR-0932, ADR-0936) |
+| `AnswerMemory.cpp` | `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0936, ADR-0937) |
 | `StateEventRefs.cpp`, `StateEventRendering.cpp` | The events an answer has chosen, and `append_state_events`, which writes them in batches without `runtime.mutex` (ADR-0936) |
 | `RuntimeMutex.cpp` | The recursive mutex guarding `HomeserverRuntime` (ADR-0002). Its last unlock gives back the memory of large documents freed under it (ADR-0944) |
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |

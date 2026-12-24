@@ -91,6 +91,7 @@
 #include "merovingian/homeserver/AccountPage.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AdminSecondFactor.hpp"
+#include "merovingian/homeserver/AnswerCost.hpp"
 #include "merovingian/homeserver/AnswerMemory.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"

@@ -1,6 +1,7 @@
 homeserver_sources = files(
   'AppserviceDelivery.cpp',
   'AppserviceEphemeral.cpp',
+  'AnswerCost.cpp',
   'AnswerMemory.cpp',
   'AuthService.cpp',
   'ClientOutboundProxy.cpp',

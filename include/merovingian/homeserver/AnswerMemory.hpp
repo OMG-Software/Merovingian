@@ -3,11 +3,11 @@
 #pragma once
 
 #include "merovingian/core/ParseMemoryPermit.hpp"
+#include "merovingian/homeserver/AnswerCost.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 
 #include <cstddef>
 #include <cstdint>
-#include <initializer_list>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -15,34 +15,10 @@
 namespace merovingian::homeserver
 {
 
-class StateEventRefs;
-
 // The memory of an answer that carries stored JSON, and the leave to take it (ADR-0932, ADR-0936). An answer asks once,
 // for all the stored JSON it carries: a second permit could be refused because of the first.
 
 using AnswerPermit = std::shared_ptr<core::ParseMemoryPermit>; // SHARED_PTR: reviewed — LocalHttpResponse
-
-// What one answer will take at its peak.
-class AnswerCost final
-{
-public:
-    // A stored document that is copied while `runtime.mutex` is held, with the names it has in the answer (its type or
-    // its IDs): the copy, the JSON made of it and the body. `json` is stored JSON, so what it needs is escaped already.
-    auto add_copied(std::string_view json, std::initializer_list<std::string_view> names) -> void;
-    // Events that append_state_events writes: the JSON made of them, and the body.
-    auto add_state_events(StateEventRefs const& refs) -> void;
-
-    // A part whose JSON is finished: that text, and the body.
-    auto add_text(std::uint64_t text_bytes) -> void;
-
-    [[nodiscard]] auto bytes() const noexcept -> std::uint64_t;
-    // The size to expect of these parts in the body. Reserved, the body does not grow by copying itself.
-    [[nodiscard]] auto body_bytes() const noexcept -> std::uint64_t;
-
-private:
-    std::uint64_t m_bytes{0U};
-    std::uint64_t m_body_bytes{0U};
-};
 
 // How many answers that need a permit one user may have in progress. An answer keeps its share until it is written, and
 // a peer may read slowly, so without this one user could hold the whole budget. It is a count and not a share of the

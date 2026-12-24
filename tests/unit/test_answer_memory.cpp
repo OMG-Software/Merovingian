@@ -11,6 +11,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
+#include "merovingian/homeserver/AnswerCost.hpp"
 #include "merovingian/homeserver/AnswerMemory.hpp"
 
 #include <catch2/catch_test_macros.hpp>

@@ -13,7 +13,7 @@
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/StickyEventStore.hpp"
-#include "merovingian/homeserver/AnswerMemory.hpp"
+#include "merovingian/homeserver/AnswerCost.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/StateEventRefs.hpp"
