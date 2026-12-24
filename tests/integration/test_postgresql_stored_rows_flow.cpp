@@ -341,6 +341,8 @@ SCENARIO("PostgreSQL rows that harm the server are removed when the store is ope
         REQUIRE(scratch.created());
         REQUIRE(db::open_postgresql_persistent_store(scratch.conninfo()).ok);
         auto const conninfo = scratch.conninfo();
+        // The rows are written with plain SQL, because the store itself no longer accepts the harmful ones.
+        // A name of 255 bytes is not over the limit, so its row is judged like any other.
         auto const longest = std::string(255U, 'l');
         // One repeated letter compresses, so the index takes a name far over its row limit, as the attack used.
         auto const too_long = std::string(100'000U, 'x');

@@ -1233,6 +1233,7 @@ struct JoinerBroadcast final
                           {},
                           merovingian::tests::registration_json("alice", "CorrectHorse7!")})
                 .response.status == 200U);
+    // These devices log in and upload keys as clients do. The stored ones further down go straight to the store.
     auto token = std::string{};
     for (auto index = std::size_t{0U}; index < devices; ++index)
     {

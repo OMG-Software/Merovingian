@@ -467,7 +467,9 @@ SCENARIO("Destinations that never answered cannot hold every delivery thread",
 SCENARIO("No destination waits behind names that stall for as long as there are any",
          "[federation][dispatch-worker][dispatch-failing-share][dispatch-turns][security]")
 {
+    // The clock moves only when the worker tries a server, so waits here are simulated and not slept.
     auto now = start_ms;
+    // The servers in the order the worker tried them.
     auto order = std::vector<std::string>{};
     auto client = merovingian::http::OutboundClient{};
     auto opened = merovingian::database::open_persistent_store();
@@ -710,11 +712,14 @@ SCENARIO("Names that had their try in vain give up their place",
 SCENARIO("A server finds a place in a domain that somebody fills with names",
          "[federation][dispatch-worker][dispatch-failing-share][dispatch-turns][security]")
 {
+    // The clock moves only when the worker tries a server, so waits here are simulated and not slept.
     auto now = start_ms;
     auto client = merovingian::http::OutboundClient{};
     auto opened = merovingian::database::open_persistent_store();
     REQUIRE(opened.ok);
+    // The worker reads what it knows of a server from the store, so a test writes a server's past there.
     auto& store = opened.store;
+    // Every attempt is noted, so a test can count the turns that others get before a server does.
     // Names under "evil" stall for the 40 s an attempt can take; nobody else is reached either, but that is quick.
     auto order = std::vector<std::string>{};
     auto const make_worker = [&] {
@@ -890,8 +895,10 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
 SCENARIO("Sixteen requests to servers that never answer leave the queue to the others",
          "[federation][dispatch-worker][dispatch-failing-share][dispatch-turns][security]")
 {
+    // Together they ask for 4096 places, which is every place of the production queue.
     constexpr auto requests = std::size_t{16U};
     constexpr auto servers_each = std::size_t{256U};
+    // The clock moves only when the worker tries a server, so waits here are simulated and not slept.
     auto now = start_ms;
     auto client = merovingian::http::OutboundClient{};
     auto opened = merovingian::database::open_persistent_store();

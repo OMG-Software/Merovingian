@@ -23,11 +23,15 @@ DispatchEvictionPlan::DispatchEvictionPlan(
     , holder_at_(queue.size(), nullptr)
     , taken_(queue.size(), false)
 {
+    // Static, because a holder keeps a pointer to its record for as long as the plan lives.
+    static auto const unknown = DispatchDestinationRecord{};
     for (auto position = std::size_t{0U}; position < queue.size(); ++position)
     {
         auto const& entry = queue[position];
         auto const& destination = entry.transaction.destination;
-        auto const& record = destinations.find(destination)->second;
+        // It is there for anything queued. If it were not, the entry would count as an unproven server's.
+        auto const known = destinations.find(destination);
+        auto const& record = known != destinations.end() ? known->second : unknown;
         if (entry.send && record.proven())
         {
             continue;

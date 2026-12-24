@@ -227,6 +227,7 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         REQUIRE(started.started);
         auto& runtime = started.runtime;
         auto network = std::make_unique<ScriptedDiscoveryNetwork>();
+        // The runtime takes the network below; this pointer still scripts it and reads what it was asked.
         auto* const scripted = network.get();
         // The time-outs are in whole seconds, so discovery takes over one to leave the request less than 30.
         scripted->well_known_ms() = 1'100U;
