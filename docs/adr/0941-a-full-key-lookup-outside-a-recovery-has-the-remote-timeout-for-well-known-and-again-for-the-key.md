@@ -52,9 +52,12 @@ half of the time of a lookup from the queue. A recovery keeps its three seconds,
 ### Negative Consequences
 
 * A server that answers on neither port holds one of the two threads for full lookups for two `remote_timeout`s, and
-  can delay a server stop by as much. The packaged services allow 300 s for a stop.
+  can delay a server stop by as much (119 s measured, 166 s before ADR-0894). The systemd and OpenRC services allow 300 s
+  for a stop, so a `remote_timeout` above 150 s can exceed that. The BSD scripts set no limit.
 * An honest server that needs a full lookup waits longer behind such servers. The turns of ADR-0894 still limit that to
-  the lookups that run.
+  the lookups that run. Measured with an honest server that drops port 443 and needs 14 s for its key, all 10 events were
+  placed, at worst after 948 s beside 8 hostile domains and 1,969 s beside 24. With one `remote_timeout` in all it was 464 s
+  and 532 s, and before ADR-0894 only 4 and none of the 10 were placed.
 * A hostile server that drops port 443 and never has the key can be asked again for the same key ID. That costs what
   new key IDs cost already, and the limits of ADR-0894 hold.
 
