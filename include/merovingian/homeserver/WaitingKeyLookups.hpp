@@ -12,7 +12,7 @@ namespace merovingian::homeserver
 struct HomeserverRuntime;
 
 // Asks the key servers in the process's RecoveryKeyQueue one after the other, until none is waiting that may be asked
-// now, or until `stop` (ADR-0894). Each lookup goes the way of any other, with its own budget among
+// now, or until `stop` (ADR-0949). Each lookup goes the way of any other, with its own budget among
 // security.federation.key_resolution_*, and what it finds is remembered like theirs. Returns when to come back.
 //
 // Must not be called with runtime.mutex held: a lookup waits for the network. Several threads may run it at once.

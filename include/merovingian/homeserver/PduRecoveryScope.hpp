@@ -11,7 +11,7 @@
 namespace merovingian::homeserver
 {
 
-// What the calling thread is ingesting PDUs for, while the scope lives (ADR-0894). Ingestion is reached through
+// What the calling thread is ingesting PDUs for, while the scope lives (ADR-0949). Ingestion is reached through
 // federation::PduSink, which carries one PDU and says nothing of the request it came in, so the request is named
 // here: all PDUs of one inbound request share one deadline for fetching missing history, however many have a gap.
 //

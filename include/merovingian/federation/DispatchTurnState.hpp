@@ -7,7 +7,7 @@
 namespace merovingian::federation
 {
 
-// What the dispatch worker remembers of the turns of one class of transactions (ADR-0891).
+// What the dispatch worker remembers of the turns of one class of transactions (ADR-0946).
 struct DispatchTurnState final
 {
     std::uint64_t last_ms{0U};

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ADR-0894 and ADR-0896: how much of the server one remote server, or all of them together, can hold while this
+// ADR-0949 and ADR-0896: how much of the server one remote server, or all of them together, can hold while this
 // server fetches the missing history of their PDUs, and in what order retained PDUs are retried. The ingest path is
 // the real one; only the network round trip of the signature-verified fetches is replaced
 // (HomeserverRuntime::test_worker_outbound_route). Tags: [pdu_ingestion][pdu_recovery].

@@ -8,20 +8,20 @@
 A PDU-bearing `/send` holds a thread of the federation worker's `relay_pool` while main ingests its PDU. When main
 recovers missing history it sends its fetches back to that worker (`outbound_http_request`), and the worker queued them
 on `relay_pool` as well. With every relay thread held by a `/send` that waited for its recovery, no fetch could start,
-and each recovery ended only at its timeout: the pool waited for itself. ADR-0894 bounds the recoveries to a quarter of
+and each recovery ended only at its timeout: the pool waited for itself. ADR-0949 bounds the recoveries to a quarter of
 the pool. Is that enough?
 
 ## Considered Options
 
 * A pool of its own for `outbound_http_request` (chosen)
-* Rely on the bound of ADR-0894
+* Rely on the bound of ADR-0949
 * Run the fetches on `local_pool`
 
 ## Decision Outcome
 
 Chosen option: "a pool of its own". A thread that waits for work never belongs to the pool that must do the work.
 
-The bound of ADR-0894 leaves relay threads free of recoveries, not free. Other relayed requests hold them too (a
+The bound of ADR-0949 leaves relay threads free of recoveries, not free. Other relayed requests hold them too (a
 `send_join`, a key lookup for a transaction's senders), `relay_threads` may be 1, and the retry job and a client's
 `timestamp_to_event` send fetches that belong to no `/send`. On each of those paths a fetch could still queue behind
 requests that wait for it.
@@ -42,7 +42,7 @@ timeout, before main stops waiting for the answer.
 
 ## Pros and Cons of the Options
 
-### Rely on the bound of ADR-0894
+### Rely on the bound of ADR-0949
 
 * Good, because it needs no further threads.
 * Bad, because it is true only for some values of `relay_threads` and only while nothing else holds the pool.
@@ -54,4 +54,4 @@ timeout, before main stops waiting for the answer.
 
 ## Links
 
-* Refines [ADR-0894](0894-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)
+* Refines [ADR-0949](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)

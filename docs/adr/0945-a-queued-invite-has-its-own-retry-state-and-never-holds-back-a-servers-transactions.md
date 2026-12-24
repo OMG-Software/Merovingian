@@ -55,7 +55,7 @@ Chosen option: the first. It meets all four drivers with one queue.
   for all of them. To read the bodies again each time took 15 s under the mutex for 255 transactions and 256 invites of
   27 KB, and `runtime.mutex` waits for it.
 * Every invite counts against the share of the destinations that are not proven
-  ([ADR-0891](0891-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md)), and invites leave
+  ([ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md)), and invites leave
   after 24 hours like the transactions of a failing destination.
 
 ### Negative Consequences

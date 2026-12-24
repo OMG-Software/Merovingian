@@ -5552,7 +5552,7 @@ namespace
 namespace
 {
 
-    // When a request that starts now stops fetching missing history for its PDUs (ADR-0894).
+    // When a request that starts now stops fetching missing history for its PDUs (ADR-0949).
     [[nodiscard]] auto pdu_recovery_deadline(HomeserverRuntime const& runtime) -> std::chrono::steady_clock::time_point
     {
         return std::chrono::steady_clock::now() +
@@ -6019,7 +6019,7 @@ namespace
                 ScopedStripeReacquire(ScopedStripeReacquire const&) = delete;
                 auto operator=(ScopedStripeReacquire const&) -> ScopedStripeReacquire& = delete;
             };
-            // ADR-0894: a recovery holds a thread of every pool on its way for as long as the sending server
+            // ADR-0949: a recovery holds a thread of every pool on its way for as long as the sending server
             // likes, so it needs a permit, and nothing waits for one: without it the PDU is kept and the
             // transaction goes on. Nothing was asked for yet, so the retry job is told to try at once.
             auto permit = PduRecoveryPermit::try_acquire(
@@ -7346,7 +7346,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     // The federation core protects its own bookkeeping, and production
     // callbacks re-enter HomeserverRuntime with narrower locks. Holding the
     // global runtime mutex here would serialize whole /send transactions.
-    // ADR-0894: the PDUs of one transaction share one time for fetching missing history. In a federation worker the
+    // ADR-0949: the PDUs of one transaction share one time for fetching missing history. In a federation worker the
     // PDU sink sends main what is left of it with each PDU.
     auto const recovery_scope =
         PduRecoveryScope{PduRecoveryScope::Work::inbound_request, pdu_recovery_deadline(runtime)};

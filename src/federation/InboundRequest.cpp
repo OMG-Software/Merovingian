@@ -422,7 +422,7 @@ namespace
         return *iterator;
     }
 
-    // The domain that delivers the history for whose recovery this thread needs a key (ADR-0894); empty for any other
+    // The domain that delivers the history for whose recovery this thread needs a key (ADR-0949); empty for any other
     // lookup.
     [[nodiscard]] auto delivering_domain_of(std::string_view source) -> std::string
     {
@@ -430,7 +430,7 @@ namespace
     }
 
     // Remembers that a recovery asks for a key, before anything can refuse it: a domain that finds nothing left, or a
-    // key server in its pause, is still one that the others must leave room for (ADR-0894).
+    // key server in its pause, is still one that the others must leave room for (ADR-0949).
     auto note_recovery_asks_for_key(FederationRuntimeState& runtime, std::string_view source) -> void
     {
         auto const deliverer = delivering_domain_of(source);
@@ -491,7 +491,7 @@ namespace
         {
             return {false, "key resolution rate exceeded for source", KeyResolutionFailureKind::local_resource_denial};
         }
-        // ADR-0894: all recoveries share the bucket without a source. While another domain asks for lookups too, one
+        // ADR-0949: all recoveries share the bucket without a source. While another domain asks for lookups too, one
         // that delivers events of ever new names may use up half of it at most, so that the other still finds room. A
         // domain that is alone has all of it: nobody gains from what it is refused.
         if (auto const deliverer = delivering_domain_of(source); !deliverer.empty())
@@ -585,7 +585,7 @@ namespace
         }
         note_recovery_asks_for_key(runtime, source);
         // Before the admission, whose budget all recoveries share: one that may not wait for this server must not
-        // use up what the others need (ADR-0894).
+        // use up what the others need (ADR-0949).
         auto lookup = RecoveryKeyScope::Lookup{server_name, key_id};
         if (lookup.refused())
         {

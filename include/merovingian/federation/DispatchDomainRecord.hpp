@@ -8,7 +8,7 @@
 namespace merovingian::federation
 {
 
-// What the destinations of one domain (destination_domain) hold of the dispatch queue between them (ADR-0891).
+// What the destinations of one domain (destination_domain) hold of the dispatch queue between them (ADR-0946).
 struct DispatchDomainRecord final
 {
     std::size_t slots{0U};

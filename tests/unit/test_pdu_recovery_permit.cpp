@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ADR-0894: the places among the recoveries of missing PDU history, and the time a request gives them.
+// ADR-0949: the places among the recoveries of missing PDU history, and the time a request gives them.
 // Tags: [pdu_recovery].
 
 #include "merovingian/federation/RecoveryKeyQueue.hpp"

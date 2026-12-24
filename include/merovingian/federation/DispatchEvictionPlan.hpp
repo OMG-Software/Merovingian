@@ -24,11 +24,11 @@
 namespace merovingian::federation
 {
 
-// Chooses, one at a time, which queued transactions of the dispatch worker give up their places (ADR-0893). It reads
+// Chooses, one at a time, which queued transactions of the dispatch worker give up their places (ADR-0948). It reads
 // the queue once, when it is made, so that however many places a batch needs, the queue is not walked for each.
 //
 // Never a `/send` to a proven destination: names that somebody invents must not cost a server that answers what was
-// accepted for it (ADR-0893). An invite is not proven, whoever it goes to (ADR-0890).
+// accepted for it (ADR-0948). An invite is not proven, whoever it goes to (ADR-0945).
 //
 // The largest holder always gives first, and gives its newest, which shares a bound out fairly: first between the
 // destinations that have answered before and those that never did, then between the domains, then between the
@@ -118,7 +118,7 @@ private:
 };
 
 // Whether a transaction to a name that never answered has had its try. An invite shows it by its own count, because its
-// failures are not the server's (ADR-0890).
+// failures are not the server's (ADR-0945).
 [[nodiscard]] auto tried_in_vain(DispatchQueueEntry const& entry,
                                  DispatchDestinationRecord const& record) noexcept -> bool;
 

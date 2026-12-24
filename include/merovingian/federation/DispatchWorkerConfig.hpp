@@ -25,19 +25,19 @@ struct DispatchWorkerConfig final
     std::string key_id{};
     core::SecretBuffer secret_key{};
     // Bound on the in-memory queue, in slots: a transaction takes one for each started `dispatch_slot_body_bytes` of
-    // its body, so the bound holds for the bytes as well as for the count (ADR-0892). Enforced fail-closed: enqueue
+    // its body, so the bound holds for the bytes as well as for the count (ADR-0947). Enforced fail-closed: enqueue
     // returns false once the limit is hit. Zero disables the bound for tests.
     std::size_t max_queue_depth{1024U};
     // Bound on how many slots one destination may hold, so a dead or hostile peer
     // whose circuit stays open cannot fill the queue every other peer shares (security audit
     // run-1). Past it enqueue refuses the transaction and counts it in `rejected`; the peer
     // fetches what it missed itself once it is reachable (prev_events, /get_missing_events).
-    // Its invites are counted apart, against a share of the same size (ADR-0890).
+    // Its invites are counted apart, against a share of the same size (ADR-0945).
     // Zero derives it from max_queue_depth: see effective_max_pending_per_destination.
     std::size_t max_pending_per_destination{0U};
     // Bound on the slots that destinations whose last attempt did not succeed, those never tried included, and all
     // invites may hold between them, so that many dead or invented peers cannot fill what one cannot (ADR-0621,
-    // ADR-0891). Past it they are refused, and the largest holders give up their newest transactions. Zero derives it
+    // ADR-0946). Past it they are refused, and the largest holders give up their newest transactions. Zero derives it
     // from max_queue_depth: see effective_max_pending_failing.
     std::size_t max_pending_failing_destinations{0U};
     // A failing destination's transaction, and any invite, older than this leaves the queue and the database, however
@@ -46,7 +46,7 @@ struct DispatchWorkerConfig final
     std::uint64_t max_failing_transaction_age_ms{24U * 60U * 60U * 1000U};
     // How often at most the queue is walked for that age.
     std::uint64_t age_sweep_interval_ms{60U * 1000U};
-    // How many destinations that have answered, but have nothing queued, are remembered between them (ADR-0892). Past
+    // How many destinations that have answered, but have nothing queued, are remembered between them (ADR-0947). Past
     // it the ones that answered longest ago are forgotten, at the same interval. Well above the number of servers a
     // homeserver in large public rooms talks to; forgetting one costs it only its place among the proven ones until it
     // answers again. A destination that never answered is forgotten as soon as nothing is queued for it.

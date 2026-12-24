@@ -7,7 +7,7 @@ Technical Story: security audit, `resource-exhaustion.send-to-device.unbounded-r
 
 ## Context and Problem Statement
 
-[ADR-0891](0891-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md) bounds what the
+[ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md) bounds what the
 destinations that are not proven, and those of one domain, may hold of the outbound queue. A bound alone refuses whoever
 comes last. An attacker who fills a share first so keeps the others out: a server under a host's or a dynamic DNS
 provider's domain, where anybody can have names, and a new server when 200 domains hold the share. Who gives up a place
@@ -36,7 +36,7 @@ after the other until the destination fits, so a batch takes what its newcomers 
 * **A `/send` accepted for a proven destination is never given to another destination.** Anybody can invent names under
   a server's domain, also under one with a single server, so a rule that let the domain's proven transactions go deleted
   76 to 114 of 150 transactions of a server that answers for 300 invented names, none of which was accepted. An invite
-  is not covered: it counts as not proven, whoever it goes to (ADR-0890).
+  is not covered: it counts as not proven, whoever it goes to (ADR-0945).
 * When a domain is at its bound, only that domain gives: first a transaction to a name that never answered and has
   failed, then one that is not proven.
 * When the queue or the share of the unproven is full, a transaction to a name that never answered and has failed gives
@@ -44,7 +44,7 @@ after the other until the destination fits, so a batch takes what its newcomers 
 * If there is none and the destination is not proven, but its domain holds nothing, the largest domain gives. **The
   invariant: it gives only while it holds more slots than the newcomer will take.** So no domain loses its only slot,
   the share does not grow, and two domains cannot push each other out in turn. It comes from the larger of the two
-  groups of ADR-0891, names that answered before and names that never did, so that the smaller keeps its part.
+  groups of ADR-0946, names that answered before and names that never did, so that the smaller keeps its part.
 * Else the destination's own domain gives, as above.
 * "The largest holder" is always: the larger group, its largest domain, the largest destination there, its newest
   transaction. What is in flight counts as held but cannot be given. Of destinations that hold the same, first one that
@@ -67,7 +67,7 @@ ADR-0621 rejected eviction because of its cost under `runtime.mutex`. With one w
 
 * An accepted transaction can be dropped before its first try, also that of an honest server never contacted before:
   until it has answered, nothing tells it from the attacker's names in the same domain, and its place is a draw. The
-  numbers are in ADR-0891.
+  numbers are in ADR-0946.
 * While names that answer hold all places a domain or the queue has, a server without a place is refused, also a proven
   one, until one of them fails. With 200 domains whose names answer now and then, a proven server was refused 61 of 720
   times (59 in the reviewer's run, 6 with the rule that let proven transactions go), and its first delivery came after
@@ -93,5 +93,5 @@ ADR-0621 rejected eviction because of its cost under `runtime.mutex`. With one w
 
 ## Links
 
-* Refines [ADR-0891](0891-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md) and
+* Refines [ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md) and
   [ADR-0621](0621-failing-destinations-share-half-the-dispatch-queue-and-their-transactions-age-out.md)

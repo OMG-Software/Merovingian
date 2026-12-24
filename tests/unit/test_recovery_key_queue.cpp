@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ADR-0894: in what order the key servers that a recovery could not wait for are asked, with a clock of the test's
+// ADR-0949: in what order the key servers that a recovery could not wait for are asked, with a clock of the test's
 // own.
 
 #include "merovingian/federation/RecoveryKeyQueue.hpp"

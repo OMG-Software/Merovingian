@@ -2238,7 +2238,7 @@ until the refresh).
   so the lock-held cost does not grow with the bytes a peer retains. **Residual risk:** 500 domains with one PDU each
   fill a room, and 2,000 the table. A server that is not known to answer is then refused a further PDU with an error
   until a row is placed or dropped. No accepted PDU is lost to this.
-- **Recoveries of missing PDU history (ADR-0894, ADR-0895):** a recovery holds a thread for up to
+- **Recoveries of missing PDU history (ADR-0949, ADR-0950):** a recovery holds a thread for up to
   `security.federation.backfill.timeout`. A quarter of `federation.worker.relay_threads`, at most 8, run at once for
   requests and 4 for the retry job, one per registered domain; all servers named by an address share one place. Domains
   that have not answered lately hold at most half of the places. The PDUs of one transaction share one
@@ -2246,7 +2246,7 @@ until the refresh).
   shorten it. The worker runs the fetches on a pool that no request waits in. **Residual risk:** the first gap of a
   server not asked before can wait for the turns of unknown domains (measured: up to 85 s with 100 silent domains).
   A silent server delays the others of its domain, and a server stop waits for the recoveries that run.
-- **Key servers that do not answer, met during a recovery (ADR-0894):** a lookup takes at most 3 s. A server that timed
+- **Key servers that do not answer, met during a recovery (ADR-0949):** a lookup takes at most 3 s. A server that timed
   out is not asked again for 1 minute, doubling to 1 hour. The names of one domain that have never given a key cost all
   recoveries at most 15 s lately. A lookup that a recovery may not wait for is made outside it, by four threads, from a
   bounded queue that takes turns between domains; the wait is not held against the server that delivered the event.
@@ -2794,16 +2794,16 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
 - **Outbound queue starvation.** One dead or hostile peer could fill the shared outbound queue.
   **Mitigation:** each destination holds a bounded share; refusals are counted and logged
   (ADR-0177). Destinations that never answered, or whose last attempt failed, and all invites hold at most half of it
-  between them (ADR-0621, ADR-0891), and their transactions leave after 24 hours. Destinations that answer slowly but
+  between them (ADR-0621, ADR-0946), and their transactions leave after 24 hours. Destinations that answer slowly but
   inside the limit hold at most half of it between them and go after the others (ADR-0720). Places and turns are shared
   by registered domain, and by network for IP addresses, so invented names count as one owner; a server without a place
   gets one from whoever holds the most, and what was accepted for a server that answers is not removed for another
-  (ADR-0891, ADR-0893). The queue counts places of 32 KiB, about 128 MiB of bodies by default, refuses invalid server
-  names and remembers at most 16,384 idle servers (ADR-0892). One `PUT /sendToDevice` names at most 256 servers that
+  (ADR-0946, ADR-0948). The queue counts places of 32 KiB, about 128 MiB of bodies by default, refuses invalid server
+  names and remembers at most 16,384 idle servers (ADR-0947). One `PUT /sendToDevice` names at most 256 servers that
   share no room with its sender (ADR-0924). **Residual risk:** while others use up the shared half, a transaction to a
   server never contacted before, or whose last attempt failed, can be refused or wait. An owner of many registered
   domains can still delay others, by tens of minutes with some hundreds of domains, as can one who fills the domain or
-  network of another server with names (ADR-0891).
+  network of another server with names (ADR-0946).
 - **Push delivery slots held by gateways the pushers' owners chose.** Gateways answering just inside the prompt
   threshold held the reserved quarter of the delivery budget. **Mitigation:** only an answer within an eighth of the
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share
@@ -3193,7 +3193,7 @@ nothing, all from trusting the worker's view or the hook's transport.
   shorter deadlines, a backoff for slow successes, and a circuit check before discovery. **Residual risk:** an attacker with many
   server names joined to active rooms can occupy several threads, about 40 s per name per backoff period; an honest peer slower
   than 10 s is throttled until it answers quickly. Tests: `[f20]`.
-- **A refused invite held back a server's other traffic (ADR-0890).** A queued invite now has its own retry state, so
+- **A refused invite held back a server's other traffic (ADR-0945).** A queued invite now has its own retry state, so
   a server's transactions wait for one attempt of it at most (up to about 40 s), and it is never sent after the event
   that withdraws it.
 

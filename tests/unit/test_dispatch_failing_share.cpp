@@ -5,7 +5,7 @@
 // answering held the whole queue for weeks and every other peer's transactions were refused. Destinations that are
 // failing now hold at most half of the queue between them, and their transactions leave past an age.
 //
-// ADR-0891, resource-exhaustion.send-to-device.unbounded-remote-destinations: a name nobody had tried yet counted as
+// ADR-0946, resource-exhaustion.send-to-device.unbounded-remote-destinations: a name nobody had tried yet counted as
 // live, so a burst of invented ones still took the whole queue and every thread, for hours. A destination now has to
 // have answered the last attempt to use the other half, and those that did go first.
 
@@ -46,7 +46,7 @@ constexpr auto start_ms = std::uint64_t{1'000'000'000U};
 constexpr auto day_ms = std::uint64_t{24U * 60U * 60U * 1000U};
 constexpr auto live_peer = std::string_view{"live.example.org"};
 
-// Each a domain of its own, so that the bound of a domain (ADR-0891) does not stand in for the one a case is about.
+// Each a domain of its own, so that the bound of a domain (ADR-0946) does not stand in for the one a case is about.
 [[nodiscard]] auto dead_peer(std::size_t index) -> std::string
 {
     return "dead" + std::to_string(index) + ".example";
@@ -454,7 +454,7 @@ SCENARIO("Destinations that never answered cannot hold every delivery thread",
     }
 }
 
-// ADR-0891. With a strict order of the classes, and the oldest first within each, an attacker's names that were always
+// ADR-0946. With a strict order of the classes, and the oldest first within each, an attacker's names that were always
 // due kept everybody behind them for as long as they liked. Each attempt here stalls for the 40 s it can take, but
 // those to the server the case is about, so "how many attempts until its turn" is what its operator would wait for.
 SCENARIO("No destination waits behind names that stall for as long as there are any",
@@ -692,7 +692,7 @@ SCENARIO("Names that had their try in vain give up their place",
     }
 }
 
-// ADR-0891. A domain's bound alone keeps its honest servers out as well: many real ones have a name under a host's or a
+// ADR-0946. A domain's bound alone keeps its honest servers out as well: many real ones have a name under a host's or a
 // dynamic DNS provider's domain, where an attacker can have any number.
 SCENARIO("A server finds a place in a domain that somebody fills with names",
          "[federation][dispatch-worker][dispatch-failing-share][dispatch-turns][security]")
@@ -979,7 +979,7 @@ SCENARIO("Sixteen requests to servers that never answer leave the queue to the o
     }
 }
 
-// ADR-0891. Names of many domains that nobody has tried yet give no place to a server by the other rules.
+// ADR-0946. Names of many domains that nobody has tried yet give no place to a server by the other rules.
 SCENARIO("A domain that holds nothing takes one place from a domain that holds several",
          "[federation][dispatch-worker][dispatch-failing-share][security]")
 {
@@ -1079,7 +1079,7 @@ SCENARIO("A domain that holds nothing takes one place from a domain that holds s
     }
 }
 
-// ADR-0893. Whoever can invent names under a server's domain could otherwise have deleted what waits for that server.
+// ADR-0948. Whoever can invent names under a server's domain could otherwise have deleted what waits for that server.
 SCENARIO("What was accepted for a server that answers is not given to another",
          "[federation][dispatch-worker][dispatch-failing-share][security]")
 {

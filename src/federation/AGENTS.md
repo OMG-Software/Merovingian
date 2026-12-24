@@ -104,7 +104,7 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/send_join` state verification waits for a slot instead (`resolve_join_state_key`,
    ADR-0155), because refusing there drops member events. A lookup during a recovery of missing PDU
    history is bounded by `RecoveryKeyScope` (3 s, and `RecoveryKeyServers` remembers who did not
-   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0894).
+   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0949).
 
 4. **Run authorization rules** (`events/Authorization.hpp`) before persisting any inbound PDU.
 
@@ -219,18 +219,18 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `DispatchWorker::enqueue` refuses a transaction once its destination holds
    `effective_max_pending_per_destination` queued ones, or the queue is full, and counts it in
    `summary().rejected`. A destination's slots count its queued AND in-flight transactions:
-   Slots are places of 32 KiB (ADR-0892): `take_slots_locked` takes them, `release_slots_locked` gives them back when the
+   Slots are places of 32 KiB (ADR-0947): `take_slots_locked` takes them, `release_slots_locked` gives them back when the
    transaction leaves for good (delivered, dropped, or failed to persist), and they change only inside
    `change_record_locked`, which also keeps `domains_`, all under `mutex_`. `admission_refusal_locked` is the one
    admission rule. Replay parks rows past a destination's share instead of promoting them. Destinations that never
    answered or whose last attempt failed, and all invites, hold at most `effective_max_pending_failing` slots between
-   them (half the queue, never below one destination's own share, ADR-0621, ADR-0891), shared by registered domain or
-   network (ADR-0893). Past its backoff, only a destination that has answered before and has no `/send` queued is
+   them (half the queue, never below one destination's own share, ADR-0621, ADR-0946), shared by registered domain or
+   network (ADR-0948). Past its backoff, only a destination that has answered before and has no `/send` queued is
    always admitted.
    Destinations that deliver but slowly (an answer over a quarter of `slow_attempt_ms`) hold at most the same number
    of slots between them, refused at enqueue and never shed, and `next_ready_locked` offers their oldest row only
    when nothing else is ready (ADR-0720). `next_ready_locked` alone decides which class goes next (`DispatchTurn`,
-   ADR-0891).
+   ADR-0946).
    A failing destination's transaction past `max_failing_transaction_age_ms` is deleted by `sweep_aged_locked`. An event's destinations go through `enqueue_batch` (ADR-0441): one durable commit, all or none on a failed commit. Never discard `enqueue`'s result: log a refusal. Give
    every destination its own transaction ID: it is the durable `federation_transactions` key.
    A failure's backoff runs from the end of the attempt (`finished_at`, `perform_outbound_transaction`'s
@@ -392,14 +392,14 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `InboundRequest.cpp` | Parses and authenticates inbound federation HTTP requests |
 | `InboundIngestion.cpp` | Validates, verifies, and ingests inbound PDUs |
 | `OutboundTransactionSupport.cpp` | Batches local events and delivers them to remote servers |
-| `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0891) |
-| `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without the worker's mutex, and pass the entry before it in a batch (ADR-0890) |
-| `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0893) |
-| `RecoveryKeyScope.cpp` | Bounds the key lookups of the recovery that runs on this thread, and adds up what it waited for servers of other domains (ADR-0894) |
-| `RecoveryKeyServers.cpp` | Which key servers recoveries leave alone for a while; in memory, bounded (ADR-0894) |
-| `RecoveryKeyQueue.cpp` | The names that recoveries may not wait for, each looked up once outside them; fair turns, bounded (ADR-0894) |
+| `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0946) |
+| `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without the worker's mutex, and pass the entry before it in a batch (ADR-0945) |
+| `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0948) |
+| `RecoveryKeyScope.cpp` | Bounds the key lookups of the recovery that runs on this thread, and adds up what it waited for servers of other domains (ADR-0949) |
+| `RecoveryKeyServers.cpp` | Which key servers recoveries leave alone for a while; in memory, bounded (ADR-0949) |
+| `RecoveryKeyQueue.cpp` | The names that recoveries may not wait for, each looked up once outside them; fair turns, bounded (ADR-0949) |
 | `TimeLimitedDiscoveryNetwork.cpp` | A discovery that starts no step after a deadline; it says whether every step had its time, and how long `.well-known` was waited for in vain (ADR-0928) |
-| `KeyResolutionAskers.hpp` | Whether more than one delivering domain asked for a key lookup in a window; bounded (ADR-0894) |
+| `KeyResolutionAskers.hpp` | Whether more than one delivering domain asked for a key lookup in a window; bounded (ADR-0949) |
 | `ServerDiscovery.cpp` | Resolves `server_name` → host:port per SS API §Resolving Server Names |
 | `RemoteKeyCache.cpp` | Caches remote server signing keys with validity TTL |
 | `ThirdPartyInvite.cpp` | Parsers for `exchange_third_party_invite` and `3pid/onbind` bodies and the outbound exchange body (ADR-0484) |
@@ -455,7 +455,7 @@ a full queue refuses is not sent again until that destination joins again (a kno
 for a 200 OK" is why, and the order of an invite and its withdrawal rests on it. `queue_` is always in the order of
 `origin_server_ts` (`insert_in_order_locked`, `requeue_locked`), and a new `/send` never passes an older one of its
 destination in `pending_replay_`. A `/send` leaves the queue only by delivery or through `discard_locked` or
-`drop_withdrawn_invites_locked`, so that its invites go with it (ADR-0890). Nothing under `mutex_` parses a body or walks
+`drop_withdrawn_invites_locked`, so that its invites go with it (ADR-0945). Nothing under `mutex_` parses a body or walks
 the queue for each transaction it handles: withdrawals look invites up in
 `DispatchDestinationRecord::waiting_invites`, kept by `list_invite_locked` and `unlist_invite_locked`. Never call the
 runtime from the worker: `runtime.mutex` is taken before `mutex_`. Injected callbacks run concurrently. Never hold a

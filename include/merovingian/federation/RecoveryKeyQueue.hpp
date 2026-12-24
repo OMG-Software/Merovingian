@@ -17,7 +17,7 @@ namespace merovingian::federation
 {
 
 // The key servers that a recovery of missing PDU history could not wait for, and that are asked outside any recovery
-// instead (ADR-0894). The PDU that needs the key stays retained meanwhile, and its next try finds it.
+// instead (ADR-0949). The PDU that needs the key stays retained meanwhile, and its next try finds it.
 //
 // In memory only and bounded (max_brief, max_thorough). Thread-safe. The wake function is called with the queue's lock
 // held.

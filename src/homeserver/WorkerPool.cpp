@@ -1011,7 +1011,7 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
         log_relay_refused("pdu_ingest", frame.event_id, refusal);
         return {federation::PduIngestionStatus::rejected_acl, refusal};
     }
-    // ADR-0894: the PDUs of one transaction arrive as separate frames and share one time for fetching missing
+    // ADR-0949: the PDUs of one transaction arrive as separate frames and share one time for fetching missing
     // history, of which the worker says how much is used. That can only shorten what main allows: a frame without it
     // gets backfill.timeout, and main's own count of recoveries bounds how many run whatever a worker sends.
     auto const recovery_scope = PduRecoveryScope{PduRecoveryScope::Work::inbound_request, recovery_deadline};

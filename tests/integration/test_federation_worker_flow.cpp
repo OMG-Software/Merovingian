@@ -5808,7 +5808,7 @@ SCENARIO("FederationProxy does not route a transaction whose rooms it cannot rea
     }
 }
 
-// ADR-0894, ADR-0895: a transaction holds a relay thread of the worker while main recovers the missing history of its
+// ADR-0949, ADR-0950: a transaction holds a relay thread of the worker while main recovers the missing history of its
 // PDU, and main sends the fetches for it back to the same worker. With the fetches on the relay pool, a pool full of
 // such transactions waited for itself: no fetch started, and every recovery ended only at its timeout.
 SCENARIO("A recovery's fetches start although the transaction it serves holds the worker's only relay thread",

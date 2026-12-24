@@ -55,7 +55,7 @@ Chosen option: "judge an outlier when the server of its sender delivers it". The
 
 * A message that was an outlier without a state is not shown in the timeline of `/sync` to a client that is already past
   its stream ordering. `/messages` shows it.
-* An old auth event that its own server sends again costs a recovery, within the limits of ADR-0894.
+* An old auth event that its own server sends again costs a recovery, within the limits of ADR-0949.
 * In a room whose current state cannot be resolved (ADR-0374), a delivered outlier is accepted but its state does not
   take effect until a resolution succeeds. A new state event is written to the current state at once. An outlier is not:
   without a resolution nothing would keep an old ban from replacing the later event that lifted it.

@@ -13,13 +13,13 @@
 namespace merovingian::federation
 {
 
-// The body bytes one slot of the queue pays for (ADR-0892). The queue's bounds are in slots, so with the default 4096
+// The body bytes one slot of the queue pays for (ADR-0947). The queue's bounds are in slots, so with the default 4096
 // slots it holds at most 128 MiB, one destination 8 MiB, and 4096 bodies of 1 MiB can no longer be queued. An event is
 // at most 64 KiB and usually below 2, so a transaction normally takes one slot and at most three.
 inline constexpr auto dispatch_slot_body_bytes = std::size_t{32U * 1024U};
 
 // A transaction in the dispatch queue with all the queue needs to know of it, so that its body is read once, before it
-// comes under the worker's mutex, and never again (ADR-0890).
+// comes under the worker's mutex, and never again (ADR-0945).
 struct DispatchQueueEntry final
 {
     OutboundTransaction transaction{};
@@ -35,7 +35,7 @@ struct DispatchQueueEntry final
 
 // Reads the transaction's body, which can be large: call without the worker's mutex. A batch carries one event to many
 // servers, and its sender may hold `runtime.mutex`, so `previous`, the entry made before this one, saves the reading of
-// a `/send` body that is equal to its own (ADR-0890).
+// a `/send` body that is equal to its own (ADR-0945).
 [[nodiscard]] auto make_dispatch_queue_entry(OutboundTransaction transaction,
                                              DispatchQueueEntry const* previous = nullptr) -> DispatchQueueEntry;
 

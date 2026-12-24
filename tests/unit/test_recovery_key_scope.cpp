@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ADR-0894: a key lookup made for a recovery of missing PDU history has the recovery's time and little of it, and
+// ADR-0949: a key lookup made for a recovery of missing PDU history has the recovery's time and little of it, and
 // nobody else learns from what it had no time for.
 
 #include "merovingian/database/PersistentStore.hpp"

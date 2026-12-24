@@ -8,7 +8,7 @@
 `retry_deferred_pdus` took the first 32 due rows in the order they were received and tried them one after the other,
 each for up to `security.federation.backfill.timeout` (45 s). A server that retained many PDUs early and then stopped
 answering used the whole pass, 24 minutes, and was first again in the next one. The PDUs of other servers waited behind
-it and could expire untried. ADR-0894 sends more PDUs to the retry job, so it matters more whose turn it is. The same
+it and could expire untried. ADR-0949 sends more PDUs to the retry job, so it matters more whose turn it is. The same
 server could also fill the retained set (then 1000 rows, 100 of one room, 16 MiB of JSON), after which no other server's
 PDU was retained and its sender was told that it failed, so that it never sends it again. And whoever sent a retained
 PDU again became the server it was asked of.
@@ -24,20 +24,20 @@ PDU again became the server it was asked of.
 
 Chosen option: "turns by registered domain, several retries at once, and limits whose largest holder gives way".
 
-* **Several at once.** The job has 4 threads, one for each recovery it may have running (ADR-0894). Each takes its next
+* **Several at once.** The job has 4 threads, one for each recovery it may have running (ADR-0949). Each takes its next
   PDU under the lock. A silent server holds one of them, and accounts that are not trusted at most two.
 * **Order.** First a PDU that misses nothing any more: its retry needs no network and no place, so it is tried even
-  while its sender is paused. Then the accounts of ADR-0894 in turn, each with the name chosen below. Trusted names come
+  while its sender is paused. Then the accounts of ADR-0949 in turn, each with the name chosen below. Trusted names come
   first, the one whose account used the least time before the others. Then whoever has waited longest, since the last
   recovery of its account or since its oldest due PDU arrived; a costly name counts as if it had begun to wait 10
   minutes later. So everyone who failed once does not stand before a server that asks for the first time, and a costly
   one still has its turn.
 * **Within an account the names that have answered go first**, then the name that was tried longest ago, or, when it was
   never tried, whose oldest due PDU arrived first. A name is a host with its port. When the names that answer have used
-  their time (ADR-0894), one that has waited 10 minutes longer goes before them, so that they cannot keep a neighbour
+  their time (ADR-0949), one that has waited 10 minutes longer goes before them, so that they cannot keep a neighbour
   out for ever. Within a name the row with the fewest attempts comes first.
 * **A refusal by this server is no attempt.** When a retry ends because this server had no room for it, such as for one
-  more key lookup (ADR-0894) or to read an answer (ADR-0910), the PDU keeps its attempts. It waits as long again as it
+  more key lookup (ADR-0949) or to read an answer (ADR-0910), the PDU keeps its attempts. It waits as long again as it
   has been kept, 30 s to an hour.
 * **A paused name is passed over**, not its account, and its rows are not charged an attempt, because ten attempts drop
   a row.
@@ -118,4 +118,4 @@ reach: 500 networks of IPv6 addresses that answered 404 were all trusted, and no
 
 * Refines [ADR-0165](0165-retain-unresolved-federation-pdus-and-retry-them.md): its limits are shared, and its retry
   gets an order
-* Refines [ADR-0894](0894-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)
+* Refines [ADR-0949](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)

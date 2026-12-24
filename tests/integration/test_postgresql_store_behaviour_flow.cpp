@@ -2139,7 +2139,7 @@ SCENARIO("PostgreSQL sticky events survive a reopen, keep the per-sender cap, an
     }
 }
 
-// ADR-0892: a destination the dispatch worker forgets must not come back at the next start.
+// ADR-0947: a destination the dispatch worker forgets must not come back at the next start.
 SCENARIO("PostgreSQL forgets the named federation destinations and keeps the others",
          "[database][postgresql][integration][pg-behaviour][dispatch-destinations]")
 {

@@ -198,7 +198,7 @@ SCENARIO("a batch of destinations is queued in one durable commit", "[federation
     }
 }
 
-SCENARIO("the body that a batch shares is read once", "[federation][dispatch-worker][batch][adr-0890]")
+SCENARIO("the body that a batch shares is read once", "[federation][dispatch-worker][batch][adr-0945]")
 {
     GIVEN("the queue entry of a leave, marked so that a copy of what was read shows")
     {

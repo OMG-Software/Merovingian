@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Which servers may fetch missing PDU history (ADR-0894), with a clock of the test's own.
+// Which servers may fetch missing PDU history (ADR-0949), with a clock of the test's own.
 
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 

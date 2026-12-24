@@ -261,6 +261,6 @@ such gaps uses up its trust (10 s) and gets the later ones in its turns.
 
 * Refines [ADR-0165](0165-retain-unresolved-federation-pdus-and-retry-them.md): a PDU is also retained when no recovery
   could start
-* Refined by [ADR-0895](0895-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md),
+* Refined by [ADR-0950](0950-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md),
   [ADR-0896](0896-retained-pdus-are-retried-in-turns-of-the-domains-that-sent-them.md) and
   [ADR-0941](0941-a-full-key-lookup-outside-a-recovery-has-the-remote-timeout-for-well-known-and-again-for-the-key.md)

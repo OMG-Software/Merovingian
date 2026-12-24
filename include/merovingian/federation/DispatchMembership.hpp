@@ -9,7 +9,7 @@ namespace merovingian::federation
 {
 
 // The room and the user of a membership event in a queued transaction: what an invite asks for, or what a `/send` ends
-// (ADR-0890).
+// (ADR-0945).
 struct DispatchMembership final
 {
     std::string room_id{};

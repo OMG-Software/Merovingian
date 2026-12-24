@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-// ADR-0891. The dispatch worker shares its queue and its turns between domains, so a way to write one domain as many
+// ADR-0946. The dispatch worker shares its queue and its turns between domains, so a way to write one domain as many
 // would give its owner as many shares.
 SCENARIO("All server names of one owner have one domain", "[federation][dispatch-worker][dispatch-turns][security]")
 {

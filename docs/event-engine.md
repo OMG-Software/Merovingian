@@ -1119,7 +1119,7 @@ status is `PduIngestionStatus::deferred`. The pending-federated-join queue
   over IPC both ways.
 * **Recovery permit.** A recovery needs a place (`PduRecoveryPermit`), given at once or refused: a quarter of
   `federation.worker.relay_threads`, at most 8, for requests and 4 for the retry job, one per registered domain. Without
-  one the PDU is retained and nothing is fetched. The PDUs of one request share one `backfill.timeout` (ADR-0894).
+  one the PDU is retained and nothing is fetched. The PDUs of one request share one `backfill.timeout` (ADR-0949).
 * **Bounds.** 500 retained PDUs per room, 2,000 in total, 32 MiB of JSON in total. At a limit the domain that holds most
   gives way to one that holds less, and the server of an event's sender takes over a PDU another server sent first
   (ADR-0896). A PDU is dropped after 24 hours or 10 retries that did not place it (`federation.pdu_deferral_expired`).

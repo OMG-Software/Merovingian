@@ -72,7 +72,7 @@ class ServerDiscoveryNetwork;
 [[nodiscard]] auto effective_max_pending_per_destination(DispatchWorkerConfig const& config) noexcept -> std::size_t;
 
 // The most slots that destinations whose last attempt did not succeed (failing, or never tried) and invites may hold
-// between them (ADR-0621, ADR-0891), and the most that slow destinations may: max_pending_failing_destinations when
+// between them (ADR-0621, ADR-0946), and the most that slow destinations may: max_pending_failing_destinations when
 // set, otherwise half of max_queue_depth and never below one destination's own share. An unbounded queue has no such
 // limit.
 [[nodiscard]] auto effective_max_pending_failing(DispatchWorkerConfig const& config) noexcept -> std::size_t;
@@ -86,7 +86,7 @@ class ServerDiscoveryNetwork;
 //     only its oldest can be taken, so one destination occupies at most one
 //     thread and its transactions keep their order (ADR-0354). An invite waits
 //     for the older transactions of its destination, but they do not wait for
-//     it, and one that withdraws it takes it out of the queue (ADR-0890).
+//     it, and one that withdraws it takes it out of the queue (ADR-0945).
 //   - `request_shutdown` signals the loop to stop pulling new work and to
 //     exit after the in-flight attempts complete and the shutdown drain has
 //     had its budget. The remaining queue is left intact; persisted queue rows
@@ -189,12 +189,12 @@ private:
     // (Server-Server API, PUT /send/{txnId}): "The sending server must wait and retry for a 200 OK response before
     // sending a transaction with a different txnId to the receiving server."
     //
-    // No class and no domain waits for ever (ADR-0891): the first class goes, but one that had no turn for turn_wait_ms
+    // No class and no domain waits for ever (ADR-0946): the first class goes, but one that had no turn for turn_wait_ms
     // goes before it; and within a class the domain that has waited longest and the destination that answered most
     // recently, or else the newest transaction, take turns. A quarter of the threads is kept for the proven class.
     [[nodiscard]] auto next_ready_locked(std::uint64_t due_by) const
         -> std::optional<std::pair<DispatchTurn, std::size_t>>;
-    // Adds to `ids` the transaction IDs of the waiting older invites that `sending`, a `/send`, ends (ADR-0890).
+    // Adds to `ids` the transaction IDs of the waiting older invites that `sending`, a `/send`, ends (ADR-0945).
     auto add_withdrawn_locked(DispatchQueueEntry const& sending, std::unordered_set<std::string>& ids) const -> void;
     // Drops the invites that `sendings` end, durably, with one walk over the queue at most. False when the database
     // refuses: a transaction about to go must then not go yet.
@@ -254,7 +254,7 @@ private:
     auto discard_locked(std::vector<std::size_t> queued, std::vector<std::size_t> parked,
                         std::string_view reason) -> bool;
     // Brings the slots of the destinations that are not proven, and of the invites, down to `budget` (ADR-0621,
-    // ADR-0891): each destination keeps its oldest transactions, and the largest holders, domains first, give up their
+    // ADR-0946): each destination keeps its oldest transactions, and the largest holders, domains first, give up their
     // newest.
     auto shed_to_locked(std::size_t budget, std::string_view reason) -> void;
     // Drops failing destinations' transactions and all invites past max_failing_transaction_age_ms, at most once per

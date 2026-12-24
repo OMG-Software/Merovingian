@@ -47,7 +47,7 @@ wait for each other while others fill the queue, but nobody gets more than one p
 
 **The queue**
 
-* Destinations that are not proven, and all invites (ADR-0890), hold at most `effective_max_pending_failing` slots
+* Destinations that are not proven, and all invites (ADR-0945), hold at most `effective_max_pending_failing` slots
   between them. The rule is the same at `enqueue_batch`, at replay and at promotion from the replay list.
 * A domain may hold as many slots as are still free, of the queue and of that share: one domain gets at most half, two a
   third each. Its minimum is an eighth of one destination's share (32 slots by default, never below 16).
@@ -56,7 +56,7 @@ wait for each other while others fill the queue, but nobody gets more than one p
 * When the share is exceeded it is divided first between the destinations that have answered before and those that never
   have, then among the domains, then among the destinations of each; the newest transactions go.
 * A destination that holds no place can get one from another:
-  [ADR-0893](0893-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md).
+  [ADR-0948](0948-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md).
 * A new `/send` does not pass an older one of its destination that still waits on the replay list. It gives its place to
   the oldest one and waits in its stead, so that no more transactions wait than before.
 * A destination's `/send` transactions and its invites are each counted against its own share (ADR-0177).
@@ -85,7 +85,7 @@ from `enqueue` to delivery, "before" is the first version of this decision, with
 ### Positive Consequences
 
 * Requests to servers that never answer cannot fill the queue, however many a user sends: after sixteen with 256
-  invented servers each they hold at most 2048 of the 4096 slots, or 64 MiB of bodies (ADR-0892). The other half stays
+  invented servers each they hold at most 2048 of the 4096 slots, or 64 MiB of bodies (ADR-0947). The other half stays
   for the servers that answer, and a new server gets a place and its turn after at most 8 attempts. The unit case
   "Sixteen requests to servers that never answer leave the queue to the others" proves it.
 
@@ -122,7 +122,7 @@ from `enqueue` to delivery, "before" is the first version of this decision, with
   | never contacted | regular | 0 of 72 | 12 min | 1 |
 
   An address in the attacker's network gives the same numbers as a name in his domain. While a rule of
-  [ADR-0893](0893-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md) let proven
+  [ADR-0948](0948-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md) let proven
   transactions go, the first delivery to a server that had answered before came after up to 184 min with random
   arrivals, with 17 accepted transactions lost before it. The review measured it independently, counted from the start
   of the attack: 244 min with random and 571 with regular arrivals before the correction, 100 at worst after it. The
@@ -130,7 +130,7 @@ from `enqueue` to delivery, "before" is the first version of this decision, with
 
   Until the first delivery nothing tells a server never contacted from the attacker's names, so its place is a draw.
   After it a server waits about 40 s at most, or 147 s when the names answer now and then, but in one run 319 s. Without
-  ADR-0893 it was refused 41 to 51 times and got its first delivery after 5.5 to 6 h.
+  ADR-0948 it was refused 41 to 51 times and got its first delivery after 5.5 to 6 h.
 * Ordinary load: the slowest 0.1 % of the deliveries, in the minutes after many servers die at once, wait up to about a
   quarter longer than with shares only. There are two causes. A class that has waited 60 s goes first, so the retries of
   the failing servers take a thread from those that answer. And in a class that has waited 60 s every second turn goes
@@ -171,6 +171,6 @@ from `enqueue` to delivery, "before" is the first version of this decision, with
 ## Links
 
 * Refined by
-  [ADR-0893](0893-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md)
+  [ADR-0948](0948-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md)
 * Refines [ADR-0621](0621-failing-destinations-share-half-the-dispatch-queue-and-their-transactions-age-out.md) and
   [ADR-0720](0720-destinations-that-deliver-slowly-hold-a-bounded-share-of-the-outbound-queue-and-go-after-the-others.md)

@@ -54,7 +54,7 @@ destination is owed.
 Note, 2026-12-22: `slow_destinations_` is now a mark in the destination's record, the first burst to never-seen names
 keeps to the share of the destinations that are not proven, and a slow destination no longer waits behind the others
 without a limit:
-[ADR-0891](0891-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md).
+[ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md).
 
 ## Pros and Cons of the Options
 

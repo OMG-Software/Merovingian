@@ -15,7 +15,7 @@
 namespace merovingian::homeserver
 {
 
-// The most recoveries of missing PDU history the server runs at once for inbound requests (ADR-0894). Each holds a
+// The most recoveries of missing PDU history the server runs at once for inbound requests (ADR-0949). Each holds a
 // relay thread of the worker, a handler thread of main and the request thread of the /send for up to
 // backfill.timeout, and a parsed answer of up to backfill.response_max_bytes. Eight is a quarter of the default 32
 // threads of each pool, so three quarters keep serving requests that have no gap, whatever the sending servers do.

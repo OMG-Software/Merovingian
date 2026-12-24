@@ -17,7 +17,7 @@ namespace merovingian::federation
 
 // All the dispatch worker knows about one destination: its retry state and what it holds of the queue.
 //
-// An invite is counted apart from the `/send` transactions (ADR-0890): it is one user's request, so its failures say
+// An invite is counted apart from the `/send` transactions (ADR-0945): it is one user's request, so its failures say
 // nothing about the server, and invites must not use up the places of the server's transactions.
 struct DispatchDestinationRecord final
 {
@@ -33,7 +33,7 @@ struct DispatchDestinationRecord final
     // The stamp of the oldest parked `/send`: later invites wait for it.
     std::optional<std::uint64_t> oldest_parked_send{};
     // The admission stamps and transaction IDs of the invites queued or parked, by what they ask for, so that a `/send`
-    // that ends one finds it without a search (ADR-0890).
+    // that ends one finds it without a search (ADR-0945).
     std::multimap<DispatchMembership, std::pair<std::optional<std::uint64_t>, std::string>> waiting_invites{};
     // Delivers, but slowly (ADR-0720).
     bool slow{false};
@@ -50,7 +50,7 @@ struct DispatchDestinationRecord final
     }
 
     // Whether the last attempt succeeded. Only a proven destination's transactions may use the half of the queue that
-    // is kept from the others (ADR-0891).
+    // is kept from the others (ADR-0946).
     [[nodiscard]] auto proven() const noexcept -> bool
     {
         return answered() && !failing();

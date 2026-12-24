@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ADR-0890, federation.outbound-queue.failing-invite-holds-back-all-traffic-to-one-server. An invite in the outbound
+// ADR-0945, federation.outbound-queue.failing-invite-holds-back-all-traffic-to-one-server. An invite in the outbound
 // queue was ordered, retried and judged like a room transaction, so one that a server kept refusing held back every
 // message, ban and receipt for that server for 2.2 hours. Transactions no longer wait for an invite, a refusal is
 // final, and an invite is never delivered after the event that withdrew it.
@@ -671,7 +671,7 @@ SCENARIO("An invite whose retry cannot be stored can still be withdrawn",
     }
 }
 
-// ADR-0890. Every withdrawal that was refused, cut or too old read the bodies of all the server's invites again, up to
+// ADR-0945. Every withdrawal that was refused, cut or too old read the bodies of all the server's invites again, up to
 // 15 s under the worker's mutex. Eight times the invites may not take eight times as long. The two are compared with
 // each other, each as the best of several, so the speed of the machine does not matter.
 SCENARIO("What a withdrawal costs does not grow with the invites of its server",

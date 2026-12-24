@@ -442,7 +442,7 @@ security.federation.join_response_max_size=64MiB
 # — see docs/architecture.md, "Federation worker relay pool separation".
 # At most a quarter of them, and never more than 8, run recoveries of missing
 # PDU history for requests; outbound HTTP runs on a pool of its own
-# (ADR-0894, ADR-0895).
+# (ADR-0949, ADR-0950).
 federation.worker.threads=4
 federation.worker.relay_threads=32
 federation.worker.request_timeout_seconds=30
@@ -895,7 +895,7 @@ security.federation.key_resolution_cache_entries=16384
 security.federation.bad_signature_cache_entries=4096
 security.federation.pending_join_max_rooms=32
 security.federation.pending_join_max_pdus=32
-# Places of 32 KiB in the outbound queue: a transaction takes one for each started 32 KiB of its body (ADR-0892).
+# Places of 32 KiB in the outbound queue: a transaction takes one for each started 32 KiB of its body (ADR-0947).
 security.federation.outbound_queue_capacity=4096
 security.federation.outbound_max_retries=32
 security.federation.outbound_delivery_threads=4

@@ -12,7 +12,7 @@
 namespace merovingian::federation
 {
 
-// Marks the calling thread as fetching missing PDU history from one origin, while the scope lives (ADR-0894). Key
+// Marks the calling thread as fetching missing PDU history from one origin, while the scope lives (ADR-0949). Key
 // lookups are reached through std::function hooks that name a server and a key ID only, so the recovery they are made
 // for is named here: it bounds them and learns how long they took. Outside any scope a lookup is as it always was.
 //

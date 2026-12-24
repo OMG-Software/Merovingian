@@ -17,7 +17,7 @@
 namespace merovingian::federation
 {
 
-// A discovery network that starts nothing after a deadline, for one lookup that must not outlast it (ADR-0894). The
+// A discovery network that starts nothing after a deadline, for one lookup that must not outlast it (ADR-0949). The
 // system's resolver takes no time limit, so a name lookup that has begun still ends in its own time.
 class TimeLimitedDiscoveryNetwork final : public ServerDiscoveryNetwork
 {

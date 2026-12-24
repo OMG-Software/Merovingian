@@ -173,7 +173,7 @@ namespace
     }
 
     // Milliseconds since the request on this thread began its time for fetching missing history, which is `timeout`
-    // long (ADR-0894), never negative. All of it outside a request, which no caller of the PDU sink is.
+    // long (ADR-0949), never negative. All of it outside a request, which no caller of the PDU sink is.
     [[nodiscard]] auto recovery_milliseconds_used(std::chrono::seconds timeout) -> std::int64_t
     {
         auto const now = std::chrono::steady_clock::now();
@@ -1212,7 +1212,7 @@ auto WorkerEventLoop::run() -> void
     // anywhere to run — the federation worker shard hang this splits the pool to fix.
     auto local_pool = net::ThreadPool{threads_};
     auto relay_pool = net::ThreadPool{config_.federation_worker().relay_threads};
-    // ADR-0895: main's outbound_http_request frames never run on relay_pool. A /send holds a relay thread while main
+    // ADR-0950: main's outbound_http_request frames never run on relay_pool. A /send holds a relay thread while main
     // recovers a PDU's missing history, and those fetches come back here: a fetch queued behind the requests that
     // wait for it would never start. One thread for every fetch main can have in flight, so none queues: the
     // recoveries for inbound requests, the retry job's, and the client requests that fetch an event
@@ -1299,7 +1299,7 @@ auto WorkerEventLoop::run() -> void
         {
             // Outbound HTTP blocks on a remote server's response, so it never runs
             // on the IPC dispatch thread, nor on a pool whose threads may be
-            // waiting for it (ADR-0895).
+            // waiting for it (ADR-0950).
             auto const outbound_enqueued =
                 outbound_pool.submit([&runtime, channel_ptr, id, json = std::move(json)]() mutable {
                     auto const request = ipc::deserialize_outbound_http_request(json);

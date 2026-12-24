@@ -22,7 +22,7 @@ servers, so a hostile one could hold the joining client's request, and its outbo
 ## Decision Outcome
 
 Chosen option: one deadline. While it lasts the PDUs are applied as before. A recovery that runs when it passes ends
-with it ([ADR-0894](0894-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)). After it, a
+with it ([ADR-0949](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)). After it, a
 PDU whose signatures were checked under the room's version is retained with `defer_unresolved_pdu`, and the retry job,
 which runs outside any request, is woken for it. The limits of the retained set hold for it; one that does not fit is
 dropped with a warning, and the room's next event leads back to it.

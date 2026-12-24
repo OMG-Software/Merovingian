@@ -57,7 +57,7 @@ namespace
         std::string_view{"domain's share of the unproven destinations' share reached"};
     constexpr auto unproven_share_full = std::string_view{"unproven destinations' share reached"};
 
-    // How long a class of transactions waits while others go before its turn comes (ADR-0891). An event for every
+    // How long a class of transactions waits while others go before its turn comes (ADR-0946). An event for every
     // server of a large room is delivered well within it, so ordinary load keeps the order of DispatchTurn.
     constexpr auto turn_wait_ms = std::uint64_t{60'000U};
 
@@ -78,7 +78,7 @@ namespace
     constexpr auto max_destination_bytes = std::size_t{255U};
 
     // Whether a transaction could ever be sent to `destination`. Discovery refuses an invalid name too, but only after
-    // the name has been queued, stored and remembered (ADR-0892).
+    // the name has been queued, stored and remembered (ADR-0947).
     [[nodiscard]] auto destination_is_valid(std::string_view destination) noexcept -> bool
     {
         return destination.size() <= max_destination_bytes && server_name_is_valid(destination);
@@ -569,7 +569,7 @@ auto DispatchWorker::requeue_durably_locked(DispatchQueueEntry entry) -> void
     {
         ++summary_.failed;
         // Not for an invite: its row is still there, and out of the queue nothing would delete it when the invite is
-        // withdrawn (ADR-0890). An older retry count does no harm.
+        // withdrawn (ADR-0945). An older retry count does no harm.
         if (entry.send)
         {
             release_slots_locked(entry);
@@ -1231,7 +1231,7 @@ auto DispatchWorker::drop_for_good(DispatchQueueEntry entry, std::string_view re
     {
         ++summary_.failed;
         // An invite stays queued while its row does, or its withdrawal could go now and the row come back at the next
-        // start (ADR-0890).
+        // start (ADR-0945).
         if (!entry.send)
         {
             transaction.next_retry_ts = now_ms_() + compute_backoff(transaction.retry_count);
@@ -1314,7 +1314,7 @@ auto DispatchWorker::attempt(DispatchQueueEntry entry) -> void
 {
     auto const& transaction = entry.transaction;
     auto const now = now_ms_();
-    // An invite says only good things about its destination (ADR-0890): one that fails is retried by its own backoff
+    // An invite says only good things about its destination (ADR-0945): one that fails is retried by its own backoff
     // and leaves the circuit alone, which would hold back the transactions of a server that takes them.
     auto const invite = !entry.send;
     auto destination = FederationDestination{};
@@ -1506,7 +1506,7 @@ auto DispatchWorker::replay_pending() -> std::size_t
     // answered and has nothing queued.
     auto useless_rows = std::vector<std::string>{};
     // A row can outlive the policy it was queued under (ADR-0391), and one stored by an older version can name a
-    // destination that is no server name (ADR-0892). It will never be sent, so it goes.
+    // destination that is no server name (ADR-0947). It will never be sent, so it goes.
     auto excluded_rows = std::vector<std::string>{};
     auto stored = std::vector<OutboundTransaction>{};
     {
@@ -1557,7 +1557,7 @@ auto DispatchWorker::replay_pending() -> std::size_t
         auto lock = std::lock_guard{mutex_};
         auto const now = now_ms_();
         // PostgreSQL gives the rows back by transaction ID, which is random. Their order matters: an invite and the
-        // transaction that withdraws it (ADR-0890).
+        // transaction that withdraws it (ADR-0945).
         std::ranges::stable_sort(rows, {}, &DispatchQueueEntry::admitted_at);
         for (auto& row : rows)
         {

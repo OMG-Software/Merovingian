@@ -37,7 +37,7 @@ public:
     [[nodiscard]] auto start() -> bool;
     // One run of a retry thread, and how long it sleeps after it: never longer than the first back-off. Nothing wakes
     // the threads for a PDU whose recovery ran and failed, and its next try is what finds a key that was looked up
-    // meanwhile (ADR-0894).
+    // meanwhile (ADR-0949).
     [[nodiscard]] static auto run_once(HomeserverRuntime& runtime, StopFlag const& stop) -> std::chrono::milliseconds;
     // Clears the wake hooks, then stops and joins the threads. Idempotent.
     auto stop() noexcept -> void;

@@ -475,7 +475,7 @@ auto find_cached_remote_key(database::PersistentStore const& store, std::string_
                             std::string_view key_id) -> std::optional<FederationKeyRecord>
 {
     // A recovery of missing PDU history may wait for a server whose key is stored whatever its neighbours have used
-    // (ADR-0894), also when it is another key of that server, or too old.
+    // (ADR-0949), also when it is another key of that server, or too old.
     if (RecoveryKeyScope::made_for_recovery() && !database::snapshot_server_signing_keys_of(store, server_name).empty())
     {
         RecoveryKeyServers::process().has_key(server_name, RecoveryKeyServers::Clock::now());
@@ -666,7 +666,7 @@ namespace
     // `fetch_keys` performs the outbound GET /_matrix/key/v2/server at that
     // destination. A lookup made for a recovery of missing PDU history, or in
     // its place, ends at RecoveryKeyScope::lookup_deadline, which `discover`
-    // observes as well (ADR-0894). Both callables are copied into the returned
+    // observes as well (ADR-0949). Both callables are copied into the returned
     // resolver; they capture the underlying network/cache by pointer, which
     // must outlive the resolver (the runtime owns both).
     [[nodiscard]] auto make_resolver_impl(database::PersistentStore& store, http::OutboundClient& client,

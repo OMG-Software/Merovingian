@@ -62,10 +62,10 @@ This is the largest and most complex module — read this file carefully before 
 | `SessionTable.cpp` | `SessionTable`: `LocalDatabase::sessions` with an index of token-hash digests, so `find_session` does not scan (ADR-0488), and an index by (user ID, device ID) behind `erase_device` (F-08), which a login on a held device and a refresh call after their database commit (ADR-0590); `rows_examined()` counts the sessions it visits |
 | `DeferredPduRetry.cpp` | Retains federation PDUs that could not yet be placed (`deferred_pdus`) and retries them: `retry_deferred_pdus`, `DeferredPduRetryJob` (R03, ADR-0165). A retry holds no lock across `ingest_pdu_event`; `ingest_pdu_event` writes rows only after signature verification. The domains that sent them take turns, four at a time (ADR-0896) |
 | `DeferredPduShares.cpp` | Which retained PDUs give way when a limit is reached (ADR-0896) |
-| `PduRecoveryLedger.cpp` | For whom a recovery may run now, by what its domain has shown; in memory, bounded (ADR-0894) |
-| `PduRecoveryPermit.cpp` | A place among the recoveries of missing PDU history, for the process; never waits; reports how the recovery ended (ADR-0894) |
-| `PduRecoveryScope.cpp` | The time a request has left for its recoveries, for the calling thread (ADR-0894) |
-| `WaitingKeyLookups.cpp` | Makes the lookups in `federation::RecoveryKeyQueue`, on the threads of `DeferredPduRetryJob`; never under `runtime.mutex` (ADR-0894) |
+| `PduRecoveryLedger.cpp` | For whom a recovery may run now, by what its domain has shown; in memory, bounded (ADR-0949) |
+| `PduRecoveryPermit.cpp` | A place among the recoveries of missing PDU history, for the process; never waits; reports how the recovery ended (ADR-0949) |
+| `PduRecoveryScope.cpp` | The time a request has left for its recoveries, for the calling thread (ADR-0949) |
+| `WaitingKeyLookups.cpp` | Makes the lookups in `federation::RecoveryKeyQueue`, on the threads of `DeferredPduRetryJob`; never under `runtime.mutex` (ADR-0949) |
 | `RedactionService.cpp` | Applies redactions (judge, overwrite the target's stored JSON, withhold unapplied redactions from clients) and checks a local client's redaction |
 | `RemoteDeviceListScope.cpp` | `remote_users_sharing_a_room_with_local_users`: which remote users' device lists may be cached (ADR-0560), from two passes over the memberships |
 | `StateContentCheck.cpp` | `state_content_refusal`: the `m.room.canonical_alias` and `m.room.encryption` content checks (F-19, ADR-0588). Called by `send_event_as_user` (so `PUT /state`, `PUT /send` and `POST /send` with a `state_key`) after the power check, and by `create_room` for `m.room.canonical_alias` entries of `initial_state`; never copy the checks into a route |
@@ -844,7 +844,7 @@ as the spec writes them. So every path that admits a remote event asks `events::
 
 `backfill_missing_pdu_references` (`LocalHttpRouter.cpp`) asks the sending server for what a PDU lacks, using
 only endpoints the spec requires and the origin may be asked for. A recovery needs a `PduRecoveryPermit`: without one
-the PDU is retained and nothing is fetched. All PDUs of one request share `backfill.timeout` (ADR-0894).
+the PDU is retained and nothing is fetched. All PDUs of one request share `backfill.timeout` (ADR-0949).
 
 - `POST /get_missing_events`: `latest_events` is the PDU itself (the spec: the events to retrieve the previous events
   for; the origin does not return them) and `earliest_events` is this room's forward extremities, at most ten. Never

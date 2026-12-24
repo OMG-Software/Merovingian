@@ -67,7 +67,7 @@ public:
                                 DiscoveryCachePolicy policy = DiscoveryCachePolicy::remember_failures)
         -> ServerDiscoveryResult;
 
-    // As above for one lookup that must end by `deadline` (ADR-0894). A result that lacked time for one of its steps is
+    // As above for one lookup that must end by `deadline` (ADR-0949). A result that lacked time for one of its steps is
     // returned to this caller only, with one exception (ADR-0928): a destination found although .well-known used up its
     // seconds is stored with their number, and served to whoever would give .well-known no more. Otherwise a server
     // that drops packets on port 443 would cost every call that time. A lookup that has more seconds replaces it.

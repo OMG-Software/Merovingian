@@ -97,7 +97,7 @@ one exception to the `merovingian/` include-path rule in `src/AGENTS.md`.
    (`federation.worker.relay_threads`) serves endpoints that block on an IPC round trip.
    `federation::federation_endpoint_requires_main_relay` routes each request before a thread is
    committed, so slow relays cannot starve fast local reads. `outbound_pool` runs main's
-   `outbound_http_request` frames and nothing that waits for them (ADR-0895): a new use of that
+   `outbound_http_request` frames and nothing that waits for them (ADR-0950): a new use of that
    frame in main must be bounded in main and added to the size of the pool.
 6. **`room_sync` notifications run on `reload_pool`, never inline on the IPC dispatch thread, go through the
    `RoomReloadCoalescer` (ADR-0623), and reload through the `StoreReadGuard` (F-27, ADR-0360).** A

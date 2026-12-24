@@ -8,7 +8,7 @@
 namespace merovingian::federation
 {
 
-// The classes of queued transactions, in the order they go while none of them has waited long (ADR-0720, ADR-0891).
+// The classes of queued transactions, in the order they go while none of them has waited long (ADR-0720, ADR-0946).
 enum class DispatchTurn : std::uint8_t
 {
     proven,     // the destination answered last time

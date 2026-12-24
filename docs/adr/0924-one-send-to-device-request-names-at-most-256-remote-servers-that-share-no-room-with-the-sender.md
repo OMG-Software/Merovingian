@@ -61,7 +61,7 @@ client is told that they were sent.
 * A client with more than 256 such servers in one request must split it. The error says so. This includes servers whose
   users are invited to a shared room and have not joined.
 * The limit is for one request, so sixteen requests can still fill the queue. ADR-0621 does not prevent that: it treats
-  a destination that was never tried as a live one. ADR-0891 and ADR-0892 do, with shares of the queue for destinations
+  a destination that was never tried as a live one. ADR-0946 and ADR-0947 do, with shares of the queue for destinations
   that never answered. The finding is closed only by both parts.
 * A server that shares a room counts all the same when the request names only other users of it.
 * When the named users are in very many rooms, the limit of 100,000 rows makes servers strangers that are none. A room

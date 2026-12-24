@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// ADR-0894: how long the recoveries of missing PDU history wait for the keys of one server, and of one domain.
+// ADR-0949: how long the recoveries of missing PDU history wait for the keys of one server, and of one domain.
 
 #include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"

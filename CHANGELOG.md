@@ -72,13 +72,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 ## Security Fixes
 
 * A gap may now be filled by the retry job: at most 8 recoveries run at once, one per domain, and the PDUs of one
-  `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0894).
+  `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0949).
 * A key server holds a recovery at most 3 s and is then asked outside it; while others ask too, one sending domain has
-  at most half of the key lookups that all recoveries share (ADR-0894).
+  at most half of the key lookups that all recoveries share (ADR-0949).
 * Such a later lookup waits as long as any other for `.well-known` and again for the key, so the events of slow servers
   are kept (ADR-0941).
 * The federation worker runs the fetches of a recovery on a pool of their own, so a `/send` that waits for them cannot
-  keep them from starting (ADR-0895).
+  keep them from starting (ADR-0950).
 * Retained PDUs are retried four at a time, in turns of the sending domains; only the server that did not answer is
   paused (ADR-0896).
 * Up to 500 PDUs a room, 2,000 in all and 32 MiB are retained; at a limit the domain that holds most gives way, and the
@@ -113,7 +113,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The to-device messages of a sync are part of the memory it asks for and are written one at a time. A full queue was
   built as a tree outside that budget (ADR-0936).
 * The memory of a costly JSON body goes back to the system after the runtime lock is released, not under it (ADR-0944).
-* An event for many remote servers is parsed once when it is queued, not once for each server (ADR-0890).
+* An event for many remote servers is parsed once when it is queued, not once for each server (ADR-0945).
 * A re-sent event that another server than its own delivers no longer makes the server read the room's whole state
   (ADR-0919).
 * Sliding sync parses only the events it uses of the state of a room the user left, not the whole state.
@@ -122,13 +122,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A ban or other event that this server first fetched because another event named it now takes effect when its own
   server delivers it. It was answered as handled and did nothing (ADR-0919).
 * Thousands of invented server names can no longer stop outbound federation: places and turns are shared by registered
-  domain, and servers that never answered or fail now hold at most half of the queue (ADR-0891).
+  domain, and servers that never answered or fail now hold at most half of the queue (ADR-0946).
 * An invite that another server refuses no longer holds back messages, bans and receipts for that server. It is never
-  sent after the event that withdraws it (ADR-0890).
+  sent after the event that withdraws it (ADR-0945).
 * A server without a place in the outbound queue gets one from whoever holds the most. What was accepted for a server
-  that answers is never removed for another (ADR-0893).
+  that answers is never removed for another (ADR-0948).
 * The outbound queue is bounded in bytes, about 128 MiB by default, refuses invalid server names and remembers at most
-  16,384 idle servers (ADR-0892).
+  16,384 idle servers (ADR-0947).
 * A JSON document with more than 2^23 values is refused before memory is taken for it: a 64 MiB `send_join` answer of
   tiny values took 2.1 GB, and three joins killed a server with 4 GiB (ADR-0908).
 * JSON documents that take much memory share 896 MiB for each process. A federation request that finds no room gets 503

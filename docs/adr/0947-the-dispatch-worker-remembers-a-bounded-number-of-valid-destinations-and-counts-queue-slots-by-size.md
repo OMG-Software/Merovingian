@@ -39,7 +39,7 @@ version of every share.
 ### Negative Consequences
 
 * `outbound_queue_capacity` is now a number of slots. An event is at most 64 KiB, so most transactions still take one.
-* A name that comes back after it was forgotten starts without a backoff. It then counts as never tried (ADR-0891).
+* A name that comes back after it was forgotten starts without a backoff. It then counts as never tried (ADR-0946).
 
 ## Links
 

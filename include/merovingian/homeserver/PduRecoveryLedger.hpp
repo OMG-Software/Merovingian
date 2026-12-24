@@ -16,7 +16,7 @@ namespace merovingian::homeserver
 {
 
 // Whose missing PDU history is being fetched, how long that took before, and so for whom a recovery may start now
-// (ADR-0894). What a server has shown, and so whether it is paused, belongs to its exact name, host and port. Places,
+// (ADR-0949). What a server has shown, and so whether it is paused, belongs to its exact name, host and port. Places,
 // recoveries and seconds are limited for its account (account_of), because a name costs nothing; an account is a guess
 // at who owns a name, so it never pauses one.
 //

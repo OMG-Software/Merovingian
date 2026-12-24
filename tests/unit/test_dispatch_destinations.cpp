@@ -1,6 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
-// ADR-0892, resource-exhaustion.dispatch-destinations.records-never-removed-or-bounded. The worker kept a record of
+// ADR-0947, resource-exhaustion.dispatch-destinations.records-never-removed-or-bounded. The worker kept a record of
 // every name a transaction was ever queued for, in memory and in the database: any text of any length, for ever. A few
 // hundred 1 MB names ended the server, and ended it again at every start. A destination is now a valid server name, one
 // that never answered is forgotten with its last transaction, the rest are bounded, and the queue is bounded in bytes

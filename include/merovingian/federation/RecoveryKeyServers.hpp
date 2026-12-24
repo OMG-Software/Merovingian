@@ -15,7 +15,7 @@ namespace merovingian::federation
 {
 
 // How long the recoveries of missing PDU history have waited for the signing keys of each server, and so whether
-// another one may wait for them now (ADR-0894). Whoever writes an event chooses the server its key is asked of and the
+// another one may wait for them now (ADR-0949). Whoever writes an event chooses the server its key is asked of and the
 // key ID, so a server that does not answer would otherwise hold every recovery that meets one of its events, whoever
 // is asked for that history.
 //
