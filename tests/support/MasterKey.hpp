@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "OwnerReadOnlyFile.hpp"
 #include "TempDirectory.hpp"
 
 #include <algorithm>
 #include <atomic>
-#include <cerrno>
 #include <cstddef>
-#include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <random>
-#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <tuple>
 #include <utility>
 #include <vector>
 
 #include <sodium.h>
-#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -94,16 +91,9 @@ inline auto master_key_file() -> std::string
     auto& removed_at_exit = master_key_files_removed_at_exit();
     auto const path = temporary_directory() / filename;
     removed_at_exit.add(path);
-    auto output = std::ofstream{path, std::ios::binary};
-
     auto key = std::vector<unsigned char>(crypto_generichash_KEYBYTES);
     randombytes_buf(key.data(), key.size());
-    output.write(reinterpret_cast<char const*>(key.data()), static_cast<std::streamsize>(key.size()));
-    output.close();
-    if (::chmod(path.c_str(), S_IRUSR) != 0)
-    {
-        throw std::runtime_error("failed to chmod master key file to 0400: " + std::string(std::strerror(errno)));
-    }
+    write_owner_read_only_file(path, std::string_view{reinterpret_cast<char const*>(key.data()), key.size()});
     return path.string();
 }
 

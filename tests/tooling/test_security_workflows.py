@@ -389,6 +389,30 @@ class WorkflowStepReaderTests(unittest.TestCase):
         self.assertEqual(steps[1]["with"], {"run": "tar -czf out.tar.gz out", "usesh": "true"})
         self.assertEqual(steps[2]["run"], "plain")
 
+    def test_a_folded_block_is_not_read_as_commands(self) -> None:
+        # GIVEN a step whose folded `run: >` block has a comment line above the command. YAML joins the
+        # two lines with a space, so the shell sees one comment and runs nothing.
+        workflow = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Filter\n"
+            "        run: INDICATOR\n"
+            "          # Filter excluded results\n"
+            "          python3 scripts/filter_codeql_sarif.py codeql-results\n"
+            "        shell: bash\n"
+        )
+
+        for indicator in (">", ">-", ">+", ">2-"):
+            with self.subTest(indicator=indicator):
+                # WHEN its steps are read.
+                steps = workflow_steps(workflow.replace("INDICATOR", indicator))
+
+                # THEN the step does not hold the command, and the keys after the block are read.
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0]["run"], indicator)
+                self.assertEqual(steps[0]["shell"], "bash")
+
 
 if __name__ == "__main__":
     unittest.main()

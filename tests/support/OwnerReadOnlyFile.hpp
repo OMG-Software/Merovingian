@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <fcntl.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstring>
@@ -26,11 +28,28 @@ inline auto make_owner_read_only(std::filesystem::path const& path) -> void
     }
 }
 
-// Writes `contents` to a new file at `path` and sets mode 0400 on it, for a secret file a scenario hands to the server
+// Creates an empty file at `path` that only its owner can open, whatever the umask, so nothing written to it is ever
+// readable by another user. Throws if anything is already at `path`.
+inline auto create_owner_only_file(std::filesystem::path const& path) -> void
+{
+    auto const descriptor =
+        ::open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, S_IRUSR | S_IWUSR);
+    if (descriptor < 0)
+    {
+        throw std::runtime_error("failed to create " + path.string() + ": " + std::strerror(errno));
+    }
+    if (::close(descriptor) != 0)
+    {
+        throw std::runtime_error("failed to close " + path.string() + ": " + std::strerror(errno));
+    }
+}
+
+// Writes `contents` to a new owner-only file at `path` and then sets mode 0400 on it, for a secret file a scenario hands to the server
 // (a token file, a database URI file). Throws if the file cannot be written in full or its mode cannot be set, so a
 // test never runs against another run's leftover file or a short one (ADR-0753).
 inline auto write_owner_read_only_file(std::filesystem::path const& path, std::string_view contents) -> void
 {
+    create_owner_only_file(path);
     {
         auto output = std::ofstream{path, std::ios::binary | std::ios::trunc};
         output.write(contents.data(), static_cast<std::streamsize>(contents.size()));

@@ -961,6 +961,10 @@ namespace
         return false;
     }
     static_assert(CAP_IPC_LOCK < 32, "the capability is in the first of the two words");
+    if ((data[0].effective & (1U << CAP_IPC_LOCK)) == 0U)
+    {
+        return true; // Nothing to drop, and a host may refuse capset outright.
+    }
     data[0].effective &= ~(1U << CAP_IPC_LOCK);
     return ::syscall(SYS_capset, &header, data.data()) == 0;
 }

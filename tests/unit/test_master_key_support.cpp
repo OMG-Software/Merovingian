@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The test master key files (tests/support/MasterKey.hpp) are removed when the process that wrote them exits, and
-// never by a child forked from it.
+// never by a child forked from it. Every secret file a test writes (tests/support/OwnerReadOnlyFile.hpp) is its owner's
+// alone from the moment it exists.
 
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <filesystem>
@@ -25,9 +28,20 @@ namespace
     auto output = std::ofstream{path, std::ios::binary};
     output << "key";
     output.close();
-    REQUIRE(output.good());
-    REQUIRE(std::filesystem::exists(path));
+    auto const written = output.good() && std::filesystem::exists(path);
+    if (!written)
+    {
+        auto error = std::error_code{};
+        std::ignore = std::filesystem::remove(path, error);
+    }
+    REQUIRE(written);
     return path;
+}
+
+[[nodiscard]] auto mode_of(std::filesystem::path const& path) -> unsigned
+{
+    struct stat status = {};
+    return ::stat(path.c_str(), &status) == 0 ? static_cast<unsigned>(status.st_mode & 07777U) : 0U;
 }
 
 } // namespace
@@ -85,6 +99,41 @@ SCENARIO("A test master key file is removed when the process that wrote it exits
         {
             REQUIRE(std::filesystem::exists(path));
             REQUIRE(merovingian::tests::master_key_files_removed_at_exit().holds(path));
+        }
+    }
+}
+
+SCENARIO("A test secret file is its owner's alone before anything is written to it", "[test-support][owner-only]")
+{
+    GIVEN("a umask that leaves new files readable by every user")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-owner-only", ".key");
+        auto files = merovingian::tests::FilesRemovedByOwner{::getpid()};
+        files.add(path);
+        auto const previous = ::umask(0022);
+
+        WHEN("the file is created, before its contents are written")
+        {
+            merovingian::tests::create_owner_only_file(path);
+            std::ignore = ::umask(previous);
+
+            THEN("only its owner may open it, and it cannot be created again over the first")
+            {
+                REQUIRE(mode_of(path) == 0600U);
+                REQUIRE_THROWS(merovingian::tests::write_owner_read_only_file(path, "secret"));
+            }
+        }
+
+        WHEN("the file is written")
+        {
+            merovingian::tests::write_owner_read_only_file(path, "secret");
+            std::ignore = ::umask(previous);
+
+            THEN("it is read-only to its owner")
+            {
+                REQUIRE(mode_of(path) == 0400U);
+                REQUIRE(std::filesystem::file_size(path) == 6U);
+            }
         }
     }
 }

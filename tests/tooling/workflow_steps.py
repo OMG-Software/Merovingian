@@ -6,8 +6,8 @@ from __future__ import annotations
 
 import re
 
-# A YAML block scalar indicator (`|`, `>`, with an optional chomping indicator and indentation digit).
-BLOCK_SCALAR = re.compile(r"[|>][-+]?[1-9]?|[|>][1-9][-+]?")
+# A YAML literal block scalar indicator (`|`, with an optional chomping indicator and indentation digit).
+LITERAL_BLOCK = re.compile(r"\|[-+]?[1-9]?|\|[1-9][-+]?")
 
 
 def workflow_steps(workflow: str) -> list[dict[str, object]]:
@@ -17,9 +17,11 @@ def workflow_steps(workflow: str) -> list[dict[str, object]]:
     A deliberately small reader for this repository's workflows (no PyYAML on
     every CI image): steps are the `- ` items under a `steps:` key, comment
     lines are ignored, and values keep their text with surrounding quotes removed.
-    A block scalar (`run: |`) is read as its lines, each stripped, joined by a
+    A literal block scalar (`run: |`) is read as its lines, each stripped, joined by a
     newline, without its blank and comment lines, so a test can check a command
-    line by line.
+    line by line. A folded one (`run: >`) is not read: YAML joins its lines, so a
+    comment line in it comments out the command after it. Its value stays the
+    indicator, which matches no command.
     """
     steps: list[dict[str, object]] = []
     steps_key_indent = None  # indentation of the `steps:` key being read, if any
@@ -77,7 +79,7 @@ def workflow_steps(workflow: str) -> list[dict[str, object]]:
             target = current["with"]  # type: ignore[assignment]
         if target is None:
             continue
-        if BLOCK_SCALAR.fullmatch(value):
+        if LITERAL_BLOCK.fullmatch(value):
             target[key] = ""
             block = (target, key, indent, [])
         else:

@@ -274,6 +274,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   queries OSV for a release the wrap does not build (CASA 6.1.1).
 * The test master key files are removed when the test process that wrote them exits; every run left one or more
   0400 key files in the temporary directory.
+* A secret file a test writes is created with mode 0600 before its contents, so no other user can read a test
+  database password or master key before the mode becomes 0400.
 * Project headers are included in quotes everywhere, and a test now runs `rewrite_merovingian_includes.py --check`
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
