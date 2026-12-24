@@ -2206,13 +2206,15 @@ until the refresh).
   new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
   another check, and is not decided.
 - **A join keeps the room's protection or is refused (ADR-0942):** an event of a `send_join` answer is dropped when its
-  signature cannot be checked, for example because its sender's server is down. When that is the room's encryption, its
-  server ACL or its history visibility, the join is refused with 502 and nothing of the room is stored. Earlier releases
+  signature cannot be checked, for example because its sender's server is down, and with it what rests on that event. When
+  the room's encryption, its server ACL or its history visibility is among these, the join is refused with 502 and nothing
+  of the answer is stored. Earlier releases
   answered 200 and stored the room without the setting: clients sent plain text, and servers that the ACL denies were
   accepted. The keys of these settings are asked for with those the join depends on, so other settings cannot use up
   their time. **Residual risk:** a resident that lies can leave such a setting out of its answer; a room joined by an
-  earlier release stays without it until its user leaves and joins again; while the server of the member who made the
-  setting is down, the room cannot be joined from here; and other servers show the refused user as joined until the user
+  earlier release stays without it until its user leaves and joins again; while a server that the setting rests on is
+  down, the room cannot be joined from here. That can be the server of a member of power 0 who once invited the member who
+  made the setting, so such a member can keep this server's users from joining by taking it down; and other servers show the refused user as joined until the user
   joins or is removed.
 - **First mention (ADR-0919):** an event fetched because another event names it is an outlier, and is judged when the
   server of its sender delivers it. No other server can have it judged.
@@ -2485,7 +2487,7 @@ membership. No whole-finding or release acceptance is claimed. See proposed
     refused. The resident chooses that part, and could as well refuse; a member can do the same to the users that member
     invites, while the room stays open to everyone else. A user who may set state with an empty state key can delay
     other settings, but not the encryption, the server ACL and the history visibility (ADR-0942). A user who may make
-    one of these three can stop joins from here with a server that gives no key.
+    one of these three, or who invited such a user, can stop joins from here with a server that gives no key.
 - **Residual risk:** an attacker holding every slot of the global cap (half the pool) costs the
   pool that half for up to 10 s for a directory lookup, 30 s for media and about 7 minutes for a remote join at a time.
   With the default numbers that needs several accounts and several addresses; while it lasts, other clients' remote

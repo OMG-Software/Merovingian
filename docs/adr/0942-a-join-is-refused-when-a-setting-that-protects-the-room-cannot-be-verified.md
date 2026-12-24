@@ -23,17 +23,19 @@ history counted as `shared`. Nobody was told, and no attack was needed.
 
 ## Decision Outcome
 
-Chosen option: refuse the join. It is answered 502, the reason names the types that are missing, and nothing of the room is
+Chosen option: refuse the join. It is answered 502, the reason names the types that are missing, and nothing of the answer is
 stored. The log has one `room.join.protection_not_verified` for each, with the room, the type and the server of the member
-who set it.
+who set it. The event that failed first can be another server's; `room.join.state_event_rejected` names that one.
 
 * **Three types count** (`protecting_settings`): `m.room.encryption`, `m.room.server_acl` and `m.room.history_visibility`, each
   with an empty state key. Without one of them the room is open where its members closed it. The loss of another setting, such as
   a name or a topic, protects nothing and still does not stop a join. The create event, the power levels and the join rules
   are needed to authorise the join, so their loss refused it before.
-* **Whatever the reason.** The setting was in the `state` of the answer and is not in what the checks keep: no key, a
-  signature that does not verify, a server that the operator denies, an event the room's rules do not allow, or one that rests on
-  such an event. An honest resident lists none but the first, and to tell them apart would only add a way round the rule.
+* **Whatever the reason.** The setting was in the `state` of the answer and is not in what the checks keep. In an honest room
+  that is so when one of these cannot be verified: the setting itself, the membership of the member who made it, or what that
+  membership rests on, such as an invite or the user who authorised a restricted join. It is also so when the operator denies the
+  server of one of them, or when an event in this server's own name was signed with a key it no longer holds. The room is as
+  open without the setting in each of these cases, so none is an exception.
 * **Their keys are asked for with those of the events the join depends on**, the first turn of ADR-0927, because now it does.
   Behind the other settings, one moderator could set enough of these with keys of silent servers to use up the time, and so
   stop every join.
@@ -44,8 +46,14 @@ who set it.
 
 ### Negative Consequences
 
-* While the server of the member who made such a setting cannot be reached, nobody of this server can join the room, unless this
-  server holds the key already. If that server is gone for good, an admin of the room must make the setting again.
+* While a server that such a setting rests on cannot be reached, nobody of this server can join the room, unless this server
+  holds the key already. A failed key fetch is remembered for about a minute after the server is back.
+* When that server is gone for good, the room stays closed to this server until an admin makes the setting again whose own
+  membership can be verified. The same admin making it again does not help if it is the admin's own invite that cannot be.
+* An ordinary member who invited somebody who later made such a setting can stop joins from here by taking their own server
+  down. The room is not affected for anyone who is in it.
+* An invited user keeps the invite, and what the resident then sends for the room is parked as with any invite. Nothing else of
+  the room is stored.
 * The refusal comes after the resident has accepted the join. Until the user joins, or an admin removes them, other servers show
   the user as joined. This is so for every refusal of an answer (ADR-0369).
 * A resident that lies can leave a setting out of its answer, or give it redacted, and this server cannot tell. A user must trust

@@ -443,9 +443,9 @@ request that needs too much memory meanwhile gets `429` with `Retry-After`. Slid
 carries `membership`, `prev_content` or `transaction_id` in `unsigned`. A ban or other event that an earlier version
 rejected wrongly is repaired when another server lists it again.
 Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still quarantine or
-remove it. A room of another server can no longer be joined while the server of the member who set its encryption,
-server ACL or history visibility cannot be reached; if a room joined before the update should be encrypted and does not
-show it, leave it and join it again.
+remove it. A room of another server can no longer be joined while a server needed to verify its encryption, server ACL
+or history visibility cannot be reached (user manual, "A join refused because a setting cannot be verified"); if a room
+joined before the update should be encrypted and does not show it, leave it and join it again.
 
 # Version 1.1.2
 

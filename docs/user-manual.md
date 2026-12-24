@@ -3776,12 +3776,18 @@ each one that no longer holds.
 ### A join refused because a setting cannot be verified
 
 A user cannot join a room of another server while its encryption, its server ACL or its history visibility cannot be
-verified. This happens when the server of the member who made the setting cannot be reached. The join is answered `502` with
-the types that are missing, and the room is not stored here. The log shows `room.join.protection_not_verified` with the room,
-the type and the domain of that server in `sender_domain`.
+verified. The join is answered `502` with the types that are missing, and the room is not stored here. The log shows
+`room.join.protection_not_verified` with the room, the type and, in `sender_domain`, the server of the member who made the
+setting. `room.join.state_event_rejected` just before it shows which server's signature could not be checked.
 
-Try again when that server is back. If it is gone for good, ask an administrator of the room to send the setting again. Other
-servers can show the user as joined until the user joins, or until an administrator of the room removes the user.
+| Cause | What to do |
+|---|---|
+| That server cannot be reached now | Try again when it is back; it can take a minute more |
+| It is gone for good | Ask an administrator of the room to make the setting again. It must be one whose own membership does not rest on the server that is gone, for example through an invite from there |
+| You deny that server (`security.federation.denied_servers`, or an administrator's rule) | Decide whether to go on denying it; trying again does not help |
+| It is your own server's name, and the old signing key is lost | As when a server is gone for good |
+
+Other servers can show the user as joined until the user joins, or until an administrator of the room removes the user.
 
 Earlier releases joined such a room without the setting, and apps then showed an encrypted room as not encrypted. If a
 room that must be encrypted does not show it, do not write in it: leave the room and join it again.
