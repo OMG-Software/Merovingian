@@ -32,6 +32,9 @@
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
 #include "merovingian/federation/FederationResponse.hpp"
 #include "merovingian/federation/FederationRuntimeState.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
+#include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/RoomReadResult.hpp"
 #include "merovingian/federation/RoomReadStatus.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
@@ -4492,6 +4495,216 @@ SCENARIO("Each source IP gets its own key-resolution budget", "[federation][inbo
                 REQUIRE(resolver_calls == 3);
             }
         }
+    }
+}
+
+SCENARIO("One domain uses at most half of what recoveries may resolve while another asks too",
+         "[federation][inbound][key-resolution][pdu_recovery][security]")
+{
+    GIVEN("a server that may resolve seven unknown keys a minute without an address")
+    {
+        using merovingian::federation::RecoveryKeyScope;
+        using merovingian::federation::RecoveryKeyServers;
+        RecoveryKeyServers::process().forget();
+        merovingian::federation::RecoveryKeyQueue::process().forget();
+        auto config = runtime_config();
+        config.key_resolution_per_ip_rate = {7U, 60U};
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        auto asked = std::vector<std::string>{};
+        runtime.remote_key_resolver = [&asked](std::string_view server_name, std::string_view) {
+            asked.emplace_back(server_name);
+            return std::optional<merovingian::federation::FederationRemoteRuntime>{};
+        };
+        auto const until = RecoveryKeyScope::Clock::now() + std::chrono::hours{1};
+        // Whether a recovery from `origin` was refused the key of `server_name` for want of room.
+        auto const denied = [&runtime, until](std::string_view origin, std::string const& server_name) {
+            auto const recovery = RecoveryKeyScope{origin, until};
+            return merovingian::federation::resolve_verification_key(runtime, {}, server_name, "ed25519:a")
+                .locally_denied;
+        };
+
+        auto next_name = 0;
+        // How many of `count` lookups of names never asked before a recovery from `origin` is given.
+        auto const given = [&](std::string_view origin, int count) {
+            auto allowed = 0;
+            for (auto number = 0; number < count; ++number)
+            {
+                allowed += denied(origin, "s" + std::to_string(next_name++) + ".example") ? 0 : 1;
+            }
+            return allowed;
+        };
+        // Lets the window of the shared budget begin `seconds` earlier.
+        auto const pass = [&runtime](int seconds) {
+            REQUIRE(runtime.key_resolution_buckets.size() == 1U);
+            runtime.key_resolution_buckets.front().window_start -= std::chrono::seconds{seconds};
+        };
+
+        WHEN("servers of one domain ask, and nobody else does")
+        {
+            auto const alone = given("m1.evil.example", 4) + given("m2.evil.example", 4);
+
+            THEN("the domain may use the whole total, in every window")
+            {
+                CHECK(alone == 7);
+                CHECK(asked.size() == 7U);
+                pass(60);
+                CHECK(given("evil.example", 8) == 7);
+            }
+
+            THEN("a domain that finds nothing left has room in the next window")
+            {
+                CHECK(given("good.example", 1) == 0);
+                pass(60);
+                CHECK(given("evil.example", 8) == 3);
+                CHECK(given("good.example", 5) == 3);
+                CHECK(given("other.example", 5) == 1);
+                CHECK(asked.size() == 14U);
+            }
+        }
+
+        WHEN("another domain asked before in the same window")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+            auto const evil = given("m1.evil.example", 2) + given("m2.evil.example", 8);
+
+            THEN("the domain has half, rounded down, and the others have the rest")
+            {
+                CHECK(evil == 3);
+                CHECK(given("good.example", 5) == 2);
+                CHECK(given("other.example", 5) == 1);
+                CHECK(asked.size() == 7U);
+            }
+
+            THEN("a refused name is neither paused nor remembered as one without the key")
+            {
+                CHECK(RecoveryKeyServers::process().try_begin("s9.example", RecoveryKeyScope::Clock::now()) ==
+                      RecoveryKeyServers::Decision::ask);
+                CHECK(std::ranges::none_of(runtime.key_resolution_failures, [](auto const& failure) {
+                    return failure.origin == "s9.example";
+                }));
+            }
+        }
+
+        WHEN("another domain comes when one has used more than half")
+        {
+            REQUIRE(given("evil.example", 5) == 5);
+            REQUIRE(given("good.example", 1) == 1);
+
+            THEN("what is left is not for that one")
+            {
+                CHECK(given("evil.example", 1) == 0);
+                CHECK(given("good.example", 2) == 1);
+            }
+        }
+
+        WHEN("another domain asked, and then only one goes on")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+            pass(60);
+
+            THEN("it has half in the next window and all in the one after that")
+            {
+                CHECK(given("evil.example", 8) == 3);
+                pass(60);
+                CHECK(given("evil.example", 8) == 7);
+            }
+        }
+
+        WHEN("another domain asked, and then nobody does for a whole window")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+
+            THEN("it is forgotten, and not before")
+            {
+                auto const whole = GENERATE(false, true);
+                pass(whole ? 120 : 90);
+                CHECK(given("evil.example", 8) == (whole ? 7 : 3));
+            }
+        }
+
+        WHEN("another domain is refused because too many lookups run, or because the key server is in its pause")
+        {
+            auto const paused = GENERATE(false, true);
+            auto const recovery = RecoveryKeyScope{"good.example", until};
+            if (paused)
+            {
+                auto const now = RecoveryKeyScope::Clock::now();
+                REQUIRE(RecoveryKeyServers::process().try_begin("mute.example", now) ==
+                        RecoveryKeyServers::Decision::ask);
+                RecoveryKeyServers::process().finish("mute.example", RecoveryKeyServers::Outcome::timed_out,
+                                                     std::chrono::seconds{3}, now);
+            }
+            runtime.config.key_resolution_max_in_flight = paused ? 16U : 0U;
+            REQUIRE_FALSE(
+                merovingian::federation::resolve_verification_key(runtime, {}, "mute.example", "ed25519:a").key);
+            REQUIRE(asked.empty());
+            runtime.config.key_resolution_max_in_flight = 16U;
+
+            THEN("it has asked all the same")
+            {
+                CHECK(given("evil.example", 8) == 3);
+            }
+        }
+
+        WHEN("very many domains are refused")
+        {
+            REQUIRE(given("evil.example", 7) == 7);
+            for (auto number = 0; number < 1000; ++number)
+            {
+                REQUIRE(given("m" + std::to_string(number) + ".example", 1) == 0);
+            }
+
+            THEN("none of them is remembered by name")
+            {
+                auto const& bucket = runtime.key_resolution_buckets.front();
+                CHECK(bucket.by_deliverer.size() == 1U);
+                CHECK(bucket.askers.first == "evil.example");
+                CHECK(bucket.askers.several);
+            }
+        }
+
+        WHEN("one domain delivers the same name without a key again and again")
+        {
+            auto any_denied = false;
+            for (auto count = 0; count < 10; ++count)
+            {
+                any_denied = std::invoke(denied, "honest.example", "gone.example") || any_denied;
+            }
+
+            THEN("it is asked once, and the others count for nothing")
+            {
+                CHECK(asked.size() == 1U);
+                CHECK_FALSE(any_denied);
+            }
+        }
+
+        WHEN("lookups are made outside any recovery")
+        {
+            for (auto number = 0; number < 10; ++number)
+            {
+                std::ignore = merovingian::federation::resolve_verification_key(
+                    runtime, {}, "s" + std::to_string(number) + ".example", "ed25519:a");
+            }
+
+            THEN("they have the whole total, as before")
+            {
+                CHECK(asked.size() == 7U);
+            }
+        }
+
+        WHEN("the total is one, and another domain used it in the window before")
+        {
+            runtime.config.key_resolution_per_ip_rate = {1U, 60U};
+            REQUIRE(given("other.example", 1) == 1);
+            pass(60);
+
+            THEN("one domain may still use it")
+            {
+                CHECK(given("good.example", 2) == 1);
+            }
+        }
+        RecoveryKeyServers::process().forget();
+        merovingian::federation::RecoveryKeyQueue::process().forget();
     }
 }
 

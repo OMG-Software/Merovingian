@@ -249,10 +249,13 @@ inline constexpr auto max_statement_capture_capacity = std::size_t{65536U};
 
 // Bounds on the retained set (R03, ADR-0165). A remote server chooses what
 // reaches this table, so each limit is fixed rather than configurable and a
-// PDU that would exceed one is not retained.
-inline constexpr std::size_t max_deferred_pdus_per_room = 100U;
-inline constexpr std::size_t max_deferred_pdus_total = 1000U;
-inline constexpr std::size_t max_deferred_pdu_json_bytes = std::size_t{16U} * 1024U * 1024U;
+// PDU that would exceed one is not retained. A room has more rows than most
+// rooms have servers, because each of them can have a PDU here at the same time
+// (one event that reached us late gives every server behind it a gap) and none
+// of these may push out another (ADR-0896).
+inline constexpr std::size_t max_deferred_pdus_per_room = 500U;
+inline constexpr std::size_t max_deferred_pdus_total = 2000U;
+inline constexpr std::size_t max_deferred_pdu_json_bytes = std::size_t{32U} * 1024U * 1024U;
 // A retained PDU is dropped once it is this old, or after this many retries
 // that did not place it, whichever comes first.
 inline constexpr std::chrono::hours max_deferred_pdu_age{24};

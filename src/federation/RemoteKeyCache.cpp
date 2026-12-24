@@ -14,12 +14,15 @@
 #include "merovingian/events/EventSigner.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
 #include "merovingian/federation/KeyMirrorRefresh.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
+#include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/RemoteKeyFetchResult.hpp"
 #include "merovingian/federation/RemoteKeyResponse.hpp"
 #include "merovingian/federation/RemoteOldVerifyKey.hpp"
 #include "merovingian/federation/RemoteVerifyKey.hpp"
 #include "merovingian/federation/Security.hpp"
 #include "merovingian/federation/ServerDiscovery.hpp"
+#include "merovingian/federation/TimeLimitedDiscoveryNetwork.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -28,6 +31,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -469,6 +473,12 @@ auto cache_remote_server_keys(database::PersistentStore& store, RemoteKeyRespons
 auto find_cached_remote_key(database::PersistentStore const& store, std::string_view server_name,
                             std::string_view key_id) -> std::optional<FederationKeyRecord>
 {
+    // A recovery of missing PDU history may wait for a server whose key is stored whatever its neighbours have used
+    // (ADR-0894), also when it is another key of that server, or too old.
+    if (RecoveryKeyScope::made_for_recovery() && !database::snapshot_server_signing_keys_of(store, server_name).empty())
+    {
+        RecoveryKeyServers::process().has_key(server_name, RecoveryKeyServers::Clock::now());
+    }
     auto const persistent = database::find_server_signing_key(store, server_name, key_id);
     if (!persistent.has_value())
     {
@@ -631,15 +641,36 @@ namespace
         return record;
     }
 
+    // Fetches the keys of a server from the destination its discovery found.
+    using FetchDiscoveredKeysFn = std::function<RemoteKeyFetchResult(http::OutboundClient&, std::string_view,
+                                                                     std::uint32_t, ServerDiscoveryResult const&)>;
+
+    // The time from now to `deadline` in the whole seconds the HTTP client counts in, rounded up.
+    [[nodiscard]] auto seconds_until(std::chrono::steady_clock::time_point deadline) -> std::uint32_t
+    {
+        auto const left = std::chrono::ceil<std::chrono::seconds>(deadline - std::chrono::steady_clock::now()).count();
+        return static_cast<std::uint32_t>(std::max<std::int64_t>(left, 0));
+    }
+
+    // The time a lookup with a deadline gives the .well-known request, at most `timeout_seconds`.
+    [[nodiscard]] auto well_known_seconds(std::uint32_t timeout_seconds,
+                                          std::chrono::steady_clock::time_point deadline) -> std::uint32_t
+    {
+        return std::min({timeout_seconds, seconds_until(deadline),
+                         static_cast<std::uint32_t>(RecoveryKeyScope::well_known_wait().count())});
+    }
+
     // Shared body of the remote-key resolver. `discover` resolves a server
     // name to a destination (raw `discover_server` or a TTL cache) and
-    // `fetch_keys` performs the outbound GET /_matrix/key/v2/server using the
-    // same discovery strategy. Both callables are copied into the returned
+    // `fetch_keys` performs the outbound GET /_matrix/key/v2/server at that
+    // destination. A lookup made for a recovery of missing PDU history, or in
+    // its place, ends at RecoveryKeyScope::lookup_deadline, which `discover`
+    // observes as well (ADR-0894). Both callables are copied into the returned
     // resolver; they capture the underlying network/cache by pointer, which
     // must outlive the resolver (the runtime owns both).
     [[nodiscard]] auto make_resolver_impl(database::PersistentStore& store, http::OutboundClient& client,
                                           std::uint32_t timeout_seconds, RemoteKeyClock clock,
-                                          RemoteKeyDiscoverFn discover, RemoteKeyFetchFn fetch_keys,
+                                          RemoteKeyDiscoverFn discover, FetchDiscoveredKeysFn fetch_keys,
                                           std::string own_server_name, KeyMirrorRefresh mirror_refresh)
         -> RemoteKeyResolver
     {
@@ -703,7 +734,16 @@ namespace
                 });
                 return build_remote_runtime(server_name, std::move(*cached_key), discovery);
             }
-            auto const fetched = fetch_keys(client, server_name, timeout_seconds);
+            auto const fetched = std::invoke([&]() -> RemoteKeyFetchResult {
+                auto const deadline = RecoveryKeyScope::lookup_deadline();
+                auto const seconds =
+                    deadline.has_value() ? std::min(timeout_seconds, seconds_until(*deadline)) : timeout_seconds;
+                if (deadline.has_value() && seconds == 0U)
+                {
+                    return {false, {}, "the recovery has no time left for this server"};
+                }
+                return fetch_keys(client, server_name, seconds, discovery);
+            });
             if (!fetched.ok)
             {
                 log_resolver("key_fetch_failed", {
@@ -713,6 +753,7 @@ namespace
             }
             if (fetched.ok)
             {
+                RecoveryKeyServers::process().answered(server_name, RecoveryKeyServers::Clock::now());
                 log_resolver("key_fetch_accepted",
                              {
                                  {"server_name", std::string{server_name},                            false},
@@ -780,12 +821,14 @@ auto make_persistent_remote_key_resolver(database::PersistentStore& store, http:
     return make_resolver_impl(
         store, client, timeout_seconds, std::move(clock),
         [&network](std::string_view sn, std::uint32_t ts) {
+            if (auto const deadline = RecoveryKeyScope::lookup_deadline(); deadline.has_value())
+            {
+                auto limited = TimeLimitedDiscoveryNetwork{network, *deadline};
+                return discover_server(sn, limited, well_known_seconds(ts, *deadline));
+            }
             return discover_server(sn, network, ts);
         },
-        [&network](http::OutboundClient& c, std::string_view sn, std::uint32_t ts) {
-            return fetch_remote_server_keys(c, network, sn, ts);
-        },
-        std::string{own_server_name}, mirror_refresh);
+        fetch_with_discovery, std::string{own_server_name}, mirror_refresh);
 }
 
 auto make_persistent_remote_key_resolver(database::PersistentStore& store, http::OutboundClient& client,
@@ -794,18 +837,19 @@ auto make_persistent_remote_key_resolver(database::PersistentStore& store, http:
                                          KeyMirrorRefresh mirror_refresh) -> RemoteKeyResolver
 {
     auto clock = now_ms ? std::move(now_ms) : RemoteKeyClock{default_wall_clock_ms};
-    // Both the resolver's own discovery lookup and the fetch's internal lookup
-    // go through the cache, so a cache hit skips the .well-known + SRV + DNS
-    // cascade entirely and a miss pays it once for both.
+    // The fetch uses the destination the resolver's own discovery found, so a
+    // cache hit skips the .well-known + SRV + DNS cascade entirely and a miss
+    // pays it once for both.
     return make_resolver_impl(
         store, client, timeout_seconds, std::move(clock),
         [&discovery](std::string_view sn, std::uint32_t ts) {
+            if (auto const deadline = RecoveryKeyScope::lookup_deadline(); deadline.has_value())
+            {
+                return discovery.discover_until(sn, well_known_seconds(ts, *deadline), *deadline);
+            }
             return discovery.discover(sn, ts);
         },
-        [&discovery](http::OutboundClient& c, std::string_view sn, std::uint32_t ts) {
-            return fetch_remote_server_keys(c, discovery, sn, ts);
-        },
-        std::string{own_server_name}, mirror_refresh);
+        fetch_with_discovery, std::string{own_server_name}, mirror_refresh);
 }
 
 auto make_remote_key_resolver(database::PersistentStore& store, http::OutboundClient& client,
@@ -814,8 +858,13 @@ auto make_remote_key_resolver(database::PersistentStore& store, http::OutboundCl
                               KeyMirrorRefresh mirror_refresh) -> RemoteKeyResolver
 {
     auto clock = now_ms ? std::move(now_ms) : RemoteKeyClock{default_wall_clock_ms};
-    return make_resolver_impl(store, client, timeout_seconds, std::move(clock), std::move(discover),
-                              std::move(fetch_keys), std::string{own_server_name}, mirror_refresh);
+    return make_resolver_impl(
+        store, client, timeout_seconds, std::move(clock), std::move(discover),
+        [fetch_keys = std::move(fetch_keys)](http::OutboundClient& c, std::string_view sn, std::uint32_t ts,
+                                             ServerDiscoveryResult const& /*discovery*/) {
+            return fetch_keys(c, sn, ts);
+        },
+        std::string{own_server_name}, mirror_refresh);
 }
 
 } // namespace merovingian::federation

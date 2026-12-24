@@ -85,6 +85,8 @@
 #include "merovingian/homeserver/MediaService.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/OperatorAdmin.hpp"
+#include "merovingian/homeserver/PduRecoveryPermit.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PublicRooms.hpp"
 #include "merovingian/homeserver/PublishedStreamOrdering.hpp"
@@ -5324,7 +5326,8 @@ namespace
     // Preserve transient local key denial separately from an unresolved gap.
     [[nodiscard]] auto backfill_missing_pdu_references(HomeserverRuntime& runtime, std::string_view room_id,
                                                        federation::InboundPduEnvelope const& envelope,
-                                                       rooms::RoomVersionPolicy const& policy) -> BackfillResult
+                                                       rooms::RoomVersionPolicy const& policy,
+                                                       std::chrono::steady_clock::time_point deadline) -> BackfillResult
     {
         auto const stripe = std::hash<std::string>{}(std::string{room_id}) % room_mutex_stripe_count;
         auto collect = [&]() {
@@ -5341,8 +5344,7 @@ namespace
         auto outbound_calls = std::size_t{0U};
         auto snapshot_calls = std::size_t{0U};
         auto const& limits = runtime.federation.config.backfill;
-        auto const timeout = std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds};
-        auto budget = BackfillBudget{0U, limits.max_total_outbound_calls, std::chrono::steady_clock::now() + timeout};
+        auto budget = BackfillBudget{0U, limits.max_total_outbound_calls, deadline};
         auto stored_any = false;
         auto returned_invalid_event = false;
         auto held = HeldPdus{};
@@ -5506,6 +5508,13 @@ namespace
 
 namespace
 {
+
+    // When a request that starts now stops fetching missing history for its PDUs (ADR-0894).
+    [[nodiscard]] auto pdu_recovery_deadline(HomeserverRuntime const& runtime) -> std::chrono::steady_clock::time_point
+    {
+        return std::chrono::steady_clock::now() +
+               std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds};
+    }
 
     // What this store holds under an inbound PDU's event ID. `runtime.mutex` must be held.
     enum class StoredCopy : std::uint8_t
@@ -5966,11 +5975,29 @@ namespace
                 ScopedStripeReacquire(ScopedStripeReacquire const&) = delete;
                 auto operator=(ScopedStripeReacquire const&) -> ScopedStripeReacquire& = delete;
             };
+            // ADR-0894: a recovery holds a thread of every pool on its way for as long as the sending server
+            // likes, so it needs a permit, and nothing waits for one: without it the PDU is kept and the
+            // transaction goes on. Nothing was asked for yet, so the retry job is told to try at once.
+            auto permit = PduRecoveryPermit::try_acquire(
+                envelope.origin, runtime.config.federation_worker().relay_threads,
+                std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds});
+            if (!permit.has_value())
+            {
+                auto kept = defer_unresolved("missing PDU references; no recovery may start now");
+                if (kept.status == federation::PduIngestionStatus::deferred && runtime.deferred_pdu_retry_wake)
+                {
+                    runtime.deferred_pdu_retry_wake();
+                }
+                return kept;
+            }
             // Restore stripe BEFORE global on scope exit, matching the
             // ingestion lock order even when the backfill call throws.
             auto const global_released = RuntimeLockRelease{global_guard};
             auto const stripe_released = ScopedStripeReacquire{stripe_guard};
-            auto const backfill = backfill_missing_pdu_references(runtime, room_id, envelope, *room_policy);
+            auto const backfill =
+                backfill_missing_pdu_references(runtime, room_id, envelope, *room_policy, permit->deadline());
+            // The recovery has ended: its place is free before this thread waits for the locks.
+            permit.reset();
             if (backfill.locally_denied)
             {
                 return {federation::PduIngestionStatus::main_overloaded, "backfill key-resolution admission deferred"};
@@ -6766,6 +6793,8 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
             // runtime.mutex: its providers take the lock themselves, and its PDU sink, ingest_pdu_event, refuses a
             // caller that holds it (ADR-0848). Nothing read under the lock above is used after the call.
             auto const released = RuntimeLockRelease{guard};
+            auto const recovery_scope =
+                PduRecoveryScope{PduRecoveryScope::Work::inbound_request, pdu_recovery_deadline(runtime)};
             return federation::handle_inbound_federation_request(runtime.federation, *signed_request);
         }();
         log_diagnostic("federation.dispatched",
@@ -7259,6 +7288,10 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     // The federation core protects its own bookkeeping, and production
     // callbacks re-enter HomeserverRuntime with narrower locks. Holding the
     // global runtime mutex here would serialize whole /send transactions.
+    // ADR-0894: the PDUs of one transaction share one time for fetching missing history. In a federation worker the
+    // PDU sink sends main what is left of it with each PDU.
+    auto const recovery_scope =
+        PduRecoveryScope{PduRecoveryScope::Work::inbound_request, pdu_recovery_deadline(runtime)};
     auto const federation_response =
         federation::handle_inbound_federation_request(runtime.federation, *signed_request_opt);
     auto response_headers = std::vector<std::pair<std::string, std::string>>{};

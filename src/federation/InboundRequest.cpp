@@ -43,10 +43,12 @@
 #include "merovingian/federation/FederationTransaction.hpp"
 #include "merovingian/federation/InboundSignatureVerification.hpp"
 #include "merovingian/federation/KeyQuery.hpp"
+#include "merovingian/federation/KeyResolutionAskers.hpp"
 #include "merovingian/federation/KeyResolutionBucket.hpp"
 #include "merovingian/federation/KeyResolutionFailure.hpp"
 #include "merovingian/federation/MembershipEventTemplate.hpp"
 #include "merovingian/federation/PublicRoomsRefusal.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/federation/VerificationKeyResolution.hpp"
 #include "merovingian/federation/VerifiedFederationIdentity.hpp"
@@ -387,6 +389,59 @@ namespace
         return runtime.remote_key_cache_probe && runtime.remote_key_cache_probe(origin, key_id);
     }
 
+    // The key-resolution bucket of `source`, in the window that is open at `now`. Caller holds the guard.
+    [[nodiscard]] auto open_key_resolution_bucket(FederationRuntimeState& runtime, std::string_view source,
+                                                  std::chrono::steady_clock::time_point now) -> KeyResolutionBucket&
+    {
+        // An empty source (tests, and paths that never reach the network) all
+        // share one bucket rather than bypassing the budget entirely.
+        auto const key = source.empty() ? std::string_view{"<unknown>"} : source;
+        auto iterator = std::ranges::find_if(runtime.key_resolution_buckets, [key](KeyResolutionBucket const& bucket) {
+            return bucket.source == key;
+        });
+        if (iterator == runtime.key_resolution_buckets.end())
+        {
+            if (runtime.key_resolution_buckets.size() >= runtime.config.key_resolution_cache_entries)
+            {
+                runtime.key_resolution_buckets.pop_front();
+            }
+            runtime.key_resolution_buckets.push_back(KeyResolutionBucket{std::string{key}, 0U, now});
+            iterator = std::prev(runtime.key_resolution_buckets.end());
+        }
+        auto const window = std::chrono::seconds{runtime.config.key_resolution_per_ip_rate.window_seconds};
+        if (iterator->window_start == std::chrono::steady_clock::time_point{} || now - iterator->window_start >= window)
+        {
+            // A window starts with its first request, so one that began longer ago is not the one directly before.
+            auto const directly_before = now - iterator->window_start < 2 * window;
+            auto const ended = std::exchange(iterator->askers, {});
+            iterator->askers_before = directly_before ? ended : KeyResolutionAskers{};
+            iterator->resolutions_seen = 0U;
+            iterator->by_deliverer.clear();
+            iterator->window_start = now;
+        }
+        return *iterator;
+    }
+
+    // The domain that delivers the history for whose recovery this thread needs a key (ADR-0894); empty for any other
+    // lookup.
+    [[nodiscard]] auto delivering_domain_of(std::string_view source) -> std::string
+    {
+        return source.empty() ? RecoveryKeyScope::delivering_domain() : std::string{};
+    }
+
+    // Remembers that a recovery asks for a key, before anything can refuse it: a domain that finds nothing left, or a
+    // key server in its pause, is still one that the others must leave room for (ADR-0894).
+    auto note_recovery_asks_for_key(FederationRuntimeState& runtime, std::string_view source) -> void
+    {
+        auto const deliverer = delivering_domain_of(source);
+        if (deliverer.empty() || !http::rate_limit_policy_is_valid(runtime.config.key_resolution_per_ip_rate))
+        {
+            return;
+        }
+        auto guard = federation_guard(runtime);
+        open_key_resolution_bucket(runtime, source, std::chrono::steady_clock::now()).askers.add(deliverer);
+    }
+
     // Budgets a pre-authentication remote-key resolution. Reserves an in-flight
     // slot on success; the caller must release it.
     [[nodiscard]] auto admit_key_resolution(FederationRuntimeState& runtime, std::string_view source,
@@ -431,32 +486,27 @@ namespace
             return {false, "too many key resolutions in flight", KeyResolutionFailureKind::local_resource_denial};
         }
 
-        // An empty source (tests, and paths that never reach the network) all
-        // share one bucket rather than bypassing the budget entirely.
-        auto const key = source.empty() ? std::string_view{"<unknown>"} : source;
-        auto iterator = std::ranges::find_if(runtime.key_resolution_buckets, [key](KeyResolutionBucket const& bucket) {
-            return bucket.source == key;
-        });
-        if (iterator == runtime.key_resolution_buckets.end())
-        {
-            if (runtime.key_resolution_buckets.size() >= runtime.config.key_resolution_cache_entries)
-            {
-                runtime.key_resolution_buckets.pop_front();
-            }
-            runtime.key_resolution_buckets.push_back(KeyResolutionBucket{std::string{key}, 0U, now});
-            iterator = std::prev(runtime.key_resolution_buckets.end());
-        }
-        if (iterator->window_start == std::chrono::steady_clock::time_point{} ||
-            now - iterator->window_start >= std::chrono::seconds{policy.window_seconds})
-        {
-            iterator->resolutions_seen = 0U;
-            iterator->window_start = now;
-        }
-        if (iterator->resolutions_seen >= policy.max_requests)
+        auto& bucket = open_key_resolution_bucket(runtime, source, now);
+        if (bucket.resolutions_seen >= policy.max_requests)
         {
             return {false, "key resolution rate exceeded for source", KeyResolutionFailureKind::local_resource_denial};
         }
-        ++iterator->resolutions_seen;
+        // ADR-0894: all recoveries share the bucket without a source. While another domain asks for lookups too, one
+        // that delivers events of ever new names may use up half of it at most, so that the other still finds room. A
+        // domain that is alone has all of it: nobody gains from what it is refused.
+        if (auto const deliverer = delivering_domain_of(source); !deliverer.empty())
+        {
+            auto const contested = bucket.askers.other_than(deliverer) || bucket.askers_before.other_than(deliverer);
+            auto const share = std::max(policy.max_requests / 2U, 1U);
+            auto& used = bucket.by_deliverer[deliverer];
+            if (contested && used >= share)
+            {
+                return {false, "key resolution rate exceeded for the delivering domain",
+                        KeyResolutionFailureKind::local_resource_denial};
+            }
+            ++used;
+        }
+        ++bucket.resolutions_seen;
         ++runtime.key_resolutions_in_flight;
         return {true, {}};
     }
@@ -533,6 +583,14 @@ namespace
         {
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
+        note_recovery_asks_for_key(runtime, source);
+        // Before the admission, whose budget all recoveries share: one that may not wait for this server must not
+        // use up what the others need (ADR-0894).
+        auto lookup = RecoveryKeyScope::Lookup{server_name, key_id};
+        if (lookup.refused())
+        {
+            return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
+        }
         auto const admission = admit_key_resolution(runtime, source, server_name, key_id);
         if (!admission.allowed)
         {
@@ -540,9 +598,13 @@ namespace
         }
         auto const slot = KeyResolutionSlot{runtime};
         auto resolved = runtime.remote_key_resolver(server_name, key_id);
+        auto const ran_out_of_time = lookup.ended(resolved.has_value());
         if (!resolved.has_value())
         {
-            remember_key_resolution_failure(runtime, server_name, key_id, std::chrono::steady_clock::now());
+            if (!ran_out_of_time)
+            {
+                remember_key_resolution_failure(runtime, server_name, key_id, std::chrono::steady_clock::now());
+            }
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
         return {std::move(resolved->signing_key)};

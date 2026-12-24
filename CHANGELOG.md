@@ -71,6 +71,16 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A gap may now be filled by the retry job: at most 8 recoveries run at once, one per domain, and the PDUs of one
+  `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0894).
+* A key server holds a recovery at most 3 s and is then asked outside it; while others ask too, one sending domain has
+  at most half of the key lookups that all recoveries share (ADR-0894).
+* The federation worker runs the fetches of a recovery on a pool of their own, so a `/send` that waits for them cannot
+  keep them from starting (ADR-0895).
+* Retained PDUs are retried four at a time, in turns of the sending domains; only the server that did not answer is
+  paused (ADR-0896).
+* Up to 500 PDUs a room, 2,000 in all and 32 MiB are retained; at a limit the domain that holds most gives way, and the
+  server of an event's sender takes it over from another (ADR-0896).
 * The server and the federation worker no longer keep the memory of large documents that they have read. On glibc that
   could be more than 1 GiB on a server with four processors, outside every limit (ADR-0911).
 * A join over federation holds its place in the limit on calls to other servers to its end, and has one deadline. One

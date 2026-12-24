@@ -2206,22 +2206,37 @@ until the refresh).
   every returned event passes its own checks, but a malicious origin can still
   omit events it is entitled to omit; state resolution against other forks is
   the same residual risk every conformant server accepts.
-- **Retained unresolved PDUs (R03, ADR-0165):** a PDU still unresolved after
-  phase C is kept in `deferred_pdus` and retried instead of being lost. A row is
-  written only by `ingest_pdu_event`, after the sender's signature was verified
-  and for a room this server has current interest in, so a hostile peer cannot
-  plant an unsigned or uninvited event; a retry re-enters ingestion and gets
-  every check again (hash, `auth_events`, state before, current state), so
-  retention confers nothing. The new surface is the table itself: a peer with a
-  valid key can fill a room's 100 slots (1000 overall, 16 MiB of JSON) with PDUs
-  it never lets resolve. The bounds cap the memory, expiry (24 hours or 10
-  retries) frees it, a full set falls back to telling the sender the PDU was not
-  kept, and each retry is itself bounded by the backfill budgets. Residual: until
-  those rows expire the room cannot retain further unresolved PDUs, and a legitimate
-  sender then sees a per-PDU error for them. Waking the retained PDUs of a room after
-  each stored PDU is a lookup in an in-memory index of the events each row is missing
-  (F-18, ADR-0326), so the lock-held cost no longer grows with the bytes a peer
-  retains; it once searched every retained row's JSON as text.
+- **Retained unresolved PDUs (R03, ADR-0165, ADR-0896):** a PDU still unresolved after phase C is kept in
+  `deferred_pdus` and retried instead of being lost. A row is written only by `ingest_pdu_event`, after the sender's
+  signature was verified and for a room this server has current interest in, so a hostile peer cannot plant an unsigned
+  or uninvited event; a retry re-enters ingestion and gets every check again (hash, `auth_events`, state before, current
+  state), so retention confers nothing. The table holds at most 500 PDUs of one room, 2,000 in all and 32 MiB of JSON,
+  and a row expires after 24 hours or 10 retries. At a limit the domain that holds most gives way to one that holds
+  less. A domain's only PDU gives way to none but a server that is known to answer, and what such a domain holds counts
+  an eighth. The job runs four retries at once, in turns of the sending domains, and pauses only the server that did not
+  answer. The server of an event's own sender takes over a PDU that another server sent first. Waking the retained PDUs
+  of a room after each stored PDU is a lookup in an in-memory index of the events each row is missing (F-18, ADR-0326),
+  so the lock-held cost does not grow with the bytes a peer retains. **Residual risk:** 500 domains with one PDU each
+  fill a room, and 2,000 the table. A server that is not known to answer is then refused a further PDU with an error
+  until a row is placed or dropped. No accepted PDU is lost to this.
+- **Recoveries of missing PDU history (ADR-0894, ADR-0895):** a recovery holds a thread for up to
+  `security.federation.backfill.timeout`. A quarter of `federation.worker.relay_threads`, at most 8, run at once for
+  requests and 4 for the retry job, one per registered domain; all servers named by an address share one place. Domains
+  that have not answered lately hold at most half of the places. The PDUs of one transaction share one
+  `backfill.timeout`, and nothing waits for a place: the PDU is retained. The time a worker reports as used can only
+  shorten it. The worker runs the fetches on a pool that no request waits in. **Residual risk:** the first gap of a
+  server not asked before can wait for the turns of unknown domains (measured: up to 85 s with 100 silent domains).
+  A silent server delays the others of its domain, and a server stop waits for the recoveries that run.
+- **Key servers that do not answer, met during a recovery (ADR-0894):** a lookup takes at most 3 s. A server that timed
+  out is not asked again for 1 minute, doubling to 1 hour. The names of one domain that have never given a key cost all
+  recoveries at most 15 s lately. A lookup that a recovery may not wait for is made outside it, by four threads, from a
+  bounded queue that takes turns between domains; the wait is not held against the server that delivered the event.
+  While another delivering domain asks too, in the same window or the one directly before it, one uses at most half of
+  the `key_resolution_*` budget that all recoveries share; alone it may use all of it. **Residual risk:** two or more
+  hostile domains can still use up that budget. While they do, a recovery does not place an event whose key is not
+  stored; gaps that need no new key are still filled. One hostile domain that is alone can have the first try of an
+  honest server refused, as before this limit. In a measurement all such events were placed in the end, the slowest
+  after 506 s.
 
 ### Worker EDU origin substitution (audit FED-12; review/combined pending)
 
@@ -2623,7 +2638,10 @@ Presence disclosure is restricted to current joined peers. Invite, departed, ban
 
 Normal client/federation admission, cache sizes, recovery, push and application-service budgets can be tuned within validated finite ranges. Increasing them trades memory, threads and remote-call work for headroom; no user-count capacity is implied. Larger state-ID lists still use shared per-PDU total calls/deadline, and signature/hash/authorization checks remain mandatory. Requests admitted by HTTP must fit the derived IPC request budget even when the join-response cap is smaller. Both processes derive the same frame ceiling at startup.
 
-Fixed authentication, cryptographic, parser/decoder and sandbox boundaries remain in place. Ordinary PDUs whose missing history cannot be recovered are currently neither applied nor durably retained: larger budgets reduce one failure cause but do not substitute for a persistent retry design. See [operator budgets](user-manual.md#operational-budgets) and [ADR-0109](adr/0109-configure-operational-budgets-with-shared-recovery-bounds.md).
+Fixed authentication, cryptographic, parser/decoder and sandbox boundaries remain in place. An ordinary PDU whose
+missing history cannot be recovered is retained and retried within fixed limits (ADR-0165, ADR-0896). See [operator
+budgets](user-manual.md#operational-budgets) and
+[ADR-0109](adr/0109-configure-operational-budgets-with-shared-recovery-bounds.md).
 
 ### A peer could reset a local user's unread state (0.12.30)
 

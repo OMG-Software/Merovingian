@@ -36,6 +36,9 @@ struct TestOnlyForcedOutboundResolution final
     std::uint16_t resolved_port{8448U};
     std::vector<std::string> pinned_addresses{};
     std::string trusted_ca_pem{};
+    // Discover the destination as in production first, and only then connect to the place above: for a test of what the
+    // discovery cache learns from the answer.
+    bool after_discovery{false};
 };
 
 } // namespace merovingian::homeserver

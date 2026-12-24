@@ -102,7 +102,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    the fetch counts against `key_resolution_max_in_flight` and the server/key failure cache
    (FED-10). Inbound and relay verification refuse over budget (`resolve_verification_key`);
    `/send_join` state verification waits for a slot instead (`resolve_join_state_key`,
-   ADR-0155), because refusing there drops member events.
+   ADR-0155), because refusing there drops member events. A lookup during a recovery of missing PDU
+   history is bounded by `RecoveryKeyScope` (3 s, and `RecoveryKeyServers` remembers who did not
+   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0894).
 
 4. **Run authorization rules** (`events/Authorization.hpp`) before persisting any inbound PDU.
 
@@ -210,8 +212,8 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    (`missing_prev_state`) gets an `error` entry, because nothing will retry it. A row is
    written only by `ingest_pdu_event`, after the sender's signature was verified; the retry
    job re-enters there, so never add a path that writes `deferred_pdus` before
-   verification. The set is bounded (100 per room, 1000, 16 MiB; 24 hours, 10 retries):
-   keep every new write behind `upsert_deferred_pdu`.
+   verification. The set is bounded (500 per room, 2000, 32 MiB; 24 hours, 10 retries;
+   ADR-0896): keep every new write behind `upsert_deferred_pdu`.
 
 12. **Each outbound destination holds a bounded share of the dispatch queue (ADR-0177).**
    `DispatchWorker::enqueue` refuses a transaction once its destination holds
@@ -390,6 +392,11 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0891) |
 | `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without a lock (ADR-0890) |
 | `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0893) |
+| `RecoveryKeyScope.cpp` | Bounds the key lookups of the recovery that runs on this thread, and adds up what it waited for servers of other domains (ADR-0894) |
+| `RecoveryKeyServers.cpp` | Which key servers recoveries leave alone for a while; in memory, bounded (ADR-0894) |
+| `RecoveryKeyQueue.cpp` | The names that recoveries may not wait for, each looked up once outside them; fair turns, bounded (ADR-0894) |
+| `TimeLimitedDiscoveryNetwork.cpp` | A discovery that starts no step after a deadline; it says whether every step had its time, and how long `.well-known` was waited for in vain (ADR-0928) |
+| `KeyResolutionAskers.hpp` | Whether more than one delivering domain asked for a key lookup in a window; bounded (ADR-0894) |
 | `ServerDiscovery.cpp` | Resolves `server_name` → host:port per SS API §Resolving Server Names |
 | `RemoteKeyCache.cpp` | Caches remote server signing keys with validity TTL |
 | `ThirdPartyInvite.cpp` | Parsers for `exchange_third_party_invite` and `3pid/onbind` bodies and the outbound exchange body (ADR-0484) |

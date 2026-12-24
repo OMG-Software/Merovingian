@@ -55,11 +55,13 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/events/EventSigner.hpp"
+#include "merovingian/federation/CachedServerDiscovery.hpp"
 #include "merovingian/federation/FederationKeyRecord.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/federation/InviteRoomState.hpp"
+#include "merovingian/federation/OutboundTransactionSupport.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/ResolvedAddressSet.hpp"
@@ -75,6 +77,7 @@
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/OutboundSlotShare.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/RemoteAlias.hpp"
 #include "merovingian/homeserver/RemoteAliasLookup.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
@@ -155,9 +158,10 @@ auto run_resident_server(merovingian::net::TcpAcceptor& acceptor,
                          merovingian::homeserver::TlsServerContext& tls_context, std::string const& make_join_response,
                          std::string const& send_join_response, std::vector<std::string>& captured_requests,
                          std::function<void(std::string const&)> const& before_send = {},
-                         std::function<std::string(std::string const&)> const& send_response_for = {})
+                         std::function<std::string(std::string const&)> const& send_response_for = {},
+                         int connections = 2)
 {
-    for (auto request_index = 0; request_index < 2; ++request_index)
+    for (auto request_index = 0; request_index < connections; ++request_index)
     {
         auto const client_fd = accept_loopback(acceptor, 5000);
         if (client_fd < 0)
@@ -5290,6 +5294,7 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
         auto parked = std::vector<std::string>{};
         auto applied = std::vector<std::string>{};
         auto released_early = false;
+        auto recovery_time_left = std::optional<std::chrono::steady_clock::duration>{};
         auto const park = [&](std::string const& request) {
             auto const policy = *merovingian::rooms::find_room_version_policy("10");
             auto const join_id = reference_event_id(event_from_send_request(request), policy);
@@ -5315,6 +5320,11 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
             runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
                 -> merovingian::federation::PduIngestionResult {
                 applied.push_back(pdu.event_id);
+                if (auto const deadline = merovingian::homeserver::PduRecoveryScope::current_deadline();
+                    deadline.has_value())
+                {
+                    recovery_time_left = *deadline - std::chrono::steady_clock::now();
+                }
                 released_early = released_early || slot_came_back(runtime);
                 std::this_thread::sleep_for(std::chrono::milliseconds{1'100});
                 return {};
@@ -5350,9 +5360,341 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
                 CHECK(wakes == 2U);
             }
 
+            AND_THEN("a recovery that the first one needs would have to end when that time does")
+            {
+                REQUIRE(recovery_time_left.has_value());
+                CHECK(*recovery_time_left <= std::chrono::seconds{1});
+            }
+
             AND_THEN("the join still held its outbound slot while it applied them")
             {
                 CHECK_FALSE(released_early);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+enum class SlowPart : std::uint8_t
+{
+    none,
+    // Port 443 drops packets, so the .well-known request lasts as long as it may.
+    well_known,
+    // The name server takes longer for the SRV record than a call of two seconds lasts.
+    srv_record,
+};
+
+// A server without a delegation.
+class SlowlyDiscoveredServer final : public merovingian::federation::ServerDiscoveryNetwork
+{
+public:
+    SlowlyDiscoveredServer(SlowPart slow, std::size_t& well_known_requests, std::size_t& address_lookups)
+        : m_slow{slow}
+        , m_well_known_requests{well_known_requests}
+        , m_address_lookups{address_lookups}
+    {
+    }
+    [[nodiscard]] auto fetch_well_known(std::string_view, std::uint32_t timeout_seconds)
+        -> merovingian::federation::WellKnownServerResult override
+    {
+        ++m_well_known_requests;
+        if (m_slow == SlowPart::well_known)
+        {
+            std::this_thread::sleep_for(std::chrono::seconds{timeout_seconds});
+        }
+        return {false, false, {}, "no answer"};
+    }
+    [[nodiscard]] auto lookup_srv(std::string_view) -> std::vector<merovingian::federation::SrvRecord> override
+    {
+        if (m_slow == SlowPart::srv_record)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{2'100});
+        }
+        return {};
+    }
+    [[nodiscard]] auto lookup_addresses(std::string_view, std::uint16_t)
+        -> merovingian::federation::ResolvedAddressSet override
+    {
+        ++m_address_lookups;
+        return {true, {"203.0.113.20"}, {}};
+    }
+
+private:
+    SlowPart m_slow;
+    std::size_t& m_well_known_requests;
+    std::size_t& m_address_lookups;
+};
+
+} // namespace
+
+// ADR-0928. A server whose .well-known file was not answered for looks like one without a delegation. That serves the
+// calls that would wait no longer for it. Kept for every call, it would send them to the wrong place if the server
+// delegates and is slow; not kept at all, each call to a server that drops packets on port 443 would wait again.
+SCENARIO("What an outbound call discovered without an answer for .well-known serves calls that would wait no longer",
+         "[homeserver][federation][join][discovery-cache][adr-0928][integration]")
+{
+    GIVEN("a server whose discovery takes no time, or whose .well-known request or SRV record takes the call's")
+    {
+        auto const slow = GENERATE(SlowPart::none, SlowPart::well_known, SlowPart::srv_record);
+        auto well_known_requests = std::size_t{0U};
+        auto address_lookups = std::size_t{0U};
+        // Outlives the runtime, which may refer to it.
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        runtime.cached_discovery.reset();
+        replaced_network =
+            std::exchange(runtime.discovery_network,
+                          std::make_unique<SlowlyDiscoveredServer>(slow, well_known_requests, address_lookups));
+        runtime.cached_discovery = std::make_unique<merovingian::federation::CachedServerDiscovery>(
+            *runtime.discovery_network, 60000U, [] {
+                return std::uint64_t{1U};
+            });
+
+        // Makes a call that may take `seconds`, half of which are for .well-known.
+        auto const call = [&](std::uint32_t seconds) {
+            auto const transaction = merovingian::federation::make_outbound_transaction(
+                "remote.example.org", "GET", "/_matrix/federation/v1/version", runtime.config.server().server_name, "");
+            auto const keypair = merovingian::federation::test::keypair_from_seed(resident_key_seed);
+            return merovingian::homeserver::perform_outbound_call(
+                runtime, merovingian::homeserver::OutboundAnswerTrust::unverified, {}, transaction, "ed25519:auto",
+                merovingian::federation::test::secret_key_buffer(keypair), "test.outbound", seconds, 1024U,
+                std::nullopt);
+        };
+
+        WHEN("a call of two seconds is made to it")
+        {
+            auto const result = call(2U);
+            CAPTURE(static_cast<int>(slow), result.body);
+            CHECK_FALSE(result.ok);
+
+            THEN("what was found is kept, and no step starts after the call's time")
+            {
+                CHECK(runtime.cached_discovery->size() == (slow == SlowPart::srv_record ? 0U : 1U));
+                CHECK(address_lookups == (slow == SlowPart::srv_record ? 0U : 1U));
+            }
+
+            AND_WHEN("another as long follows, and then one with twice the time")
+            {
+                std::ignore = call(2U);
+                auto const after_the_same = well_known_requests;
+                std::ignore = call(4U);
+
+                THEN("only the one that would wait longer for .well-known asks for it again")
+                {
+                    CHECK(after_the_same == (slow == SlowPart::srv_record ? 2U : 1U));
+                    CHECK(well_known_requests - after_the_same == (slow == SlowPart::none ? 0U : 1U));
+                }
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Makes `runtime` discover every server through a SlowlyDiscoveredServer whose .well-known request is never answered.
+// Returns the network the runtime had, which must outlive it.
+[[nodiscard]] auto discover_without_well_known(merovingian::homeserver::HomeserverRuntime& runtime,
+                                               std::size_t& well_known_requests, std::size_t& address_lookups)
+    -> std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>
+{
+    runtime.cached_discovery.reset();
+    auto replaced = std::exchange(
+        runtime.discovery_network,
+        std::make_unique<SlowlyDiscoveredServer>(SlowPart::well_known, well_known_requests, address_lookups));
+    runtime.cached_discovery =
+        std::make_unique<merovingian::federation::CachedServerDiscovery>(*runtime.discovery_network, 60000U, [] {
+            return std::uint64_t{1U};
+        });
+    return replaced;
+}
+
+} // namespace
+
+// ADR-0928. A candidate that is asked late has little time for .well-known, so send_join, which has 90 s for it, used
+// to wait again, and the lookup of the server's key after it.
+SCENARIO("A join through a candidate that was asked late waits once for .well-known",
+         "[homeserver][federation][join][discovery-cache][adr-0928][integration]")
+{
+    GIVEN("a resident that drops packets on port 443, and four seconds for the make_join race")
+    {
+        auto well_known_requests = std::size_t{0U};
+        auto address_lookups = std::size_t{0U};
+        // Outlives the runtime, which may refer to it.
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        runtime.federation.config.join_race_deadline_seconds = 4U;
+        auto resident = BoundedJoinResident{fixture, resident_server, "late"};
+        runtime.test_forced_outbound_resolution[resident_server].after_discovery = true;
+        replaced_network = discover_without_well_known(runtime, well_known_requests, address_lookups);
+
+        WHEN("a client joins through it")
+        {
+            auto result = merovingian::homeserver::OperationResult{};
+            {
+                auto server = merovingian::tests::JoiningThreads{};
+                server.emplace_back([&] {
+                    resident.serve();
+                });
+                result =
+                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+            }
+
+            THEN("neither send_join nor a lookup with thirty seconds asks for .well-known again")
+            {
+                CAPTURE(result.reason);
+                CHECK(result.ok);
+                CHECK(resident.requests.size() == 2U);
+                CHECK(well_known_requests == 1U);
+                CHECK(runtime.cached_discovery->discover(resident_server, 30U).discovery_allowed);
+                CHECK(well_known_requests == 1U);
+            }
+        }
+    }
+}
+
+// ADR-0928. An answer proves where the cache found the server only if the call went there on the word of the cache.
+SCENARIO("A call that was discovered without the cache confirms nothing in it",
+         "[homeserver][federation][discovery-cache][adr-0928][integration]")
+{
+    GIVEN("a cached server found after one second of waiting, and a runtime that discovers past that cache")
+    {
+        auto well_known_requests = std::size_t{0U};
+        auto address_lookups = std::size_t{0U};
+        // Both outlive the runtime, which may refer to them.
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto network_of_cache = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        auto resident = BoundedJoinResident{fixture, resident_server, "answers"};
+        runtime.test_forced_outbound_resolution[resident_server].after_discovery = true;
+        replaced_network = discover_without_well_known(runtime, well_known_requests, address_lookups);
+        REQUIRE(runtime.cached_discovery
+                    ->discover_until(resident_server, 1U, std::chrono::steady_clock::now() + std::chrono::seconds{30})
+                    .discovery_allowed);
+        auto other_requests = std::size_t{0U};
+        network_of_cache =
+            std::exchange(runtime.discovery_network,
+                          std::make_unique<SlowlyDiscoveredServer>(SlowPart::none, other_requests, address_lookups));
+
+        WHEN("a call to that server is answered")
+        {
+            auto result = merovingian::homeserver::OutboundCallResult{};
+            {
+                auto server = merovingian::tests::JoiningThreads{};
+                server.emplace_back([&] {
+                    run_resident_server(resident.acceptor, *resident.tls_context.context, resident.make_join_response,
+                                        {}, resident.requests, {}, {}, 1);
+                });
+                auto const transaction = merovingian::federation::make_outbound_transaction(
+                    resident_server, "GET", "/_matrix/federation/v1/version", runtime.config.server().server_name, "");
+                auto const keypair = merovingian::federation::test::keypair_from_seed(resident_key_seed);
+                result = merovingian::homeserver::perform_outbound_call(
+                    runtime, merovingian::homeserver::OutboundAnswerTrust::unverified, {}, transaction, "ed25519:auto",
+                    merovingian::federation::test::secret_key_buffer(keypair), "test.outbound", 10U,
+                    std::uint64_t{1024U} * 1024U, std::nullopt);
+            }
+
+            THEN("the cache asks for .well-known again for one who would wait longer")
+            {
+                CAPTURE(result.body);
+                CHECK(result.ok);
+                CHECK(other_requests == 1U);
+                REQUIRE(well_known_requests == 1U);
+                CHECK(runtime.cached_discovery->discover(resident_server, 2U).discovery_allowed);
+                CHECK(well_known_requests == 2U);
+            }
+        }
+    }
+}
+
+// ADR-0928. Only an answer that main has from the server itself proves that the server is there.
+SCENARIO("Only a successful answer over main's own verified connection confirms where a server is",
+         "[homeserver][federation][discovery-cache][adr-0928][integration][security]")
+{
+    GIVEN("a server that was found after one second of waiting for .well-known")
+    {
+        struct Answer final
+        {
+            std::string_view status;
+            bool certificate_trusted;
+            merovingian::homeserver::OutboundAnswerTrust trust;
+            bool worker;
+            bool confirms;
+            std::string_view body{"{}"};
+        };
+        using enum merovingian::homeserver::OutboundAnswerTrust;
+        auto const answer = GENERATE(
+            Answer{"200 OK", true, unverified, true, true}, Answer{"200 OK", true, signature_verified, false, true},
+            Answer{"200 OK", true, signature_verified, true, false},
+            Answer{"404 Not Found", true, unverified, true, false}, Answer{"302 Found", true, unverified, true, false},
+            Answer{"200 OK", false, unverified, true, false},
+            // A web server that has a page for every path, and one that has nothing to say.
+            Answer{"200 OK", true, unverified, true, false, "<!DOCTYPE html><html></html>"},
+            Answer{"200 OK", true, unverified, true, false, ""});
+        auto well_known_requests = std::size_t{0U};
+        auto address_lookups = std::size_t{0U};
+        auto asked_worker = std::size_t{0U};
+        // Outlives the runtime, which may refer to it.
+        auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        auto resident = BoundedJoinResident{fixture, resident_server, "answers"};
+        resident.make_join_response = json_http_response(std::string{answer.status}, std::string{answer.body});
+        auto const other_authority = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto& place = runtime.test_forced_outbound_resolution[resident_server];
+        place.after_discovery = true;
+        if (!answer.certificate_trusted)
+        {
+            place.trusted_ca_pem = other_authority.certificate_pem;
+        }
+        replaced_network = discover_without_well_known(runtime, well_known_requests, address_lookups);
+        if (answer.worker)
+        {
+            runtime.test_worker_outbound_route = [&asked_worker](merovingian::http::OutboundRequest const&) {
+                ++asked_worker;
+                auto reply = merovingian::http::OutboundResult{};
+                reply.ok = true;
+                reply.response.status = 200U;
+                reply.response.body = "{}";
+                return reply;
+            };
+        }
+
+        WHEN("a call is made to it")
+        {
+            auto result = merovingian::homeserver::OutboundCallResult{};
+            {
+                auto server = merovingian::tests::JoiningThreads{};
+                if (!answer.worker || answer.trust == unverified)
+                {
+                    server.emplace_back([&] {
+                        run_resident_server(resident.acceptor, *resident.tls_context.context,
+                                            resident.make_join_response, {}, resident.requests, {}, {}, 1);
+                    });
+                }
+                auto const transaction = merovingian::federation::make_outbound_transaction(
+                    resident_server, "GET", "/_matrix/federation/v1/version", runtime.config.server().server_name, "");
+                auto const keypair = merovingian::federation::test::keypair_from_seed(resident_key_seed);
+                result = merovingian::homeserver::perform_outbound_call(
+                    runtime, answer.trust, {}, transaction, "ed25519:auto",
+                    merovingian::federation::test::secret_key_buffer(keypair), "test.outbound", 3U, 1024U,
+                    std::nullopt);
+            }
+            REQUIRE(well_known_requests == 1U);
+
+            THEN("one who would wait longer for .well-known waits, unless that call is proof")
+            {
+                CAPTURE(answer.status, answer.body, answer.certificate_trusted, answer.worker, asked_worker,
+                        result.body);
+                CHECK(result.ok == (answer.status == "200 OK" && answer.certificate_trusted));
+                CHECK(asked_worker == (answer.worker && answer.trust == signature_verified ? 1U : 0U));
+                CHECK(runtime.cached_discovery->discover(resident_server, 2U).discovery_allowed);
+                CHECK(well_known_requests == (answer.confirms ? 1U : 2U));
             }
         }
     }

@@ -645,9 +645,10 @@ value. Test fixtures that do not exercise persistence select it through
 - `deferred_pdus` table (R03, ADR-0165) holds the federation PDUs
   `ingest_pdu_event` could not yet place because a `prev_event` or `auth_event`
   is unknown or a `prev_event` has no state group. Columns: `event_id`
-  (primary key), `room_id` (indexed), `origin` (the server it arrived from, to
-  backfill from), `pdu_json` (the envelope exactly as ingestion would have
-  stored it, which is the redacted copy after a content-hash mismatch),
+  (primary key), `room_id` (indexed), `origin` (the server to backfill from: the
+  one it arrived from, or the server of the event's sender once that one sends
+  it, ADR-0896), `pdu_json` (the envelope exactly as ingestion would have stored
+  it, which is the redacted copy after a content-hash mismatch),
   `received_at_ms` (kept across attempts) and `attempts` (retries that did not
   place it). Every number is `TEXT`, like the neighbouring tables, and is parsed
   back at hydration. `PersistentDeferredPdu` and
@@ -655,10 +656,12 @@ value. Test fixtures that do not exercise persistence select it through
   `deferred_pdus_for_room`
   ([PersistentStore.hpp](../include/merovingian/database/PersistentStore.hpp))
   are implemented for both SQLite and PostgreSQL, hydrated on backend open. The
-  store is bounded: 100 rows per room, 1000 in total, 16 MiB of `pdu_json` in
+  store is bounded: 500 rows per room, 2000 in total, 32 MiB of `pdu_json` in
   total (`max_deferred_pdus_per_room`, `max_deferred_pdus_total`,
   `max_deferred_pdu_json_bytes`); a new row that would exceed one is refused
-  (`DeferredPduUpsert::refused_full`) while an update of a held row never is.
+  (`DeferredPduUpsert::refused_full`) while an update of a held row never is. Before
+  that, `homeserver` chooses whether a row of the domain that holds most gives way
+  (`DeferredPduShares.cpp`, ADR-0896).
   Rows older than 24 hours (`max_deferred_pdu_age`) or retried 10 times
   (`max_deferred_pdu_attempts`) are dropped by
   `homeserver::retry_deferred_pdus` and audited. The next-attempt time is not

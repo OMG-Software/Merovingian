@@ -92,11 +92,13 @@ one exception to the `merovingian/` include-path rule in `src/AGENTS.md`.
    (`database::public_signing_keys_of_server`); `database::refresh_remote_signing_keys` takes only the
    named server's rows without a secret from the answer. Do not widen either side and do not give main's
    resolver the same flag.
-5. **`local_pool` and `relay_pool` stay separate.** `local_pool` (`federation.worker.threads`)
-   serves endpoints answerable from the snapshot; `relay_pool` (`federation.worker.relay_threads`)
-   serves endpoints that block on an IPC round trip or outbound HTTP.
+5. **`local_pool`, `relay_pool` and `outbound_pool` stay separate.** `local_pool`
+   (`federation.worker.threads`) serves endpoints answerable from the snapshot; `relay_pool`
+   (`federation.worker.relay_threads`) serves endpoints that block on an IPC round trip.
    `federation::federation_endpoint_requires_main_relay` routes each request before a thread is
-   committed, so slow relays cannot starve fast local reads.
+   committed, so slow relays cannot starve fast local reads. `outbound_pool` runs main's
+   `outbound_http_request` frames and nothing that waits for them (ADR-0895): a new use of that
+   frame in main must be bounded in main and added to the size of the pool.
 6. **`room_sync` notifications run on `reload_pool`, never inline on the IPC dispatch thread, go through the
    `RoomReloadCoalescer` (ADR-0623), and reload through the `StoreReadGuard` (F-27, ADR-0360).** A
    notification for a room already scheduled costs nothing; the coalescer's header states the invariant a change must

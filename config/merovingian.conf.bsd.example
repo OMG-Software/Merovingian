@@ -466,8 +466,10 @@ security.federation.join_response_max_size=64MiB
 # can stay small. relay_threads is a separate, deliberately larger pool for
 # endpoints that can block on a round-trip back to main (send, send_join/
 # send_leave/send_knock, invite, the key/profile/device/event query relays)
-# or on outbound HTTP to a remote server — see docs/architecture.md,
-# "Federation worker relay pool separation".
+# — see docs/architecture.md, "Federation worker relay pool separation".
+# At most a quarter of them, and never more than 8, run recoveries of missing
+# PDU history for requests; outbound HTTP runs on a pool of its own
+# (ADR-0894, ADR-0895).
 federation.worker.threads=4
 federation.worker.relay_threads=32
 federation.worker.request_timeout_seconds=30

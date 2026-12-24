@@ -101,6 +101,7 @@
 #include "merovingian/homeserver/OutboundCallResult.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/OutboundSlotShare.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/PendingStreamOrdering.hpp"
 #include "merovingian/homeserver/PersistOutcome.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
@@ -2954,14 +2955,9 @@ namespace
     auto resolved_port = std::uint16_t{8448U};
     auto pinned_addresses = std::vector<std::string>{};
     auto trusted_ca_pem = std::string{};
-    if (forced)
-    {
-        resolved_host = forced_it->second.resolved_host;
-        resolved_port = forced_it->second.resolved_port;
-        pinned_addresses = forced_it->second.pinned_addresses;
-        trusted_ca_pem = forced_it->second.trusted_ca_pem;
-    }
-    else
+    // What the discovery cache gave, if this call goes there.
+    auto from_cache = std::optional<federation::ServerDiscoveryResult>{};
+    if (!forced || forced_it->second.after_discovery)
     {
         auto* discovery_network = runtime.discovery_network.get();
         if (discovery_network == nullptr)
@@ -2979,15 +2975,18 @@ namespace
         // lifetime (server-server-api.md, "Resolving server names": responses
         // "should be cached"); a remembered failure is not served, so a retry
         // after the peer recovers is not refused. The cache is used only while it
-        // wraps this runtime's current discovery network.
+        // wraps this runtime's current discovery network. A result without an answer for .well-known, which a delegated
+        // server can give in more time, is kept for the calls that would wait no longer for it (ADR-0928).
         auto* const cached = runtime.cached_discovery.get();
         auto const use_cache = cached != nullptr && &cached->upstream() == discovery_network;
-        auto const resolution = [&]() {
+        auto resolution = [&]() {
             auto const unlocked = RuntimeLockRelease{};
             if (use_cache)
             {
-                return cached->discover(transaction.destination, discovery_seconds(),
-                                        federation::DiscoveryCachePolicy::successes_only);
+                return cached->discover_until(transaction.destination, discovery_seconds(),
+                                              limits.has_value() ? limits->deadline.end()
+                                                                 : std::chrono::steady_clock::time_point::max(),
+                                              federation::DiscoveryCachePolicy::successes_only);
             }
             return federation::discover_server(transaction.destination, *discovery_network, discovery_seconds());
         }();
@@ -3003,6 +3002,18 @@ namespace
         tls_server_name = resolution.tls_server_name;
         resolved_port = resolution.resolved_port;
         pinned_addresses = resolution.pinned_addresses;
+        if (use_cache)
+        {
+            from_cache = std::move(resolution);
+        }
+    }
+    if (forced)
+    {
+        resolved_host = forced_it->second.resolved_host;
+        tls_server_name.clear();
+        resolved_port = forced_it->second.resolved_port;
+        pinned_addresses = forced_it->second.pinned_addresses;
+        trusted_ca_pem = forced_it->second.trusted_ca_pem;
     }
     auto constexpr expected_secret_bytes = crypto::ed25519_secret_key_bytes;
     if (secret_key.bytes().size() != expected_secret_bytes)
@@ -3061,6 +3072,7 @@ namespace
     // signing stays valid even if runtime.mutex is released.
     auto outcome = http::OutboundResult{};
     auto const via_worker = trust == OutboundAnswerTrust::signature_verified;
+    auto over_own_connection = false;
     if (via_worker && runtime.test_worker_outbound_route)
     {
         auto const unlocked = RuntimeLockRelease{};
@@ -3076,6 +3088,7 @@ namespace
     {
         auto const unlocked = RuntimeLockRelease{};
         outcome = runtime.outbound_client->perform(request);
+        over_own_connection = true;
     }
     else
     {
@@ -3101,6 +3114,14 @@ namespace
                 outcome.ok ? remote_known_errcode(outcome.response.body) : std::string{},
                 !outcome.ok && destination_gave_no_answer(outcome.error),
                 outcome.ok || destination_sent_a_response(outcome.error)};
+    }
+    // The server answered where discovery said, so nobody has to wait for its .well-known file again while the entry
+    // lives (ADR-0928): neither send_join nor a key lookup after a make_join that had little time. What the worker
+    // says is no proof of that: only the remote server may say it (ADR-0349). Nor is a page of a web server that
+    // answers every request with 200: the answers this is for are JSON objects.
+    if (over_own_connection && from_cache.has_value() && outcome.response.body.starts_with('{'))
+    {
+        runtime.cached_discovery->confirm(transaction.destination, *from_cache);
     }
     // Moved: a send_join answer is up to join_response_max_size.
     return {true, std::move(outcome.response.body), outcome.response.status, {}, false, true};
@@ -6936,6 +6957,9 @@ namespace
             // may take, as the PDUs of one transaction do (ADR-0929); the client waits for its answer meanwhile.
             auto const drain_deadline = std::chrono::steady_clock::now() +
                                         std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds};
+            // A recovery that has started ends at that time too.
+            auto const recovery_scope =
+                PduRecoveryScope{PduRecoveryScope::Work::inbound_request, drain_deadline};
             for (auto const& pdu : pending_pdus)
             {
                 try

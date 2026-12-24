@@ -18,6 +18,7 @@
 #include "../support/MembershipFixtureSupport.hpp"
 #include "../support/RemoteRoomFixture.hpp"
 #include "../support/TempDirectory.hpp"
+#include "../support/TlsMockServer.hpp"
 #include "BoundedConnect.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
@@ -38,6 +39,7 @@
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
+#include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/crypto/Ed25519Keypair.hpp"
 #include "merovingian/crypto/IpcAuthKey.hpp"
@@ -81,6 +83,7 @@
 #include "merovingian/homeserver/LocalRoom.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
+#include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
 #include "merovingian/homeserver/WorkerPool.hpp"
 #include "merovingian/homeserver/WorkerSupervisor.hpp"
 #include "merovingian/http/OutboundRequest.hpp"
@@ -5800,6 +5803,133 @@ SCENARIO("FederationProxy does not route a transaction whose rooms it cannot rea
                 CHECK(retried.status == 200U);
                 CHECK(policy_asked.load() == 1U);
                 CHECK(server.room_keys_stored() == 1U);
+            }
+        }
+    }
+}
+
+// ADR-0894, ADR-0895: a transaction holds a relay thread of the worker while main recovers the missing history of its
+// PDU, and main sends the fetches for it back to the same worker. With the fetches on the relay pool, a pool full of
+// such transactions waited for itself: no fetch started, and every recovery ended only at its timeout.
+SCENARIO("A recovery's fetches start although the transaction it serves holds the worker's only relay thread",
+         "[integration][federation][worker][send][pdu_recovery][security]")
+{
+    using namespace merovingian;
+    using namespace merovingian::tests::remote_room;
+    GIVEN("a real worker with one relay thread, and a server whose two PDUs name parents this server lacks")
+    {
+        auto const tmp = unique_temp_dir("merovingian-recovery-pool-");
+        auto cleanup = Fed10TempDirectory{tmp};
+        auto config = make_federation_worker_config(tmp);
+        config.server().server_name = local_server;
+        config.federation_worker().shards = 1U;
+        config.federation_worker().relay_threads = 1U;
+        config.federation_worker().request_timeout_seconds = 60U;
+        auto const config_path = tmp / "worker.conf";
+        write_worker_config(config_path, config);
+        auto started = homeserver::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime.homeserver;
+        homeserver::wire_federation_callbacks(runtime);
+        // Short, because the sending server uses all of it.
+        runtime.federation.config.backfill_timeout_seconds = 2U;
+        auto const room_id = std::string{"!recovery-pool:"} + local_server;
+        fed10_persist_remote_room(runtime, room_id);
+        // The sending server is an address literal, which the worker resolves without a network.
+        auto const sending_server = std::string{"203.0.113.21"};
+        REQUIRE(database::store_membership(runtime.database.persistent_store,
+                                           {room_id, "@relay:" + sending_server, "join"}) ==
+                database::MembershipStoreResult::stored);
+        auto sender = remote_runtime();
+        sender.server_name = sending_server;
+        sender.signing_key.server_name = sending_server;
+        sender.discovery.server_name = sending_server;
+        sender.discovery.resolved_host = sending_server;
+        sender.discovery.resolved_addresses = {sending_server};
+        REQUIRE(database::store_server_signing_key(
+            runtime.database.persistent_store, {sending_server, sender.signing_key.key_id,
+                                                events::matrix_base64_from_bytes(sender.signing_key.public_key_bytes),
+                                                sender.signing_key.valid_until_ts}));
+        runtime.federation.remotes = {sender};
+        runtime.federation.remote_key_resolver = genuine_key_resolver();
+
+        // The sending server accepts connections and never answers, so each recovery is one connection that lasts until
+        // the recovery's time is up.
+        auto acceptor = net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        runtime.test_forced_outbound_resolution[sending_server] =
+            homeserver::TestOnlyForcedOutboundResolution{"localhost", acceptor.bound_port(), {"127.0.0.1"}, {}};
+        auto connections = std::atomic<std::size_t>{0U};
+        auto stop = std::atomic<bool>{false};
+        auto peer = tests::JoiningThreads{};
+        struct StopPeer final
+        {
+            std::atomic<bool>& stop;
+            ~StopPeer() noexcept
+            {
+                stop.store(true);
+            }
+        };
+        auto const stop_peer = StopPeer{stop};
+        peer.emplace_back([&acceptor, &connections, &stop] {
+            auto held = std::vector<core::SocketHandle>{};
+            while (!stop.load())
+            {
+                auto connection = core::SocketHandle{tests::tls_mock::accept_loopback(acceptor, 50)};
+                if (connection.valid())
+                {
+                    held.push_back(std::move(connection));
+                    ++connections;
+                }
+            }
+        });
+
+        // How many connections there were when main had ingested each PDU. The transaction still holds the relay thread
+        // then; once it is answered, a fetch that was queued behind it runs too.
+        auto connections_after_pdu = std::vector<std::size_t>{};
+        auto counts_mutex = std::mutex{};
+        runtime.federation.pdu_sink = [&, real_sink = runtime.federation.pdu_sink](auto const& pdu) {
+            auto result = real_sink(pdu);
+            auto const lock = std::lock_guard{counts_mutex};
+            connections_after_pdu.push_back(connections.load());
+            return result;
+        };
+
+        runtime.federation_proxy = std::make_unique<FederationProxy>(
+            config.federation_worker(), runtime, std::string{worker_binary_path()}, config_path.string());
+        [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
+        REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{30}));
+
+        auto const pdu_after = [&room_id](char missing_parent) {
+            return make_remote_message_json(room_id, {"$" + std::string(43U, missing_parent)},
+                                            {room_id + ":create", room_id + ":pl", room_id + ":member:bob"}, 9, 60);
+        };
+        auto const body = std::string{R"({"origin":")"} + sending_server + R"(","origin_server_ts":50,"pdus":[)" +
+                          pdu_after('A') + "," + pdu_after('B') + "]}";
+        auto const target = std::string{"/_matrix/federation/v1/send/recovery-pool-1"};
+        auto call = federation::OutboundCall{};
+        call.transaction = federation::make_outbound_transaction(local_server, "PUT", target, sending_server, body);
+        call.key_id = remote_key_id;
+        call.secret_key = federation::test::secret_key_buffer(federation::test::keypair_from_seed(remote_key_seed));
+        auto const outbound = federation::build_outbound_request(call);
+        auto const authorization = std::ranges::find_if(outbound.headers, [](auto const& header) {
+            return header.name == "Authorization";
+        });
+        REQUIRE(authorization != outbound.headers.end());
+        auto request = make_fed_request("PUT", target, body);
+        request.access_token = authorization->value;
+
+        WHEN("the transaction is sent through the worker")
+        {
+            auto const response = runtime.federation_proxy->handle(request);
+            auto const lock = std::lock_guard{counts_mutex};
+
+            THEN("the first PDU's recovery reached the sending server, and it used the time of both")
+            {
+                INFO(response.body);
+                CHECK(response.status == 200U);
+                CHECK(connections_after_pdu == std::vector<std::size_t>{1U, 1U});
+                CHECK(runtime.database.persistent_store.deferred_pdus.size() == 2U);
             }
         }
     }

@@ -1117,18 +1117,21 @@ status is `PduIngestionStatus::deferred`. The pending-federated-join queue
   `pdu_missing_prev`) and audited (`federation.pdu_deferred`,
   `federation.pdu_missing_prev_state`). The worker relay carries `deferred` as a string
   over IPC both ways.
-* **Bounds.** 100 retained PDUs per room, 1000 in total, 16 MiB of JSON in total; a PDU is
-  dropped after 24 hours or 10 retries that did not place it
-  (`federation.pdu_deferral_expired`). See `docs/database-persistence.md`.
-* **Retry.** `homeserver::retry_deferred_pdus` (`src/homeserver/DeferredPduRetry.cpp`),
-  run by `DeferredPduRetryJob` (a `PeriodicJob`, started in `main.cpp` after the dispatcher),
-  rebuilds each due PDU's envelope (`federation::rebuild_inbound_pdu_envelope`, with the
-  room version the room resolves to now) and sends it through the production PDU sink.
-  Accepted, soft-failed, rejected and invalid outcomes remove the row (the first three
-  store the event); anything else counts an attempt and schedules the next from 30 s,
-  doubling to 1 h. No lock is held across the call. Accepting a PDU makes due the retained
-  PDUs of that room whose JSON names it and wakes the job
-  (`HomeserverRuntime::deferred_pdu_retry_wake`).
+* **Recovery permit.** A recovery needs a place (`PduRecoveryPermit`), given at once or refused: a quarter of
+  `federation.worker.relay_threads`, at most 8, for requests and 4 for the retry job, one per registered domain. Without
+  one the PDU is retained and nothing is fetched. The PDUs of one request share one `backfill.timeout` (ADR-0894).
+* **Bounds.** 500 retained PDUs per room, 2,000 in total, 32 MiB of JSON in total. At a limit the domain that holds most
+  gives way to one that holds less, and the server of an event's sender takes over a PDU another server sent first
+  (ADR-0896). A PDU is dropped after 24 hours or 10 retries that did not place it (`federation.pdu_deferral_expired`).
+  See `docs/database-persistence.md`.
+* **Retry.** `homeserver::retry_deferred_pdus` (`src/homeserver/DeferredPduRetry.cpp`), run by `DeferredPduRetryJob`
+  (four threads of its own, started in `main.cpp` after the dispatcher), rebuilds each due PDU's envelope
+  (`federation::rebuild_inbound_pdu_envelope`, with the room version the room resolves to now) and sends it through the
+  production PDU sink. The sending domains take turns, and a server that did not answer is passed over while it is
+  paused. Accepted, soft-failed, rejected and invalid outcomes remove the row (the first three store the event). A retry
+  that this server had no room for costs no attempt; anything else counts one and schedules the next from 30 s, doubling
+  to 1 h. No lock is held across the call. Accepting a PDU makes due the retained PDUs of that room whose JSON names it
+  and wakes the job (`HomeserverRuntime::deferred_pdu_retry_wake`).
 * **Signatures.** The sender's signature was verified before the row was written, and a
   retry re-enters after that step. The table is written only by `ingest_pdu_event`.
 

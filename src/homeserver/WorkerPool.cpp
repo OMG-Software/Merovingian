@@ -39,6 +39,7 @@
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/WorkerIpcLimits.hpp"
 #include "merovingian/homeserver/WorkerSnapshotService.hpp"
@@ -206,6 +207,20 @@ namespace
         }
         auto const* value = string_member(*root, key);
         return value == nullptr ? std::string{} : *value;
+    }
+
+    // What a pdu_ingest frame leaves its PDU for fetching missing history: `most` less the time the transaction has
+    // used, `recovery_used_ms`; `most` when the frame does not say.
+    [[nodiscard]] auto relayed_recovery_time(std::string_view json,
+                                             std::chrono::milliseconds most) -> std::chrono::milliseconds
+    {
+        auto const parsed = canonicaljson::parse_json(json);
+        auto const* root = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* value = parsed.error != canonicaljson::ParseError::none || root == nullptr
+                                ? nullptr
+                                : integer_member(*root, "recovery_used_ms");
+        auto const used = std::chrono::milliseconds{value == nullptr ? 0 : *value};
+        return most - std::clamp(used, std::chrono::milliseconds{0}, most);
     }
 
     auto deserialize_pdu_ingest(std::string_view json) -> federation::InboundPduEnvelope
@@ -955,6 +970,10 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     // with its own key resolver and rebuilds the envelope from the verified
     // event before pdu_sink sees it.
     auto const frame = deserialize_pdu_ingest(request_json);
+    // Counted from the frame's arrival, so a key lookup below is not added to the transaction's time.
+    auto const recovery_deadline =
+        std::chrono::steady_clock::now() +
+        relayed_recovery_time(request_json, std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds});
     if (!runtime.federation.pdu_sink)
     {
         return {federation::PduIngestionStatus::internal_error, "pdu_sink not wired"};
@@ -992,6 +1011,10 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
         log_relay_refused("pdu_ingest", frame.event_id, refusal);
         return {federation::PduIngestionStatus::rejected_acl, refusal};
     }
+    // ADR-0894: the PDUs of one transaction arrive as separate frames and share one time for fetching missing
+    // history, of which the worker says how much is used. That can only shorten what main allows: a frame without it
+    // gets backfill.timeout, and main's own count of recoveries bounds how many run whatever a worker sends.
+    auto const recovery_scope = PduRecoveryScope{PduRecoveryScope::Work::inbound_request, recovery_deadline};
     // The default sink reserves stream_ordering internally and returns it in
     // accepted_stream_ordering. It also publishes the sync notification, so the
     // worker path only forwards the result back to the shard that relayed the PDU.
