@@ -13672,11 +13672,13 @@ namespace
     }
 
     // What the contexts of one search answer share: a neighbour of many matches is built once, and a sender's profile
-    // is looked up once.
+    // is looked up once. An event is kept as text: its tree would live until the whole page is made, and takes 23 to 64
+    // times as much (ADR-0909, ADR-0936). One that the serialiser refuses has none and is in no context.
     struct SearchContextParts final
     {
-        std::unordered_map<database::PersistentEvent const*, canonicaljson::Value> events{};
+        std::unordered_map<database::PersistentEvent const*, std::optional<canonicaljson::SerializedJson>> events{};
         std::unordered_map<std::string, std::optional<database::PersistentProfile>> profiles{};
+        std::size_t omitted{0U};
     };
 
     // Builds the "context" object for one search result: events_before/after (bounded by
@@ -13717,11 +13719,17 @@ namespace
                 auto known = parts.events.find(&event);
                 if (known == parts.events.end())
                 {
-                    known = parts.events.emplace(&event, aggregations.apply(event, client_event_with_id(store, event)))
+                    known = parts.events
+                                .emplace(&event, canonicaljson::SerializedJson::from_value(
+                                                     aggregations.apply(event, client_event_with_id(store, event))))
                                 .first;
+                    parts.omitted += known->second.has_value() ? 0U : 1U;
                 }
-                events.push_back(known->second);
-                senders_in_context.insert(event.sender_user_id);
+                if (known->second.has_value())
+                {
+                    events.push_back(canonicaljson::Value{*known->second});
+                    senders_in_context.insert(event.sender_user_id);
+                }
             }
             return events;
         };
@@ -14071,10 +14079,17 @@ namespace
             by_room[event.room_id].push_back(event.event_id);
             by_sender[event.sender_user_id].push_back(event.event_id);
 
+            // As text before the context is built, so that no tree of it lives beside those of its neighbours.
+            auto result = canonicaljson::SerializedJson::from_value(
+                aggregations.apply(event, client_event_with_id(store, event)));
+            if (!result.has_value())
+            {
+                ++omitted;
+                continue;
+            }
             auto result_members = canonicaljson::Object{};
             result_members.push_back(json_member("rank", canonicaljson::Value{match.rank}));
-            result_members.push_back(
-                json_member("result", aggregations.apply(event, client_event_with_id(store, event))));
+            result_members.push_back(json_member("result", canonicaljson::Value{*std::move(result)}));
             if (request.context_requested)
             {
                 result_members.push_back(
@@ -14083,6 +14098,9 @@ namespace
             }
             write_event(results, json_obj(std::move(result_members)), omitted);
         }
+        omitted += context_parts.omitted;
+        // The page holds a copy of what it shows.
+        context_parts = {};
 
         auto response = canonicaljson::Object{};
         response.push_back(json_member("count", json_int(static_cast<std::int64_t>(matches.size()))));

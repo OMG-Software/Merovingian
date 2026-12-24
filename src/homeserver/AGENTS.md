@@ -1005,8 +1005,9 @@ client, sender or remote server controls, and per-user rows that requests scan m
   sender of the rows and never by parsing. It asks `acquire_answer_memory` once, for everything it carries and before it
   changes anything, lets the mutex go (`RuntimeLockRelease`) and writes them with `append_state_events`. After the release
   use no reference, iterator or view into the runtime. Never keep the parsed trees of more than one event: append each to a
-  `SerializedArrayWriter`. False from `append_state_events` is a 500. Nothing in the main process may remove a row of the
-  event table while an answer can name it (ADR-0936).
+  `SerializedArrayWriter`, or keep it as `SerializedJson` where several parts share it (`SearchContextParts`). False from
+  `append_state_events` is a 500. Nothing in the main process may remove a row of the event table while an answer can name
+  it (ADR-0936).
 - `POST /keys/query` is refused whole with `413 M_TOO_LARGE` over the same cap and reads each requested local user's device keys with `database::for_each_user_device_key`, never by looping `device_keys` (run-3 C19, ADR-0671).
 - `POST /keys/claim` is refused whole with `413 M_TOO_LARGE` when it names more than `federation::max_key_request_entries` users plus devices, before any key is claimed, and merges a remote answer through a hash set of the users the response holds (run-3 C13, ADR-0670).
 - `POST /keys/claim` keeps a remote server's answer only for the users and devices asked of it
