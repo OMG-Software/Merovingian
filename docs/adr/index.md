@@ -803,3 +803,4 @@
 * [0937 - A response has one deadline and a user two costly answers](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md)
 * [0940 - A media ID is at most 255 bytes](0940-a-media-id-is-at-most-255-bytes.md)
 * [0941 - A full key lookup outside a recovery has the remote timeout for .well-known and again for the key](0941-a-full-key-lookup-outside-a-recovery-has-the-remote-timeout-for-well-known-and-again-for-the-key.md)
+* [0942 - A join is refused when a setting that protects the room cannot be verified](0942-a-join-is-refused-when-a-setting-that-protects-the-room-cannot-be-verified.md)

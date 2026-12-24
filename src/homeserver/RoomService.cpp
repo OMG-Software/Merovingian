@@ -5600,6 +5600,34 @@ namespace
         return outcome;
     }
 
+    // Why the join is refused when the checks of the answer did not keep a setting that protects the room, which it
+    // held (ADR-0942); empty when all were kept. `held` and `kept` are the protecting_settings before and after the
+    // checks.
+    [[nodiscard]] auto lost_protection_refusal(std::map<std::string, std::string> const& held,
+                                               std::map<std::string, std::string> const& kept,
+                                               std::string_view room_id) -> std::string
+    {
+        auto lost = std::string{};
+        for (auto const& [type, server] : held)
+        {
+            if (kept.contains(type))
+            {
+                continue;
+            }
+            log_diagnostic("room.join.protection_not_verified",
+                           {
+                               {"room_id",       std::string{room_id}, false},
+                               {"event_type",    type,                 false},
+                               {"sender_domain", server,               false}
+            },
+                           observability::LogEventSeverity::warning);
+            lost += (lost.empty() ? "" : ", ") + type;
+        }
+        return lost.empty()
+                   ? lost
+                   : "this server could not verify " + lost + " of the room, so it did not join. Try again later";
+    }
+
     // Runs the whole federated join — make_join race, sign, send_join, signature
     // verification of the returned state — with `runtime.mutex` RELEASED.
     //
@@ -6105,6 +6133,7 @@ namespace
         };
         auto state_events = events_of_this_room("state");
         auto auth_events = events_of_this_room("auth_chain");
+        auto const held_protection = protecting_settings(state_events);
         // What is left of the answer is not read again. Its tree is several times the size of its text, and the
         // verification below can take minutes, so it is freed first; `send_obj` and `send_arr` end with it.
         // Its share of core::ParseMemoryGate is kept for the copies made from it, which take as much (ADR-0910).
@@ -6115,8 +6144,8 @@ namespace
         // (src/federation/AGENTS.md rule 2) — resolves distinct sender-domain
         // signing keys with bounded parallelism rather than trusting the
         // resident server's response wholesale. Unverifiable events are
-        // silently dropped, not persisted; when the join depends on one of
-        // them, authorize_send_join_answer refuses it below.
+        // dropped, not persisted; when the join depends on one of them, or
+        // one of them protects the room, the join is refused below.
         auto verified_answer = verified_send_join_answer(runtime, std::move(state_events), std::move(auth_events),
                                                          join_value, *policy, our_server, exchange_deadline.end());
         auto verified_state = std::move(verified_answer.state);
@@ -6168,6 +6197,12 @@ namespace
         if (!authorized_answer.refusal.empty())
         {
             return federated_join_failure(authorized_answer.refusal, 502U);
+        }
+        if (auto refusal =
+                lost_protection_refusal(held_protection, protecting_settings(authorized_answer.state), room_id);
+            !refusal.empty())
+        {
+            return federated_join_failure(std::move(refusal), 502U);
         }
         verified_state = std::move(authorized_answer.state);
         verified_auth_chain = std::move(authorized_answer.auth_chain);

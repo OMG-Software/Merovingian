@@ -265,6 +265,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A federated to-device message type or sender, or a receipt `thread_id`, that is not well formed is dropped alone.
 * Both internal request dispatchers refuse a path that does not decode to UTF-8 with `400 M_INVALID_PARAM`.
 * The `get_missing_events` request percent-encodes the room ID.
+* A federated join is refused with `502` while the room's encryption, server ACL or history visibility cannot be
+  verified; before, the room was joined without the setting and apps sent plain text (ADR-0942).
 
 ## Bug fixes
 
@@ -440,8 +442,10 @@ memory set aside for them; on a host with 4 GiB of memory, set `federation.worke
 request that needs too much memory meanwhile gets `429` with `Retry-After`. Sliding sync `required_state` no longer
 carries `membership`, `prev_content` or `transaction_id` in `unsigned`. A ban or other event that an earlier version
 rejected wrongly is repaired when another server lists it again.
-Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still
-quarantine or remove it.
+Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still quarantine or
+remove it. A room of another server can no longer be joined while the server of the member who set its encryption,
+server ACL or history visibility cannot be reached; if a room joined before the update should be encrypted and does not
+show it, leave it and join it again.
 
 # Version 1.1.2
 

@@ -3773,16 +3773,18 @@ A kick or ban made by a moderator can stop holding on this server after that mod
 demote or remove a moderator, check the bans and kicks that moderator made. Have an administrator of the room repeat
 each one that no longer holds.
 
-### A room without its encryption or server ACL after a join
+### A join refused because a setting cannot be verified
 
-A room of another server can lose settings when a user of this server joins it: its encryption, its server ACL and its
-history visibility. This happens when the server of the member who made the setting cannot be reached at that time
-(CASA gap G11, see the [threat model](threat-model.md)). The join succeeds, and apps then show an encrypted room as not
-encrypted, so messages are sent in plain text. The log shows `room.join.state_event_rejected` with the domain of that
-server in `sender_domain`.
+A user cannot join a room of another server while its encryption, its server ACL or its history visibility cannot be
+verified. This happens when the server of the member who made the setting cannot be reached. The join is answered `502` with
+the types that are missing, and the room is not stored here. The log shows `room.join.protection_not_verified` with the room,
+the type and the domain of that server in `sender_domain`.
 
-If a room that must be encrypted does not show it after a join, do not write in it. Ask an administrator of the room to
-send the setting again. If the other server is back, leave the room and join it again.
+Try again when that server is back. If it is gone for good, ask an administrator of the room to send the setting again. Other
+servers can show the user as joined until the user joins, or until an administrator of the room removes the user.
+
+Earlier releases joined such a room without the setting, and apps then showed an encrypted room as not encrypted. If a
+room that must be encrypted does not show it, do not write in it: leave the room and join it again.
 
 ### Metrics and alerting
 
