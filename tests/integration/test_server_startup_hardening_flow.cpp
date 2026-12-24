@@ -14,7 +14,13 @@
 // Because the project now refuses to start unless every hardening control is
 // `enabled`, the test is skipped when the current build or runtime environment
 // cannot satisfy that requirement. The skip is detected from the server log
-// rather than by duplicating the readiness logic in the test runner.
+// rather than by duplicating the readiness logic in the test runner, and it is
+// a recorded SKIP, so tests/expected_skips.json must name each CI job that may
+// take it (ADR-0546). It skips only when every control the refusal names is one
+// a runner or build may lack. A refusal over a control the server applies to
+// itself fails, and so does a hardening plan decision that is not accepted with
+// no reason, such as one left off for a test executable (CASA 6.2.1, ADR-0884,
+// ADR-0890).
 //
 // It also proves the listener actually serves: once "Listeners active" is
 // logged, it issues a real HTTP GET over a real TCP socket against the
@@ -42,6 +48,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -198,6 +205,133 @@ constexpr auto old_hardening_opt_out = std::string_view{"MEROVINGIAN_TEST_DISABL
 
 // The diagnostic start_runtime() logs when it leaves the hardening plan off.
 constexpr auto hardening_left_off_event = std::string_view{"hardening.test_disable"};
+
+// Both start-up refusals from main.cpp begin with this: the early check
+// ("... reports a disabled control: <name> (<note>)") and the final check
+// ("... reports a non-enabled control", after one line per control).
+constexpr auto startup_refused = std::string_view{"Startup refused: hardening self-check"};
+constexpr auto early_refusal = std::string_view{"Startup refused: hardening self-check reports a disabled control: "};
+
+// start_runtime() logs its hardening plan decision with this event, as
+// "accepted=<bool> reason=<text>". A plan applied in full is accepted with no
+// reason. The reason it gives when the plan is left off for a test executable
+// must never appear in the shipped binary's log, whether or not the diagnostic
+// above is logged too; nor may any other reason, which would mean the plan was
+// left off or applied only in part. The federation worker hardens itself and
+// gives its own fixed reason, should its log reach the same pipe.
+constexpr auto hardening_decision_event = std::string_view{"event=start.hardening_controls"};
+constexpr auto plan_left_off_reason = std::string_view{"left off by the test executable"};
+constexpr auto worker_decision_reason = std::string_view{"applied by the caller before start_runtime"};
+
+// One line per control, from log_hardening_summary() in main.cpp.
+constexpr auto self_check_line = std::string_view{"Hardening self-check: "};
+
+[[nodiscard]] auto lines_containing(std::string_view log, std::string_view needle) -> std::vector<std::string>
+{
+    auto lines = std::vector<std::string>{};
+    while (!log.empty())
+    {
+        auto const end = log.find('\n');
+        auto const line = log.substr(0, end);
+        if (line.find(needle) != std::string_view::npos)
+        {
+            lines.emplace_back(line);
+        }
+        log = end == std::string_view::npos ? std::string_view{} : log.substr(end + 1U);
+    }
+    return lines;
+}
+
+// The names of the controls the server's self-check reported as not enabled.
+[[nodiscard]] auto controls_not_enabled(std::string_view log) -> std::vector<std::string>
+{
+    auto names = std::vector<std::string>{};
+    for (auto const& line : lines_containing(log, early_refusal))
+    {
+        auto const rest = std::string_view{line}.substr(line.find(early_refusal) + early_refusal.size());
+        names.emplace_back(rest.substr(0, rest.find(" (")));
+    }
+    for (auto const& line : lines_containing(log, self_check_line))
+    {
+        auto const rest = std::string_view{line}.substr(line.find(self_check_line) + self_check_line.size());
+        auto const equals = rest.find('=');
+        if (equals == std::string_view::npos)
+        {
+            continue;
+        }
+        auto const status = rest.substr(equals + 1U, rest.find(' ', equals) - (equals + 1U));
+        if (status != "enabled")
+        {
+            names.emplace_back(rest.substr(0, equals));
+        }
+    }
+    return names;
+}
+
+// The controls a CI runner or a build may lack without a defect in the server:
+// a debug build has no _FORTIFY_SOURCE (and so no compiler hardening), a
+// sanitizer or coverage build can change the ELF properties, a process without
+// CAP_SETPCAP cannot drop the capability bounding set, and root fails the
+// privilege-drop and filesystem checks. NetBSD has no seccomp (ADR-0378). A
+// control the server applies to itself (seccomp, no_new_privs, the core dump
+// policy, pledge/unveil, Capsicum) is not here, so a refusal over one of those
+// fails. This list alone does not catch a plan left off: start-up applies
+// no_new_privs and the core dump policy outside the plan too, so on a runner
+// without CAP_SETPCAP a plan left off changes only the capability bounding
+// check, which is on the list. require_hardening_plan_applied() reads the
+// plan's own decision for that.
+[[nodiscard]] auto control_may_be_missing_on_this_runner(std::string_view name) -> bool
+{
+    static constexpr auto runner_or_build_controls = std::array<std::string_view, 9>{
+        "compiler hardening",
+        "linker hardening",
+        "PIE",
+        "RELRO",
+        "stack protector",
+        "FORTIFY_SOURCE",
+        "privilege drop",
+        "filesystem restrictions",
+        "capability bounding",
+    };
+#if defined(__NetBSD__)
+    if (name == "seccomp")
+    {
+        return true;
+    }
+#endif
+    return std::ranges::find(runner_or_build_controls, name) != runner_or_build_controls.end();
+}
+
+// Fails unless every hardening decision start_runtime() logged applied the plan.
+// The decision is logged before the listeners are bound, so it must be present
+// unless the early self-check refused start-up before start_runtime() ran.
+auto require_hardening_plan_applied(std::string const& log) -> void
+{
+    INFO("server log:\n" << log);
+    REQUIRE(log.find(hardening_left_off_event) == std::string::npos);
+    auto const decisions = lines_containing(log, hardening_decision_event);
+    if (log.find(early_refusal) == std::string::npos)
+    {
+        REQUIRE_FALSE(decisions.empty());
+    }
+    auto main_process_applied_the_plan = decisions.empty();
+    for (auto const& decision : decisions)
+    {
+        INFO(decision);
+        CHECK(decision.find(plan_left_off_reason) == std::string::npos);
+        CHECK(decision.find(" accepted=true ") != std::string::npos);
+        auto const reason_at = decision.find(" reason=");
+        REQUIRE(reason_at != std::string::npos);
+        auto reason = std::string_view{decision}.substr(reason_at + std::string_view{" reason="}.size());
+        if (reason.ends_with('\r'))
+        {
+            reason.remove_suffix(1U);
+        }
+        CHECK((reason.empty() || reason == worker_decision_reason));
+        main_process_applied_the_plan = main_process_applied_the_plan || reason.empty();
+    }
+    CHECK(main_process_applied_the_plan);
+}
 
 // Build a child environment from this process's, with the old opt-out set to 1,
 // so the scenario proves the shipped binary applies full platform hardening
@@ -421,6 +555,41 @@ struct ServerGuard final
     return result;
 }
 
+// The server refused start-up. Waits for it to exit and reads the rest of its
+// log, then skips, so that tests/expected_skips.json must name the job, only
+// when every control the refusal names is one the runner or build may lack.
+// Any other refusal fails: it never passes without a recorded skip.
+auto skip_or_fail_refused_start_up(ServerGuard& guard, std::string& log) -> void
+{
+    if (guard.pid > 0)
+    {
+        auto exit_status = int{};
+        if (wait_for_exit(guard.pid, std::chrono::seconds{10}, exit_status))
+        {
+            guard.pid = -1;
+        }
+    }
+    log += drain_pipe(guard.log_pipe_read);
+    require_hardening_plan_applied(log);
+
+    auto const missing = controls_not_enabled(log);
+    if (missing.empty())
+    {
+        FAIL("the server refused start-up without naming a control that is not enabled:\n" + log);
+    }
+    auto names = std::string{};
+    for (auto const& name : missing)
+    {
+        if (!control_may_be_missing_on_this_runner(name))
+        {
+            FAIL("the server refused start-up because '" + name +
+                 "' is not enabled, a control it applies to itself, so it did not apply its own hardening:\n" + log);
+        }
+        names += names.empty() ? name : ", " + name;
+    }
+    SKIP("this build or runner cannot satisfy every hardening control: " + names);
+}
+
 // Connects to 127.0.0.1:port, sends a minimal HTTP/1.1 GET request for `path`,
 // and returns the parsed status code from the response's status line, or
 // std::nullopt if the connection could not be established, the request could
@@ -522,33 +691,25 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
         // via SIGSYS before reaching the listening state. The asan-ubsan CI job
         // exercises the same binary startup path and covers the seccomp gap
         // regression this test guards against.
-        WARN("binary startup hardening test skipped under ThreadSanitizer");
-        return;
+        SKIP("binary startup hardening test skipped under ThreadSanitizer");
 #endif
 
-        if (server_binary().empty())
-        {
-            WARN("MEROVINGIAN_TEST_SERVER_BINARY not set — skipping live binary startup test");
-            return;
-        }
-        if (federation_worker_binary().empty())
-        {
-            WARN("MEROVINGIAN_TEST_FEDERATION_WORKER not set — skipping live binary startup test");
-            return;
-        }
+        // tests/meson.build always passes both paths; an empty one is a broken build.
+        REQUIRE_FALSE(server_binary().empty());
+        REQUIRE_FALSE(federation_worker_binary().empty());
 
         // The server refuses to start when run as root: the privilege-drop and
         // filesystem-restriction hardening checks report `disabled` and the early
         // startup self-check aborts before binding listeners. CI distro containers
         // (debian/fedora/rhel/opensuse) and BSD VMs run as root, so the binary
         // startup test can never reach the listening state there. Skip rather than
-        // fail — the refusal is the designed, correct behaviour.
+        // fail -- the refusal is the designed, correct behaviour -- and the skip is
+        // recorded, so only the jobs tests/expected_skips.json names may take it.
         if (::geteuid() == 0)
         {
-            WARN("binary startup hardening test skipped: server refuses to run as root by design "
-                 "(privilege-drop hardening check). Re-run on a non-root user to exercise the "
+            SKIP("binary startup hardening test skipped: the server refuses to run as root by design "
+                 "(privilege-drop hardening check). Re-run as a non-root user to exercise the "
                  "seccomp startup path.");
-            return;
         }
 
         auto const tmp = TempDir{};
@@ -582,69 +743,41 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
 
             THEN("the server keeps its runtime hardening plan on and reaches the listening state without crashing")
             {
-                // Checked before any skip below: a server that honoured the
-                // variable logs this diagnostic during start-up, before it
-                // reaches (or is refused at) the final self-check.
-                REQUIRE(startup_log.find(hardening_left_off_event) == std::string::npos);
-
-                // The server may refuse startup before binding listeners when the
-                // runtime cannot satisfy every hardening control (e.g. a control is
-                // `disabled`). The refusal is logged with "Startup refused:
-                // hardening self-check" and the process exits before "Listeners
-                // active" — skip rather than fail in unsupported environments.
-                if (startup_log.find("Startup refused: hardening self-check") != std::string::npos)
+                // The server performs the final hardening self-check right after
+                // logging "Listeners active". Read its log until it refuses
+                // start-up, dies, or has kept running for 5 s past that line.
+                auto server_log = startup_log;
+                for (auto i = 0; ready && i < 50 && server_log.find(startup_refused) == std::string::npos; ++i)
                 {
-                    WARN("build/runtime environment cannot satisfy full hardening; binary startup test skipped\n" +
-                         startup_log);
-                    return;
-                }
-
-                REQUIRE(ready);
-
-                // The final hardening self-check runs immediately after "Listeners
-                // active". If the build/runtime cannot satisfy every control, skip
-                // this test rather than failing CI in unsupported environments.
-                if (startup_log.find("Startup refused: hardening self-check") != std::string::npos)
-                {
-                    WARN("build/runtime environment cannot satisfy full hardening; binary startup test skipped\n" +
-                         startup_log);
-                    return;
-                }
-
-                // The server performs the final hardening self-check immediately
-                // after logging "Listeners active". Poll the log for either a clean
-                // startup or a refusal; if the runtime cannot satisfy every control,
-                // skip this test rather than failing CI in unsupported environments.
-                auto hardening_decided = false;
-                for (auto i = 0; i < 50; ++i)
-                {
-                    auto const drain = drain_pipe(guard.log_pipe_read);
-                    if (drain.find("Startup refused: hardening self-check") != std::string::npos)
-                    {
-                        WARN("build/runtime environment cannot satisfy full hardening; binary startup test skipped\n" +
-                             drain);
-                        return;
-                    }
                     if (!guard.alive())
                     {
-                        hardening_decided = true;
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds{100});
+                    server_log += drain_pipe(guard.log_pipe_read);
                 }
 
-                if (hardening_decided)
+                // A refusal skips only when the runner or build lacks a control
+                // (and the plan was applied); any other refusal fails.
+                if (server_log.find(startup_refused) != std::string::npos)
                 {
-                    auto const drain = drain_pipe(guard.log_pipe_read);
-                    if (drain.find("Startup refused: hardening self-check") != std::string::npos)
+                    skip_or_fail_refused_start_up(guard, server_log);
+                }
+
+                // Checked before anything else can fail: a server that honoured
+                // the variable left its hardening plan off in start_runtime().
+                require_hardening_plan_applied(server_log);
+                INFO("server log:\n" << server_log);
+                REQUIRE(ready);
+
+                if (!guard.alive())
+                {
+                    server_log += drain_pipe(guard.log_pipe_read);
+                    if (server_log.find(startup_refused) != std::string::npos)
                     {
-                        WARN("build/runtime environment cannot satisfy full hardening; binary startup test skipped\n" +
-                             drain);
-                        return;
+                        skip_or_fail_refused_start_up(guard, server_log);
                     }
-                    FAIL("server died before the 10 s idle window; likely seccomp gap or crash:\n" +
-                         std::string{"--- startup log ---\n"} + startup_log + "\n--- post-listeners drain ---\n" +
-                         drain);
+                    FAIL("server died before the 10 s idle window; likely seccomp gap or crash:\n" + server_log);
                 }
 
                 // Confirm it survives 10 s of idle operation under full hardening.

@@ -7,9 +7,11 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/SqliteInsertFault.hpp"
-#include "../support/TempDirectory.hpp"
+#include "ScratchFile.hpp"
+#include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/config/AdminListenerConfig.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
@@ -22,6 +24,7 @@
 #include "merovingian/crypto/AdminTotpSecret.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/crypto/Totp.hpp"
+#include "merovingian/database/PersistentAdminTotpSecret.hpp"
 #include "merovingian/database/PersistentAuditEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/AdminSecondFactor.hpp"
@@ -41,9 +44,10 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -188,17 +192,23 @@ constexpr auto allowed_origin = std::string_view{"https://app.example.com"};
     return response.body.find("m.account_moderation") != std::string::npos;
 }
 
-// An owner-only file holding `contents`, for the scrape token.
-[[nodiscard]] auto owner_only_file(std::string_view contents) -> std::filesystem::path
+// A scrape token file the scenario owns: unique, removed when the scenario ends, holding `contents` at mode 0400.
+class ScrapeTokenFile final
 {
-    auto const path = merovingian::tests::unique_temporary_path("merovingian-scrape-token", ".txt");
+public:
+    explicit ScrapeTokenFile(std::string_view contents)
     {
-        auto output = std::ofstream{path, std::ios::binary};
-        output << contents;
+        merovingian::tests::write_owner_read_only_file(file_.path(), contents);
     }
-    REQUIRE(::chmod(path.c_str(), S_IRUSR) == 0);
-    return path;
-}
+
+    [[nodiscard]] auto path() const noexcept -> std::filesystem::path const&
+    {
+        return file_.path();
+    }
+
+private:
+    merovingian::tests::ScratchFile file_{"merovingian-scrape-token", ".txt"};
+};
 
 struct Enrolment final
 {
@@ -232,6 +242,58 @@ struct World final
     world.admin = admin_login(world.started.runtime, "admin", "ADMIN_DEV");
     world.alice = register_and_login(world.started.runtime, "alice");
     return world;
+}
+
+// What the first run of a restart scenario leaves: the administrator's token, the code it stepped up with, and the
+// secret row as the store committed it.
+struct BeforeRestart final
+{
+    std::string admin;
+    std::string used_code;
+    merovingian::database::PersistentAdminTotpSecret row;
+};
+
+// Starts a server on `config`, steps its administrator up once, and stops it.
+[[nodiscard]] auto step_up_before_restart(merovingian::config::Config const& config) -> BeforeRestart
+{
+    auto before = BeforeRestart{};
+    auto world = make_world(config);
+    before.admin = world.admin;
+    before.used_code =
+        merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver, "@admin:example.org");
+    REQUIRE(step_up(world.started.runtime, before.admin, before.used_code).status == 200U);
+    auto const& rows = world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets;
+    REQUIRE(rows.contains("@admin:example.org"));
+    before.row = rows.at("@admin:example.org");
+    REQUIRE(before.row.last_used_step > 0U);
+    return before;
+}
+
+// The restart scenarios' WHEN and THEN: a server started again on the store `before` was left in hydrates the secret
+// and the last used step as committed, and the session must step up again.
+auto restart_and_require_a_new_step_up(merovingian::config::Config const& config, BeforeRestart const& before) -> void
+{
+    WHEN("the server restarts over the same store")
+    {
+        auto restarted = merovingian::homeserver::start_client_server(config);
+        REQUIRE(restarted.started);
+        auto& runtime = restarted.runtime;
+
+        THEN("the secret and the last used step are read back as stored, the session must step up again, the used "
+             "code stays spent, and a new code works")
+        {
+            auto const& rows = runtime.homeserver.database.persistent_store.admin_totp_secrets;
+            REQUIRE(rows.size() == 1U);
+            REQUIRE(rows.contains("@admin:example.org"));
+            REQUIRE(rows.at("@admin:example.org").sealed_secret == before.row.sealed_secret);
+            REQUIRE(rows.at("@admin:example.org").last_used_step == before.row.last_used_step);
+            REQUIRE(rows.at("@admin:example.org").enrolled_at_ms == before.row.enrolled_at_ms);
+            REQUIRE(admin_send(runtime, "GET", audit_path, before.admin).status == 403U);
+            REQUIRE(step_up(runtime, before.admin, before.used_code).status == 403U);
+            merovingian::tests::step_up_admin_token(runtime, before.admin);
+            REQUIRE(admin_send(runtime, "GET", audit_path, before.admin).status == 200U);
+        }
+    }
 }
 
 } // namespace
@@ -306,8 +368,8 @@ SCENARIO("The admin listener sends no CORS header, even for an allowed origin", 
     {
         auto config = make_config();
         config.server().cors.allowed_origins = {std::string{allowed_origin}};
-        auto const token_file = owner_only_file(std::string{scrape_token} + "\n");
-        config.listeners().admin.metrics_token_file = token_file.string();
+        auto const token_file = ScrapeTokenFile{std::string{scrape_token} + "\n"};
+        config.listeners().admin.metrics_token_file = token_file.path().string();
         auto world = make_world(config);
         auto& runtime = world.started.runtime;
         auto const unstepped = login(runtime, "admin", "ADMIN_SECOND_DEV");
@@ -671,8 +733,31 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
                 auto const& rows = world.started.runtime.homeserver.database.persistent_store.admin_totp_secrets;
                 auto const row = rows.find("@admin:example.org");
                 REQUIRE(row != rows.end());
-                REQUIRE(row->second.sealed_secret.find(secret) == std::string::npos);
+                auto const& sealed = row->second.sealed_secret;
+                REQUIRE(sealed.find(secret) == std::string::npos);
                 REQUIRE(audit_rows_of(world.started.runtime, "admin.totp_enrolled") == 1U);
+
+                // The row holds the secret the URI hands out: it opens under the server's master key to those bytes.
+                auto const opened =
+                    merovingian::crypto::open_admin_totp_secret(sealed, merovingian::tests::shared_master_key_file());
+                REQUIRE(opened.has_value());
+                REQUIRE(merovingian::crypto::base32_encode_unpadded(opened->bytes()) == secret);
+                // The stored form is the prefix and base64url. Decoded, the payload holds no copy of the raw secret,
+                // so it is not the secret in another encoding: it is ciphertext.
+                REQUIRE(sealed.starts_with(merovingian::crypto::admin_totp_storage_prefix));
+                auto const payload = merovingian::crypto::base64_urlsafe_decode(
+                    std::string_view{sealed}.substr(merovingian::crypto::admin_totp_storage_prefix.size()));
+                REQUIRE(payload.has_value());
+                auto const raw = std::string{opened->bytes().begin(), opened->bytes().end()};
+                REQUIRE(payload->size() > raw.size());
+                REQUIRE(payload->find(raw) == std::string::npos);
+                // And only the master key opens it: another 32-byte key does not.
+                auto const other_key = merovingian::tests::ScratchFile{"merovingian-other-master", ".key"};
+                auto other_key_bytes = std::string(32U, '\0');
+                auto device = std::random_device{};
+                std::ranges::generate(other_key_bytes, [&device] { return static_cast<char>(device() & 0xFFU); });
+                merovingian::tests::write_owner_read_only_file(other_key.path(), other_key_bytes);
+                REQUIRE_FALSE(merovingian::crypto::open_admin_totp_secret(sealed, other_key.string()).has_value());
             }
 
             AND_WHEN("the administrator is enrolled again")
@@ -767,37 +852,45 @@ SCENARIO("The secret and the last used step survive a restart, and step-ups do n
 {
     GIVEN("a file-backed SQLite store with an administrator who stepped up")
     {
-        auto const path = merovingian::tests::unique_temporary_path("merovingian-admin-mfa", ".sqlite3");
+        // Removed with its -wal and -shm files when the scenario ends, however it ends.
+        auto const database_file = merovingian::tests::ScratchFile{"merovingian-admin-mfa", ".sqlite3"};
         auto database = merovingian::config::DatabaseConfig{};
         database.backend = merovingian::config::DatabaseBackend::sqlite;
-        database.sqlite_path = path.string();
+        database.sqlite_path = database_file.string();
         auto const config = make_config(database);
-        auto admin = std::string{};
-        auto used_code = std::string{};
-        {
-            auto world = make_world(config);
-            admin = world.admin;
-            used_code = merovingian::tests::next_admin_second_factor_code(world.started.runtime.homeserver,
-                                                                          "@admin:example.org");
-            REQUIRE(step_up(world.started.runtime, admin, used_code).status == 200U);
-        }
+        auto const before = step_up_before_restart(config);
 
-        WHEN("the server restarts over the same store")
-        {
-            auto restarted = merovingian::homeserver::start_client_server(config);
-            REQUIRE(restarted.started);
-            auto& runtime = restarted.runtime;
+        restart_and_require_a_new_step_up(config, before);
+    }
+}
 
-            THEN("the session must step up again, the used code stays spent, and a new code works")
-            {
-                REQUIRE(admin_send(runtime, "GET", audit_path, admin).status == 403U);
-                REQUIRE(step_up(runtime, admin, used_code).status == 403U);
-                merovingian::tests::step_up_admin_token(runtime, admin);
-                REQUIRE(admin_send(runtime, "GET", audit_path, admin).status == 200U);
-            }
+// The PostgreSQL store hydrates admin_totp_secrets with its own code (PostgresqlStore.cpp), so the restart is proved on
+// it too, with the row it hydrates compared with the one the first run committed.
+SCENARIO("The secret and the last used step survive a restart of a PostgreSQL server, and step-ups do not",
+         "[g3][admin-mfa][persistence][postgresql]")
+{
+    GIVEN("a PostgreSQL store of its own with an administrator who stepped up")
+    {
+        auto const* const server_uri = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
+        if (server_uri == nullptr || *server_uri == '\0')
+        {
+            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
+            return;
         }
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
+        // Not the shared test database: another run's @admin:example.org and its secret would be hydrated with it.
+        // Declared first, so it is dropped after every connection to it has closed.
+        auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{std::string{server_uri}};
+        REQUIRE(scratch.created());
+        // The runtime reads its database URI only from an owner-read-only file (ISO-7).
+        auto const uri_file = merovingian::tests::ScratchFile{"merovingian-admin-mfa-pg-uri", ".txt"};
+        merovingian::tests::write_owner_read_only_file(uri_file.path(), scratch.conninfo() + "\n");
+        auto database = merovingian::config::DatabaseConfig{};
+        database.backend = merovingian::config::DatabaseBackend::postgresql;
+        database.uri_file = uri_file.string();
+        auto const config = make_config(database);
+        auto const before = step_up_before_restart(config);
+
+        restart_and_require_a_new_step_up(config, before);
     }
 }
 
@@ -805,7 +898,9 @@ SCENARIO("Deactivation deletes the administrator's secret in its own transaction
 {
     GIVEN("a file-backed SQLite store with an enrolled administrator, and a fault on every delete of a secret")
     {
-        auto const path = merovingian::tests::unique_temporary_path("merovingian-admin-mfa-deactivate", ".sqlite3");
+        // Removed with its -wal and -shm files when the scenario ends, however it ends.
+        auto const database_file = merovingian::tests::ScratchFile{"merovingian-admin-mfa-deactivate", ".sqlite3"};
+        auto const& path = database_file.path();
         auto database = merovingian::config::DatabaseConfig{};
         database.backend = merovingian::config::DatabaseBackend::sqlite;
         database.sqlite_path = path.string();
@@ -854,8 +949,6 @@ SCENARIO("Deactivation deletes the administrator's secret in its own transaction
                 }
             }
         }
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
     }
 }
 
@@ -864,7 +957,9 @@ SCENARIO("A step-up and an enrolment fail closed when the store or the sealed se
 {
     GIVEN("a file-backed SQLite store with an enrolled administrator")
     {
-        auto const path = merovingian::tests::unique_temporary_path("merovingian-admin-mfa-faults", ".sqlite3");
+        // Removed with its -wal and -shm files when the scenario ends, however it ends.
+        auto const database_file = merovingian::tests::ScratchFile{"merovingian-admin-mfa-faults", ".sqlite3"};
+        auto const& path = database_file.path();
         auto database = merovingian::config::DatabaseConfig{};
         database.backend = merovingian::config::DatabaseBackend::sqlite;
         database.sqlite_path = path.string();
@@ -939,8 +1034,6 @@ SCENARIO("A step-up and an enrolment fail closed when the store or the sealed se
                 }
             }
         }
-        std::error_code ignored;
-        std::filesystem::remove(path, ignored);
     }
 }
 
@@ -949,8 +1042,8 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
     GIVEN("a server configured with a scrape token file")
     {
         auto config = make_config();
-        auto const token_file = owner_only_file(std::string{scrape_token} + "\n");
-        config.listeners().admin.metrics_token_file = token_file.string();
+        auto const token_file = ScrapeTokenFile{std::string{scrape_token} + "\n"};
+        config.listeners().admin.metrics_token_file = token_file.path().string();
         auto world = make_world(config);
 
         // ADR-0887: unattended metrics use a separate scrape token, not an exemption from the second factor.
@@ -1027,8 +1120,8 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
         auto const contents = GENERATE(std::string{"short-token"},
                                        std::string{"scrape-0123456789abcdef 0123456789abcdef"});
         auto config = make_config();
-        auto const token_file = owner_only_file(contents);
-        config.listeners().admin.metrics_token_file = token_file.string();
+        auto const token_file = ScrapeTokenFile{contents};
+        config.listeners().admin.metrics_token_file = token_file.path().string();
 
         WHEN("the server starts")
         {
@@ -1044,9 +1137,9 @@ SCENARIO("The scrape token reads metrics and health on the admin listener and no
     GIVEN("a scrape token file that others can read")
     {
         auto config = make_config();
-        auto const token_file = owner_only_file(scrape_token);
-        REQUIRE(::chmod(token_file.c_str(), S_IRUSR | S_IRGRP | S_IROTH) == 0);
-        config.listeners().admin.metrics_token_file = token_file.string();
+        auto const token_file = ScrapeTokenFile{scrape_token};
+        REQUIRE(::chmod(token_file.path().c_str(), S_IRUSR | S_IRGRP | S_IROTH) == 0);
+        config.listeners().admin.metrics_token_file = token_file.path().string();
 
         WHEN("the server starts")
         {

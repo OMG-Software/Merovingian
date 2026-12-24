@@ -260,6 +260,19 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
 
+* The binary start-up hardening scenario fails unless the server logs its hardening plan as applied in full, and
+  skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0890).
+* The admin second-factor enrolment test opens the stored secret and proves it holds the secret in no encoding and
+  that another master key cannot open it; its scrape-token and SQLite files are removed after each scenario.
+* The admin TOTP secret and registration-token restart scenarios also run on PostgreSQL, so a non-empty
+  `admin_totp_secrets` and `registration_tokens` table is read back by the PostgreSQL store.
+* Conformance tests prove that an administrator who has not stepped up gets no override for directory visibility,
+  room aliases or redaction (CASA 3.3.1, ADR-0887).
+* `check_dependency_advisories.py` refuses a wrap whose version and source name different releases, so it never
+  queries OSV for a release the wrap does not build (CASA 6.1.1).
+* The test that every CI artifact stages its docs with the one stager reads the job's steps, so a disabled step or a
+  stager chained to `|| true` fails it; `tests/tooling/workflow_steps.py` holds the shared step reader.
+
 ## Release notes
 
 Version 1.1.3 is in progress: a LiveKit token service built into the server for MatrixRTC calls, with delegated leaves,

@@ -106,7 +106,9 @@ class Workspace:
         wrap = self.subprojects / "curl.wrap"
         text = wrap.read_text(encoding="utf-8")
         current = advisories.load_generate_sbom().read_wrap("curl.wrap", self.subprojects)[0]
-        wrap.write_text(text.replace(f"curl-{current}", f"curl-{version}"), encoding="utf-8")
+        text = text.replace(f"curl-{current}", f"curl-{version}")
+        text = text.replace(f"curl-{current.replace('.', '_')}", f"curl-{version.replace('.', '_')}")
+        wrap.write_text(text, encoding="utf-8")
 
     def write_exceptions(self, entries: list[dict]) -> None:
         self.exceptions.write_text(json.dumps({"exceptions": entries}), encoding="utf-8")
@@ -533,6 +535,68 @@ class RefusalTests(unittest.TestCase):
         status, _, err = workspace.run(FakeOsv(known_affected()))
         self.assertEqual(status, 2)
         self.assertIn("zlib.wrap", err)
+
+    def test_a_wrap_whose_source_names_another_release_is_refused(self) -> None:
+        # GIVEN wraps whose version, as generate_sbom.py reads it, is not the release their source
+        # names: SQLite's wrapdb_version moved without its archive, curl's archive moved without its
+        # release tag, and yyjson's directory (its version, having no wrapdb_version) moved without
+        # its archive.
+        sqlite = ("sqlite3.wrap", "wrapdb_version = 3.54.1-1", "wrapdb_version = 3.55.0-1",
+                  "read as 3.55.0, but its directory (sqlite-amalgamation-3540100) names 3.54.1")
+        curl = ("curl.wrap", "/curl-8.23.0.tar.xz", "/curl-8.24.0.tar.xz",
+                "names 8.24.0")
+        yyjson = ("yyjson.wrap", "directory = yyjson-0.13.0", "directory = yyjson-0.14.0",
+                  "read as 0.14.0, but its source_url")
+        for wrap, old, new, named in (sqlite, curl, yyjson):
+            workspace = Workspace(self)
+            path = workspace.subprojects / wrap
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(old, text, wrap)
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+            fetch = FakeOsv(known_affected())
+
+            # WHEN the check runs.
+            status, _, err = workspace.run(fetch)
+
+            # THEN it refuses before asking OSV anything, naming the wrap and the release its source names.
+            with self.subTest(wrap=wrap):
+                self.assertEqual(status, 2, err)
+                self.assertIn(f"subprojects/{wrap}", err)
+                self.assertIn(named, err)
+                self.assertEqual(fetch.queries, [])
+
+    def test_a_wrap_whose_source_has_no_release_in_the_expected_form_is_refused(self) -> None:
+        # GIVEN a SQLite wrap with no directory, and one whose archive number is not seven digits.
+        for old, new in (("directory = sqlite-amalgamation-3540100\n", ""),
+                         ("source_filename = sqlite-amalgamation-3540100.zip",
+                          "source_filename = sqlite-amalgamation-354010.zip")):
+            workspace = Workspace(self)
+            path = workspace.subprojects / "sqlite3.wrap"
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(old, text)
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+
+            # WHEN the check runs. THEN it refuses rather than guess the release.
+            status, _, err = workspace.run(FakeOsv(known_affected()))
+            with self.subTest(new=new):
+                self.assertEqual(status, 2, err)
+                self.assertIn("in the form expected", err)
+
+    def test_the_pinned_wraps_name_one_release_each(self) -> None:
+        # GIVEN this checkout's shipped wraps.
+        sbom = advisories.load_generate_sbom()
+
+        # WHEN each is compared with the names its source gives the release.
+        # THEN they agree, and SQLite's archive number reads as its dotted version.
+        for mapping in sbom.COMPONENTS.values():
+            if mapping.wrap:
+                version = sbom.read_wrap(mapping.wrap)[0]
+                problems = advisories.wrap_source_problems(sbom.SUBPROJECTS / mapping.wrap,
+                                                           advisories.UPSTREAMS[mapping.name], version)
+                self.assertEqual(problems, [], mapping.wrap)
+        self.assertEqual(advisories.sqlite_release("3540100"), "3.54.1")
+        self.assertEqual(advisories.sqlite_release("3071701"), "3.7.17.1")
+        self.assertIsNone(advisories.sqlite_release("354010"))
 
     def test_every_shipped_wrap_has_an_advisory_source(self) -> None:
         # GIVEN generate_sbom.py's shipped wraps.

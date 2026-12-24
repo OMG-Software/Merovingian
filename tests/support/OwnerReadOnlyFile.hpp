@@ -7,8 +7,10 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace merovingian::tests
 {
@@ -22,6 +24,23 @@ inline auto make_owner_read_only(std::filesystem::path const& path) -> void
     {
         throw std::runtime_error("failed to chmod " + path.string() + " to 0400: " + std::strerror(errno));
     }
+}
+
+// Writes `contents` to a new file at `path` and sets mode 0400 on it, for a secret file a scenario hands to the server
+// (a token file, a database URI file). Throws if the file cannot be written in full or its mode cannot be set, so a
+// test never runs against another run's leftover file or a short one (ADR-0753).
+inline auto write_owner_read_only_file(std::filesystem::path const& path, std::string_view contents) -> void
+{
+    {
+        auto output = std::ofstream{path, std::ios::binary | std::ios::trunc};
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        output.close();
+        if (!output)
+        {
+            throw std::runtime_error("failed to write " + path.string());
+        }
+    }
+    make_owner_read_only(path);
 }
 
 } // namespace merovingian::tests

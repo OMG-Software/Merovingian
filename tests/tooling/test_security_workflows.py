@@ -5,6 +5,8 @@ import re
 import unittest
 from pathlib import Path
 
+from workflow_steps import workflow_steps
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SECRET_SCAN_WORKFLOW = REPO_ROOT / ".github" / "workflows" / "secret-scan.yml"
@@ -25,58 +27,6 @@ CURL_WRAP_BUILD = REPO_ROOT / "subprojects" / "packagefiles" / "curl" / "meson.b
 STATIC_BUILD_SCRIPT = REPO_ROOT / "scripts" / "build-static-linux.sh"
 SERVER_MAIN = REPO_ROOT / "src" / "main.cpp"
 SMOKE_TESTS = REPO_ROOT / "tests" / "smoke" / "meson.build"
-
-
-def workflow_steps(workflow: str) -> list[dict[str, object]]:
-    """Each step of every job: its top-level `key: value` pairs, a `with` dict, and `job`,
-    the index of the `steps:` list it belongs to.
-
-    A deliberately small reader for this repository's workflows (no PyYAML on
-    every CI image): steps are the `- ` items under a `steps:` key, comment
-    lines are ignored, and values keep their text with surrounding quotes removed.
-    """
-    steps: list[dict[str, object]] = []
-    steps_key_indent = None  # indentation of the `steps:` key being read, if any
-    step_indent = None  # indentation of that key's `- ` items
-    current: dict[str, object] | None = None
-    in_with = False
-    job = -1
-    for raw in workflow.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        text = raw.strip()
-        if text == "steps:":
-            steps_key_indent, step_indent, current, in_with = indent, None, None, False
-            job += 1
-            continue
-        if steps_key_indent is None:
-            continue
-        if indent <= steps_key_indent:
-            # Left the steps list (a sibling of `steps:` or a parent key).
-            steps_key_indent, step_indent, current, in_with = None, None, None, False
-            continue
-        if step_indent is None and text.startswith("- "):
-            step_indent = indent
-        if step_indent is None:
-            continue
-        if indent == step_indent and text.startswith("- "):
-            current = {"with": {}, "job": job}
-            steps.append(current)
-            text, indent, in_with = text[2:], indent + 2, False
-        if current is None:
-            continue
-        key, separator, value = text.partition(":")
-        if not separator:
-            continue
-        value = value.strip().strip("'\"")
-        if indent == step_indent + 2:
-            in_with = key == "with"
-            if not in_with:
-                current[key] = value
-        elif in_with and indent == step_indent + 4:
-            current["with"][key] = value  # type: ignore[index]
-    return steps
 
 
 def job_block(workflow: str, job: str) -> str:
@@ -403,6 +353,41 @@ class SecurityWorkflowTests(unittest.TestCase):
             "operator bootstrap must call the reviewed admin creation path",
         )
         self.assertIn("server-admin-bootstrap-help-smoke-test", smoke_tests)
+
+
+class WorkflowStepReaderTests(unittest.TestCase):
+    def test_a_block_scalar_is_read_line_by_line_and_ends_with_its_step(self) -> None:
+        # GIVEN a job whose steps hold a `run: |` block with a comment and a blank line, and a `with`
+        # value that is a block too.
+        workflow = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Stage\n"
+            "        run: |\n"
+            "          mkdir -p out\n"
+            "          # a comment\n"
+            "\n"
+            "          make || true\n"
+            "        shell: bash\n"
+            "      - uses: vmactions/vm@0123\n"
+            "        with:\n"
+            "          run: |-\n"
+            "            tar -czf out.tar.gz out\n"
+            "          usesh: true\n"
+            "      - run: plain\n"
+        )
+
+        # WHEN its steps are read.
+        steps = workflow_steps(workflow)
+
+        # THEN each block holds its own lines without the comment and blank line, the keys after a
+        # block are read again, and a plain value is unchanged.
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(steps[0]["run"], "mkdir -p out\nmake || true")
+        self.assertEqual(steps[0]["shell"], "bash")
+        self.assertEqual(steps[1]["with"], {"run": "tar -czf out.tar.gz out", "usesh": "true"})
+        self.assertEqual(steps[2]["run"], "plain")
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ This rule applies to:
 - A scratch file or directory a test creates gets a unique name from `merovingian::tests::unique_temporary_path()`
   (`tests/support/TempDirectory.hpp`), never a fixed name in the shared temporary directory, and a test that writes
   one checks the write succeeded before using it: another account's leftover file cannot be replaced, and a
-  concurrent run would overwrite it (ADR-0753).
+  concurrent run would overwrite it (ADR-0753). A test removes what it creates, even when an assertion fails: an
+  integration test holds a scratch file in `merovingian::tests::ScratchFile` (`tests/integration/ScratchFile.hpp`),
+  which removes it, and a SQLite database's `-wal`, `-shm` and `-journal` files, when it goes out of scope.
 
 ## Unit or integration
 

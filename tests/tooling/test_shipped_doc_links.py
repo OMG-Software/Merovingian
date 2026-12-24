@@ -25,6 +25,8 @@ import unittest
 from pathlib import Path
 from urllib.parse import unquote
 
+from workflow_steps import workflow_steps
+
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = REPO_ROOT / "scripts"
@@ -150,6 +152,45 @@ def ci_job(workflow: str, job: str) -> str:
     return match.group(1)
 
 
+def docs_staging_problems(job_text: str) -> list[str]:
+    """What is wrong with how one CI job stages its artifact's docs, read from its steps
+    (workflow_steps), not from its text: a disabled step, or a stager chained to a command that
+    hides its failure, would still name the command (ADR-0885).
+
+    Exactly one step runs the stager, and nothing else mentions it. That step has no `if`, no
+    `continue-on-error` and no `shell` (the default shell stops at the first failed command), does
+    not `set +e`, and runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own. No step
+    copies Markdown itself."""
+    problems: list[str] = []
+    steps = workflow_steps(job_text)
+    commands = [(index, line) for index, step in enumerate(steps) for line in str(step.get("run", "")).splitlines()]
+    stager = [(index, line) for index, line in commands if "stage_release_docs.py" in line]
+    stager_steps = sorted({index for index, _ in stager})
+    if len(stager) != 1 or len(stager_steps) != 1:
+        problems.append(f"expected one command that runs the stager, found {len(stager)} in "
+                        f"{len(stager_steps)} steps")
+    for index, line in stager:
+        if line != CI_DOCS_STEP:
+            problems.append(f"the stager runs as {line!r}, not as the command of its own {CI_DOCS_STEP!r}")
+    for index in stager_steps:
+        step = steps[index]
+        for key in ("if", "continue-on-error", "shell"):
+            if key in step:
+                problems.append(f"the stager's step sets {key}: {step[key]}")
+        lines = str(step.get("run", "")).splitlines()
+        if any(re.fullmatch(r"set\s+\+\w*e\w*", line) for line in lines):
+            problems.append("the stager's step turns off stopping at a failed command")
+        if CI_CONFIG_STEP not in lines:
+            problems.append("the stager's step does not copy the example config first")
+        elif CI_DOCS_STEP in lines and lines.index(CI_CONFIG_STEP) > lines.index(CI_DOCS_STEP):
+            problems.append("the stager runs before the example config is copied")
+    for step in steps:
+        for value in [step.get("run", ""), *step["with"].values()]:  # type: ignore[union-attr]
+            if re.search(r"^\s*cp .*\.md\b", str(value), re.MULTILINE):
+                problems.append("a step copies Markdown of its own")
+    return problems
+
+
 def load_stager():
     spec = importlib.util.spec_from_file_location("stage_release_docs", STAGER)
     assert spec is not None and spec.loader is not None
@@ -233,18 +274,15 @@ class ShippedDocLinkTests(unittest.TestCase):
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
 
         for job in CI_JOBS:
-            # WHEN the job that packs a CI artifact is read.
+            # WHEN the steps of the job that packs a CI artifact are read.
             text = ci_job(workflow, job)
 
-            # THEN it copies the example config and then runs the shared stager,
-            # and copies no Markdown of its own.
+            # THEN it packs the artifact, and one enabled step copies the example config and then
+            # runs the shared stager as a command of its own, and no step copies Markdown of its own.
             with self.subTest(job=job):
                 self.assertIn("-artifacts.tar.gz", text)
-                self.assertEqual(text.count(CI_DOCS_STEP), 1)
-                config = text.find(CI_CONFIG_STEP)
-                self.assertGreater(config, -1)
-                self.assertGreater(text.find(CI_DOCS_STEP), config)
-                self.assertIsNone(re.search(r"^\s*cp .*\.md\b", text, re.MULTILINE))
+                self.assertEqual(docs_staging_problems(text), [])
+
 
     def test_the_ci_artifact_links_resolve(self) -> None:
         # GIVEN an artifact directory with the example config, as every CI job stages it.
@@ -259,6 +297,63 @@ class ShippedDocLinkTests(unittest.TestCase):
         # THEN every link in them opens a file in the artifact or a pinned repository file.
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assert_no_broken_links(workspace.root / "artifacts")
+
+
+class DocsStagingStepRuleTests(unittest.TestCase):
+    """docs_staging_problems reads the steps, so a stager that cannot fail the job is caught."""
+
+    STEP = (
+        "    steps:\n"
+        "      - uses: actions/checkout@v7\n"
+        "      - name: Stage\n"
+        "{extra}"
+        "        run: |\n"
+        "          mkdir -p artifacts/config\n"
+        "          cp config/merovingian.conf.example artifacts/config/\n"
+        "          # The shipped docs come from one script.\n"
+        "          {docs}\n"
+        "      - name: Pack\n"
+        "        run: tar -C artifacts -czf merovingian-ci-artifacts.tar.gz .\n"
+    )
+
+    def job(self, docs: str = CI_DOCS_STEP, extra: str = "") -> str:
+        return self.STEP.format(docs=docs, extra=extra)
+
+    def test_an_enabled_step_that_runs_the_stager_after_the_config_passes(self) -> None:
+        # GIVEN a job whose staging step copies the config and then runs the stager.
+        # WHEN its steps are judged. THEN nothing is wrong.
+        self.assertEqual(docs_staging_problems(self.job()), [])
+
+    def test_a_stager_that_cannot_fail_the_job_is_refused(self) -> None:
+        # GIVEN staging steps that are disabled, that may fail without failing the job, or whose
+        # stager command is chained to another command or run in a shell that ignores its failure.
+        cases = {
+            "disabled": self.job(extra="        if: false\n"),
+            "disabled expression": self.job(extra="        if: ${{ false }}\n"),
+            "continue-on-error": self.job(extra="        continue-on-error: true\n"),
+            "another shell": self.job(extra="        shell: sh {0}\n"),
+            "or true": self.job(docs=CI_DOCS_STEP + " || true"),
+            "and chained": self.job(docs="true && " + CI_DOCS_STEP),
+            "errors ignored": self.job(docs="set +e\n          " + CI_DOCS_STEP),
+            "commented out": self.job(docs="# " + CI_DOCS_STEP),
+            "twice": self.job(docs=CI_DOCS_STEP + "\n          " + CI_DOCS_STEP),
+        }
+        for name, job in cases.items():
+            # WHEN its steps are judged. THEN the job is refused.
+            with self.subTest(name):
+                self.assertNotEqual(docs_staging_problems(job), [])
+
+    def test_a_stager_before_the_config_copy_or_beside_copied_markdown_is_refused(self) -> None:
+        # GIVEN a job that stages the docs before the config is copied, and one that also copies Markdown.
+        before = self.job().replace(
+            "          cp config/merovingian.conf.example artifacts/config/\n          # The shipped docs come from one "
+            "script.\n          " + CI_DOCS_STEP,
+            "          " + CI_DOCS_STEP + "\n          cp config/merovingian.conf.example artifacts/config/")
+        markdown = self.job(docs=CI_DOCS_STEP + "\n          cp README.md artifacts/")
+
+        # WHEN their steps are judged. THEN each is refused.
+        self.assertNotEqual(docs_staging_problems(before), [])
+        self.assertNotEqual(docs_staging_problems(markdown), [])
 
 
 class StagerRuleTests(unittest.TestCase):
