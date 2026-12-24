@@ -5827,6 +5827,21 @@ SCENARIO("event_auth answers a chain at the bound whole and refuses a longer one
                 REQUIRE(response.body.find("auth_chain") == std::string::npos);
             }
         }
+        WHEN("the chain is requested and this server has no memory to answer now")
+        {
+            runtime.event_auth_query_provider = [](std::string_view, std::string_view, std::string_view) {
+                return merovingian::federation::RoomReadResult{merovingian::federation::RoomReadStatus::busy, {}};
+            };
+            auto const response = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            // ADR-0935: the shortage is this server's, so the answer invites a later try and the peer is not charged.
+            THEN("the answer is 503 and the peer's record is as before")
+            {
+                REQUIRE(response.status == 503U);
+                REQUIRE(response.body.find("M_UNAVAILABLE") != std::string::npos);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
     }
 }
 
@@ -5838,8 +5853,9 @@ SCENARIO("Room read statuses round-trip through their wire names", "[federation]
     GIVEN("every room read status")
     {
         using merovingian::federation::RoomReadStatus;
-        auto const statuses = std::array{RoomReadStatus::ok, RoomReadStatus::forbidden, RoomReadStatus::not_found,
-                                         RoomReadStatus::malformed, RoomReadStatus::too_large};
+        auto const statuses =
+            std::array{RoomReadStatus::ok,        RoomReadStatus::forbidden, RoomReadStatus::not_found,
+                       RoomReadStatus::malformed, RoomReadStatus::too_large, RoomReadStatus::busy};
 
         WHEN("each is written as its name and read back, and an unknown name is read")
         {

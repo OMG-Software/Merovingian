@@ -673,12 +673,13 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_body_size` | `1MiB` | 1 byte..64MiB |
 
 `max_key_backup_bytes_per_user` counts the room IDs, session IDs and JSON of all the sessions a user has backed up, over
-all backup versions. The default, 256 MiB, holds about 297,000 sessions of an ordinary client. The server keeps them in
-memory, so plan for this much for each user with a very large backup. When an upload would pass the limit, the server
-refuses it with HTTP 400 `M_TOO_LARGE`, and the user's client stops backing up new message keys. What the user sees
-depends on the client: a key backup that does not finish, an error, or nothing. Messages stay readable on the devices
-that have the keys, and what is already backed up can still be restored. Better copies of keys that are already in the
-backup are accepted up to a sixteenth above the limit. The server writes one warning for each refused upload:
+all backup versions, as they are written in an answer; only an ID with control characters, quotation marks or
+backslashes takes more bytes there. The default, 256 MiB, holds about 297,000 sessions of an ordinary client. The server
+keeps them in memory, so plan for this much for each user with a very large backup. When an upload would pass the limit,
+the server refuses it with HTTP 400 `M_TOO_LARGE`, and the user's client stops backing up new message keys. What the
+user sees depends on the client: a key backup that does not finish, an error, or nothing. Messages stay readable on the
+devices that have the keys, and what is already backed up can still be restored. Better copies of keys that are already
+in the backup are accepted up to a sixteenth above the limit. The server writes one warning for each refused upload:
 
     event=key_backup.upload_refused user_id=@alice:example.org reason=... held_bytes=268434912
 
@@ -686,14 +687,17 @@ Raise the limit and restart the server, or ask the user to delete a backup versi
 user who loses all devices loses the keys that were not backed up.
 
 `max_account_data_bytes_per_user` counts the room ID, type and content of all of a user's account data, with tags and
-push rules. Over it, a change that makes a row larger is refused with `M_TOO_LARGE`.
+push rules, counted in the same way. Over it, a change that makes a row larger is refused with `M_TOO_LARGE`.
 
 A user who is already above either limit when it is introduced or lowered loses nothing and is refused only growth. If
 your users have key backups of more than about 297,000 sessions, raise `max_key_backup_bytes_per_user` before you
 upgrade.
 
 Large answers with this data share a limited amount of memory (ADR-0932). While many are being written, the server
-answers a `/sync` or a restore of a backup with 429 and `retry_after_ms`. Clients wait and ask again.
+answers a `/sync` or a restore of a backup with 429 and `retry_after_ms`. Clients wait and ask again. Answers with a
+room's state or messages share it too (`/sync`, `/state`, `/members`, `/messages`, `/context`, `/search`, ADR-0936).
+A user has at most two large answers in progress, and a client that reads one very slowly is cut off after 60 s and
+1 s more for each 128 KiB (ADR-0937).
 
 `server.http.*`:
 
@@ -3756,6 +3760,13 @@ percent-encoded; an optional `{"reason": "..."}` body) holds the target for revi
 
 There is no route that stops the server. Stop it with the service manager.
 
+### Removing a moderator
+
+A kick or ban made by a moderator can stop holding on this server after that moderator is demoted, kicked or banned
+(CASA gap G10, see the [threat model](threat-model.md)). This can let the removed user back into the room. After you
+demote or remove a moderator, check the bans and kicks that moderator made. Have an administrator of the room repeat
+each one that no longer holds.
+
 ### Metrics and alerting
 
 `GET /_merovingian/admin/metrics` answers Prometheus text format
@@ -4117,6 +4128,8 @@ commit.
 | `502 send_join failed: timeout` | Large room join exceeds `security.federation.join_timeout` or the proxy's request timeout. | Raise `join_timeout` and `join_race_deadline`; ensure they fit inside the proxy timeout. |
 | `502 send_join failed: response_too_large` | `send_join` response exceeds `security.federation.join_response_max_size`. | Raise the value and restart both main and worker processes. |
 | A remote server's `send_join` into a room here is refused `503` ("retry with omit_members=true") | The room's state and auth chain are too large to send. | The remote server should retry with `omit_members=true`; raise `join_response_max_size` (restart) for servers that do not. |
+| A remote server's `/state` or `/event_auth` request is refused `502 M_TOO_LARGE` | The state and auth chain of the room are over 64 MiB of events, or over the limit in events. | Nothing to do here. The other server can ask `/state_ids` and fetch the events one by one. |
+| Clients get 429 on `/sync` or a key backup with many users online | The answers in progress fill their budget, or the user has two large ones already. | It passes: the client tries again. If it stays, look for a proxy that reads slowly. |
 | Federation worker does not start | `merovingian-fed-worker` binary is missing or `federation.worker.binary` points to the wrong path. | Check binary location and permissions. |
 | Encrypted media downloads fail | `application/octet-stream` was removed from `security.media.allowed_mime_types`. | Restore it. |
 | Exit `80` with `Runtime failed to start: ...` naming the database (for example `schema ledger records a migration this build does not have`, `schema version is not compatible`, `unable to open SQLite persistent store`) | The database was written by a newer build, or by a pre-1.0 build from before the 0.12.47 schema collapse; or the database cannot be opened. The server never opens a schema it does not recognise. | Run the build that wrote the database, or restore a backup taken by the build you run. Migrations never move a schema backwards. For open failures, check `database.uri_file` or the SQLite path and the service user's access. |

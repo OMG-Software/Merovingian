@@ -26,6 +26,7 @@ namespace
     constexpr auto added_text_bytes = document_overhead_bytes / 2U;
     constexpr auto copied_copies = std::uint64_t{3U};
     constexpr auto state_event_copies = std::uint64_t{2U};
+    constexpr auto finished_text_copies = std::uint64_t{2U};
 
     // The costly answers of each user that are in progress.
     class AnswersInProgress final
@@ -131,6 +132,12 @@ auto AnswerCost::add_state_events(StateEventRefs const& refs) -> void
 {
     m_bytes += (refs.text_bytes() * state_event_copies) + (refs.refs().size() * document_overhead_bytes);
     m_body_bytes += refs.text_bytes() + (refs.refs().size() * added_text_bytes);
+}
+
+auto AnswerCost::add_text(std::uint64_t text_bytes) -> void
+{
+    m_bytes += text_bytes * finished_text_copies;
+    m_body_bytes += text_bytes;
 }
 
 auto AnswerCost::bytes() const noexcept -> std::uint64_t

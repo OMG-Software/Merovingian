@@ -32,6 +32,9 @@ public:
     // Events that append_state_events writes: the JSON made of them, and the body.
     auto add_state_events(StateEventRefs const& refs) -> void;
 
+    // A part whose JSON is finished: that text, and the body.
+    auto add_text(std::uint64_t text_bytes) -> void;
+
     [[nodiscard]] auto bytes() const noexcept -> std::uint64_t;
     // The size to expect of these parts in the body. Reserved, the body does not grow by copying itself.
     [[nodiscard]] auto body_bytes() const noexcept -> std::uint64_t;
@@ -43,7 +46,7 @@ private:
 
 // How many answers that need a permit one user may have in progress. An answer keeps its share until it is written, and
 // a peer may read slowly, so without this one user could hold the whole budget. It is a count and not a share of the
-// bytes, for one honest first sync can need most of them.
+// bytes, for one honest first sync can need most of them (ADR-0937).
 inline constexpr std::size_t max_costly_answers_per_user = 2U;
 
 // Of those, how many may cost more than `large_answer_cost`: two backups at the limit would leave nothing for others.

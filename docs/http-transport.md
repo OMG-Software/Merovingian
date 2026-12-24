@@ -719,6 +719,12 @@ This is not TLS, hardened-worker, raw-wire-NUL,
 query/body, or all-route socket coverage; see proposed
 [ADR-0137](adr/0137-reject-nul-before-mutation-and-path-decoding.md).
 
+## Response write deadline
+
+| Wait | Bound |
+|---|---|
+| Response with its body in memory, first byte to last | 60 s and 1 s for each 128 KiB (`http::response_write_allowance`, ADR-0937); each 64 KiB piece 15 s |
+
 ## Slowloris policy
 
 The slowloris guard tracks bytes received versus elapsed time using:

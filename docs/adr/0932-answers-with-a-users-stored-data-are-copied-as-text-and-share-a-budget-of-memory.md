@@ -148,4 +148,5 @@ rough. These figures are from before the body was sent without a copy
 
 * Uses [ADR-0909](0909-a-response-may-carry-serialised-json-that-no-signature-accepts.md) and
   [ADR-0910](0910-the-process-parses-costly-documents-only-while-it-has-memory-for-them.md)
-* Refined by [ADR-0937](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md), which ends a slow reader
+* Refined by [ADR-0936](0936-an-answer-chooses-its-events-under-the-mutex-and-writes-them-without-it.md), which counts the events of a room
+  too, and [ADR-0937](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md), which ends the slow reader above

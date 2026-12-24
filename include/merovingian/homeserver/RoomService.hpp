@@ -450,6 +450,9 @@ inline constexpr auto profile_propagation_idle_delay = std::chrono::hours{1};
 // dispatch_push_deliveries).
 auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
                                            std::uint64_t accepted_stream_ordering) -> void;
+// `GET /rooms/{roomId}/state`. The caller holds runtime.mutex and has published its guard (RequestLockScope): it is let
+// go while the events are written, and held again on return (ADR-0936). `memory` of the result goes with its `value`.
+// 429 when there is no memory for the answer now.
 [[nodiscard]] auto fetch_room_state(HomeserverRuntime const& runtime, std::string_view access_token,
                                     std::string_view room_id) -> OperationResult;
 // Converts a stored persistent event into a client-facing event value,

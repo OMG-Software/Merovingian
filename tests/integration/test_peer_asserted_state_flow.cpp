@@ -35,10 +35,13 @@
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/PublishedStreamOrdering.hpp"
+#include "merovingian/homeserver/StateBeforeResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
+#include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -495,6 +498,28 @@ public:
         });
     }
 
+    // The room's current state as this server holds it.
+    [[nodiscard]] auto current_state() -> StateMap
+    {
+        auto result = StateMap{};
+        database::for_each_room_state_row(store(), room, [&result](database::PersistentStateEvent const& row) {
+            result[row.event_type + "|" + row.state_key] = row.event_id;
+        });
+        return result;
+    }
+
+    // The IDs that this server lists to the honest one for the state before the event.
+    [[nodiscard]] auto state_ids_before(RoomEvent const& event) -> std::vector<std::string>
+    {
+        auto const answered =
+            federation(honest, "GET",
+                       "/_matrix/federation/v1/state_ids/" + core::percent_encode_path_component(room) +
+                           "?event_id=" + core::percent_encode_path_component(event.id));
+        INFO(answered.body);
+        REQUIRE(answered.status == 200U);
+        return list_member(parsed(answered.body), "pdu_ids");
+    }
+
     // The administrator changes the state through the client API. The ID of the new event.
     auto set_state(std::string const& type, canonicaljson::Object content) -> std::string
     {
@@ -749,14 +774,27 @@ public:
                      static_cast<std::int64_t>(stored->depth)});
     }
 
-    [[nodiscard]] auto client(std::string method, std::string target,
-                              std::string body = {}) -> homeserver::LocalHttpResponse
+    // Makes a user of this server, who joins the room. Their access token.
+    auto join_locally(std::string const& name) -> std::string
+    {
+        auto const registered =
+            client("POST", "/_matrix/client/v3/register", tests::registration_json(name, "Corr3ct-horse-battery!"));
+        REQUIRE(registered.status == 200U);
+        auto token = text_member(parsed(registered.body), "access_token");
+        REQUIRE(client("POST", room_path() + "/join", "{}", token).status == 200U);
+        learn_local_events();
+        return token;
+    }
+
+    // With `token` as that user, else as the administrator.
+    [[nodiscard]] auto client(std::string method, std::string target, std::string body = {},
+                              std::optional<std::string> const& token = std::nullopt) -> homeserver::LocalHttpResponse
     {
         auto request = homeserver::LocalHttpRequest{};
         request.method = std::move(method);
         request.target = std::move(target);
         request.body = std::move(body);
-        request.access_token = m_token;
+        request.access_token = token.value_or(m_token);
         request.remote_addr = "192.0.2.9";
         return homeserver::handle_client_server_request(m_server->runtime, request).response;
     }
@@ -2673,6 +2711,843 @@ SCENARIO("A server that was away for a day gets the room's news by a list", "[pd
                 auto const next = fixture.compose(zoe, "m.room.message", std::nullopt, message("next"), fixture.tips);
                 CHECK(fixture.send(honest, next) == "accepted");
                 CHECK(fixture.is_shown(next));
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// The state in `state`, `state_after` or `timeline` that a /sync has for a room, by key, and the ID of every event.
+struct SyncedPart final
+{
+    StateMap state{};
+    std::vector<std::string> event_ids{};
+};
+
+[[nodiscard]] auto synced_part(std::string const& body, std::string const& room_id,
+                               std::string const& part) -> SyncedPart
+{
+    auto result = SyncedPart{};
+    auto const answer = parsed(body);
+    auto const& rooms = std::get<canonicaljson::Object>(member_of(answer, "rooms")->storage());
+    for (auto const* membership : {"join", "leave"})
+    {
+        auto const* const section = member_of(rooms, membership);
+        auto const* const one =
+            section == nullptr ? nullptr : member_of(std::get<canonicaljson::Object>(section->storage()), room_id);
+        auto const* const found =
+            one == nullptr ? nullptr : member_of(std::get<canonicaljson::Object>(one->storage()), part);
+        if (found == nullptr)
+        {
+            continue;
+        }
+        auto const* const events = member_of(std::get<canonicaljson::Object>(found->storage()), "events");
+        for (auto const& entry : std::get<canonicaljson::Array>(events->storage()))
+        {
+            auto const& event = std::get<canonicaljson::Object>(entry.storage());
+            result.event_ids.push_back(text_member(event, "event_id"));
+            if (member_of(event, "state_key") != nullptr)
+            {
+                result.state[text_member(event, "type") + "|" + text_member(event, "state_key")] =
+                    result.event_ids.back();
+            }
+        }
+    }
+    return result;
+}
+
+// What a client that held `held` has after the answer: `state`, and then what the timeline changes in it.
+[[nodiscard]] auto state_of_client(std::string const& body, std::string const& room_id, StateMap held = {}) -> StateMap
+{
+    for (auto const* part : {"state", "timeline"})
+    {
+        for (auto const& [key, id] : synced_part(body, room_id, part).state)
+        {
+            held[key] = id;
+        }
+    }
+    return held;
+}
+
+[[nodiscard]] auto sync_target(int limit, std::string const& since = {}, std::string const& more = {},
+                               std::string const& state_filter = {},
+                               std::string const& timeline_filter = {}) -> std::string
+{
+    return "/_matrix/client/v3/sync?timeout=0" + more + (since.empty() ? "" : "&since=" + since) + "&filter=" +
+           core::percent_encode_path_component(R"({"room":{"include_leave":true,"state":{)" + state_filter +
+                                               R"(},"timeline":{"limit":)" + std::to_string(limit) + timeline_filter +
+                                               "}}}");
+}
+
+[[nodiscard]] auto topic(std::string value) -> canonicaljson::Object
+{
+    return object({
+        {"topic", text(std::move(value))}
+    });
+}
+
+[[nodiscard]] auto named_member(std::string name) -> canonicaljson::Object
+{
+    return object({
+        {"membership",  text("join")         },
+        {"displayname", text(std::move(name))}
+    });
+}
+
+// An event of the hostile server that rests on a list, and the one that this server does not get.
+struct StrikeBesideTheTip final
+{
+    RoomEvent shown{};
+    RoomEvent unserved{};
+};
+
+// The hostile server sends an event on one that follows the room's tip and an event it does not serve, and lists
+// `list` as the state before that one. The unserved event follows `old_tips`.
+[[nodiscard]] auto strike_beside_the_tip(PeerStateFixture& fixture, StateMap const& list,
+                                         std::vector<std::string> const& old_tips,
+                                         bool with_state_event = false) -> StrikeBesideTheTip
+{
+    auto const tip = fixture.tips.front();
+    auto result = StrikeBesideTheTip{};
+    result.unserved = fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), old_tips);
+    fixture.withheld.insert(result.unserved.id);
+    auto const hidden =
+        fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {tip, result.unserved.id});
+    fixture.lie_about(hidden, list);
+    result.shown = with_state_event
+                       ? fixture.compose(carol, "m.room.name", "",
+                                         object({
+                                             {"name", text("shown")}
+    }),
+                                         {hidden.id})
+                       : fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
+    REQUIRE(fixture.send(hostile, result.shown) == "accepted");
+    fixture.stop_lying();
+    REQUIRE(fixture.rests_on_a_list(result.shown.id));
+    return result;
+}
+
+// Carol gives the topic one value on each of two branches after the tip.
+auto fork_topic(PeerStateFixture& fixture) -> void
+{
+    auto const fork = fixture.tips;
+    REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.topic", "", topic("left"), fork)) == "accepted");
+    REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.topic", "", topic("right"), fork)) == "accepted");
+}
+
+// The administrator changes the topic on both. No group has the value that this replaced, and the event does not name
+// it (ADR-0936).
+auto merge_topic(PeerStateFixture& fixture) -> void
+{
+    auto const merge = fixture.set_state("m.room.topic", topic("both"));
+    REQUIRE_FALSE(homeserver::recorded_state_before(fixture.store(), *fixture.store().events.find(merge)).has_value());
+}
+
+// `state` has no event of the timeline, and none twice.
+auto check_state_repeats_nothing(PeerStateFixture const& fixture, std::string const& body) -> void
+{
+    auto const timeline = synced_part(body, fixture.room, "timeline").event_ids;
+    auto const state = synced_part(body, fixture.room, "state").event_ids;
+    CHECK(std::set<std::string>{state.begin(), state.end()}.size() == state.size());
+    for (auto const& id : state)
+    {
+        INFO(id);
+        CHECK_FALSE(std::ranges::contains(timeline, id));
+    }
+}
+
+} // namespace
+
+// Spec: client-server-api.md, "Extracting relevant information", JoinedRoom `state`: "Updates to the state, between the
+// time indicated by the `since` parameter, and the start of the `timeline`".
+SCENARIO("A sync that begins at an event with a listed state gives the state of the room and not the listed one",
+         "[pdu_ingestion][peer_state][sync][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const with_state_event = GENERATE(false, true);
+    auto const has_local_events = GENERATE(false, true);
+    auto const gap_is_filled = GENERATE(false, true);
+    CAPTURE(with_state_event, has_local_events, gap_is_filled);
+    GIVEN("a peer that lists the state before the last change of topic, for an event after it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol, 50}
+        }));
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        auto const new_topic = fixture.set_state("m.room.topic", topic("new"));
+        auto const first = fixture.client("GET", sync_target(10));
+        auto const since = text_member(parsed(first.body), "next_batch");
+        auto const held = state_of_client(first.body, fixture.room);
+        REQUIRE(held.at("m.room.topic|") == new_topic);
+
+        auto const struck = strike_beside_the_tip(fixture, old_state, old_tips, with_state_event);
+        if (has_local_events)
+        {
+            fixture.set_state("org.example.local", topic("state"));
+            fixture.say_locally("message");
+        }
+        if (gap_is_filled)
+        {
+            REQUIRE(fixture.send(hostile, struck.unserved) == "accepted");
+        }
+        auto const room_state = fixture.current_state();
+        REQUIRE(room_state.at("m.room.topic|") == new_topic);
+
+        // A timeline of the late event alone starts at one that rests on no list: it gets the state before that event,
+        // which had the old topic (ADR-0936, known limits).
+        for (auto limit = gap_is_filled ? 2 : 1; limit <= 4; ++limit)
+        {
+            WHEN("the administrator syncs with a timeline limit of " + std::to_string(limit))
+            {
+                auto const whole = fixture.client("GET", sync_target(limit));
+                auto const later = fixture.client("GET", sync_target(limit, since));
+
+                THEN("the client has the room's state after it")
+                {
+                    REQUIRE(whole.status == 200U);
+                    REQUIRE(later.status == 200U);
+                    CHECK(state_of_client(whole.body, fixture.room) == room_state);
+                    CHECK(state_of_client(later.body, fixture.room, held) == room_state);
+                    check_state_repeats_nothing(fixture, whole.body);
+                    check_state_repeats_nothing(fixture, later.body);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("A user who left gets the state as of the leave from a room with a listed state",
+         "[pdu_ingestion][peer_state][sync][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const is_banned_since = GENERATE(false, true);
+    CAPTURE(is_banned_since);
+    GIVEN("a user who left after a peer listed an old state, and a room that changed since, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const eve = "@eve:" + local;
+        auto const token = fixture.join_locally("eve");
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        auto const before = fixture.client("GET", sync_target(10, {}, {}, R"("lazy_load_members":true)"), {}, token);
+        auto const since = text_member(parsed(before.body), "next_batch");
+        fixture.set_state("m.room.topic", topic("new"));
+        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Carol"),
+                                                     fixture.tips)) == "accepted");
+        std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        fixture.say_locally("last");
+
+        REQUIRE(fixture.client("POST", fixture.room_path() + "/leave", "{}", token).status == 200U);
+        fixture.learn_local_events();
+        auto at_leave = fixture.current_state();
+        auto const leave = fixture.store().events.find(at_leave.at("m.room.member|" + eve))->stream_ordering;
+
+        fixture.set_state("m.room.topic", topic("later"));
+        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Later"),
+                                                     fixture.tips)) == "accepted");
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {dave, 50}
+        }));
+        if (is_banned_since)
+        {
+            REQUIRE(fixture.client("POST", fixture.room_path() + "/ban", R"({"user_id":")" + eve + "\"}").status ==
+                    200U);
+            at_leave["m.room.member|" + eve] = fixture.current("m.room.member", eve);
+        }
+        auto const ban = fixture.current("m.room.member", eve);
+        auto const check_nothing_later = [&](homeserver::LocalHttpResponse const& answer) {
+            for (auto const* part : {"state", "timeline"})
+            {
+                for (auto const& id : synced_part(answer.body, fixture.room, part).event_ids)
+                {
+                    INFO(part << " " << id);
+                    CHECK((id == ban || fixture.store().events.find(id)->stream_ordering <= leave));
+                }
+            }
+        };
+
+        for (auto limit = 1; limit <= 4; ++limit)
+        {
+            WHEN("the user syncs with a timeline limit of " + std::to_string(limit))
+            {
+                auto const whole = fixture.client("GET", sync_target(limit), {}, token);
+                auto const members =
+                    fixture.client("GET", sync_target(limit, since, {}, R"("lazy_load_members":true)"), {}, token);
+
+                THEN("they get the room as it was when they left, and nothing that came later")
+                {
+                    REQUIRE(whole.status == 200U);
+                    REQUIRE(members.status == 200U);
+                    CHECK(state_of_client(whole.body, fixture.room) == at_leave);
+                    CHECK(state_of_client(members.body, fixture.room)["m.room.member|" + carol] ==
+                          at_leave.at("m.room.member|" + carol));
+                    check_state_repeats_nothing(fixture, whole.body);
+                    check_nothing_later(whole);
+                    check_nothing_later(members);
+                }
+            }
+        }
+    }
+}
+
+// Only a downgrade gives such a group: a release that knows the mark passes it on to every state derived from it.
+SCENARIO("A sync that begins after an event with a listed state does not need the mark on its own first event",
+         "[pdu_ingestion][peer_state][sync][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("an event on a listed state whose own group a release without the mark wrote, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        auto const new_topic = fixture.set_state("m.room.topic", topic("new"));
+        auto const shown = strike_beside_the_tip(fixture, old_state, old_tips).shown;
+        auto& store = fixture.store();
+        auto const state =
+            database::read_state_group_full_state(store, database::find_event_state_group(store, shown.id).value());
+        REQUIRE(homeserver::record_event_state_with_parent(store, fixture.room, shown.id, shown.prev, std::nullopt,
+                                                           state.value(), true, false)
+                    .has_value());
+        REQUIRE_FALSE(fixture.rests_on_a_list(shown.id));
+        REQUIRE(fixture.rests_on_a_list(shown.prev.front()));
+
+        WHEN("the administrator syncs with a timeline that begins with it")
+        {
+            auto const answer = fixture.client("GET", sync_target(1));
+
+            THEN("the client has the room's topic")
+            {
+                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids == std::vector{shown.id});
+                CHECK(state_of_client(answer.body, fixture.room).at("m.room.topic|") == new_topic);
+            }
+        }
+    }
+}
+
+SCENARIO("In a room with a listed state the resolution of an event's own branches is still read for a sync",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("two branches after an event with a listed state, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol, 50}
+        }));
+        REQUIRE(fixture.strike(fixture.state()) == "accepted");
+        auto const first_topic = fixture.set_state("m.room.topic", topic("first"));
+        auto const fork = fixture.tips;
+        auto const left = fixture.compose(carol, "org.example.left", "", topic("left"), fork);
+        auto const right = fixture.compose(carol, "org.example.right", "", topic("right"), fork);
+        REQUIRE(fixture.send(honest, left) == "accepted");
+        REQUIRE(fixture.send(honest, right) == "accepted");
+
+        WHEN("an event on both changes the topic, and a timeline begins with it")
+        {
+            auto const change = fixture.compose(carol, "m.room.topic", "", topic("second"), {left.id, right.id});
+            REQUIRE(fixture.send(honest, change) == "accepted");
+            REQUIRE(fixture.rests_on_a_list(change.id));
+            auto const answer = fixture.client("GET", sync_target(1));
+
+            THEN("the state before it has the topic it replaced, which the event does not name")
+            {
+                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids == std::vector{change.id});
+                auto const state = synced_part(answer.body, fixture.room, "state").state;
+                REQUIRE(state.contains("m.room.topic|"));
+                CHECK(state.at("m.room.topic|") == first_topic);
+                CHECK(state_of_client(answer.body, fixture.room) == fixture.current_state());
+            }
+        }
+    }
+}
+
+SCENARIO("In a room with a listed state a sync sends what changed, once", "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("a room whose tip rests on a list, and a client that is up to date, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        fixture.set_state("m.room.topic", topic("new"));
+        std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        fixture.set_state("m.room.topic", topic("newer"));
+        fixture.say_locally("zero");
+        auto const state_after = std::string{"&use_state_after=true"};
+        auto const since = text_member(parsed(fixture.client("GET", sync_target(10)).body), "next_batch");
+        auto const held = fixture.current_state();
+
+        WHEN("a message is sent")
+        {
+            fixture.say_locally("message");
+
+            THEN("no state comes with it")
+            {
+                auto const classic = fixture.client("GET", sync_target(10, since));
+                auto const after = fixture.client("GET", sync_target(10, since, state_after));
+                CHECK(synced_part(classic.body, fixture.room, "state").event_ids.empty());
+                CHECK(synced_part(classic.body, fixture.room, "timeline").event_ids.size() == 1U);
+                CHECK(synced_part(after.body, fixture.room, "state_after").event_ids.empty());
+            }
+        }
+        WHEN("the topic changes and messages follow")
+        {
+            auto const changed = fixture.set_state("m.room.topic", topic("changed"));
+            fixture.say_locally("one");
+            fixture.say_locally("two");
+            REQUIRE(fixture.rests_on_a_list(fixture.tips.front()));
+
+            THEN("a timeline that begins before the change has the last topic before it")
+            {
+                auto const whole = fixture.client("GET", sync_target(4));
+                CHECK(synced_part(whole.body, fixture.room, "timeline").state.at("m.room.topic|") == changed);
+                CHECK(synced_part(whole.body, fixture.room, "state").state.at("m.room.topic|") ==
+                      held.at("m.room.topic|"));
+            }
+            THEN("the topic comes, and no other key where only changes are asked for")
+            {
+                auto const limit = GENERATE(1, 2, 3, 10);
+                CAPTURE(limit);
+                auto const classic = fixture.client("GET", sync_target(limit, since));
+                auto const after = fixture.client("GET", sync_target(limit, since, state_after));
+                CHECK(state_of_client(classic.body, fixture.room, held) == fixture.current_state());
+                CHECK(synced_part(classic.body, fixture.room, "state").event_ids.empty() == (limit >= 3));
+                CHECK(synced_part(after.body, fixture.room, "state_after").event_ids == std::vector{changed});
+            }
+        }
+    }
+}
+
+// Spec: server-server-api.md, GET /_matrix/federation/v1/state_ids/{roomId}: "The fully resolved state for the room,
+// prior to considering any state changes induced by the requested event."
+SCENARIO("The state before an event that was placed on the held state is one state",
+         "[pdu_ingestion][peer_state][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("a room that rests on a list of the state before new power levels and a new topic, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        auto const levels = fixture.set_state("m.room.power_levels", fixture.levels({
+                                                                         {carol, 100}
+        }));
+        auto const new_topic = fixture.compose(carol, "m.room.topic", "", topic("new"), fixture.tips);
+        REQUIRE(fixture.send(honest, new_topic) == "accepted");
+        REQUIRE(fixture.strike(old_state) == "accepted");
+
+        WHEN("carol changes the topic after a message on each of two branches")
+        {
+            auto const left =
+                fixture.compose(dave, "m.room.message", std::nullopt, message("left"), {fixture.tips.front()});
+            auto const right = fixture.compose(dave, "m.room.message", std::nullopt, message("right"), old_tips);
+            REQUIRE(fixture.send(honest, left) == "accepted");
+            REQUIRE(fixture.send(honest, right) == "accepted");
+            auto const change = fixture.compose(carol, "m.room.topic", "", topic("last"), {left.id, right.id});
+            REQUIRE(fixture.send(honest, change) == "accepted");
+            REQUIRE(fixture.rests_on_a_list(change.id));
+
+            THEN("the state before it has the power levels and the topic that belong together")
+            {
+                auto const& event = *fixture.store().events.find(change.id);
+                auto const resolved = homeserver::compute_state_before(
+                    fixture.store(), fixture.room, *rooms::find_room_version_policy(version), event.prev_event_ids);
+                REQUIRE(resolved.ok);
+                auto expected = std::set<std::string>{};
+                for (auto const& entry : resolved.state)
+                {
+                    expected.insert(entry.event_id);
+                }
+                auto const listed = fixture.state_ids_before(change);
+                CHECK(std::set<std::string>{listed.begin(), listed.end()} == expected);
+                CHECK(std::ranges::contains(listed, levels) == std::ranges::contains(listed, new_topic.id));
+            }
+        }
+    }
+}
+
+// The change is stored as an outlier without a state of its own, which no timeline shows (ADR-0415).
+SCENARIO("A change that a user cannot see in the timeline is in the state of a room with a listed state",
+         "[pdu_ingestion][peer_state][sync][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const is_ban = GENERATE(false, true);
+    auto const has_merge = GENERATE(false, true);
+    CAPTURE(is_ban, has_merge);
+    GIVEN("a change this server missed before eve joined, and then fetched under a list without it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol, 50}
+        }));
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const change = is_ban ? fixture.compose(carol, "m.room.member", dave, membership("ban"), fixture.tips)
+                                   : fixture.compose(carol, "m.room.topic", "", topic("new"), fixture.tips);
+        auto const token = fixture.join_locally("eve");
+        auto const list = fixture.current_state();
+        auto const joined = std::vector{list.at("m.room.member|@eve:" + local)};
+        auto const unserved = fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), fixture.tips);
+        fixture.withheld.insert(unserved.id);
+        auto const hidden = fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id});
+        fixture.lie_about(hidden, list);
+        auto const shown = fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
+        REQUIRE(fixture.send(hostile, shown) == "accepted");
+        fixture.stop_lying();
+        if (has_merge)
+        {
+            auto const side = fixture.compose(carol, "org.example.side", "", topic("side"), joined);
+            auto const merge =
+                fixture.compose(carol, "m.room.message", std::nullopt, message("merge"), {shown.id, side.id});
+            REQUIRE(fixture.send(honest, side) == "accepted");
+            REQUIRE(fixture.send(honest, merge) == "accepted");
+            REQUIRE(fixture.rests_on_a_list(merge.id));
+        }
+        REQUIRE(fixture.send(hostile, unserved) == "accepted");
+        fixture.say_locally("last");
+        REQUIRE(fixture.is_current(change));
+        auto const room_state = fixture.current_state();
+
+        for (auto limit = 1; limit <= 6; ++limit)
+        {
+            WHEN("eve syncs with a timeline limit of " + std::to_string(limit))
+            {
+                auto const answer = fixture.client("GET", sync_target(limit), {}, token);
+
+                THEN("she has the change where the timeline begins after the missed part")
+                {
+                    REQUIRE(answer.status == 200U);
+                    auto const timeline = synced_part(answer.body, fixture.room, "timeline").event_ids;
+                    REQUIRE_FALSE(std::ranges::contains(timeline, change.id));
+                    check_state_repeats_nothing(fixture, answer.body);
+                    // Any other timeline begins with an old event, or a late one, and has the state before that.
+                    auto const begins_on_list = fixture.rests_on_a_list(timeline.front());
+                    REQUIRE((begins_on_list || (limit != 1 && limit != 3)));
+                    if (begins_on_list || (!has_merge && limit <= 4))
+                    {
+                        CHECK(state_of_client(answer.body, fixture.room) == room_state);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Spec: client-server-api.md, "Filtering", RoomEventFilter: `not_types`, `types`; "Lazy-loading room members".
+SCENARIO("What a filter keeps out of the timeline is in the state of a room with a listed state",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("a topic and a name of a member that changed after a peer listed an old state, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        fixture.set_state("m.room.topic", topic("new"));
+        std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        fixture.set_state("m.room.topic", topic("newest"));
+        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Carol"),
+                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.message", std::nullopt, message("hello"),
+                                                     fixture.tips)) == "accepted");
+        auto const room_state = fixture.current_state();
+        auto const timeline_filter =
+            GENERATE(std::string{}, std::string{R"(,"not_types":["m.room.topic"])"},
+                     std::string{R"(,"not_types":["m.room.member"])"}, std::string{R"(,"types":["m.room.message"])"});
+        auto const limit = GENERATE(1, 2, 3, 4);
+        CAPTURE(timeline_filter, limit);
+
+        WHEN("the administrator syncs with the filter")
+        {
+            auto const answer = fixture.client("GET", sync_target(limit, {}, {}, {}, timeline_filter));
+            REQUIRE(answer.status == 200U);
+            auto const front = synced_part(answer.body, fixture.room, "timeline").event_ids.front();
+
+            THEN("the client has the room's state after it")
+            {
+                REQUIRE(fixture.rests_on_a_list(front));
+                CHECK(state_of_client(answer.body, fixture.room) == room_state);
+                check_state_repeats_nothing(fixture, answer.body);
+            }
+        }
+        WHEN("the administrator also loads members lazily")
+        {
+            auto const answer =
+                fixture.client("GET", sync_target(limit, {}, {}, R"("lazy_load_members":true)", timeline_filter));
+            REQUIRE(answer.status == 200U);
+            auto const held = state_of_client(answer.body, fixture.room);
+
+            THEN("every key the client has is the room's, with the sender of the timeline's messages")
+            {
+                CHECK(held.contains("m.room.member|" + carol));
+                for (auto const& [key, id] : room_state)
+                {
+                    INFO(key);
+                    CHECK((held.contains(key) ? held.at(key) == id : key.starts_with("m.room.member|")));
+                }
+                check_state_repeats_nothing(fixture, answer.body);
+            }
+        }
+    }
+}
+
+// An outlier that its own server delivers keeps its stream ordering (ADR-0919).
+SCENARIO("A sync that begins at an event placed on a list of later events does not repeat them",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("an event fetched for a rejected one, and delivered with a list that names a later topic, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("first"));
+        auto const known = fixture.state();
+        auto const unserved =
+            fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), fixture.tips, known, true);
+        fixture.withheld.insert(unserved.id);
+        auto const parent =
+            fixture.compose(bob, "m.room.message", std::nullopt, message("parent"), {unserved.id}, known, true);
+        auto const renamed = fixture.compose(bob, "m.room.member", bob, named_member("Bob"), {parent.id}, known, true);
+        // Mallory is no member, so nothing takes effect of the list that names the event.
+        auto list = known;
+        list["m.room.member|" + bob] = renamed.id;
+        auto const hidden =
+            fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id}, known, true);
+        fixture.lie_about(hidden, list);
+        auto forged = known;
+        forged["m.room.member|" + mallory] = known.at("m.room.member|" + bob);
+        auto const citing =
+            fixture.compose(mallory, "m.room.message", std::nullopt, message("cites"), {hidden.id}, forged, true);
+        REQUIRE(fixture.send(hostile, citing) == "rejected");
+        REQUIRE(fixture.status(renamed.id) == "outlier");
+        REQUIRE_FALSE(fixture.is_current(renamed));
+
+        auto const later_topic = fixture.set_state("m.room.topic", topic("later"));
+        fixture.lie_about(parent, fixture.current_state());
+        REQUIRE(fixture.send(hostile, renamed) == "accepted");
+        fixture.stop_lying();
+        REQUIRE(fixture.send(hostile, unserved) == "accepted");
+        REQUIRE(fixture.rests_on_a_list(renamed.id));
+        fixture.say_locally("last");
+        auto const room_state = fixture.current_state();
+        REQUIRE(room_state.at("m.room.topic|") == later_topic);
+
+        WHEN("the administrator syncs with a timeline that begins with it")
+        {
+            auto const answer = fixture.client("GET", sync_target(6));
+
+            THEN("the later topic is in the timeline only")
+            {
+                auto const timeline = synced_part(answer.body, fixture.room, "timeline").event_ids;
+                REQUIRE(timeline.front() == renamed.id);
+                REQUIRE(std::ranges::contains(timeline, later_topic));
+                check_state_repeats_nothing(fixture, answer.body);
+                CHECK(state_of_client(answer.body, fixture.room) == room_state);
+            }
+        }
+    }
+}
+
+// Until an earlier event is stored, a sync ends before it, and before every later one (ADR-0247).
+SCENARIO("A sync that ends before a pending event has no later one in the state of a room with a listed state",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    GIVEN("a room whose tip rests on a list, and an event that is still being stored, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        fixture.set_state("m.room.topic", topic("new"));
+        std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        fixture.say_locally("last");
+        auto const at_token = fixture.current_state();
+        auto& runtime = fixture.runtime();
+        auto pending = std::optional<homeserver::PublishedStreamOrdering>{};
+        {
+            auto const lock = std::lock_guard{runtime.mutex};
+            pending.emplace(runtime, homeserver::allocate_stream_ordering(runtime.database));
+        }
+
+        WHEN("the topic and a key that was not there change, and the administrator syncs before and after it is stored")
+        {
+            fixture.set_state("m.room.topic", topic("later"));
+            fixture.set_state("org.example.added", topic("later"));
+            auto const limit = GENERATE(1, 2, 3);
+            CAPTURE(limit);
+            auto const before = fixture.client("GET", sync_target(limit));
+            auto const since = text_member(parsed(before.body), "next_batch");
+            {
+                auto const lock = std::lock_guard{runtime.mutex};
+                pending.reset();
+            }
+            auto const after = fixture.client("GET", sync_target(limit, since));
+
+            THEN("the first answer has the state at its token, and the second one has the changes")
+            {
+                auto const held = state_of_client(before.body, fixture.room);
+                CHECK(held == at_token);
+                check_state_repeats_nothing(fixture, before.body);
+                CHECK(state_of_client(after.body, fixture.room, held) == fixture.current_state());
+            }
+        }
+    }
+}
+
+// Spec: client-server-api.md, GET /sync, `state`: "all state up to the start of the timeline". Without a timeline that
+// is the state at the token, which ends before the pending event (ADR-0247).
+SCENARIO("A sync without a timeline has every key of the state before a pending event",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const is_listed = GENERATE(false, true);
+    auto const rejoins = GENERATE(false, true);
+    CAPTURE(is_listed, rejoins);
+    GIVEN("a room with a topic, a name and two branches, and an event that is still being stored, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol, 50}
+        }));
+        auto const eve = "@eve:" + local;
+        auto const token = fixture.join_locally("eve");
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        fixture.set_state("m.room.name", topic("name"));
+        if (is_listed)
+        {
+            std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        }
+        auto const no_timeline = std::string{R"(,"types":["none"])"};
+        auto since = std::string{};
+        if (rejoins)
+        {
+            REQUIRE(fixture.client("POST", fixture.room_path() + "/leave", "{}", token).status == 200U);
+            fixture.learn_local_events();
+            since = text_member(parsed(fixture.client("GET", sync_target(10), {}, token).body), "next_batch");
+            REQUIRE(fixture.client("POST", fixture.room_path() + "/join", "{}", token).status == 200U);
+            fixture.learn_local_events();
+        }
+        fork_topic(fixture);
+        auto const at_token = fixture.current_state();
+        REQUIRE(at_token.contains("m.room.topic|"));
+        auto& runtime = fixture.runtime();
+        auto pending = std::optional<homeserver::PublishedStreamOrdering>{};
+        {
+            auto const lock = std::lock_guard{runtime.mutex};
+            pending.emplace(runtime, homeserver::allocate_stream_ordering(runtime.database));
+        }
+
+        WHEN("the topic changes on both, then the name and twice a member, and eve syncs before and after it is stored")
+        {
+            merge_topic(fixture);
+            fixture.set_state("m.room.name", topic("new name"));
+            for (auto const* name : {"Eve", "Eva"})
+            {
+                REQUIRE(fixture
+                            .client("PUT", fixture.room_path() + "/state/m.room.member/" + eve,
+                                    serialized(named_member(name)), token)
+                            .status == 200U);
+                fixture.learn_local_events();
+            }
+            auto const before = fixture.client("GET", sync_target(10, since, {}, {}, no_timeline), {}, token);
+            auto const next = text_member(parsed(before.body), "next_batch");
+            {
+                auto const lock = std::lock_guard{runtime.mutex};
+                pending.reset();
+            }
+            auto const after = fixture.client("GET", sync_target(10, next), {}, token);
+
+            THEN("the first answer has every key as it was at its token, and the second one has the changes")
+            {
+                REQUIRE(before.status == 200U);
+                REQUIRE(synced_part(before.body, fixture.room, "timeline").event_ids.empty());
+                auto const held = synced_part(before.body, fixture.room, "state").state;
+                CHECK(held == at_token);
+                check_state_repeats_nothing(fixture, before.body);
+                CHECK(state_of_client(after.body, fixture.room, held) == fixture.current_state());
+            }
+        }
+    }
+}
+
+// Spec: client-server-api.md, "Lazy-loading room members": in a limited sync the member events of the gap are sent.
+SCENARIO("A user who left gets the state at the leave when the timeline begins at an event without a state",
+         "[pdu_ingestion][peer_state][sync][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const is_listed = GENERATE(false, true);
+    CAPTURE(is_listed);
+    GIVEN("a member renamed before eve left, and twice since, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol, 50}
+        }));
+        fixture.set_state("m.room.topic", topic("old"));
+        auto const token = fixture.join_locally("eve");
+        auto const old_state = fixture.state();
+        auto const old_tips = fixture.tips;
+        auto const lazily = std::string{R"("lazy_load_members":true)"};
+        auto const since =
+            text_member(parsed(fixture.client("GET", sync_target(10, {}, {}, lazily), {}, token).body), "next_batch");
+        auto const rename = [&fixture](std::string const& name) {
+            auto const renamed = fixture.compose(carol, "m.room.member", carol, named_member(name), fixture.tips);
+            REQUIRE(fixture.send(honest, renamed) == "accepted");
+            return renamed.id;
+        };
+        auto const in_gap = rename("in the gap");
+        if (is_listed)
+        {
+            std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
+        }
+        // Of two branches, so that the state before it cannot be told without its own.
+        fork_topic(fixture);
+        fixture.say_locally("first of the timeline");
+        auto const first = fixture.tips.front();
+        REQUIRE(fixture.client("POST", fixture.room_path() + "/leave", "{}", token).status == 200U);
+        fixture.learn_local_events();
+        auto const at_leave = fixture.current_state();
+        fork_topic(fixture);
+        merge_topic(fixture);
+        rename("later");
+        rename("latest");
+        // As a row from before state groups were recorded (ADR-0064).
+        REQUIRE(fixture.store().event_state_groups.erase_if([&first](database::PersistentEventStateGroup const& row) {
+            return row.event_id == first;
+        }) == 1U);
+
+        WHEN("eve syncs with lazily loaded members")
+        {
+            auto const answer = fixture.client("GET", sync_target(2, since, {}, lazily), {}, token);
+
+            THEN("she gets the name of the member when she left")
+            {
+                REQUIRE(answer.status == 200U);
+                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids.front() == first);
+                auto const state = synced_part(answer.body, fixture.room, "state").state;
+                REQUIRE(state.contains("m.room.member|" + carol));
+                CHECK(state.at("m.room.member|" + carol) == in_gap);
+            }
+        }
+        WHEN("eve syncs for the first time")
+        {
+            auto const answer = fixture.client("GET", sync_target(2), {}, token);
+
+            THEN("she gets the whole state when she left")
+            {
+                REQUIRE(answer.status == 200U);
+                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids.front() == first);
+                CHECK(state_of_client(answer.body, fixture.room) == at_leave);
             }
         }
     }

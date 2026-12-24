@@ -321,12 +321,15 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    error"). `load_room_server_acl` reads the ACL through `find_current_state_event_id`. A new relay does the same.
 19. **The state at an event is the state this server recorded, never a walk of the event graph (F-25, F-26, ADR-0363).**
    `/state`, `/state_ids` and the client `/context` `state` answer through `state_before_event` and
-   `resolve_state_event_ids_at` (`EventQuery.cpp`). The state BEFORE an event is its own state group when the event is
+   `resolve_state_entries_at` (`EventQuery.cpp`). The state BEFORE an event is its own state group when the event is
    not a state event or was rejected (a group holds the state AFTER its event, and a rejected event is recorded with the
    state before it), else, with a single `prev_event`, its own group with its own key's entry from that `prev_event`'s
    group (that group for any event but a fallback one, whose recorded state may hold a ban the cited fork lacks,
-   ADR-0373; that group alone for an event with no group of its own), else `compute_state_before` over several
-   `prev_events` under `state_read_resolution_limits` (a lowered auth-walk, ADR-0365). It fails closed with 404: no
+   ADR-0373; that group alone for an event with no group of its own), else `homeserver::recorded_state_before`
+   (ADR-0936; it does not know it for a group that rests on a listed state, ADR-0917, but for the event's own stored
+   resolution). Only when that does not know it: `compute_state_before` over the several `prev_events` under
+   `state_read_resolution_limits` (a lowered auth-walk, ADR-0365), after `acquire_resolution_memory` gave leave for the
+   trees, else 503. Never resolve on a read without both, and never ask for a second permit while holding one. It fails closed with 404: no
    recorded group for the `prev_event` (outlier, the events before a federated join's own event), a broken chain, a group
    naming an event the store lacks or a rejected one. Never rebuild state from `prev_events` and `depth`: depth is the sender's, and a rejected state event
    with the largest depth would win its key. A cost that grows with the room's history is the defect; the cost is at most

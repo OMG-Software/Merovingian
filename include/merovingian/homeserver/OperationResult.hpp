@@ -5,8 +5,14 @@
 #include "merovingian/homeserver/MediaBodyStream.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+
+namespace merovingian::core
+{
+class ParseMemoryPermit;
+}
 
 namespace merovingian::homeserver
 {
@@ -33,6 +39,8 @@ struct OperationResult final
     // ADR-0574: for a successful download too large to hold, the stored bytes to send in chunks. `value` then
     // holds only the "content_type|" prefix, with no bytes after it.
     std::optional<MediaBodyStream> body_stream{};
+    // LocalHttpResponse::memory of the response made from this, for a `value` with much stored data (ADR-0936).
+    std::shared_ptr<core::ParseMemoryPermit const> memory{}; // SHARED_PTR: reviewed — LocalHttpResponse
 };
 
 } // namespace merovingian::homeserver

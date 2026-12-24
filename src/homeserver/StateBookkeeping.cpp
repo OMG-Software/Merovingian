@@ -207,6 +207,11 @@ namespace
     // Before the ID of an unmarked group: the marked group that holds the same state.
     constexpr auto asserted_copy_prefix = std::string_view{"sa:copy:"};
 
+    // Before the event ID: the group of the state after that event, and the group of the state before it as resolved
+    // from the states after its prev_events (ADR-0694).
+    constexpr auto after_event_prefix = std::string_view{"sg:"};
+    constexpr auto resolved_before_prefix = std::string_view{"sb:"};
+
     // `wanted`, or the first free ID after it. An event recorded as an outlier can be placed again on another state
     // when its own server delivers it; its first group stays, because later groups may be deltas of it.
     [[nodiscard]] auto unused_state_group_id(database::PersistentStore const& store, std::string wanted) -> std::string
@@ -446,6 +451,111 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
             asserted};
 }
 
+namespace
+{
+
+    // Whether the state of `parent_group`, the delta parent of `own_group`, is for certain the state before `event`.
+    // Another parent only lies near it: a local event's is the state after its first prev_event, which may be an `sb:`
+    // group of an older event. For groups without the mark of a listed state only.
+    [[nodiscard]] auto parent_is_state_before(std::string const& event_id, std::string const& own_group,
+                                              std::string const& parent_group,
+                                              std::vector<std::string> const& prev_groups) -> bool
+    {
+        return own_group == std::string{after_event_prefix} + event_id &&
+               parent_group.starts_with(resolved_before_prefix) &&
+               std::ranges::find(prev_groups, parent_group) == prev_groups.end();
+    }
+
+    // The event ID that the state before `event` holds for the key `event` sets, empty for none; nullopt when the
+    // recorded groups do not tell it for certain.
+    [[nodiscard]] auto recorded_value_before(
+        database::PersistentStore const& store, database::PersistentEvent const& event, std::string const& own_group,
+        database::PersistentStateGroupStateEntry const& own) -> std::optional<std::string>
+    {
+        auto prev_groups = std::vector<std::string>{};
+        auto values = std::unordered_set<std::string_view>{};
+        for (auto const& prev_event_id : event.prev_event_ids)
+        {
+            auto group = database::find_event_state_group(store, prev_event_id);
+            if (!group.has_value())
+            {
+                return std::nullopt;
+            }
+            if (std::ranges::find(prev_groups, *group) != prev_groups.end())
+            {
+                continue;
+            }
+            auto const value = database::find_state_group_state_event_id(store, *group, own.event_type, own.state_key);
+            if (!value.has_value())
+            {
+                return std::nullopt;
+            }
+            values.insert(*value);
+            prev_groups.push_back(std::move(*group));
+        }
+        // One state is the state before. Of several, an event that all of them hold for a key stays its value ("the
+        // unconflicted state map", rooms/v10.md and rooms/v12.md, "Algorithm", last step).
+        if (values.size() == 1U && (prev_groups.size() == 1U || !values.begin()->empty()))
+        {
+            return std::string{*values.begin()};
+        }
+        auto const group = database::find_state_group(store, own_group);
+        if (!group.has_value() || !group->parent_state_group_id.has_value() ||
+            !parent_is_state_before(event.event_id, own_group, *group->parent_state_group_id, prev_groups))
+        {
+            return std::nullopt;
+        }
+        auto const value = database::find_state_group_state_event_id(store, *group->parent_state_group_id,
+                                                                     own.event_type, own.state_key);
+        return value.has_value() ? std::optional<std::string>{*value} : std::nullopt;
+    }
+
+} // namespace
+
+auto recorded_state_before(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
+{
+    auto const own_group = database::find_event_state_group(store, event.event_id);
+    if (!own_group.has_value())
+    {
+        return std::nullopt;
+    }
+    if (state_group_is_asserted(store, *own_group))
+    {
+        // The event may have been placed on a state that one server listed, or on the one held here in its place, and
+        // not on the state after its prev_events. Only the stored result of resolving those is that state.
+        auto const resolved = std::string{asserted_group_prefix} + std::string{resolved_before_prefix} + event.event_id;
+        auto const group = database::find_state_group(store, *own_group);
+        return *own_group == resolved || (group.has_value() && group->parent_state_group_id == resolved)
+                   ? database::read_state_group_full_state(store, resolved)
+                   : std::nullopt;
+    }
+    auto state = database::read_state_group_full_state(store, *own_group);
+    if (!state.has_value())
+    {
+        return std::nullopt;
+    }
+    auto const own = std::ranges::find(*state, event.event_id, &database::PersistentStateGroupStateEntry::event_id);
+    if (own == state->end())
+    {
+        return state;
+    }
+    auto replaced = recorded_value_before(store, event, *own_group, *own);
+    if (!replaced.has_value())
+    {
+        return std::nullopt;
+    }
+    if (replaced->empty())
+    {
+        state->erase(own);
+    }
+    else
+    {
+        own->event_id = std::move(*replaced);
+    }
+    return state;
+}
+
 auto compute_state_after(std::vector<database::PersistentStateGroupStateEntry> const& state_before,
                          std::string_view event_id, std::string_view event_type,
                          std::optional<std::string> const& state_key)
@@ -508,7 +618,8 @@ auto record_event_state_with_parent(database::PersistentStore& store, std::strin
     auto group_id = recorded_group_with_state(store, event_id, state_after, asserted);
     if (!group_id.has_value())
     {
-        group_id = store_group(store, room_id, "sg:" + std::string{event_id}, parent_group_id, state_after, asserted);
+        group_id = store_group(store, room_id, std::string{after_event_prefix} + std::string{event_id}, parent_group_id,
+                               state_after, asserted);
         if (!group_id.has_value() || !database::set_event_state_group(store, event_id, *group_id))
         {
             return std::nullopt;
@@ -577,8 +688,8 @@ auto record_event_state(database::PersistentStore& store, std::string_view room_
     {
         // A fresh resolution: keep its result as a group of its own, once, and remember it for the groups resolved,
         // so the next event naming them reads it rather than resolving and storing it again.
-        parent = store_group(store, room_id, "sb:" + std::string{event_id}, state_before_parent(store, state_before),
-                             state_before.state, state_before.asserted);
+        parent = store_group(store, room_id, std::string{resolved_before_prefix} + std::string{event_id},
+                             state_before_parent(store, state_before), state_before.state, state_before.asserted);
         if (!parent.has_value())
         {
             return std::nullopt;
@@ -1469,8 +1580,9 @@ auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomV
     {
         return {false, "event", "the event, its state row or its membership was refused"};
     }
-    auto const prepared_group = prepare_group(store, room_id, "sg:" + event_id, bookkeeping.parent_state_group_id,
-                                              bookkeeping.state_after, bookkeeping.state_is_asserted);
+    auto const prepared_group =
+        prepare_group(store, room_id, std::string{after_event_prefix} + event_id, bookkeeping.parent_state_group_id,
+                      bookkeeping.state_after, bookkeeping.state_is_asserted);
     if (!prepared_group.has_value())
     {
         return {false, "state_group", "the parent of the event's after-state group could not be read"};

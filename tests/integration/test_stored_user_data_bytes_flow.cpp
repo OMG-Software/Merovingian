@@ -23,6 +23,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -948,9 +949,9 @@ SCENARIO("a refused sync loses no to-device message and no sliding sync connecti
 
 // ADR-0932: the texts are copied while runtime.mutex is held, and the JSON of the answer is made without it.
 SCENARIO("another request gets the runtime while an answer from stored data is made",
-         "[integration][sync][sliding-sync][account-data][key-backup][security][adr-0932]")
+         "[integration][sync][sliding-sync][account-data][key-backup][rooms][search][security][adr-0932][adr-0936]")
 {
-    GIVEN("alice, with account data in a room and a key backup")
+    GIVEN("alice, with account data in a room, a message in it and a key backup")
     {
         auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
         REQUIRE(started.started);
@@ -961,6 +962,9 @@ SCENARIO("another request gets the runtime while an answer from stored data is m
         REQUIRE(call(runtime, token, "PUT", account_data_target("org.one", room_id), object_of(230000U)).status ==
                 200U);
         REQUIRE(call(runtime, token, "PUT", session_target("!r:x.org", "s1"), object_of(16000U)).status == 200U);
+        auto const room = "/_matrix/client/v3/rooms/" + room_id;
+        auto const sent = call(runtime, token, "PUT", room + "/send/m.room.message/t1", R"({"body":"needle"})");
+        REQUIRE(sent.status == 200U);
 
         struct Read final
         {
@@ -968,6 +972,9 @@ SCENARIO("another request gets the runtime while an answer from stored data is m
             std::string method;
             std::string target;
             std::string body{};
+            // Asked of the router, which writes the answer. The endpoint in front of it lets the runtime go to call it,
+            // whatever the router does.
+            bool of_router{false};
         };
 
         auto const reads = std::vector<Read>{
@@ -979,12 +986,21 @@ SCENARIO("another request gets the runtime while an answer from stored data is m
             {"a backup", "GET", std::string{backup_path} + "?version=1"},
             {"a room of a backup", "GET", std::string{backup_path} + "/!r:x.org?version=1"},
             {"a session of a backup", "GET", session_target("!r:x.org", "s1")},
+            {"messages", "GET", room + "/messages?dir=b&limit=10"},
+            {"context", "GET", room + "/context/" + merovingian::tests::string_field(sent.body, "event_id")},
+            {"state", "GET", room + "/state", {}, true},
+            {"members", "GET", room + "/members"},
+            {"joined members", "GET", room + "/joined_members"},
+            {"search", "POST", "/_matrix/client/v3/search",
+             R"({"search_categories":{"room_events":{"search_term":"needle","include_state":true}}})"},
         };
 
         WHEN("each is asked for by a thread that holds the runtime, while another thread waits for it")
         {
             // The other thread can get in only where the answer lets go of the runtime, however long that is, and says
-            // so if it got in before the answer was made. A turn it misses by chance is repeated.
+            // so if it got in before the answer was made. A turn it misses by chance is repeated, each from an
+            // address of its own: some of these endpoints answer one address only 20 times a minute.
+            auto address = std::uint32_t{0U};
             auto const lets_in = [&](Read const& read) {
                 for (auto turn = 0; turn < 2000; ++turn)
                 {
@@ -1005,7 +1021,13 @@ SCENARIO("another request gets the runtime while an answer from stored data is m
                     {
                         std::this_thread::yield();
                     }
-                    auto const status = call(runtime, token, read.method, read.target, read.body).status;
+                    ++address;
+                    auto request = hs::LocalHttpRequest{read.method, read.target, token, read.body};
+                    request.remote_addr =
+                        "10.0." + std::to_string(address / 256U) + "." + std::to_string(address % 256U);
+                    auto const status = read.of_router
+                                            ? hs::handle_local_http_request(runtime.homeserver, request).status
+                                            : hs::handle_client_server_request(runtime, request).response.status;
                     answered.store(true);
                     lock.unlock();
                     other.join();

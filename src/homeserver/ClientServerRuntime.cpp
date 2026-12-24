@@ -29,6 +29,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/ParseMemory.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
 #include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Signable.hpp"
@@ -160,6 +161,8 @@
 #include "merovingian/homeserver/SpaceHierarchy.hpp"
 #include "merovingian/homeserver/SpaceHierarchyRequest.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
+#include "merovingian/homeserver/StateEventRefs.hpp"
+#include "merovingian/homeserver/StateEventRendering.hpp"
 #include "merovingian/homeserver/StoredDeviceDisplayName.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
@@ -1476,6 +1479,17 @@ namespace
         return event == store.events.end() ? std::nullopt : std::optional<std::string>{event->json};
     }
 
+    // Whether a state event of this type and key goes into the stripped state shown to `user_id`.
+    [[nodiscard]] auto is_stripped_state_key(std::string_view type, std::string_view state_key,
+                                             std::string_view user_id) -> bool
+    {
+        auto const is_summary =
+            state_key.empty() &&
+            (type == "m.room.create" || type == "m.room.name" || type == "m.room.avatar" || type == "m.room.topic" ||
+             type == "m.room.join_rules" || type == "m.room.canonical_alias" || type == "m.room.encryption");
+        return is_summary || (type == "m.room.member" && state_key == user_id);
+    }
+
     // Matrix v1.19 #stripped-state permits only these four properties. Its suggested
     // room-summary types plus the recipient's own membership are our disclosure policy;
     // never pass persisted/federated snapshots through as full room state.
@@ -1501,11 +1515,7 @@ namespace
         {
             return std::nullopt;
         }
-        auto const is_summary =
-            state_key->empty() && (*type == "m.room.create" || *type == "m.room.name" || *type == "m.room.avatar" ||
-                                   *type == "m.room.topic" || *type == "m.room.join_rules" ||
-                                   *type == "m.room.canonical_alias" || *type == "m.room.encryption");
-        if (!is_summary && !(*type == "m.room.member" && *state_key == user_id))
+        if (!is_stripped_state_key(*type, *state_key, user_id))
         {
             return std::nullopt;
         }
@@ -1603,9 +1613,14 @@ namespace
         {
             return build_invite_state_events_array(store, room_id, user_id);
         }
-        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state.
+        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state. A row says what
+        // its event is, so the few that are shown are the only ones parsed (ADR-0936).
         auto result = canonicaljson::Array{};
         database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
+            if (!is_stripped_state_key(state.event_type, state.state_key, user_id))
+            {
+                return;
+            }
             auto const event_json = event_json_for_id(store, state.event_id);
             if (!event_json.has_value())
             {
@@ -5672,6 +5687,8 @@ namespace
             // The user's current membership, a leave, is already in `state`: no earlier member event of their own
             // may follow it, or a client applying `state` in order would show them joined again.
             bool exclude_own{false};
+            // An event the section already carries, in its timeline or as the user's own leave.
+            std::string excluded_event_id{};
             // A user who has left reads the room only as of the event that ended their join: nothing later goes in
             // `state`, whichever read found it (ADR-0450).
             std::optional<std::uint64_t> newest_readable{};
@@ -5697,7 +5714,7 @@ namespace
         // Whether `event`, the member state event for `state_key`, goes in `state`; notes it when it does.
         [[nodiscard]] auto keep(database::PersistentEvent const& event, std::string_view state_key) -> bool
         {
-            if (plan_.exclude_own && state_key == plan_.own_user_id)
+            if ((plan_.exclude_own && state_key == plan_.own_user_id) || event.event_id == plan_.excluded_event_id)
             {
                 return false;
             }
@@ -5739,28 +5756,6 @@ namespace
         return !selector.members_only();
     }
 
-    [[nodiscard]] auto build_current_state_events_array(database::PersistentStore const& store,
-                                                        sync::EventTypeFilter const& filter, std::string_view room_id,
-                                                        LazySelectorRef lazy = std::nullopt) -> canonicaljson::Array
-    {
-        auto state_events = canonicaljson::Array{};
-        // The room's own state rows through the state index (ADR-0344), in storage order.
-        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state_entry) {
-            auto const event = store.events.find(state_entry.event_id);
-            if (event == store.events.end() ||
-                !sync::event_passes_filter(filter, state_entry.event_type, event->sender_user_id))
-            {
-                return;
-            }
-            if (lazy.has_value() && !keep_lazily(lazy->get(), state_entry.event_type, state_entry.state_key, *event))
-            {
-                return;
-            }
-            state_events.push_back(client_event_with_id(store, *event));
-        });
-        return state_events;
-    }
-
     // Extracts the "type" field from a stored event's JSON, or an empty
     // string when the JSON is malformed/not an object. Used to apply a
     // RoomEventFilter's types/not_types predicates to PersistentEvent rows,
@@ -5779,30 +5774,6 @@ namespace
         }
         auto const* type = string_member(*obj, "type");
         return type == nullptr ? std::string{} : *type;
-    }
-
-    // The `type` and `state_key` of a stored event, from one parse; empty strings when the JSON is not an object.
-    struct StoredEventKey final
-    {
-        std::string type{};
-        std::string state_key{};
-    };
-
-    [[nodiscard]] auto stored_event_key(database::PersistentEvent const& event) -> StoredEventKey
-    {
-        auto const parsed = canonicaljson::parse_lossless(event.json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return {};
-        }
-        auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        if (obj == nullptr)
-        {
-            return {};
-        }
-        auto const* type = string_member(*obj, "type");
-        auto const* state_key = string_member(*obj, "state_key");
-        return {type == nullptr ? std::string{} : *type, state_key == nullptr ? std::string{} : *state_key};
     }
 
     // Whether a stored event passes a RoomEventFilter (/messages, /context). The content is
@@ -5835,44 +5806,43 @@ namespace
         return passes_room_event_filter(filter, event);
     }
 
-    // Builds a ClientEvent array from an explicit list of state event IDs
-    // (e.g. from federation::resolve_state_event_ids_at), applying the same
-    // RoomEventFilter type/sender predicate build_current_state_events_array
-    // applies to the room's current state. Unknown event IDs are skipped.
-    [[nodiscard]] auto build_state_events_array_for_ids(database::PersistentStore const& store,
-                                                        sync::EventTypeFilter const& filter,
-                                                        std::vector<std::string> const& state_event_ids,
-                                                        LazySelectorRef lazy = std::nullopt) -> canonicaljson::Array
+    using StateEntries = std::vector<database::PersistentStateGroupStateEntry>;
+
+    // Adds to `chosen` the events of `entries` that the RoomEventFilter's types and senders and the selector keep.
+    // Unknown event IDs are skipped. An entry says what its event is, so nothing is parsed to choose (ADR-0936).
+    auto choose_state_events(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                             StateEntries const& entries, LazySelectorRef lazy, StateEventRefs& chosen) -> void
     {
-        auto state_events = canonicaljson::Array{};
-        for (auto const& event_id : state_event_ids)
+        for (auto const& entry : entries)
         {
-            auto const event = store.events.find(event_id);
-            if (event == store.events.end())
+            auto const event = store.events.find(entry.event_id);
+            if (event == store.events.end() ||
+                !sync::event_passes_filter(filter, entry.event_type, event->sender_user_id))
             {
                 continue;
             }
-            auto const key = stored_event_key(*event);
-            if (!sync::event_passes_filter(filter, key.type, event->sender_user_id))
+            if (lazy.has_value() && !keep_lazily(lazy->get(), entry.event_type, entry.state_key, *event))
             {
                 continue;
             }
-            if (lazy.has_value() && !keep_lazily(lazy->get(), key.type, key.state_key, *event))
-            {
-                continue;
-            }
-            state_events.push_back(client_event_with_id(store, *event));
+            chosen.add(store, *event, entry.event_type, entry.state_key);
         }
-        return state_events;
     }
 
-    // Spec (GET /sync, JoinedRoom `state`): "all state up to the start of the timeline,
-    // if since is not given, or full_state is true". That is the state immediately before
-    // the timeline's first event, resolved from its prev_events; a state event the
-    // timeline carries is not repeated here with its later value. When that cannot be
-    // resolved (an event whose prev_events this server never held, such as the join that
-    // brought it into the room), the first event's own after-state stands in, without the
-    // entry the event itself set.
+    // The state before `event`, for a client. It is never resolved here: that parses the state after every prev_event,
+    // all of it at once, before anything can bound the answer (ADR-0936). nullopt when it was not recorded.
+    [[nodiscard]] auto state_entries_before(database::PersistentStore const& store, std::string_view room_id,
+                                            rooms::RoomVersionPolicy const& policy,
+                                            database::PersistentEvent const& event) -> std::optional<StateEntries>
+    {
+        if (event.prev_event_ids.size() > 1U)
+        {
+            return recorded_state_before(store, event);
+        }
+        auto before = compute_state_before(store, room_id, policy, event.prev_event_ids);
+        return before.ok ? std::optional<StateEntries>{std::move(before.state)} : std::nullopt;
+    }
+
     // The state event `event` replaced, for a state event whose state-before cannot be
     // computed: the event of its own (type, state_key) among its auth_events. For a
     // member event that is the target's previous membership (Server-Server API v1.19,
@@ -5938,128 +5908,184 @@ namespace
         return std::nullopt;
     }
 
-    [[nodiscard]] auto build_state_events_at_timeline_start(database::PersistentStore const& store,
-                                                            sync::EventTypeFilter const& filter,
-                                                            std::string_view room_id,
-                                                            database::PersistentEvent const& first_event,
-                                                            LazySelectorRef lazy = std::nullopt)
-        -> std::optional<canonicaljson::Array>
+    // Whether the state before `event` rests on a state that one server listed (ADR-0917), as far as a client's read
+    // can tell without resolving: its own group is marked, or the one state it is built on.
+    [[nodiscard]] auto rests_on_listed_state(database::PersistentStore const& store,
+                                             database::PersistentEvent const& event) -> bool
     {
+        auto const is_marked = [&store](std::string_view event_id) {
+            auto const group = store.event_state_groups.state_group_of(event_id);
+            return group.has_value() && state_group_is_asserted(store, *group);
+        };
+        return is_marked(event.event_id) ||
+               (event.prev_event_ids.size() == 1U && is_marked(event.prev_event_ids.front()));
+    }
+
+    // `recorded`, a state that rests on one server's list, stands for the one at the start of `timeline`, the events
+    // that are sent: what the client holds after them must be `room_state`, the room's own state at the end of the
+    // answer. So each key has its event there, also one that came after the start and is only not in `timeline`: hidden
+    // from the user, or left out by the filter. A key whose event is in `timeline` has the value recorded before it,
+    // and only if that event lies before the timeline, so that `state` repeats nothing. Nothing is parsed.
+    [[nodiscard]] auto corrected_by_room_state(
+        database::PersistentStore const& store, StateEntries recorded, StateEntries room_state,
+        std::span<database::PersistentEvent const* const> timeline) -> StateEntries
+    {
+        auto sent = std::unordered_set<std::string_view>{};
+        for (auto const* const event : timeline)
+        {
+            sent.insert(event->event_id);
+        }
+        auto entries = StateEntries{};
+        auto set_in_timeline = std::set<std::pair<std::string, std::string>>{};
+        for (auto& entry : room_state)
+        {
+            if (!sent.contains(entry.event_id))
+            {
+                entries.push_back(std::move(entry));
+                continue;
+            }
+            set_in_timeline.emplace(std::move(entry.event_type), std::move(entry.state_key));
+        }
+        auto const start = timeline.front()->stream_ordering;
+        for (auto& entry : recorded)
+        {
+            auto const event = store.events.find(entry.event_id);
+            if (event != store.events.end() && event->stream_ordering < start &&
+                set_in_timeline.contains({entry.event_type, entry.state_key}))
+            {
+                entries.push_back(std::move(entry));
+            }
+        }
+        return entries;
+    }
+
+    // Spec (GET /sync, JoinedRoom `state`): "all state up to the start of the timeline,
+    // if since is not given, or full_state is true". That is the state immediately before
+    // the timeline's first event; a state event the timeline carries is not repeated here
+    // with its later value. When that is not known (an event whose prev_events this server
+    // never held, such as the join that brought it into the room, or one that merged forks
+    // and whose replaced value was not recorded), the first event's own after-state stands
+    // in, without the entry the event itself set. nullopt when that cannot be read either.
+    // A state that rests on one server's list does so only as `room_state_at_end` corrects it: the room's own state at
+    // the position of the answer, or at the user's leave, never later. `timeline` has the events that are sent, not
+    // empty.
+    [[nodiscard]] auto state_entries_at_timeline_start(
+        database::PersistentStore const& store, std::string_view room_id,
+        std::span<database::PersistentEvent const* const> timeline,
+        std::function<std::optional<StateEntries>()> const& room_state_at_end) -> std::optional<StateEntries>
+    {
+        auto const& first_event = *timeline.front();
         auto const* policy = stored_room_version_policy(store, room_id);
         if (policy == nullptr)
         {
             return std::nullopt;
         }
-        auto ids = std::vector<std::string>{};
-        if (auto const before = compute_state_before(store, room_id, *policy, first_event.prev_event_ids); before.ok)
+        auto const listed = rests_on_listed_state(store, first_event);
+        auto entries = !listed || first_event.prev_event_ids.size() > 1U
+                           ? state_entries_before(store, room_id, *policy, first_event)
+                           : std::nullopt;
+        if (!entries.has_value())
         {
-            for (auto const& entry : before.state)
+            auto const group = database::find_event_state_group(store, first_event.event_id);
+            entries = group.has_value() ? database::read_state_group_full_state(store, *group) : std::nullopt;
+            if (!entries.has_value())
             {
-                ids.push_back(entry.event_id);
+                return std::nullopt;
             }
-            return build_state_events_array_for_ids(store, filter, ids, lazy);
-        }
-        auto const group = database::find_event_state_group(store, first_event.event_id);
-        auto const after = group.has_value() ? database::read_state_group_full_state(store, *group) : std::nullopt;
-        if (!after.has_value())
-        {
-            return std::nullopt;
-        }
-        auto first_event_in_state = false;
-        for (auto const& entry : *after)
-        {
-            if (entry.event_id != first_event.event_id)
+            // The after-state names the first event for its key; the state before it
+            // holds the value it replaced, if any.
+            auto const own =
+                std::ranges::find(*entries, first_event.event_id, &database::PersistentStateGroupStateEntry::event_id);
+            if (own != entries->end())
             {
-                ids.push_back(entry.event_id);
-            }
-            else
-            {
-                first_event_in_state = true;
+                if (auto replaced = replaced_state_event_id(store, first_event); replaced.has_value())
+                {
+                    own->event_id = std::move(*replaced);
+                }
+                else
+                {
+                    entries->erase(own);
+                }
             }
         }
-        // The after-state names the first event for its key; the state before it
-        // holds the value it replaced, if any.
-        if (auto replaced = first_event_in_state ? replaced_state_event_id(store, first_event) : std::nullopt;
-            replaced.has_value())
+        if (listed)
         {
-            ids.push_back(std::move(*replaced));
+            auto room_state = room_state_at_end();
+            if (!room_state.has_value())
+            {
+                return std::nullopt;
+            }
+            return corrected_by_room_state(store, *std::move(entries), *std::move(room_state), timeline);
         }
-        return build_state_events_array_for_ids(store, filter, ids, lazy);
+        return entries;
     }
 
-    // ADR-0247: the room's state as of `position`, for a response whose token is
-    // `position` and whose timeline is empty. Current state holds an event above
-    // `position` only while an earlier ordering is pending; then the state is the
-    // state before the earliest such event, which no event at or below `position`
-    // follows. Failing that, the events above `position` are left out.
-    [[nodiscard]] auto state_event_ids_at_position(database::PersistentStore const& store, std::string_view room_id,
-                                                   std::uint64_t position) -> std::vector<std::string>
+    // ADR-0247: the room's state as of `position` from the events alone. Only for a position that the state change log
+    // does not reach, and a leave with no state of its own: ask `resolved_state_entries_at_position`. Current state
+    // holds an event above `position` only while an earlier ordering is pending; then the state is the state before the
+    // earliest such event, which no event at or below `position` follows. When that was not recorded, it is not
+    // resolved for a client (ADR-0936): the events above `position` are left out, and a key they changed is lost unless
+    // their auth_events name its old value, which they never do for a topic.
+    [[nodiscard]] auto state_entries_at_position(database::PersistentStore const& store, std::string_view room_id,
+                                                 std::uint64_t position) -> StateEntries
     {
         auto earliest_above = store.events.end();
-        auto ids = std::vector<std::string>{};
-        auto above = std::vector<std::reference_wrapper<database::PersistentEvent const>>{};
-        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& entry) {
-            auto const event = store.events.find(entry.event_id);
+        auto entries = StateEntries{};
+        auto above = StateEntries{};
+        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& row) {
+            auto entry = database::PersistentStateGroupStateEntry{{}, row.event_type, row.state_key, row.event_id};
+            auto const event = store.events.find(row.event_id);
             if (event != store.events.end() && event->stream_ordering > position)
             {
                 if (earliest_above == store.events.end() || event->stream_ordering < earliest_above->stream_ordering)
                 {
                     earliest_above = event;
                 }
-                above.emplace_back(*event);
+                above.push_back(std::move(entry));
                 return;
             }
-            ids.push_back(entry.event_id);
+            entries.push_back(std::move(entry));
         });
         if (earliest_above == store.events.end())
         {
-            return ids;
+            return entries;
         }
         if (auto const* policy = stored_room_version_policy(store, room_id); policy != nullptr)
         {
-            if (auto const before = compute_state_before(store, room_id, *policy, earliest_above->prev_event_ids);
-                before.ok)
+            if (auto before = state_entries_before(store, room_id, *policy, *earliest_above); before.has_value())
             {
-                auto before_ids = std::vector<std::string>{};
-                for (auto const& entry : before.state)
-                {
-                    before_ids.push_back(entry.event_id);
-                }
-                return before_ids;
+                return *std::move(before);
             }
         }
         // Each key held above `position` keeps the value it held before, where its
         // auth_events name one at or below `position`.
-        for (auto const& event : above)
+        for (auto& entry : above)
         {
-            if (auto const replaced = replaced_state_event_id(store, event.get()); replaced.has_value())
+            if (auto replaced = replaced_state_event_id(store, *store.events.find(entry.event_id));
+                replaced.has_value())
             {
                 if (auto const prior = store.events.find(*replaced);
                     prior != store.events.end() && prior->stream_ordering <= position)
                 {
-                    ids.push_back(*replaced);
+                    entry.event_id = std::move(*replaced);
+                    entries.push_back(std::move(entry));
                 }
             }
         }
-        return ids;
+        return entries;
     }
 
-    [[nodiscard]] auto build_state_events_at_position(database::PersistentStore const& store,
-                                                      sync::EventTypeFilter const& filter, std::string_view room_id,
-                                                      std::uint64_t position, LazySelectorRef lazy = std::nullopt)
-        -> canonicaljson::Array
+    // Removes from `entries` what `held`, the state the client holds, already has. An event is the value of one key, so
+    // an event `held` lacks is exactly a key whose value differs.
+    auto remove_state_held(StateEntries& entries, StateEntries const& held) -> void
     {
-        return build_state_events_array_for_ids(store, filter, state_event_ids_at_position(store, room_id, position),
-                                                lazy);
-    }
-
-    // Removes from `ids` what `held`, the state the client holds, already has. An event is the value of one key, so an
-    // event `held` lacks is exactly a key whose value differs.
-    auto remove_state_held(std::vector<std::string>& ids, std::vector<std::string> const& held) -> void
-    {
-        auto const held_ids = std::unordered_set<std::string_view>{held.begin(), held.end()};
-        std::erase_if(ids, [&](std::string const& id) {
-            return held_ids.contains(id);
+        auto held_ids = std::unordered_set<std::string_view>{};
+        for (auto const& entry : held)
+        {
+            held_ids.insert(entry.event_id);
+        }
+        std::erase_if(entries, [&](database::PersistentStateGroupStateEntry const& entry) {
+            return held_ids.contains(entry.event_id);
         });
     }
 
@@ -6067,18 +6093,18 @@ namespace
     // a later delta is measured from. Rebuilt from the current state and the state change log; where the log does not
     // reach `position` (at or before start-up, or past what it holds for the room) it is the state ADR-0247 reads, and
     // a delta from such a position is never taken, so the two cannot disagree.
-    [[nodiscard]] auto resolved_state_event_ids_at_position(database::PersistentStore const& store,
-                                                            std::string_view room_id, std::uint64_t position)
-        -> std::vector<std::string>
+    [[nodiscard]] auto resolved_state_entries_at_position(database::PersistentStore const& store,
+                                                          std::string_view room_id, std::uint64_t position)
+        -> StateEntries
     {
-        if (auto ids = sync::resolved_state_at(store, room_id, position); ids.has_value())
+        if (auto entries = sync::resolved_state_at(store, room_id, position); entries.has_value())
         {
-            return std::move(*ids);
+            return std::move(*entries);
         }
-        return state_event_ids_at_position(store, room_id, position);
+        return state_entries_at_position(store, room_id, position);
     }
 
-    // ADR-0827: the IDs of the state events that make a joined room's resolved state at `position` differ from its
+    // ADR-0827: the state events that make a joined room's resolved state at `position` differ from its
     // resolved state at `since_ordering`, the state the response carrying that token told the client. Both are read
     // from the one record of changes, so the delta is exact whatever the event graph: a fork at `since`, a key state
     // resolution moved back, and a backfilled event ordered at or below `since` (its change is filed above every
@@ -6088,8 +6114,7 @@ namespace
     // messages. Only a `since` the log does not cover (answered before start-up, or older than what the log holds for
     // the room) reads the room's whole state, once: an update the client already holds is harmless.
     [[nodiscard]] auto joined_state_changes(database::PersistentStore const& store, std::string_view room_id,
-                                            std::uint64_t since_ordering, std::uint64_t position)
-        -> std::vector<std::string>
+                                            std::uint64_t since_ordering, std::uint64_t position) -> StateEntries
     {
         if (auto changes = sync::resolved_state_changes(store, room_id, since_ordering, position); changes.has_value())
         {
@@ -6102,26 +6127,24 @@ namespace
             // Nothing happened in the room since `since`, in this process or as far as its events show.
             return {};
         }
-        return resolved_state_event_ids_at_position(store, room_id, position);
+        return resolved_state_entries_at_position(store, room_id, position);
     }
 
-    // Whether a timeline carries the join of `user_id`: the join then tells the client everything the spec's "own
+    // Whether `client_event` is the join of `user_id`: in a timeline it tells the client everything the spec's "own
     // membership" rule is for, and `state` need not repeat it.
-    [[nodiscard]] auto timeline_carries_join_of(canonicaljson::Array const& events, std::string_view user_id) -> bool
+    [[nodiscard]] auto is_join_of(canonicaljson::Value const& client_event, std::string_view user_id) -> bool
     {
-        return std::ranges::any_of(events, [&](canonicaljson::Value const& value) {
-            auto const* event = std::get_if<canonicaljson::Object>(&value.storage());
-            if (event == nullptr)
-            {
-                return false;
-            }
-            auto const* type = string_member(*event, "type");
-            auto const* state_key = string_member(*event, "state_key");
-            auto const* content = object_member_as_object(*event, "content");
-            auto const* membership = content == nullptr ? nullptr : string_member(*content, "membership");
-            return type != nullptr && *type == "m.room.member" && state_key != nullptr && *state_key == user_id &&
-                   membership != nullptr && *membership == "join";
-        });
+        auto const* event = std::get_if<canonicaljson::Object>(&client_event.storage());
+        if (event == nullptr)
+        {
+            return false;
+        }
+        auto const* type = string_member(*event, "type");
+        auto const* state_key = string_member(*event, "state_key");
+        auto const* content = object_member_as_object(*event, "content");
+        auto const* membership = content == nullptr ? nullptr : string_member(*content, "membership");
+        return type != nullptr && *type == "m.room.member" && state_key != nullptr && *state_key == user_id &&
+               membership != nullptr && *membership == "join";
     }
 
     // The `m.room.member` event of `sender` in force at the start of a timeline whose first event is `first_event`,
@@ -6219,55 +6242,52 @@ namespace
         return fallback;
     }
 
-    // Appends the client event of `event_id`, the member event of `sender`, when the filter and the selector keep it.
-    auto add_lazy_sender_member(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
-                                std::string const& event_id, std::string const& sender, LazyRoomSelector& selector,
-                                canonicaljson::Array& members) -> void
+    // Adds `event_id`, the member event of `sender`, to `members` when the filter and the selector keep it.
+    auto choose_lazy_sender_member(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                                   std::string const& event_id, std::string const& sender, LazyRoomSelector& selector,
+                                   StateEventRefs& members) -> void
     {
         auto const event = store.events.find(event_id);
         if (event != store.events.end() && sync::event_passes_filter(filter, "m.room.member", event->sender_user_id) &&
             selector.keep(*event, sender))
         {
-            members.push_back(client_event_with_id(store, *event));
+            members.add(store, *event, "m.room.member", sender);
         }
     }
 
     // The member events a `state_after` delta adds for `senders`: each as of `position`, unless the delta already holds
     // it, that the selector keeps.
-    auto add_lazy_senders_at_position(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
-                                      std::string_view room_id, sync::RoomReadAccess const& access,
-                                      std::uint64_t position, std::vector<std::string> const& senders,
-                                      UnreadableMember unreadable, LazyRoomSelector& selector,
-                                      canonicaljson::Array& members) -> void
+    auto choose_lazy_senders_at_position(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                                         std::string_view room_id, sync::RoomReadAccess const& access,
+                                         std::uint64_t position, std::vector<std::string> const& senders,
+                                         UnreadableMember unreadable, LazyRoomSelector& selector,
+                                         StateEventRefs& members) -> void
     {
         for (auto const& sender : senders)
         {
             auto const event_id = member_event_at_position(store, room_id, access, position, sender, unreadable);
             if (event_id.has_value() && !selector.is_changed(*event_id))
             {
-                add_lazy_sender_member(store, filter, *event_id, sender, selector, members);
+                choose_lazy_sender_member(store, filter, *event_id, sender, selector, members);
             }
         }
     }
 
     // The member events a lazy response carries when `state` is not otherwise built: those of `senders`, as they were
     // at the start of the timeline whose first event is `first_event`, that the selector keeps.
-    [[nodiscard]] auto build_lazy_sender_members(database::PersistentStore const& store,
-                                                 sync::EventTypeFilter const& filter,
-                                                 database::PersistentEvent const& first_event,
-                                                 std::vector<std::string> const& senders, LazyRoomSelector& selector)
-        -> canonicaljson::Array
+    auto choose_lazy_sender_members(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                                    database::PersistentEvent const& first_event,
+                                    std::vector<std::string> const& senders, LazyRoomSelector& selector,
+                                    StateEventRefs& members) -> void
     {
-        auto members = canonicaljson::Array{};
         for (auto const& sender : senders)
         {
             auto const event_id = member_event_at_timeline_start(store, first_event.room_id, first_event, sender);
             if (event_id.has_value())
             {
-                add_lazy_sender_member(store, filter, *event_id, sender, selector, members);
+                choose_lazy_sender_member(store, filter, *event_id, sender, selector, members);
             }
         }
-        return members;
     }
 
     // The member events of the senders of MSC4354 sticky events who sent nothing in the timeline (`senders`), for a
@@ -6276,16 +6296,13 @@ namespace
     // timeline, after an older sticky event), so no one event's state stands for them (ADR-0862). A sender whose member
     // the state at `first_event` (the timeline's first event, when there is a timeline) holds already has it in
     // `state`; any other gets theirs as of `position`, as the state path does with no timeline. The room is joined (the
-    // sticky section is joined rooms only), so that member is the resolved one at the position. Returns the members
-    // to append to the room's `state`.
-    [[nodiscard]] auto sticky_sender_members_at_position(database::PersistentStore const& store,
-                                                         sync::EventTypeFilter const& filter, std::string_view room_id,
-                                                         std::uint64_t position,
-                                                         database::PersistentEvent const* first_event,
-                                                         std::vector<std::string> const& senders,
-                                                         LazyRoomSelector& selector) -> canonicaljson::Array
+    // sticky section is joined rooms only), so that member is the resolved one at the position.
+    auto choose_sticky_sender_members(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                                      std::string_view room_id, std::uint64_t position,
+                                      database::PersistentEvent const* first_event,
+                                      std::vector<std::string> const& senders, LazyRoomSelector& selector,
+                                      StateEventRefs& members) -> void
     {
-        auto members = canonicaljson::Array{};
         auto const access = sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U};
         for (auto const& sender : senders)
         {
@@ -6298,51 +6315,9 @@ namespace
                 member_event_at_position(store, room_id, access, position, sender, UnreadableMember::current_stands_in);
             if (event_id.has_value())
             {
-                add_lazy_sender_member(store, filter, *event_id, sender, selector, members);
+                choose_lazy_sender_member(store, filter, *event_id, sender, selector, members);
             }
         }
-        return members;
-    }
-
-    // Spec: GET /messages `state` is "a list of state events relevant to showing
-    // the `chunk`... if `lazy_load_members` is enabled in the filter then this
-    // may contain the membership events for the senders of events in the
-    // `chunk`", and "Lazy-loading room members": lazy-loading aware endpoints
-    // "will only include membership events for the `sender` of events being
-    // included in the response". Returning the room's whole current member list
-    // instead defeats the flag exactly where it matters most: pagination repeats
-    // the payload for every page. With lazy loading `state` is those members'
-    // `m.room.member` events and nothing else (Complement
-    // TestRoomMessagesLazyLoading); redundant ones are not tracked across calls,
-    // which the spec permits.
-    [[nodiscard]] auto apply_lazy_member_loading(sync::EventTypeFilter const& filter,
-                                                 std::unordered_set<std::string> const& chunk_senders,
-                                                 canonicaljson::Array state_events) -> canonicaljson::Array
-    {
-        if (!filter.lazy_load_members)
-        {
-            return state_events;
-        }
-        auto lazy = canonicaljson::Array{};
-        for (auto& value : state_events)
-        {
-            auto const* event = std::get_if<canonicaljson::Object>(&value.storage());
-            if (event == nullptr)
-            {
-                continue;
-            }
-            auto const* type = string_member(*event, "type");
-            if (type == nullptr || *type != "m.room.member")
-            {
-                continue;
-            }
-            auto const* state_key = string_member(*event, "state_key");
-            if (state_key != nullptr && chunk_senders.contains(*state_key))
-            {
-                lazy.push_back(std::move(value));
-            }
-        }
-        return lazy;
     }
 
     [[nodiscard]] auto build_room_ephemeral_events_array(HomeserverRuntime const& runtime, std::string_view room_id,
@@ -6812,21 +6787,127 @@ namespace
                                                     trust_safety::event_json_is_state_event(event.json));
     }
 
-    // The members of a left room's section.
-    [[nodiscard]] auto left_room_object(std::string_view state_member, canonicaljson::Array state_events,
-                                        canonicaljson::Array timeline_events, bool limited,
-                                        std::string const& prev_batch) -> canonicaljson::Value
+    // Adds `event` to `events` as text, so that its tree can go; `omitted` is raised when the serialiser refuses it
+    // (ADR-0913).
+    auto write_event(canonicaljson::SerializedArrayWriter& events, canonicaljson::Value const& event,
+                     std::size_t& omitted) -> void
     {
-        return json_obj({
-            json_member(std::string{state_member},
-                        json_obj({json_member("events", json_arr(std::move(state_events)))})),
-            json_member("timeline", json_obj({
-                                        json_member("events", json_arr(std::move(timeline_events))),
-                                        json_member("limited", json_bool(limited)),
-                                        json_member("prev_batch", json_str(prev_batch)),
-                                    })),
-        });
+        if (!events.append(event))
+        {
+            ++omitted;
+        }
     }
+
+    // The log says how many events of an answer write_event left out, never what they hold.
+    auto log_omitted_events(std::string_view answer, std::size_t omitted) -> void
+    {
+        if (omitted != 0U)
+        {
+            log_diagnostic("answer.events_omitted",
+                           {
+                               {"answer",  std::string{answer},                                     false},
+                               {"omitted", std::to_string(omitted),                                 false},
+                               {"reason",  "stored events that cannot be serialised were left out", false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+    }
+
+    // `{"events": [...]}`. Moved in: an initialiser list would copy the text.
+    [[nodiscard]] auto events_section(canonicaljson::SerializedJson events) -> canonicaljson::Value
+    {
+        auto section = canonicaljson::Object{};
+        section.push_back(json_member("events", canonicaljson::Value{std::move(events)}));
+        return json_obj(std::move(section));
+    }
+
+    // The stripped state of an invite or a knock as `{"events": [...]}`.
+    [[nodiscard]] auto stripped_state_section(canonicaljson::Array const& stripped, AnswerCost& cost,
+                                              std::size_t& omitted) -> canonicaljson::Value
+    {
+        auto events = canonicaljson::SerializedArrayWriter{};
+        for (auto const& event : stripped)
+        {
+            write_event(events, event, omitted);
+        }
+        auto text = events.finish();
+        cost.add_text(text.text().size());
+        return events_section(std::move(text));
+    }
+
+    // The `timeline` of a room, joined or left.
+    [[nodiscard]] auto timeline_section(canonicaljson::SerializedArrayWriter& events, bool limited,
+                                        std::string const& prev_batch, AnswerCost& cost) -> canonicaljson::Value
+    {
+        auto text = events.finish();
+        cost.add_text(text.text().size());
+        auto timeline = canonicaljson::Object{};
+        timeline.push_back(json_member("events", canonicaljson::Value{std::move(text)}));
+        timeline.push_back(json_member("limited", json_bool(limited)));
+        timeline.push_back(json_member("prev_batch", json_str(prev_batch)));
+        return json_obj(std::move(timeline));
+    }
+
+    // The state events of a room in a /sync answer. They are chosen while `runtime.mutex` is held and written after it
+    // is let go (ADR-0936), but for the user's own leave: its `unsigned` is for them alone and needs the store.
+    struct RoomStateSection final
+    {
+        StateEventRefs chosen{};
+        std::optional<canonicaljson::SerializedJson> own_leave{};
+    };
+
+    // The user's own leave, for RoomStateSection.
+    [[nodiscard]] auto own_leave_event(database::PersistentStore const& store,
+                                       sync::ViewerEventUnsigned& viewer_unsigned,
+                                       database::PersistentEvent const& leave, AnswerCost& cost, std::size_t& omitted)
+        -> std::optional<canonicaljson::SerializedJson>
+    {
+        auto text =
+            canonicaljson::SerializedJson::from_value(viewer_unsigned.apply(leave, client_event_with_id(store, leave)));
+        if (text.has_value())
+        {
+            cost.add_text(text->text().size());
+        }
+        else
+        {
+            ++omitted;
+        }
+        return text;
+    }
+
+    // The state events of `section` as a JSON array; nullopt when they can no longer be read, and then the answer is
+    // state_unreadable_response(). The caller holds no lock.
+    [[nodiscard]] auto written_state_events(HomeserverRuntime const& runtime, RoomStateSection section)
+        -> std::optional<canonicaljson::SerializedJson>
+    {
+        auto expected = AnswerCost{};
+        expected.add_state_events(section.chosen);
+        auto const leave_bytes = section.own_leave.has_value() ? section.own_leave->text().size() : std::size_t{0U};
+        auto events = canonicaljson::SerializedArrayWriter{
+            expected.body_bytes() == 0U ? leave_bytes : static_cast<std::size_t>(expected.body_bytes()) + leave_bytes};
+        if (section.own_leave.has_value() && !events.append(canonicaljson::Value{*std::move(section.own_leave)}))
+        {
+            return std::nullopt;
+        }
+        if (!append_state_events(runtime, section.chosen, events))
+        {
+            return std::nullopt;
+        }
+        return events.finish();
+    }
+
+    [[nodiscard]] auto state_unreadable_response() -> LocalHttpResponse
+    {
+        return {500U, matrix_error("M_UNKNOWN", "the state of a room could not be read"), {}};
+    }
+
+    // A left room's section, but for its state.
+    struct LeftRoomAnswer final
+    {
+        std::string room_id{};
+        canonicaljson::Value timeline{};
+        RoomStateSection state{};
+    };
 
     // ADR-0820: a left room's `state_after`: "The state updates for the room up to the end of the timeline", which ends
     // at the leave. The room's state is read only as far as the user may read it (ADR-0357, room_read_access_for), so
@@ -6843,9 +6924,10 @@ namespace
         database::PersistentStore const& store, sync::EventTypeFilter const& filter,
         sync::ViewerEventUnsigned& viewer_unsigned, LeftRoomRequest const& request,
         std::optional<std::reference_wrapper<database::PersistentEvent const>> leave_event, std::uint64_t upper_bound,
-        std::vector<std::string> const& senders, LazySyncRequest& lazy) -> canonicaljson::Array
+        std::vector<std::string> const& senders, LazySyncRequest& lazy, AnswerCost& cost, std::size_t& omitted)
+        -> RoomStateSection
     {
-        auto state_events = canonicaljson::Array{};
+        auto state = RoomStateSection{};
         auto const joined_in_window = request.since_ordering.has_value() &&
                                       request.access.kind == sync::RoomReadKind::as_of &&
                                       request.access.join_ordering > *request.since_ordering;
@@ -6856,9 +6938,9 @@ namespace
                                          ? std::min(upper_bound, request.access.boundary_ordering)
                                          : upper_bound;
             auto const* const anchor = sync::state_anchor_event(store, request.room_id, request.access, readable_to);
-            auto ids = anchor == nullptr ? std::optional<std::vector<std::string>>{}
-                                         : sync::state_event_ids_after(store, *anchor);
-            if (ids.has_value() && leave_event.has_value())
+            auto entries =
+                anchor == nullptr ? std::optional<StateEntries>{} : sync::state_entries_after(store, *anchor);
+            if (entries.has_value() && leave_event.has_value())
             {
                 // Replaced by the event that ended their stay, below.
                 if (auto const group = database::find_event_state_group(store, anchor->event_id); group.has_value())
@@ -6866,15 +6948,17 @@ namespace
                     auto const own = sync::lookup_state_in_group(store, *group, "m.room.member", request.user_id);
                     if (own.outcome == sync::GroupLookup::found)
                     {
-                        std::erase(*ids, own.event_id);
+                        std::erase_if(*entries, [&](database::PersistentStateGroupStateEntry const& entry) {
+                            return entry.event_id == own.event_id;
+                        });
                     }
                 }
             }
-            if (ids.has_value() && delta_since.has_value())
+            if (entries.has_value() && delta_since.has_value())
             {
                 if (*delta_since >= readable_to)
                 {
-                    ids->clear();
+                    entries->clear();
                 }
                 else if (auto const held = sync::resolved_state_at(store, request.room_id, *delta_since);
                          held.has_value())
@@ -6882,7 +6966,7 @@ namespace
                     // ADR-0827: the user was joined at `since`, so the client holds the resolved state it was told
                     // then. A `since` the log does not cover gets the whole readable state: an update it already
                     // holds is harmless.
-                    remove_state_held(*ids, *held);
+                    remove_state_held(*entries, *held);
                 }
             }
             auto selector = std::optional<LazyRoomSelector>{};
@@ -6893,16 +6977,19 @@ namespace
                 plan.own_user_id = std::string{request.user_id};
                 plan.own_forced = true;
                 plan.ignore_tracker = joined_in_window;
-                if (delta_since.has_value() && ids.has_value())
+                if (delta_since.has_value() && entries.has_value())
                 {
-                    plan.changed_event_ids.insert(ids->begin(), ids->end());
+                    for (auto const& entry : *entries)
+                    {
+                        plan.changed_event_ids.insert(entry.event_id);
+                    }
                 }
                 selector.emplace(lazy, request.room_id, std::move(plan));
             }
             auto const lazy_ref = selector.has_value() ? LazySelectorRef{std::ref(*selector)} : LazySelectorRef{};
-            if (ids.has_value())
+            if (entries.has_value())
             {
-                state_events = build_state_events_array_for_ids(store, filter, *ids, lazy_ref);
+                choose_state_events(store, filter, *entries, lazy_ref, state.chosen);
             }
             if (selector.has_value() && delta_since.has_value())
             {
@@ -6911,24 +6998,24 @@ namespace
                 std::ranges::copy_if(senders, std::back_inserter(others), [&](std::string const& sender) {
                     return sender != request.user_id;
                 });
-                add_lazy_senders_at_position(store, filter, request.room_id, request.access, readable_to, others,
-                                             UnreadableMember::omitted, *selector, state_events);
+                choose_lazy_senders_at_position(store, filter, request.room_id, request.access, readable_to, others,
+                                                UnreadableMember::omitted, *selector, state.chosen);
             }
         }
         if (leave_event.has_value() &&
             sync::event_passes_filter(filter, "m.room.member", leave_event->get().sender_user_id))
         {
-            state_events.push_back(
-                viewer_unsigned.apply(leave_event->get(), client_event_with_id(store, leave_event->get())));
+            state.own_leave = own_leave_event(store, viewer_unsigned, leave_event->get(), cost, omitted);
         }
-        return state_events;
+        return state;
     }
 
     [[nodiscard]] auto build_left_room(database::PersistentStore const& store, sync::SyncFilter const& filter,
                                        sync::HistoryVisibility& history_visibility,
                                        sync::ViewerEventUnsigned& viewer_unsigned,
                                        std::unordered_set<std::string> const& ignored_senders,
-                                       LeftRoomRequest const& request, LazySyncRequest& lazy) -> canonicaljson::Value
+                                       LeftRoomRequest const& request, LazySyncRequest& lazy, AnswerCost& cost,
+                                       std::size_t& omitted) -> LeftRoomAnswer
     {
         // The user's current m.room.member event is the one that ended their stay.
         auto const member_event_id =
@@ -6958,16 +7045,18 @@ namespace
         auto const limited = cut_by_cap || window.budget_ran_out;
         auto const window_begin =
             cut_by_cap ? matched.end() - static_cast<std::ptrdiff_t>(request.timeline_cap) : matched.begin();
-        auto timeline_events = canonicaljson::Array{};
+        auto timeline_events = canonicaljson::SerializedArrayWriter{};
         auto leave_in_timeline = false;
+        auto own_join_in_timeline = false;
         auto aggregations =
             make_bundled_aggregations(store, history_visibility, request.user_id, ignored_senders, limited);
         for (auto it = window_begin; it != matched.end(); ++it)
         {
             leave_in_timeline =
                 leave_in_timeline || (leave_event != store.events.end() && (*it)->event_id == leave_event->event_id);
-            timeline_events.push_back(
-                aggregations.apply(**it, viewer_unsigned.apply(**it, client_event_with_id(store, **it))));
+            auto const event = aggregations.apply(**it, viewer_unsigned.apply(**it, client_event_with_id(store, **it)));
+            own_join_in_timeline = own_join_in_timeline || is_join_of(event, request.user_id);
+            write_event(timeline_events, event, omitted);
         }
         // /messages?dir=b returns events strictly older than `from`: anchor it at the oldest event
         // returned, or at `since` when the window is empty, as a joined room's prev_batch is.
@@ -6978,6 +7067,8 @@ namespace
                 : std::to_string(window.budget_ran_out ? window.oldest_examined.value_or(since_ordering)
                                                        : since_ordering);
 
+        auto answer = LeftRoomAnswer{
+            std::string{request.room_id}, timeline_section(timeline_events, limited, prev_batch, cost), {}};
         if (request.use_state_after)
         {
             auto senders = std::vector<std::string>{};
@@ -6993,13 +7084,12 @@ namespace
             auto const leave = leave_event == store.events.end()
                                    ? std::optional<std::reference_wrapper<database::PersistentEvent const>>{}
                                    : std::optional{std::cref(*leave_event)};
-            return left_room_object("state_after",
-                                    build_left_room_state_after(store, filter.room.state, viewer_unsigned, request,
-                                                                leave, upper_bound, senders, lazy),
-                                    std::move(timeline_events), limited, prev_batch);
+            answer.state = build_left_room_state_after(store, filter.room.state, viewer_unsigned, request, leave,
+                                                       upper_bound, senders, lazy, cost, omitted);
+            return answer;
         }
 
-        auto state_events = canonicaljson::Array{};
+        auto& chosen = answer.state.chosen;
         // ADR-0357: a user who never joined (`none`) was never entitled to any of the room's state, so an
         // initial sync tells them only what an incremental one does: their own leave or ban, when the
         // timeline does not carry it.
@@ -7032,6 +7122,10 @@ namespace
             {
                 // An incremental left room's state is a delta: only the members the rules above name.
                 plan.members_only = true;
+                if (leave_event != store.events.end())
+                {
+                    plan.excluded_event_id = leave_event->event_id;
+                }
                 if (limited)
                 {
                     plan.gap_after = since_ordering;
@@ -7039,11 +7133,24 @@ namespace
             }
             else
             {
-                plan.own_forced = !timeline_carries_join_of(timeline_events, request.user_id);
+                plan.own_forced = !own_join_in_timeline;
             }
             selector.emplace(lazy, request.room_id, std::move(plan));
         }
         auto const lazy_ref = selector.has_value() ? LazySelectorRef{std::ref(*selector)} : LazySelectorRef{};
+        // Where the user's view of the room's state ends: at a leave, also when a ban followed it.
+        auto const as_of = request.access.kind == sync::RoomReadKind::as_of;
+        auto const state_end = as_of ? std::min(upper_bound, request.access.boundary_ordering) : upper_bound;
+        auto const at_leave = [&] {
+            return sync::room_state_entries(store, request.room_id,
+                                            sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U}, state_end);
+        };
+        // Of a timeline that is not empty. The state at the leave stands in for one that no group tells.
+        auto const at_timeline_start = [&] {
+            auto entries =
+                state_entries_at_timeline_start(store, request.room_id, {window_begin, matched.end()}, at_leave);
+            return entries.has_value() ? std::move(entries) : at_leave();
+        };
         if (!request.since_ordering.has_value() && reads_room_state)
         {
             // An initial sync: all state up to the start of the timeline, or, with no timeline
@@ -7051,45 +7158,32 @@ namespace
             // the room only as of the leave, so an anchor after it is answered from the boundary.
             auto const anchor_ordering =
                 window_begin != matched.end() ? (*window_begin)->stream_ordering : leave_ordering;
-            if (request.access.kind == sync::RoomReadKind::as_of && anchor_ordering > request.access.boundary_ordering)
+            if (as_of && anchor_ordering > request.access.boundary_ordering)
             {
-                if (auto const ids = sync::room_state_event_ids(store, request.room_id, request.access, std::nullopt);
-                    ids.has_value())
+                if (auto const entries = sync::room_state_entries(store, request.room_id, request.access, std::nullopt);
+                    entries.has_value())
                 {
-                    state_events = build_state_events_array_for_ids(store, filter.room.state, *ids, lazy_ref);
+                    choose_state_events(store, filter.room.state, *entries, lazy_ref, chosen);
                 }
             }
-            else
+            else if (window_begin != matched.end())
             {
-                auto at_start = window_begin != matched.end()
-                                    ? build_state_events_at_timeline_start(store, filter.room.state, request.room_id,
-                                                                           **window_begin, lazy_ref)
-                                    : std::optional<canonicaljson::Array>{};
-                if (at_start.has_value())
+                if (auto const entries = at_timeline_start(); entries.has_value())
                 {
-                    state_events = std::move(*at_start);
+                    choose_state_events(store, filter.room.state, *entries, lazy_ref, chosen);
                 }
-                else if (window_begin == matched.end() && leave_event != store.events.end())
+            }
+            else if (leave_event != store.events.end())
+            {
+                if (auto const entries = sync::state_entries_after(store, *leave_event); entries.has_value())
                 {
-                    if (auto const group = database::find_event_state_group(store, leave_event->event_id);
-                        group.has_value())
-                    {
-                        if (auto const full = database::read_state_group_full_state(store, *group); full.has_value())
-                        {
-                            auto ids = std::vector<std::string>{};
-                            for (auto const& entry : *full)
-                            {
-                                ids.push_back(entry.event_id);
-                            }
-                            state_events = build_state_events_array_for_ids(store, filter.room.state, ids, lazy_ref);
-                        }
-                    }
+                    choose_state_events(store, filter.room.state, *entries, lazy_ref, chosen);
                 }
             }
         }
         else if (leave_in_state)
         {
-            state_events.push_back(viewer_unsigned.apply(*leave_event, client_event_with_id(store, *leave_event)));
+            answer.state.own_leave = own_leave_event(store, viewer_unsigned, *leave_event, cost, omitted);
         }
         if (request.since_ordering.has_value() && selector.has_value() && window_begin != matched.end())
         {
@@ -7097,44 +7191,26 @@ namespace
             // owes the member changes of the gap, so it reads whole state. The user reads the room only as of the event
             // that ended their join, however late the timeline's first event is: a ban after the leave must not show
             // who joined since.
-            auto const as_of = request.access.kind == sync::RoomReadKind::as_of;
             auto const starts_past_boundary =
                 as_of && (*window_begin)->stream_ordering > request.access.boundary_ordering;
-            auto const members_from_state = [&]() -> canonicaljson::Array {
-                if (starts_past_boundary)
-                {
-                    if (auto const ids =
-                            sync::room_state_event_ids(store, request.room_id, request.access, std::nullopt);
-                        ids.has_value())
-                    {
-                        return build_state_events_array_for_ids(store, filter.room.state, *ids, lazy_ref);
-                    }
-                }
-                else if (auto at_start = build_state_events_at_timeline_start(store, filter.room.state, request.room_id,
-                                                                              **window_begin, lazy_ref);
-                         at_start.has_value())
-                {
-                    return std::move(*at_start);
-                }
-                auto const position = as_of ? std::min(upper_bound, request.access.boundary_ordering) : upper_bound;
-                return build_state_events_at_position(store, filter.room.state, request.room_id, position, lazy_ref);
-            };
-            auto lazy_members =
-                limited || starts_past_boundary
-                    ? std::invoke(members_from_state)
-                    : build_lazy_sender_members(store, filter.room.state, **window_begin, senders, *selector);
-            for (auto& member : lazy_members)
+            if (limited || starts_past_boundary)
             {
-                auto const* member_event = std::get_if<canonicaljson::Object>(&member.storage());
-                auto const* member_id = member_event == nullptr ? nullptr : string_member(*member_event, "event_id");
-                if (member_id == nullptr || leave_event == store.events.end() || *member_id != leave_event->event_id)
+                auto entries = starts_past_boundary
+                                   ? sync::room_state_entries(store, request.room_id, request.access, std::nullopt)
+                                   : at_timeline_start();
+                if (!entries.has_value())
                 {
-                    state_events.push_back(std::move(member));
+                    entries = state_entries_at_position(store, request.room_id, state_end);
                 }
+                choose_state_events(store, filter.room.state, *entries, lazy_ref, chosen);
+            }
+            else
+            {
+                choose_lazy_sender_members(store, filter.room.state, **window_begin, senders, *selector, chosen);
             }
         }
 
-        return left_room_object("state", std::move(state_events), std::move(timeline_events), limited, prev_batch);
+        return answer;
     }
 
     // Spec (Push Rules: Events): `m.push_rules` "Describes all push rules for this user", and its
@@ -7198,15 +7274,19 @@ namespace
     }
 
     // `sticky` and `msc4354_sticky` of a joined room: the same `{"events": [...]}` under both names (ADR-0853).
-    auto append_sticky_section(canonicaljson::Object& joined_room, canonicaljson::Array events) -> void
+    auto append_sticky_section(canonicaljson::Object& joined_room, canonicaljson::SerializedArrayWriter& events,
+                               AnswerCost& cost) -> void
     {
-        if (events.empty())
+        if (events.size() == 0U)
         {
             return;
         }
-        auto const section = json_obj({json_member("events", json_arr(std::move(events)))});
-        joined_room.push_back(json_member(std::string{events::sticky_field}, section));
-        joined_room.push_back(json_member(std::string{events::unstable_sticky_field}, section));
+        auto const text = events.finish();
+        for (auto const field : {events::sticky_field, events::unstable_sticky_field})
+        {
+            cost.add_text(text.text().size());
+            joined_room.push_back(json_member(std::string{field}, events_section(text)));
+        }
     }
 
     // True when the one sync stream position after `since` is `user`'s own presence row (ADR-0873). A /sync never sends
@@ -7323,14 +7403,9 @@ namespace
 
         // The user's account data, read once for every room below and the global section (ADR-0440).
         auto const user_account_data = read_user_account_data(store, user);
-        // Before anything is recorded for this request, so that the client can send it again.
-        auto const cost = sync_account_data_cost(user_account_data, since_sync_stream_id);
-        auto memory = acquire_answer_memory(user, cost);
-        if (memory == nullptr)
-        {
-            return complete(answer_memory_refusal());
-        }
-        apply_presence_of_served_sync(rt, user, device_id, presence);
+        // What the whole answer takes, and how many events the serialiser refused (ADR-0913).
+        auto cost = sync_account_data_cost(user_account_data, since_sync_stream_id);
+        auto omitted = std::size_t{0U};
 
         // ADR-0450: lazy-loading is on only for the `state` filter. The tracker is consulted only by a request that
         // may omit a redundant member (not include_redundant_members, not full_state), and fed by one that may; it
@@ -7353,11 +7428,12 @@ namespace
         // client is told as of it never changes afterwards.
         store.state_change_log.note_served(sync_position);
         auto max_observed_sync_stream_id = since_sync_stream_id;
-        // A joined room's entry in the response, but for its account data, which becomes JSON last.
+        // A joined room's entry in the response, but for its state and its account data, which become JSON last.
         struct JoinedRoomAnswer final
         {
             std::string room_id{};
             canonicaljson::Object members{};
+            RoomStateSection state{};
             std::vector<sync::AccountDataEvent> account_data{};
         };
         auto joined_rooms = std::vector<JoinedRoomAnswer>{};
@@ -7470,14 +7546,17 @@ namespace
                                           ignored_senders, timeline_ids);
             }
 
-            auto timeline_events = canonicaljson::Array{};
+            auto timeline_events = canonicaljson::SerializedArrayWriter{};
+            auto own_join_in_timeline = false;
             // Bundled aggregations ride a section only when it is `limited` (client-server-api.md,
             // "Aggregations of child events"); otherwise the client has the children in the timeline.
             auto aggregations = make_bundled_aggregations(store, history_visibility, user, ignored_senders, limited);
             for (auto it = window_begin; it != matched.end(); ++it)
             {
-                timeline_events.push_back(
-                    aggregations.apply(**it, viewer_unsigned.apply(**it, client_event_with_id(store, **it))));
+                auto const event =
+                    aggregations.apply(**it, viewer_unsigned.apply(**it, client_event_with_id(store, **it)));
+                own_join_in_timeline = own_join_in_timeline || is_join_of(event, user);
+                write_event(timeline_events, event, omitted);
             }
 
             // prev_batch lets clients backfill older history via
@@ -7500,7 +7579,7 @@ namespace
             // that snapshot when the room first becomes joined for this user:
             // without m.room.encryption / power_levels / create state, real
             // clients cannot configure crypto after accepting an invite.
-            auto state_events = canonicaljson::Array{};
+            auto state = RoomStateSection{};
             // Spec (GET /sync, `full_state`): "all state events will be returned, even if since is non-empty".
             // ADR-0818: `state_after` is the changes since `since`, on a limited sync too: they hold everything the gap
             // changed, and whole state would only repeat what the client has.
@@ -7508,7 +7587,7 @@ namespace
                 !since_token.has_value() || newly_joined || full_state || (limited && !use_state_after);
             auto const state_changes = use_state_after && !state_path
                                            ? joined_state_changes(store, room.room_id, since_ordering, sync_position)
-                                           : std::vector<std::string>{};
+                                           : StateEntries{};
             auto lazy_senders = std::vector<std::string>{};
             auto sticky_only_senders = std::vector<std::string>{};
             auto selector = std::optional<LazyRoomSelector>{};
@@ -7534,12 +7613,15 @@ namespace
                 plan.ignore_tracker = newly_joined;
                 // A timeline event is not state to a `state_after` client: only the join in `state_after` tells it.
                 plan.own_forced = (!since_token.has_value() || full_state || newly_joined) &&
-                                  (use_state_after || !timeline_carries_join_of(timeline_events, user));
+                                  (use_state_after || !own_join_in_timeline);
                 if (since_token.has_value() && (limited || use_state_after))
                 {
                     plan.gap_after = since_ordering;
                 }
-                plan.changed_event_ids.insert(state_changes.begin(), state_changes.end());
+                for (auto const& change : state_changes)
+                {
+                    plan.changed_event_ids.insert(change.event_id);
+                }
                 selector.emplace(lazy, room.room_id, std::move(plan));
             }
             auto const lazy_ref = selector.has_value() ? LazySelectorRef{std::ref(*selector)} : LazySelectorRef{};
@@ -7550,39 +7632,42 @@ namespace
                 if (state_path)
                 {
                     // ADR-0827: the resolved state as of the position, the baseline of the next delta.
-                    state_events = build_state_events_array_for_ids(
-                        store, filter.room.state,
-                        resolved_state_event_ids_at_position(store, room.room_id, sync_position), lazy_ref);
+                    choose_state_events(store, filter.room.state,
+                                        resolved_state_entries_at_position(store, room.room_id, sync_position),
+                                        lazy_ref, state.chosen);
                 }
                 else
                 {
-                    state_events = build_state_events_array_for_ids(store, filter.room.state, state_changes, lazy_ref);
+                    choose_state_events(store, filter.room.state, state_changes, lazy_ref, state.chosen);
                     if (selector.has_value())
                     {
-                        add_lazy_senders_at_position(store, filter.room.state, room.room_id,
-                                                     sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U},
-                                                     sync_position, lazy_senders, UnreadableMember::current_stands_in,
-                                                     *selector, state_events);
+                        choose_lazy_senders_at_position(store, filter.room.state, room.room_id,
+                                                        sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U},
+                                                        sync_position, lazy_senders,
+                                                        UnreadableMember::current_stands_in, *selector, state.chosen);
                     }
                 }
             }
             else if (state_path)
             {
-                auto at_start = window_begin != matched.end()
-                                    ? build_state_events_at_timeline_start(store, filter.room.state, room.room_id,
-                                                                           **window_begin, lazy_ref)
-                                    : std::nullopt;
-                auto const has_timeline = at_start.has_value();
-                state_events = has_timeline ? std::move(*at_start)
-                                            : build_state_events_at_position(store, filter.room.state, room.room_id,
-                                                                             sync_position, lazy_ref);
+                auto const at_position = [&] {
+                    return std::optional{resolved_state_entries_at_position(store, room.room_id, sync_position)};
+                };
+                auto entries = window_begin != matched.end()
+                                   ? state_entries_at_timeline_start(store, room.room_id, {window_begin, matched.end()},
+                                                                     at_position)
+                                   : std::nullopt;
+                auto const has_timeline = entries.has_value();
+                if (!has_timeline)
+                {
+                    entries = at_position();
+                }
+                choose_state_events(store, filter.room.state, *entries, lazy_ref, state.chosen);
                 // With no timeline the state is as of the position and holds every sender's member already.
                 if (selector.has_value() && has_timeline)
                 {
-                    std::ranges::move(sticky_sender_members_at_position(store, filter.room.state, room.room_id,
-                                                                        sync_position, *window_begin,
-                                                                        sticky_only_senders, *selector),
-                                      std::back_inserter(state_events));
+                    choose_sticky_sender_members(store, filter.room.state, room.room_id, sync_position, *window_begin,
+                                                 sticky_only_senders, *selector, state.chosen);
                 }
             }
             else if (selector.has_value())
@@ -7593,13 +7678,11 @@ namespace
                 auto const* const first_event = window_begin != matched.end() ? *window_begin : nullptr;
                 if (first_event != nullptr)
                 {
-                    state_events =
-                        build_lazy_sender_members(store, filter.room.state, *first_event, lazy_senders, *selector);
+                    choose_lazy_sender_members(store, filter.room.state, *first_event, lazy_senders, *selector,
+                                               state.chosen);
                 }
-                std::ranges::move(sticky_sender_members_at_position(store, filter.room.state, room.room_id,
-                                                                    sync_position, first_event, sticky_only_senders,
-                                                                    *selector),
-                                  std::back_inserter(state_events));
+                choose_sticky_sender_members(store, filter.room.state, room.room_id, sync_position, first_event,
+                                             sticky_only_senders, *selector, state.chosen);
             }
             auto ephemeral_events = build_room_ephemeral_events_array(
                 rt.homeserver, room.room_id, user, since_sync_stream_id, max_observed_sync_stream_id, ignored_senders);
@@ -7610,8 +7693,8 @@ namespace
             // the full membership state of every joined room on every 5-second
             // cycle, causing clients to receive the same stale payload repeatedly
             // and making it appear as if the room is stuck.
-            if (since_token.has_value() && timeline_events.empty() && room_account_data.empty() &&
-                state_events.empty() && ephemeral_events.empty() && sticky_events.empty())
+            if (since_token.has_value() && window_begin == matched.end() && room_account_data.empty() &&
+                state.chosen.empty() && ephemeral_events.empty() && sticky_events.empty())
             {
                 continue;
             }
@@ -7655,35 +7738,33 @@ namespace
                 }
             }
 
-            auto joined_room = canonicaljson::Object{
-                json_member("timeline", json_obj({
-                                            json_member("events", json_arr(std::move(timeline_events))),
-                                            json_member("limited", json_bool(limited)),
-                                            json_member("prev_batch", json_str(prev_batch)),
-                                        })),
-                json_member(use_state_after ? "state_after" : "state",
-                            json_obj({json_member("events", json_arr(std::move(state_events)))})),
-                json_member("ephemeral", json_obj({json_member("events", json_arr(std::move(ephemeral_events)))})),
-                json_member("unread_notifications", counts_object(room_counts)),
-                json_member("summary", room_summary_object(rt, store, room.room_id, user)),
-            };
+            auto joined_room = canonicaljson::Object{};
+            joined_room.push_back(
+                json_member("timeline", timeline_section(timeline_events, limited, prev_batch, cost)));
+            joined_room.push_back(
+                json_member("ephemeral", json_obj({json_member("events", json_arr(std::move(ephemeral_events)))})));
+            joined_room.push_back(json_member("unread_notifications", counts_object(room_counts)));
+            joined_room.push_back(json_member("summary", room_summary_object(rt, store, room.room_id, user)));
             if (!thread_counts.empty())
             {
                 joined_room.push_back(json_member("unread_thread_notifications", json_obj(std::move(thread_counts))));
             }
-            auto sticky_section = canonicaljson::Array{};
+            auto sticky_section = canonicaljson::SerializedArrayWriter{};
             for (auto const* const sticky : sticky_events)
             {
-                auto served = viewer_unsigned.apply(*sticky, client_event_with_id(store, *sticky));
+                auto const served = viewer_unsigned.apply(*sticky, client_event_with_id(store, *sticky));
                 // MSC4354: every event in the section is sticky. The clock is read again when an event is serialized,
                 // so one that expired after it was chosen comes back without its remaining time and is left out.
                 if (database::carries_sticky_remaining(served))
                 {
-                    sticky_section.push_back(std::move(served));
+                    write_event(sticky_section, served, omitted);
                 }
             }
-            append_sticky_section(joined_room, std::move(sticky_section));
-            joined_rooms.push_back({room.room_id, std::move(joined_room), std::move(room_account_data)});
+            append_sticky_section(joined_room, sticky_section, cost);
+            cost.add_copied({}, {room.room_id});
+            cost.add_state_events(state.chosen);
+            joined_rooms.push_back(
+                {room.room_id, std::move(joined_room), std::move(state), std::move(room_account_data)});
         }
 
         // Invite list. Per spec, a room the caller left *before* the `since`
@@ -7695,7 +7776,7 @@ namespace
         // learns it left a room, whether via its own `/leave` call or a kick
         // from another user, and the room never disappears from its list.
         auto invite_members = canonicaljson::Object{};
-        auto leave_members = canonicaljson::Object{};
+        auto left_rooms = std::vector<LeftRoomAnswer>{};
         auto knock_members = canonicaljson::Object{};
         auto invite_count = std::size_t{0U};
         // Built on the first invite: most syncs have none.
@@ -7745,12 +7826,13 @@ namespace
                 }
                 if (invite_count < rt.limits.max_sync_rooms)
                 {
-                    auto invite_state_events = build_invite_state_events_array(store, membership.room_id, user);
-                    invite_members.push_back(json_member(
-                        membership.room_id,
-                        json_obj({json_member(
-                            "invite_state",
-                            json_obj({json_member("events", json_arr(std::move(invite_state_events)))}))})));
+                    auto room = canonicaljson::Object{};
+                    room.push_back(json_member(
+                        "invite_state",
+                        stripped_state_section(build_invite_state_events_array(store, membership.room_id, user), cost,
+                                               omitted)));
+                    cost.add_copied({}, {membership.room_id});
+                    invite_members.push_back(json_member(membership.room_id, json_obj(std::move(room))));
                     ++invite_count;
                 }
             }
@@ -7766,14 +7848,16 @@ namespace
                 // starts from it.
                 if (leave_count < rt.limits.max_sync_rooms)
                 {
-                    auto const left_room = build_left_room(
+                    auto left_room = build_left_room(
                         store, filter, history_visibility, viewer_unsigned, ignored_senders,
                         {membership.room_id, user, membership.stream_ordering,
                          since_token.has_value() ? std::optional<std::uint64_t>{since_ordering} : std::nullopt,
                          sync_position, timeline_cap, sync::room_read_access_for(store, membership.room_id, user),
                          use_state_after},
-                        lazy);
-                    leave_members.push_back(json_member(membership.room_id, left_room));
+                        lazy, cost, omitted);
+                    cost.add_copied({}, {membership.room_id});
+                    cost.add_state_events(left_room.state.chosen);
+                    left_rooms.push_back(std::move(left_room));
                     ++leave_count;
                 }
             }
@@ -7781,12 +7865,13 @@ namespace
             {
                 if (knock_count < rt.limits.max_sync_rooms)
                 {
-                    auto knock_state_events = build_knock_state_events_array(store, membership.room_id, user);
-                    knock_members.push_back(
-                        json_member(membership.room_id,
-                                    json_obj({json_member(
-                                        "knock_state",
-                                        json_obj({json_member("events", json_arr(std::move(knock_state_events)))}))})));
+                    auto room = canonicaljson::Object{};
+                    room.push_back(json_member(
+                        "knock_state",
+                        stripped_state_section(build_knock_state_events_array(store, membership.room_id, user), cost,
+                                               omitted)));
+                    cost.add_copied({}, {membership.room_id});
+                    knock_members.push_back(json_member(membership.room_id, json_obj(std::move(room))));
                     ++knock_count;
                 }
             }
@@ -7828,23 +7913,55 @@ namespace
                            {"max_observed_sync_id", std::to_string(max_observed_sync_stream_id), false}
         });
 
-        auto const advanced_sync_stream_id = std::max(max_observed_sync_stream_id, sync_stream_upper_bound);
+        // One permit for all that the answer carries, asked for before anything is recorded for this request, so that
+        // the client can send it again.
+        auto memory = acquire_answer_memory(user, cost);
+        if (memory == nullptr)
+        {
+            return complete(answer_memory_refusal());
+        }
+        apply_presence_of_served_sync(rt, user, device_id, presence);
+
+        // The user's own presence row is all that can have been added since `sync_stream_upper_bound` was read, in the
+        // same hold of the mutex. It is no news to them, so the token is past it (ADR-0873).
+        auto const advanced_sync_stream_id = std::max(max_observed_sync_stream_id, store.next_sync_stream_id);
         auto const next_token =
             sync::StreamToken{sync_position, sync_position, advanced_sync_stream_id, store.stream_token_epoch};
 
-        // The answer holds copies only from here on. Its JSON, up to megabytes of it, is made without runtime.mutex
-        // (ADR-0932).
+        // The answer holds copies and references into the event table only from here on. Its JSON, up to megabytes of
+        // it, is made without runtime.mutex (ADR-0932, ADR-0936).
         auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        auto const state_member = std::string{use_state_after ? "state_after" : "state"};
         auto join_members = canonicaljson::Object{};
         join_members.reserve(joined_rooms.size());
         for (auto& joined_room : joined_rooms)
         {
+            auto state = written_state_events(rt.homeserver, std::move(joined_room.state));
+            if (!state.has_value())
+            {
+                return complete(state_unreadable_response());
+            }
+            joined_room.members.push_back(json_member(state_member, events_section(*std::move(state))));
             auto account_data = canonicaljson::Object{};
             account_data.push_back(
                 json_member("events", account_data_events_json(std::move(joined_room.account_data))));
             joined_room.members.push_back(json_member("account_data", json_obj(std::move(account_data))));
             join_members.push_back(
                 json_member(std::move(joined_room.room_id), json_obj(std::move(joined_room.members))));
+        }
+        auto leave_members = canonicaljson::Object{};
+        leave_members.reserve(left_rooms.size());
+        for (auto& left_room : left_rooms)
+        {
+            auto state = written_state_events(rt.homeserver, std::move(left_room.state));
+            if (!state.has_value())
+            {
+                return complete(state_unreadable_response());
+            }
+            auto members = canonicaljson::Object{};
+            members.push_back(json_member("timeline", std::move(left_room.timeline)));
+            members.push_back(json_member(state_member, events_section(*std::move(state))));
+            leave_members.push_back(json_member(std::move(left_room.room_id), json_obj(std::move(members))));
         }
         auto global_section = canonicaljson::Object{};
         global_section.push_back(json_member("events", account_data_events_json(std::move(global_account_data))));
@@ -7874,8 +7991,10 @@ namespace
         auto body = response_text(answer, cost.body_bytes());
         if (!body.has_value())
         {
-            auto omitted = std::size_t{0U};
             body = response_text(without_unserialisable_events(answer, omitted));
+        }
+        if (omitted != 0U || !body.has_value())
+        {
             log_diagnostic("sync.response.events_omitted",
                            {
                                {"user",    std::string{user},                                       false},
@@ -7986,24 +8105,12 @@ namespace
         return canonicaljson::Value{std::move(hero_obj)};
     }
 
-    // The JSON of a pre-serialised event, or an empty object if it does not parse.
-    [[nodiscard]] auto sliding_sync_event_value(std::string const& json) -> canonicaljson::Value
-    {
-        auto result = canonicaljson::parse_lossless(json);
-        return result.error == canonicaljson::ParseError::none ? std::move(result.value)
-                                                               : canonicaljson::Value{canonicaljson::Object{}};
-    }
-
     // MSC4186 "Invite/knock/rejections": a room the user has not joined carries its stripped state and none of the
     // joined-room fields, "so we shouldn't leak anything to them". `initial` tells the client to replace what it held.
     auto push_stripped_room_fields(canonicaljson::Object& obj, sync::SlidingSyncRoomResponse const& room) -> void
     {
-        auto stripped = room.invite_state_json.has_value() ? sliding_sync_event_value(*room.invite_state_json)
-                                                           : canonicaljson::Value{canonicaljson::Array{}};
-        if (!std::holds_alternative<canonicaljson::Array>(stripped.storage()))
-        {
-            stripped = json_arr(canonicaljson::Array{});
-        }
+        auto text = canonicaljson::SerializedJson::from_text(room.invite_state_json.value_or("[]"));
+        auto stripped = text.has_value() ? canonicaljson::Value{*std::move(text)} : json_arr(canonicaljson::Array{});
         obj.push_back(json_member("initial", json_bool(room.initial)));
         obj.push_back(json_member("stripped_state", stripped));
         obj.push_back(json_member("invite_state", std::move(stripped)));
@@ -8040,7 +8147,21 @@ namespace
         }
     }
 
-    [[nodiscard]] auto sliding_sync_room_to_value(sync::SlidingSyncRoomResponse room) -> canonicaljson::Value
+    // What `room` takes in the answer (ADR-0936).
+    auto add_sliding_room_cost(sync::SlidingSyncRoomResponse const& room, AnswerCost& cost) -> void
+    {
+        for (auto const& json : room.timeline_json)
+        {
+            cost.add_text(json.size());
+        }
+        // Sent under two names.
+        cost.add_text(room.invite_state_json.has_value() ? 2U * room.invite_state_json->size() : std::size_t{0U});
+        cost.add_state_events(room.required_state);
+    }
+
+    // `room` as JSON; nullopt when its state can no longer be read. The caller holds no lock.
+    [[nodiscard]] auto sliding_sync_room_to_value(HomeserverRuntime const& runtime, sync::SlidingSyncRoomResponse room)
+        -> std::optional<canonicaljson::Value>
     {
         auto obj = canonicaljson::Object{};
         push_common_room_fields(obj, room);
@@ -8056,19 +8177,22 @@ namespace
         obj.push_back(json_member("num_live", json_int(static_cast<std::int64_t>(room.num_live))));
         obj.push_back(json_member("timestamp", json_int(static_cast<std::int64_t>(room.timestamp))));
         push_room_summary_fields(obj, room);
-        auto req_state = canonicaljson::Array{};
-        for (auto const& json : room.required_state_json)
+        auto required_state = written_state_events(runtime, RoomStateSection{std::move(room.required_state), {}});
+        if (!required_state.has_value())
         {
-            req_state.push_back(sliding_sync_event_value(json));
+            return std::nullopt;
         }
-        obj.push_back(json_member("required_state", json_arr(std::move(req_state))));
+        obj.push_back(json_member("required_state", canonicaljson::Value{*std::move(required_state)}));
         // MSC4186 §rooms[roomId].timeline is a plain [Event] array, not an
         // object with events/limited/prev_batch (that shape belongs to /v3/sync):
         // `limited`, `prev_batch` and `expanded_timeline` sit beside it on the room.
         auto tl_events = canonicaljson::Array{};
-        for (auto const& json : room.timeline_json)
+        for (auto& json : room.timeline_json)
         {
-            tl_events.push_back(sliding_sync_event_value(json));
+            if (auto text = canonicaljson::SerializedJson::from_text(std::move(json)); text.has_value())
+            {
+                tl_events.emplace_back(*std::move(text));
+            }
         }
         obj.push_back(json_member("timeline", json_arr(std::move(tl_events))));
         if (room.limited)
@@ -8529,6 +8653,9 @@ namespace
         // The senders of the events sent in each room: for lazy-loaded members they count as timeline senders.
         StickyIdsByRoom senders{};
         bool delivered_any{false};
+        // The size of the events in `extension`, and how many the serialiser refused.
+        std::uint64_t text_bytes{0U};
+        std::size_t omitted{0U};
     };
 
     struct SlidingStickyInputs final
@@ -8577,7 +8704,7 @@ namespace
             {
                 outcome.delivered.emplace(room_id, std::move(kept));
             }
-            auto events = canonicaljson::Array{};
+            auto events = canonicaljson::SerializedArrayWriter{};
             for (auto const& event_id : choice.event_ids)
             {
                 auto const found = store.events.find_in_room(room_id, event_id);
@@ -8585,18 +8712,19 @@ namespace
                 {
                     continue;
                 }
-                auto served = viewer.apply(*found, client_event_with_id(store, *found));
+                auto const served = viewer.apply(*found, client_event_with_id(store, *found));
                 // As in classic /sync: an event that expired after it was chosen is no longer sticky (MSC4480).
                 if (database::carries_sticky_remaining(served))
                 {
-                    events.push_back(std::move(served));
+                    write_event(events, served, outcome.omitted);
                     outcome.senders[room_id].insert(found->sender_user_id);
                 }
             }
-            if (!events.empty())
+            if (events.size() != 0U)
             {
-                rooms_obj.push_back(
-                    json_member(room_id, json_obj({json_member("events", json_arr(std::move(events)))})));
+                auto text = events.finish();
+                outcome.text_bytes += text.text().size();
+                rooms_obj.push_back(json_member(room_id, events_section(std::move(text))));
             }
         }
         for (auto const& [room_id, ids] : in.delivered_before)
@@ -9449,7 +9577,8 @@ namespace
 
         // ── Per-room responses ───────────────────────────────────────────────
 
-        auto rooms_obj = canonicaljson::Object{};
+        // Each room of the response, written once runtime.mutex is let go.
+        auto answered_rooms = std::vector<std::pair<std::string, sync::SlidingSyncRoomResponse>>{};
         auto rooms_skipped = std::size_t{0U};
         // The joined rooms built, in response order, serialised only once the sticky_events extension has added its
         // senders' member events (MSC4480): a room with none of its own updates is sent when it gains one.
@@ -9583,8 +9712,7 @@ namespace
             // another reason; they must not pull an unchanged room back into the
             // response, otherwise the client receives identical data under the same
             // pos and may loop.
-            auto const has_room_updates = is_initial || !room.timeline_json.empty() ||
-                                          !room.required_state_json.empty() ||
+            auto const has_room_updates = is_initial || !room.timeline_json.empty() || !room.required_state.empty() ||
                                           room.is_dm != conn.rooms_seen.contains(sliding_dm_seen_key(room_id)) ||
                                           sliding_summary_changed(conn.rooms_seen, room_id, room);
             fill_common_fields(room_id, "join", room);
@@ -9621,7 +9749,7 @@ namespace
         // the value the test above compares, never the visible position, which a commit still in flight can leave
         // below an invite stored meanwhile (it would be sent again on every request until that commit ends).
         auto invites_reported = std::vector<std::pair<std::string, std::uint64_t>>{};
-        auto invite_rooms = canonicaljson::Object{};
+        auto invite_rooms = std::vector<std::pair<std::string, sync::SlidingSyncRoomResponse>>{};
         for (auto const& room_id : invited_room_ids)
         {
             if (!sliding_invite_is_deliverable(store, room_id, user, ignored_senders))
@@ -9638,7 +9766,7 @@ namespace
             fill_common_fields(room_id, "invite", invite_room);
             invite_room.invite_state_json =
                 json_serialize(json_arr(build_invite_state_events_array(store, room_id, user)));
-            invite_rooms.push_back(json_member(room_id, sliding_sync_room_to_value(std::move(invite_room))));
+            invite_rooms.emplace_back(room_id, std::move(invite_room));
             invites_reported.emplace_back(room_id, invite_record != nullptr ? invite_record->stream_ordering
                                                                             : visible_event_ordering);
         }
@@ -9681,15 +9809,14 @@ namespace
             fill_common_fields(
                 room_id, knocked ? std::string{"knock"} : std::string{request_lookups->departed_membership(room_id)},
                 room);
-            invite_rooms.push_back(json_member(room_id, sliding_sync_room_to_value(std::move(room))));
+            invite_rooms.emplace_back(room_id, std::move(room));
             memberships_reported.emplace_back(room_id, ordering);
         }
 
         // ── Extensions ──────────────────────────────────────────────────────
 
         auto extension_responses = std::optional<sync::SlidingSyncExtensionResponses>{};
-        auto answer_memory = AnswerPermit{};
-        auto body_bytes = std::uint64_t{0U};
+        auto cost = AnswerCost{};
         if (ssreq.extensions.has_value())
         {
             for (auto const& [list_name, result] : list_results)
@@ -9708,16 +9835,8 @@ namespace
                 extension_responses->e2ee->changed.clear();
                 extension_responses->e2ee->left.clear();
             }
-            // Before the connection's state changes, so that the client can send the request again.
-            auto const cost = sliding_account_data_cost(*extension_responses);
-            body_bytes = cost.body_bytes();
-            answer_memory = acquire_answer_memory(user, cost);
-            if (answer_memory == nullptr)
-            {
-                return complete(answer_memory_refusal());
-            }
+            cost = sliding_account_data_cost(*extension_responses);
         }
-        apply_presence_of_served_sync(rt, user, device_id, presence);
         auto sticky_outcome = SlidingStickyOutcome{};
         auto sticky_sections = canonicaljson::Object{};
         if (sticky_request != nullptr)
@@ -9743,15 +9862,18 @@ namespace
                 auto const& lazy_already_sent =
                     lazy_sent_it != conn.lazy_members_sent.end() ? lazy_sent_it->second : empty_lazy_members_set;
                 if (sync::add_sticky_sender_members(store, built.room_id, user, senders->second, lazy_already_sent,
-                                                    ignored_senders, sticky_viewer, built.room) > 0U)
+                                                    ignored_senders, built.room) > 0U)
                 {
                     built.has_updates = true;
                 }
             }
             if (!sticky_outcome.extension.empty())
             {
+                log_omitted_events("sliding_sync.sticky_events", sticky_outcome.omitted);
                 // ADR-0853: answered under the name or names the request used.
                 auto const sticky_body = json_obj(sticky_outcome.extension);
+                cost.add_text((sticky_request->used_stable_name && sticky_request->used_unstable_name ? 2U : 1U) *
+                              sticky_outcome.text_bytes);
                 if (sticky_request->used_stable_name)
                 {
                     sticky_sections.push_back(json_member("sticky_events", sticky_body));
@@ -9777,18 +9899,32 @@ namespace
                 dm_status_sent.emplace(built.room_id, built.room.is_dm);
                 summary_sent.emplace(built.room_id,
                                      std::pair{built.room.name_event_ordering, built.room.avatar_event_ordering});
-                rooms_obj.push_back(json_member(built.room_id, sliding_sync_room_to_value(std::move(built.room))));
+                answered_rooms.emplace_back(built.room_id, std::move(built.room));
             }
             else
             {
                 ++rooms_skipped;
             }
         }
-        std::ranges::move(invite_rooms, std::back_inserter(rooms_obj));
+        std::ranges::move(invite_rooms, std::back_inserter(answered_rooms));
+        for (auto const& [room_id, room] : answered_rooms)
+        {
+            cost.add_copied({}, {room_id});
+            add_sliding_room_cost(room, cost);
+        }
 
         auto const to_device_count = extension_responses && extension_responses->to_device.has_value()
                                          ? extension_responses->to_device->events_json.size()
                                          : std::size_t{0U};
+
+        // One permit for all that the answer carries, asked for before the connection's state changes, so that the
+        // client can send the request again.
+        auto answer_memory = acquire_answer_memory(user, cost);
+        if (answer_memory == nullptr)
+        {
+            return complete(answer_memory_refusal());
+        }
+        apply_presence_of_served_sync(rt, user, device_id, presence);
 
         // ── pos token and list op responses ─────────────────────────────────
 
@@ -9846,7 +9982,7 @@ namespace
             lists_obj.push_back(json_member(lname, json_obj(std::move(list_resp))));
         }
 
-        auto const rooms_in_response = rooms_obj.size();
+        auto const rooms_in_response = answered_rooms.size();
 
         if (rt.sliding_sync_debug_diagnostics_enabled)
         {
@@ -10053,9 +10189,20 @@ namespace
 
         // ── Assemble response body ───────────────────────────────────────────
 
-        // Everything the answer holds is copied, and `conn` is not used any more. The JSON is made without
-        // runtime.mutex (ADR-0932). An answer that fails below is asked for again with the same pos.
+        // Everything the answer holds is copied or chosen, and `conn` is not used any more. The JSON is made without
+        // runtime.mutex (ADR-0932, ADR-0936). An answer that fails below is asked for again with the same pos.
         auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        auto rooms_obj = canonicaljson::Object{};
+        rooms_obj.reserve(answered_rooms.size());
+        for (auto& [room_id, room] : answered_rooms)
+        {
+            auto value = sliding_sync_room_to_value(rt.homeserver, std::move(room));
+            if (!value.has_value())
+            {
+                return complete(state_unreadable_response());
+            }
+            rooms_obj.push_back(json_member(std::move(room_id), *std::move(value)));
+        }
         auto ext_obj = canonicaljson::Object{};
         if (extension_responses.has_value())
         {
@@ -10071,7 +10218,8 @@ namespace
         {
             response_obj.push_back(json_member("extensions", json_obj(std::move(ext_obj))));
         }
-        auto response = stored_data_response(json_obj(std::move(response_obj)), std::move(answer_memory), body_bytes);
+        auto response =
+            stored_data_response(json_obj(std::move(response_obj)), std::move(answer_memory), cost.body_bytes());
         if (rt.sliding_sync_debug_diagnostics_enabled)
         {
             log_diagnostic("sliding_sync.debug_response_body",
@@ -12771,23 +12919,68 @@ namespace
                sync::room_is_world_readable(store, room_id);
     }
 
-    // The state events `GET /messages` returns beside the chunk. A joined user, or a peek of a
-    // world_readable room, sees the current state; a user who has left sees the state as of the
-    // event that ended their join, never later.
-    [[nodiscard]] auto messages_state_events(database::PersistentStore const& store,
-                                             sync::EventTypeFilter const& filter, std::string_view room_id,
-                                             sync::RoomReadAccess const& access) -> canonicaljson::Array
+    // Chooses the state events of a page from `entries`, the room's state it is shown.
+    //
+    // Spec: GET /messages `state` is "a list of state events relevant to showing
+    // the `chunk`... if `lazy_load_members` is enabled in the filter then this
+    // may contain the membership events for the senders of events in the
+    // `chunk`", and "Lazy-loading room members": lazy-loading aware endpoints
+    // "will only include membership events for the `sender` of events being
+    // included in the response". Returning the room's whole current member list
+    // instead defeats the flag exactly where it matters most: pagination repeats
+    // the payload for every page. With lazy loading `state` is those members'
+    // `m.room.member` events and nothing else (Complement
+    // TestRoomMessagesLazyLoading); redundant ones are not tracked across calls,
+    // which the spec permits. The filter's own `types` and `senders` select the chunk's events, so they must not remove
+    // those members (ADR-0451).
+    auto choose_page_state(database::PersistentStore const& store, sync::EventTypeFilter const& filter,
+                           std::unordered_set<std::string> const& chunk_senders, StateEntries entries,
+                           StateEventRefs& chosen) -> void
     {
-        if (access.kind != sync::RoomReadKind::as_of)
+        if (!filter.lazy_load_members)
         {
-            return build_current_state_events_array(store, filter, room_id);
+            choose_state_events(store, filter, entries, std::nullopt, chosen);
+            return;
         }
-        auto const ids = sync::room_state_event_ids(store, room_id, access, std::nullopt);
-        return ids.has_value() ? build_state_events_array_for_ids(store, filter, *ids) : canonicaljson::Array{};
+        std::erase_if(entries, [&](database::PersistentStateGroupStateEntry const& entry) {
+            return entry.event_type != "m.room.member" || !chunk_senders.contains(entry.state_key);
+        });
+        choose_state_events(store, sync::EventTypeFilter{}, entries, std::nullopt, chosen);
     }
 
-    [[nodiscard]] auto messages_json(ClientServerRuntime const& rt, std::string_view room_id, std::string_view target,
-                                     std::string_view user_id) -> std::string
+    // The state `GET /messages` returns beside the chunk. A joined user, or a peek of a
+    // world_readable room, sees the current state; a user who has left sees the state as of the
+    // event that ended their join, never later.
+    [[nodiscard]] auto messages_state_entries(database::PersistentStore const& store,
+                                              sync::EventTypeFilter const& filter, std::string_view room_id,
+                                              sync::RoomReadAccess const& access,
+                                              std::unordered_set<std::string> const& chunk_senders) -> StateEntries
+    {
+        if (filter.lazy_load_members && access.kind != sync::RoomReadKind::as_of)
+        {
+            // By key, so that a page of a large room does not walk its state.
+            auto entries = StateEntries{};
+            for (auto const& sender : chunk_senders)
+            {
+                if (auto event_id = database::find_current_state_event_id(store, room_id, "m.room.member", sender);
+                    event_id.has_value())
+                {
+                    entries.push_back({{}, "m.room.member", sender, *std::move(event_id)});
+                }
+            }
+            return entries;
+        }
+        return sync::room_state_entries(store, room_id,
+                                        access.kind == sync::RoomReadKind::as_of
+                                            ? access
+                                            : sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U},
+                                        std::nullopt)
+            .value_or(StateEntries{});
+    }
+
+    // Releases runtime.mutex for its last part, so the caller must not use a reference into the runtime afterwards.
+    [[nodiscard]] auto messages_response(ClientServerRuntime const& rt, std::string_view room_id,
+                                         std::string_view target, std::string_view user_id) -> LocalHttpResponse
     {
         auto const& store = rt.homeserver.database.persistent_store;
         // The route has already refused a `dir` that is missing or not "b" or "f".
@@ -12867,7 +13060,9 @@ namespace
         // from rather than repeating itself.
         auto visibility = sync::HistoryVisibility{store, user_id};
         auto aggregations = make_bundled_aggregations(store, visibility, user_id, ignored_senders);
-        auto chunk = canonicaljson::Array{};
+        // Each event becomes text at once: a page of trees would take many times its size (ADR-0936).
+        auto chunk = canonicaljson::SerializedArrayWriter{};
+        auto omitted = std::size_t{0U};
         auto start_token = std::string{};
         auto end_token = std::string{};
         auto examined = std::size_t{0U};
@@ -12888,11 +13083,11 @@ namespace
             {
                 return true;
             }
-            if (chunk.empty())
+            if (chunk.size() == 0U)
             {
                 start_token = std::to_string(event.stream_ordering);
             }
-            chunk.push_back(aggregations.apply(event, client_event_with_id(store, event)));
+            write_event(chunk, aggregations.apply(event, client_event_with_id(store, event)), omitted);
             chunk_senders.insert(event.sender_user_id);
             return true;
         };
@@ -12934,22 +13129,38 @@ namespace
                 }
             }
         }
-        if (chunk.empty() && !from_text.empty())
+        if (chunk.size() == 0U && !from_text.empty())
         {
             start_token = from_text;
         }
-        // A room the filter excludes has no chunk, so no state "relevant to showing" it. With lazy
-        // loading the state is the chunk senders' memberships, which the filter's own `types` and
-        // `senders` (they select the chunk's events) must not remove.
-        auto state = room_selected
-                         ? apply_lazy_member_loading(
-                               event_filter, chunk_senders,
-                               messages_state_events(
-                                   store, event_filter.lazy_load_members ? sync::EventTypeFilter{} : event_filter,
-                                   room_id, sync::room_read_access_for(store, room_id, user_id)))
-                         : canonicaljson::Array{};
+        // A room the filter excludes has no chunk, so no state "relevant to showing" it.
+        auto state = RoomStateSection{};
+        if (room_selected)
+        {
+            choose_page_state(store, event_filter, chunk_senders,
+                              messages_state_entries(store, event_filter, room_id,
+                                                     sync::room_read_access_for(store, room_id, user_id),
+                                                     chunk_senders),
+                              state.chosen);
+        }
+        log_omitted_events("messages", omitted);
+        auto page = chunk.finish();
+        auto cost = AnswerCost{};
+        cost.add_text(page.text().size());
+        cost.add_state_events(state.chosen);
+        auto memory = acquire_answer_memory(user_id, cost);
+        if (memory == nullptr)
+        {
+            return answer_memory_refusal();
+        }
+        auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        auto state_events = written_state_events(rt.homeserver, std::move(state));
+        if (!state_events.has_value())
+        {
+            return state_unreadable_response();
+        }
         auto members = canonicaljson::Object{};
-        members.push_back(json_member("chunk", json_arr(std::move(chunk))));
+        members.push_back(json_member("chunk", canonicaljson::Value{std::move(page)}));
         members.push_back(json_member("start", json_str(start_token)));
         // "If no further events are available ... this property is omitted": an empty token would be read back
         // as no `from` at all.
@@ -12957,11 +13168,13 @@ namespace
         {
             members.push_back(json_member("end", json_str(end_token)));
         }
-        members.push_back(json_member("state", json_arr(std::move(state))));
-        return json_serialize(json_obj(std::move(members)));
+        members.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
+        return stored_data_response(json_obj(std::move(members)), std::move(memory), cost.body_bytes());
     }
 
-    // Builds the GET /rooms/{roomId}/context/{eventId} response body.
+    // Builds the GET /rooms/{roomId}/context/{eventId} response. Releases runtime.mutex for its last part, so the
+    // caller must not use a reference into the runtime afterwards.
+    //
     // Spec: ../../docs/matrix-v1.19-spec/client-server-api.md#get_matrixclientv3roomsroomidcontexteventid
     //
     // `target` is a room event already confirmed to belong to `room_id`; the
@@ -12972,11 +13185,11 @@ namespace
     // between events_before and events_after.
     //
     // `start`/`end` reuse the plain-stream-ordering token format GET
-    // /messages produces (see messages_json above) so a client can continue
+    // /messages produces (see messages_response above) so a client can continue
     // paginating with GET /messages?from=<start|end>&dir=<b|f>.
-    [[nodiscard]] auto room_context_json(ClientServerRuntime const& rt, std::string_view room_id,
-                                         database::PersistentEvent const& target, sync::RoomFilter const& filter,
-                                         std::size_t limit, std::string_view user_id) -> std::string
+    [[nodiscard]] auto room_context_response(ClientServerRuntime const& rt, std::string_view room_id,
+                                             database::PersistentEvent const& target, sync::RoomFilter const& filter,
+                                             std::size_t limit, std::string_view user_id) -> LocalHttpResponse
     {
         auto const& store = rt.homeserver.database.persistent_store;
 
@@ -13030,7 +13243,9 @@ namespace
 
         // The senders of the events returned (`event` included), for lazy-loading.
         auto chunk_senders = std::unordered_set<std::string>{target.sender_user_id};
-        auto events_before = canonicaljson::Array{};
+        // Each event becomes text at once, as on /messages.
+        auto omitted = std::size_t{0U};
+        auto events_before = canonicaljson::SerializedArrayWriter{};
         auto start_token = std::to_string(target.stream_ordering);
         auto last_examined_before = target.stream_ordering;
         auto last_examined_after = target.stream_ordering;
@@ -13062,7 +13277,8 @@ namespace
                 {
                     continue;
                 }
-                events_before.push_back(aggregations.apply(candidate, client_event_with_id(store, candidate)));
+                write_event(events_before, aggregations.apply(candidate, client_event_with_id(store, candidate)),
+                            omitted);
                 chunk_senders.insert(candidate.sender_user_id);
                 start_token = std::to_string(candidate.stream_ordering);
             }
@@ -13074,7 +13290,7 @@ namespace
             }
         }
 
-        auto events_after = canonicaljson::Array{};
+        auto events_after = canonicaljson::SerializedArrayWriter{};
         auto end_token = std::to_string(target.stream_ordering);
         // The event_id of the last event actually placed in events_after, or
         // `target` itself when events_after ends up empty (room not allowed by
@@ -13109,7 +13325,8 @@ namespace
                 {
                     continue;
                 }
-                events_after.push_back(aggregations.apply(candidate, client_event_with_id(store, candidate)));
+                write_event(events_after, aggregations.apply(candidate, client_event_with_id(store, candidate)),
+                            omitted);
                 chunk_senders.insert(candidate.sender_user_id);
                 end_token = std::to_string(candidate.stream_ordering);
                 last_returned_event_id = candidate.event_id;
@@ -13125,27 +13342,42 @@ namespace
         // once anything paginated past has changed room state (e.g. the name
         // or a member's membership) since. Reconstructed via the same
         // event-DAG walk the federation /state and /state_ids endpoints use
-        // (federation::resolve_state_event_ids_at), pinned to
+        // (federation::resolve_state_entries_at), pinned to
         // `last_returned_event_id` rather than left at "current".
-        // ADR-0451: with lazy-loading the state is the returned events' senders' memberships and nothing else, and
-        // the filter's own `types` and `senders` (they select the chunk's events) must not remove them; as on
-        // /messages, redundant members are not tracked, which the spec permits.
-        auto state = room_allowed
-                         ? apply_lazy_member_loading(
-                               filter.timeline, chunk_senders,
-                               build_state_events_array_for_ids(
-                                   store, filter.timeline.lazy_load_members ? sync::EventTypeFilter{} : filter.timeline,
-                                   federation::resolve_state_event_ids_at(store, room_id, last_returned_event_id)))
-                         : canonicaljson::Array{};
+        auto state = RoomStateSection{};
+        if (room_allowed)
+        {
+            choose_page_state(store, filter.timeline, chunk_senders,
+                              federation::resolve_state_entries_at(store, room_id, last_returned_event_id),
+                              state.chosen);
+        }
+        auto event = aggregations.apply(target, client_event_with_id(store, target));
+        log_omitted_events("context", omitted);
+        auto before = events_before.finish();
+        auto after = events_after.finish();
+        auto cost = AnswerCost{};
+        cost.add_text(before.text().size() + after.text().size());
+        cost.add_state_events(state.chosen);
+        auto memory = acquire_answer_memory(user_id, cost);
+        if (memory == nullptr)
+        {
+            return answer_memory_refusal();
+        }
 
-        return json_serialize(json_obj({
-            json_member("start", json_str(start_token)),
-            json_member("events_before", json_arr(std::move(events_before))),
-            json_member("event", aggregations.apply(target, client_event_with_id(store, target))),
-            json_member("events_after", json_arr(std::move(events_after))),
-            json_member("end", json_str(end_token)),
-            json_member("state", json_arr(std::move(state))),
-        }));
+        auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        auto state_events = written_state_events(rt.homeserver, std::move(state));
+        if (!state_events.has_value())
+        {
+            return state_unreadable_response();
+        }
+        auto answer = canonicaljson::Object{};
+        answer.push_back(json_member("start", json_str(start_token)));
+        answer.push_back(json_member("events_before", canonicaljson::Value{std::move(before)}));
+        answer.push_back(json_member("event", std::move(event)));
+        answer.push_back(json_member("events_after", canonicaljson::Value{std::move(after)}));
+        answer.push_back(json_member("end", json_str(end_token)));
+        answer.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
+        return stored_data_response(json_obj(std::move(answer)), std::move(memory), cost.body_bytes());
     }
 
     // ── POST /_matrix/client/v3/search ──────────────────────────────────────
@@ -13499,9 +13731,11 @@ namespace
     // -- the genuinely expensive step -- and the scan also stops early once a
     // full page of matches has been collected. Matches beyond any of these
     // limits are left for a later page via `next_batch`.
-    [[nodiscard]] auto search_room_events_json(ClientServerRuntime const& rt, std::string_view user_id,
-                                               SearchRequest const& request, std::optional<std::uint64_t> resume_before)
-        -> std::string
+    //
+    // Releases runtime.mutex for its last part, so the caller must not use a reference into the runtime afterwards.
+    [[nodiscard]] auto search_room_events_response(ClientServerRuntime const& rt, std::string_view user_id,
+                                                   SearchRequest const& request,
+                                                   std::optional<std::uint64_t> resume_before) -> LocalHttpResponse
     {
         auto const& store = rt.homeserver.database.persistent_store;
 
@@ -13775,7 +14009,9 @@ namespace
         auto context_reader = SearchContextReader{request.prepared_filter, ignored_senders, visibility};
         auto context_parts = SearchContextParts{};
 
-        auto results = canonicaljson::Array{};
+        // Each result becomes text at once, as the events of /messages do.
+        auto results = canonicaljson::SerializedArrayWriter{};
+        auto omitted = std::size_t{0U};
         auto rooms_in_page = std::vector<std::string>{};
         auto by_room = std::unordered_map<std::string, std::vector<std::string>>{};   // room_id -> event_ids
         auto by_sender = std::unordered_map<std::string, std::vector<std::string>>{}; // sender -> event_ids
@@ -13799,7 +14035,7 @@ namespace
                     json_member("context", build_search_event_context(rt, event, request, room_index, context_reader,
                                                                       aggregations, context_parts)));
             }
-            results.push_back(json_obj(std::move(result_members)));
+            write_event(results, json_obj(std::move(result_members)), omitted);
         }
 
         auto response = canonicaljson::Object{};
@@ -13847,11 +14083,15 @@ namespace
             // Spec: "If this field is absent, there are no more results."
             response.push_back(json_member("next_batch", json_str(std::to_string(*last_examined_ordering))));
         }
-        response.push_back(json_member("results", json_arr(std::move(results))));
+        log_omitted_events("search", omitted);
+        auto page = results.finish();
+        auto cost = AnswerCost{};
+        cost.add_text(page.text().size());
+        response.push_back(json_member("results", canonicaljson::Value{std::move(page)}));
 
+        auto states = std::vector<std::pair<std::string, RoomStateSection>>{};
         if (request.include_state)
         {
-            auto state = canonicaljson::Object{};
             for (auto const& room_id : rooms_in_page)
             {
                 // A room the caller has left gets its state as they left it, never
@@ -13861,22 +14101,47 @@ namespace
                 {
                     continue;
                 }
-                state.push_back(json_member(
-                    room_id, json_arr(messages_state_events(store, sync::EventTypeFilter{}, room_id, *access))));
+                auto state = RoomStateSection{};
+                choose_state_events(store, sync::EventTypeFilter{},
+                                    messages_state_entries(store, sync::EventTypeFilter{}, room_id, *access, {}),
+                                    std::nullopt, state.chosen);
+                cost.add_state_events(state.chosen);
+                states.emplace_back(room_id, std::move(state));
             }
-            response.push_back(json_member("state", json_obj(std::move(state))));
+        }
+        // One permit for the state of every room on the page.
+        auto memory = acquire_answer_memory(user_id, cost);
+        if (memory == nullptr)
+        {
+            return answer_memory_refusal();
         }
 
-        return json_serialize(json_obj({
-            json_member("search_categories", json_obj({
-                                                 json_member("room_events", json_obj(std::move(response))),
-                                             })),
-        }));
+        auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        if (request.include_state)
+        {
+            auto state_by_room = canonicaljson::Object{};
+            for (auto& [room_id, state] : states)
+            {
+                auto state_events = written_state_events(rt.homeserver, std::move(state));
+                if (!state_events.has_value())
+                {
+                    return state_unreadable_response();
+                }
+                state_by_room.push_back(
+                    json_member(std::move(room_id), canonicaljson::Value{*std::move(state_events)}));
+            }
+            response.push_back(json_member("state", json_obj(std::move(state_by_room))));
+        }
+        auto categories = canonicaljson::Object{};
+        categories.push_back(json_member("room_events", json_obj(std::move(response))));
+        auto answer = canonicaljson::Object{};
+        answer.push_back(json_member("search_categories", json_obj(std::move(categories))));
+        return stored_data_response(json_obj(std::move(answer)), std::move(memory), cost.body_bytes());
     }
 
     struct InitialSyncMessages final
     {
-        canonicaljson::Array chunk{};
+        canonicaljson::SerializedJson chunk;
         std::string start{};
         std::string end{};
     };
@@ -13899,7 +14164,8 @@ namespace
         // their departure, because nothing received after it is visible. The room's rows are walked newest first in
         // place, and every row looked at counts against the examination budget /messages has, so a reader whose
         // newest rows are all hidden from them costs the budget and not the room's history (ADR-0656).
-        auto chunk = canonicaljson::Array{};
+        auto chunk = canonicaljson::SerializedArrayWriter{};
+        auto omitted = std::size_t{0U};
         auto start_token = std::string{};
         auto end_token = std::string{};
         auto last_examined = std::optional<std::uint64_t>{};
@@ -13925,23 +14191,24 @@ namespace
             {
                 continue;
             }
-            if (chunk.empty())
+            if (chunk.size() == 0U)
             {
                 start_token = std::to_string(event.stream_ordering);
             }
             end_token = std::to_string(event.stream_ordering);
-            chunk.push_back(client_event_with_id(store, event));
+            write_event(chunk, client_event_with_id(store, event), omitted);
         }
         // The budget ended the walk before the page was full: the tokens stand at the last row examined.
         if (examined >= budget && chunk.size() < limit && last_examined.has_value())
         {
-            if (chunk.empty())
+            if (chunk.size() == 0U)
             {
                 start_token = std::to_string(*last_examined);
             }
             end_token = std::to_string(*last_examined);
         }
-        return {std::move(chunk), std::move(start_token), std::move(end_token)};
+        log_omitted_events("initial_sync", omitted);
+        return {chunk.finish(), std::move(start_token), std::move(end_token)};
     }
 
     // Build the RoomInfo response for GET /rooms/{roomId}/initialSync.
@@ -13965,28 +14232,26 @@ namespace
                 cost.add_copied(row.content_json, {row.event_type});
             }
         });
+        auto event_visibility = sync::HistoryVisibility{store, user_id};
+        auto messages = build_initial_sync_messages(rt, room_id, target, event_visibility);
+        cost.add_text(messages.chunk.text().size());
+        // A peek of a world_readable room is shown its current state.
+        auto const entries = sync::room_state_entries(store, room_id,
+                                                      access.kind == sync::RoomReadKind::as_of
+                                                          ? access
+                                                          : sync::RoomReadAccess{sync::RoomReadKind::current, {}, 0U},
+                                                      std::nullopt);
+        if (!entries.has_value())
+        {
+            return std::nullopt;
+        }
+        auto state = RoomStateSection{};
+        choose_state_events(store, sync::EventTypeFilter{}, *entries, std::nullopt, state.chosen);
+        cost.add_state_events(state.chosen);
         auto memory = acquire_answer_memory(user_id, cost);
         if (memory == nullptr)
         {
             return answer_memory_refusal();
-        }
-        auto const index = build_state_index(store);
-
-        auto event_visibility = sync::HistoryVisibility{store, user_id};
-        auto const messages = build_initial_sync_messages(rt, room_id, target, event_visibility);
-        auto state_events = canonicaljson::Array{};
-        if (access.kind == sync::RoomReadKind::as_of)
-        {
-            auto const state_ids = sync::room_state_event_ids(store, room_id, access, std::nullopt);
-            if (!state_ids.has_value())
-            {
-                return std::nullopt;
-            }
-            state_events = build_state_events_array_for_ids(store, sync::EventTypeFilter{}, *state_ids);
-        }
-        else
-        {
-            state_events = build_current_state_events_array(store, sync::EventTypeFilter{}, room_id);
         }
 
         auto account_data = std::vector<sync::AccountDataEvent>{};
@@ -13997,12 +14262,16 @@ namespace
             }
         });
 
-        auto const join_rule = room_state_string(store, index, room_id, "m.room.join_rules", "join_rule");
+        auto const join_rules_id = database::find_current_state_event_id(store, room_id, "m.room.join_rules", {});
+        auto const join_rules =
+            join_rules_id.has_value() ? event_json_for_id(store, *join_rules_id) : std::optional<std::string>{};
+        auto const join_rule =
+            join_rules.has_value() ? event_content_string(*join_rules, "join_rule") : std::optional<std::string>{};
         auto const visibility = (join_rule.has_value() && *join_rule == "public") ? std::string_view{"public"}
                                                                                   : std::string_view{"private"};
 
         auto page = canonicaljson::Object{};
-        page.push_back(json_member("chunk", json_arr(std::move(messages.chunk))));
+        page.push_back(json_member("chunk", canonicaljson::Value{std::move(messages.chunk)}));
         page.push_back(json_member("start", json_str(messages.start)));
         page.push_back(json_member("end", json_str(messages.end)));
         auto answer = canonicaljson::Object{};
@@ -14010,9 +14279,14 @@ namespace
         answer.push_back(json_member("membership", json_str(membership)));
         answer.push_back(json_member("visibility", json_str(visibility)));
         answer.push_back(json_member("messages", json_obj(std::move(page))));
-        answer.push_back(json_member("state", json_arr(std::move(state_events))));
-        // Everything the answer holds is copied: the stored text becomes JSON without runtime.mutex (ADR-0932).
+        // Everything the answer holds is copied or chosen: it becomes JSON without runtime.mutex (ADR-0932, ADR-0936).
         auto const released = merovingian::homeserver::RuntimeLockRelease{};
+        auto state_events = written_state_events(rt.homeserver, std::move(state));
+        if (!state_events.has_value())
+        {
+            return state_unreadable_response();
+        }
+        answer.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
         answer.push_back(json_member("account_data", account_data_events_json(std::move(account_data))));
         return stored_data_response(json_obj(std::move(answer)), std::move(memory), cost.body_bytes());
     }
@@ -23656,8 +23930,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                         *parsed_limit, static_cast<std::uint64_t>(rt.limits.max_context_events)));
                 }
 
-                return dispatch_resp(req, rt, 200U,
-                                     room_context_json(rt, path->room_id, *event, *parsed_filter, limit, *user));
+                return complete(room_context_response(rt, path->room_id, *event, *parsed_filter, limit, *user));
             }
         }
         // GET /rooms/{roomId}/state/{eventType}/{stateKey}
@@ -23684,62 +23957,21 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "not a member of this room");
                 }
-                auto resolved_event_id = std::string{};
-                if (access.kind == sync::RoomReadKind::current)
+                // Left or banned: the live current state may postdate the caller's departure and would leak history
+                // they never had access to, so this reads the state recorded as of the event that ended their join.
+                // By key: the other events of the room are not parsed (ADR-0936).
+                auto const resolved_event_id =
+                    sync::room_state_event_id(store, path->room_id, access, path->event_type, path->state_key);
+                if (!resolved_event_id.has_value())
                 {
-                    auto const state_it =
-                        std::ranges::find_if(store.state, [&](database::PersistentStateEvent const& s) {
-                            return s.room_id == path->room_id && s.event_type == path->event_type &&
-                                   s.state_key == path->state_key;
-                        });
-                    if (state_it != store.state.end())
-                    {
-                        resolved_event_id = state_it->event_id;
-                    }
-                }
-                else
-                {
-                    // Left or banned: the live current state may postdate the caller's
-                    // departure and would leak history they never had access to, so read the
-                    // state recorded as of the event that ended their join. Undeterminable
-                    // state fails closed.
-                    auto const readable_ids = sync::room_state_event_ids(store, path->room_id, access, std::nullopt);
-                    if (!readable_ids.has_value())
-                    {
-                        return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "not a member of this room");
-                    }
-                    for (auto const& candidate_id : *readable_ids)
-                    {
-                        auto const candidate = store.events.find(candidate_id);
-                        if (candidate == store.events.end())
-                        {
-                            continue;
-                        }
-                        auto const parsed_candidate = canonicaljson::parse_lossless(candidate->json);
-                        auto const* candidate_obj =
-                            parsed_candidate.error == canonicaljson::ParseError::none
-                                ? std::get_if<canonicaljson::Object>(&parsed_candidate.value.storage())
-                                : nullptr;
-                        if (candidate_obj == nullptr)
-                        {
-                            continue;
-                        }
-                        auto const* type_str = string_member(*candidate_obj, "type");
-                        auto const* state_key_str = string_member(*candidate_obj, "state_key");
-                        if (type_str != nullptr && *type_str == path->event_type && state_key_str != nullptr &&
-                            *state_key_str == path->state_key)
-                        {
-                            resolved_event_id = candidate_id;
-                            break;
-                        }
-                    }
-                }
-                if (resolved_event_id.empty())
-                {
-                    return dispatch_err(req, rt, 404U, "M_NOT_FOUND", "state event not found");
+                    // Undeterminable state fails closed, and is not a key the room has not set.
+                    return access.kind == sync::RoomReadKind::as_of &&
+                                   !sync::room_state_entries(store, path->room_id, access, std::nullopt).has_value()
+                               ? dispatch_err(req, rt, 403U, "M_FORBIDDEN", "not a member of this room")
+                               : dispatch_err(req, rt, 404U, "M_NOT_FOUND", "state event not found");
                 }
 
-                auto const event_it = store.events.find(resolved_event_id);
+                auto const event_it = store.events.find(*resolved_event_id);
                 if (event_it == store.events.end())
                 {
                     return dispatch_err(req, rt, 500U, "M_UNKNOWN", "state event missing from event store");
@@ -23786,11 +24018,15 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                {"room_id", room_id,                       false},
                                {"status",  std::to_string(result.status), false}
             });
+            if (result.status == 429U)
+            {
+                return complete(answer_memory_refusal());
+            }
             if (result.status != 200U)
             {
                 return dispatch_err(req, rt, result.status, error_code_for(result), result.body);
             }
-            return complete(result);
+            return complete(std::move(result));
         }
         // GET /_matrix/client/v3/rooms/{roomId}/aliases
         // Spec: returns the room aliases currently known to this homeserver.
@@ -23837,29 +24073,52 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "user is not a member of this room");
                 }
-                auto joined = canonicaljson::Object{};
+                struct JoinedMember final
+                {
+                    std::string user_id{};
+                    std::string avatar_url{};
+                    std::string displayname{};
+                };
+                auto members = std::vector<JoinedMember>{};
+                auto cost = AnswerCost{};
                 for (auto const& membership : store.memberships)
                 {
                     if (membership.room_id != *room_id || membership.membership != "join")
                     {
                         continue;
                     }
-                    auto member_info = canonicaljson::Object{};
-                    if (auto const profile = database::find_profile(store, membership.user_id); profile.has_value())
-                    {
-                        if (!profile->avatar_url.empty())
-                        {
-                            member_info.push_back(json_member("avatar_url", json_str(profile->avatar_url)));
-                        }
-                        if (!profile->displayname.empty())
-                        {
-                            member_info.push_back(json_member("display_name", json_str(profile->displayname)));
-                        }
-                    }
-                    joined.push_back(json_member(membership.user_id, json_obj(std::move(member_info))));
+                    auto const profile = database::find_profile(store, membership.user_id);
+                    members.push_back({membership.user_id, profile.has_value() ? profile->avatar_url : std::string{},
+                                       profile.has_value() ? profile->displayname : std::string{}});
+                    // A member is a small tree here and not text: two documents' worth.
+                    cost.add_copied({}, {members.back().user_id});
+                    cost.add_copied({}, {members.back().avatar_url, members.back().displayname});
                 }
-                return dispatch_resp(req, rt, 200U,
-                                     json_serialize(json_obj({json_member("joined", json_obj(std::move(joined)))})));
+                auto memory = acquire_answer_memory(*user, cost);
+                if (memory == nullptr)
+                {
+                    return complete(answer_memory_refusal());
+                }
+                auto const released = merovingian::homeserver::RuntimeLockRelease{};
+                auto joined = canonicaljson::Object{};
+                joined.reserve(members.size());
+                for (auto& member : members)
+                {
+                    auto member_info = canonicaljson::Object{};
+                    if (!member.avatar_url.empty())
+                    {
+                        member_info.push_back(json_member("avatar_url", json_str(std::move(member.avatar_url))));
+                    }
+                    if (!member.displayname.empty())
+                    {
+                        member_info.push_back(json_member("display_name", json_str(std::move(member.displayname))));
+                    }
+                    joined.push_back(json_member(std::move(member.user_id), json_obj(std::move(member_info))));
+                }
+                auto answer = canonicaljson::Object{};
+                answer.push_back(json_member("joined", json_obj(std::move(joined))));
+                return complete(
+                    stored_data_response(json_obj(std::move(answer)), std::move(memory), cost.body_bytes()));
             }
         }
         // GET /_matrix/client/v3/rooms/{roomId}/members
@@ -23967,7 +24226,12 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                     return membership_filter.empty() || membership == membership_filter;
                 };
 
-                auto chunk = canonicaljson::Array{};
+                // The member events are only chosen here; what `membership` each has is read when it is written,
+                // without runtime.mutex (ADR-0936).
+                auto roster = StateEventRefs{};
+                // Members whom only the membership rows know.
+                auto rows_only = std::vector<std::pair<std::string, std::string>>{};
+                auto cost = AnswerCost{};
                 if (access.kind == sync::RoomReadKind::as_of || at_position.has_value())
                 {
                     // The roster as of a point in the room's history: the user's departure for
@@ -23986,39 +24250,21 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                         return dispatch_err(req, rt, 403U, "M_FORBIDDEN",
                                             "that point in the room is not visible to you");
                     }
-                    auto const state_ids = anchor == nullptr ? std::optional<std::vector<std::string>>{std::in_place}
-                                                             : sync::state_event_ids_after(store, *anchor);
-                    if (!state_ids.has_value())
+                    auto const entries = anchor == nullptr ? std::optional<StateEntries>{std::in_place}
+                                                           : sync::state_entries_after(store, *anchor);
+                    if (!entries.has_value())
                     {
                         return dispatch_err(req, rt, 403U, "M_FORBIDDEN", "user is not a member of this room");
                     }
-                    for (auto const& state_event_id : *state_ids)
-                    {
-                        auto const event_it = store.events.find(state_event_id);
-                        if (event_it == store.events.end())
-                        {
-                            continue;
-                        }
-                        auto const parsed = canonicaljson::parse_lossless(event_it->json);
-                        auto const* event = parsed.error == canonicaljson::ParseError::none
-                                                ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
-                                                : nullptr;
-                        auto const* type = event == nullptr ? nullptr : string_member(*event, "type");
-                        auto const* content = event == nullptr ? nullptr : object_member_as_object(*event, "content");
-                        auto const* membership = content == nullptr ? nullptr : string_member(*content, "membership");
-                        if (type == nullptr || *type != "m.room.member" || membership == nullptr ||
-                            !membership_allowed(*membership))
-                        {
-                            continue;
-                        }
-                        chunk.push_back(client_event_with_id(store, *event_it));
-                    }
+                    auto members_only = sync::EventTypeFilter{};
+                    members_only.types = {"m.room.member"};
+                    choose_state_events(store, members_only, *entries, std::nullopt, roster);
                 }
                 else
                 {
                     // The users whose current state holds a member event: a set, probed once per
                     // membership row below, so the roster costs O(members) (F-10, security audit run-2).
-                    auto state_backed_members = std::unordered_set<std::string>{};
+                    auto state_backed_members = std::unordered_set<std::string_view>{};
                     database::for_each_room_state_row(
                         store, room_id, [&](database::PersistentStateEvent const& state_entry) {
                             if (state_entry.event_type != "m.room.member")
@@ -24030,53 +24276,61 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                             {
                                 return;
                             }
-                            auto const parsed = canonicaljson::parse_lossless(event_it->json);
-                            auto const* event = parsed.error == canonicaljson::ParseError::none
-                                                    ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
-                                                    : nullptr;
-                            auto const* content =
-                                event == nullptr ? nullptr : object_member_as_object(*event, "content");
-                            auto const* membership =
-                                content == nullptr ? nullptr : string_member(*content, "membership");
-                            if (event == nullptr || membership == nullptr)
-                            {
-                                return;
-                            }
-                            if (!membership_allowed(*membership))
-                            {
-                                return;
-                            }
-                            chunk.push_back(client_event_with_id(store, *event_it));
+                            roster.add(store, *event_it, state_entry.event_type, state_entry.state_key);
                             state_backed_members.insert(state_entry.state_key);
                         });
                     for (auto const& m : store.memberships)
                     {
-                        if (m.room_id != room_id)
+                        // The member event decides for whoever has one, so nobody comes twice.
+                        if (m.room_id != room_id || !membership_allowed(m.membership) ||
+                            state_backed_members.contains(m.user_id))
+                        {
                             continue;
-                        if (!membership_allowed(m.membership))
-                            continue;
-                        if (state_backed_members.contains(m.user_id))
-                            continue;
-                        // Fallback: construct a synthetic m.room.member event from the
-                        // membership record only when current state is missing entirely.
-                        auto ev = canonicaljson::Object{};
-                        ev.push_back(
-                            canonicaljson::make_member("type", canonicaljson::Value{std::string{"m.room.member"}}));
-                        ev.push_back(canonicaljson::make_member("room_id", canonicaljson::Value{room_id}));
-                        ev.push_back(canonicaljson::make_member("sender", canonicaljson::Value{m.user_id}));
-                        ev.push_back(canonicaljson::make_member("state_key", canonicaljson::Value{m.user_id}));
-                        auto content = canonicaljson::Object{};
-                        content.push_back(canonicaljson::make_member("membership", canonicaljson::Value{m.membership}));
-                        ev.push_back(canonicaljson::make_member("content", canonicaljson::Value{std::move(content)}));
-                        chunk.push_back(canonicaljson::Value{std::move(ev)});
+                        }
+                        rows_only.emplace_back(m.user_id, m.membership);
+                        cost.add_copied({}, {m.user_id, m.user_id, room_id, m.membership});
                     }
                 }
                 log_diagnostic("room.members.accepted", {
                                                             {"actor",   *user,   false},
                                                             {"room_id", room_id, false}
                 });
-                return dispatch_resp(req, rt, 200U,
-                                     json_serialize(json_obj({json_member("chunk", json_arr(std::move(chunk)))})));
+                cost.add_state_events(roster);
+                auto memory = acquire_answer_memory(*user, cost);
+                if (memory == nullptr)
+                {
+                    return complete(answer_memory_refusal());
+                }
+                auto const released = merovingian::homeserver::RuntimeLockRelease{};
+                auto events = canonicaljson::SerializedArrayWriter{static_cast<std::size_t>(cost.body_bytes())};
+                if (!append_state_events(rt.homeserver, roster, events, [&](canonicaljson::Value const& event) {
+                        auto const* const object = std::get_if<canonicaljson::Object>(&event.storage());
+                        auto const* const content =
+                            object == nullptr ? nullptr : object_member_as_object(*object, "content");
+                        auto const* const membership =
+                            content == nullptr ? nullptr : string_member(*content, "membership");
+                        return membership != nullptr && membership_allowed(*membership);
+                    }))
+                {
+                    return complete(state_unreadable_response());
+                }
+                auto omitted = std::size_t{0U};
+                for (auto const& [member_id, membership] : rows_only)
+                {
+                    // A synthetic m.room.member event made from the membership row, only when current state has none.
+                    write_event(
+                        events,
+                        json_obj({json_member("type", json_str("m.room.member")),
+                                  json_member("room_id", json_str(room_id)), json_member("sender", json_str(member_id)),
+                                  json_member("state_key", json_str(member_id)),
+                                  json_member("content", json_obj({json_member("membership", json_str(membership))}))}),
+                        omitted);
+                }
+                log_omitted_events("members", omitted);
+                auto answer = canonicaljson::Object{};
+                answer.push_back(json_member("chunk", canonicaljson::Value{events.finish()}));
+                return complete(
+                    stored_data_response(json_obj(std::move(answer)), std::move(memory), cost.body_bytes()));
             }
         }
         if (req.method == "PUT")
@@ -24379,7 +24633,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                    {"actor",   *user,          false},
                                    {"room_id", *messages_room, false}
                 });
-                return dispatch_resp(req, rt, 200U, messages_json(rt, *messages_room, req.target, *user));
+                return complete(messages_response(rt, *messages_room, req.target, *user));
             }
         }
         if (req.method == "POST" && suffix.size() > invite_s.size() &&
@@ -25069,7 +25323,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                 "search_term is longer than " + std::to_string(core::max_search_term_bytes) + " bytes");
         }
         auto const resume_before = parse_u64(core::query_parameter(req.target, "next_batch"));
-        return dispatch_resp(req, rt, 200U, search_room_events_json(rt, *user, *parsed_request, resume_before));
+        return complete(search_room_events_response(rt, *user, *parsed_request, resume_before));
     }
 
     // PUT /_matrix/client/v3/presence/{userId}/status

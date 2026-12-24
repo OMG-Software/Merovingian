@@ -8,9 +8,12 @@
 // what a real room would hold.
 
 #include "../support/IngestedStateFixture.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/EventQuery.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
+#include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -131,6 +134,17 @@ auto ingest(db::PersistentStore& store, NewEvent const& event) -> void
     return std::ranges::find(ids, id) != ids.end();
 }
 
+// The IDs of the state resolve_state_entries_at finds.
+[[nodiscard]] auto resolved_ids_at(db::PersistentStore const& store, std::string_view at) -> std::vector<std::string>
+{
+    auto ids = std::vector<std::string>{};
+    for (auto const& entry : fed::resolve_state_entries_at(store, room_id, at))
+    {
+        ids.push_back(entry.event_id);
+    }
+    return ids;
+}
+
 // JSON of a state event that is exactly `bytes` long.
 [[nodiscard]] auto padded_state_event(std::string id, std::vector<std::string> prev, std::uint64_t depth,
                                       std::size_t bytes) -> NewEvent
@@ -212,7 +226,7 @@ SCENARIO("A rejected state event never appears in the state at a later event, wh
 
         WHEN("the state at the message is resolved for a client's /context")
         {
-            auto const ids = fed::resolve_state_event_ids_at(store, room_id, "$after_forged");
+            auto const ids = resolved_ids_at(store, "$after_forged");
 
             THEN("it holds the true name and not the forged event")
             {
@@ -315,7 +329,7 @@ SCENARIO("The state before a state event excludes its own change, the state at i
 
         WHEN("the state at the second rename is resolved for a client")
         {
-            auto const ids = fed::resolve_state_event_ids_at(store, room_id, "$name_v2");
+            auto const ids = resolved_ids_at(store, "$name_v2");
 
             THEN("it holds the rename itself in place of the first name")
             {
@@ -400,7 +414,7 @@ SCENARIO("An event whose state this server never recorded is answered 404 and ne
                 REQUIRE(at_outlier.status == fed::RoomReadStatus::not_found);
                 REQUIRE(after_outlier.status == fed::RoomReadStatus::not_found);
                 REQUIRE(full.status == fed::RoomReadStatus::not_found);
-                REQUIRE(fed::resolve_state_event_ids_at(store, room_id, "$after_outlier").empty());
+                REQUIRE(resolved_ids_at(store, "$after_outlier").empty());
             }
         }
     }
@@ -536,7 +550,7 @@ SCENARIO("A room joined over federation answers state from the join onwards and 
 
         WHEN("the state at that message is resolved for a client")
         {
-            auto const ids = fed::resolve_state_event_ids_at(store, room_id, "$after_join");
+            auto const ids = resolved_ids_at(store, "$after_join");
 
             THEN("it is the same state")
             {
@@ -621,6 +635,126 @@ SCENARIO("The state at an event costs the same however long the room's history i
     }
 }
 
+// Security audit M-08 (ADR-0935, ADR-0936): resolving the states after several prev_events parses the whole state of
+// each and keeps the trees, 23 to 64 times its text. A server in the room chooses how often it asks.
+SCENARIO(
+    "The state before an event that merges two branches is read from what was recorded, and resolved only with leave",
+    "[federation][events][state][state-at-event][room-state-bound][security]")
+{
+    // The state after `$pad...`, then two branches that both set the topic, the second also the name.
+    auto const forked_room = [] {
+        auto store = room_with_state_bytes(1024U * 1024U);
+        auto const topic = [](std::string id, std::vector<std::string> prev) {
+            return NewEvent{std::move(id), "m.room.topic", "", std::move(prev), 100U, "accepted", R"({"topic":"t"})"};
+        };
+        ingest(store, topic("$left", {"$message"}));
+        ingest(store, topic("$right_topic", {"$message"}));
+        ingest(store, name_event("$right", {"$right_topic"}, 101U));
+        return store;
+    };
+    auto const merge_event = [](std::string id) {
+        return NewEvent{
+            std::move(id), "m.room.topic", "", {"$left", "$right"},
+               102U, "accepted", R"({"topic":"m"})"
+        };
+    };
+    auto const same_events = [](std::vector<std::string> left, std::vector<std::string> right) {
+        std::ranges::sort(left);
+        std::ranges::sort(right);
+        return left == right;
+    };
+
+    GIVEN("a room with 1 MiB of state, two branches, and a topic received from another server on both")
+    {
+        auto store = forked_room();
+        auto const merge = make_event(merge_event("$merge"));
+        store.events.push_back(merge);
+        auto const* const policy = merovingian::rooms::find_room_version_policy("11");
+        REQUIRE(policy != nullptr);
+        // As on receipt, which hands the state before to the bookkeeping (ADR-0694).
+        auto const before = hs::compute_state_before(store, room_id, *policy, merge.prev_event_ids);
+        REQUIRE(before.ok);
+        REQUIRE(hs::record_event_state(store, room_id, "$merge", merge.prev_event_ids, before,
+                                       hs::compute_state_after(before.state, "$merge", "m.room.topic", ""))
+                    .has_value());
+
+        WHEN("a server in the room asks for the state before it")
+        {
+            auto const parsed = store.state_events_parsed.value();
+            auto const read = fed::state_before_event(store, room_id, "$merge");
+            auto const ids = fed::build_state_ids_response(store, room_id, "$merge", origin);
+            auto const state = fed::build_state_response(store, room_id, "$merge", origin);
+
+            THEN("it is what resolving both branches gave, and nothing is resolved for it")
+            {
+                auto expected = std::vector<std::string>{};
+                for (auto const& entry : before.state)
+                {
+                    expected.push_back(entry.event_id);
+                }
+                REQUIRE(store.state_events_parsed.value() == parsed);
+                REQUIRE_FALSE(read.resolved);
+                REQUIRE(read.known);
+                REQUIRE(same_events(read.event_ids, expected));
+                REQUIRE(ids.status == fed::RoomReadStatus::ok);
+                REQUIRE(state.status == fed::RoomReadStatus::ok);
+            }
+        }
+    }
+
+    GIVEN(
+        "the same room, where the topic on both branches is this server's own, so that the one before is not recorded")
+    {
+        auto store = forked_room();
+        ingest(store, merge_event("$merge"));
+        auto& budget = merovingian::core::ParseMemoryGate::process_wide();
+
+        WHEN("the state before it is asked for while other work holds the memory, and again once that is free")
+        {
+            auto held = budget.try_acquire(merovingian::core::parse_memory_budget);
+            REQUIRE(held.has_value());
+            auto const parsed = store.state_events_parsed.value();
+            auto const ids_refused = fed::build_state_ids_response(store, room_id, "$merge", origin);
+            auto const state_refused = fed::build_state_response(store, room_id, "$merge", origin);
+            auto const parsed_when_refused = store.state_events_parsed.value();
+            held.reset();
+            auto const read = fed::state_before_event(store, room_id, "$merge");
+            auto const ids = fed::build_state_ids_response(store, room_id, "$merge", origin);
+            auto const state = fed::build_state_response(store, room_id, "$merge", origin);
+
+            THEN("it is refused for the time being with nothing parsed, and resolved later")
+            {
+                REQUIRE(ids_refused.status == fed::RoomReadStatus::busy);
+                REQUIRE(ids_refused.body.empty());
+                REQUIRE(state_refused.status == fed::RoomReadStatus::busy);
+                REQUIRE(parsed_when_refused == parsed);
+                REQUIRE(read.resolved);
+                REQUIRE(read.known);
+                REQUIRE_FALSE(contains(read.event_ids, "$merge"));
+                REQUIRE(contains(read.event_ids, "$right"));
+                REQUIRE(ids.status == fed::RoomReadStatus::ok);
+                REQUIRE(state.status == fed::RoomReadStatus::ok);
+                REQUIRE(budget.held_bytes() == 0U);
+            }
+        }
+
+        // Resolving 1 MiB of events on two branches may take 5 trees of each, 320 MiB. The answer takes four.
+        WHEN("it is asked for while other work leaves too little memory for the trees, though enough for the answer")
+        {
+            auto const held = budget.try_acquire(merovingian::core::parse_memory_budget - (300U * 1024U * 1024U));
+            REQUIRE(held.has_value());
+            auto const ids = fed::build_state_ids_response(store, room_id, "$merge", origin);
+            auto const state_after = fed::build_state_response(store, room_id, "$right", origin);
+
+            THEN("only the one that must be resolved is refused")
+            {
+                REQUIRE(ids.status == fed::RoomReadStatus::busy);
+                REQUIRE(state_after.status == fed::RoomReadStatus::ok);
+            }
+        }
+    }
+}
+
 // Security audit M-08 (ADR-0935): `auth_chain` and `pdus` are "the full set", so an answer that would be too long is
 // refused, never cut. The bound counts the stored JSON of the events the answer carries.
 SCENARIO("A federation answer of whole state events is bounded in bytes",
@@ -647,6 +781,37 @@ SCENARIO("A federation answer of whole state events is bounded in bytes",
                         bound + commas + std::string_view{R"({"auth_chain":[],"pdus":[]})"}.size());
                 REQUIRE(auth.status == fed::RoomReadStatus::ok);
                 REQUIRE(auth.body.size() == bound + commas + std::string_view{R"({"auth_chain":[]})"}.size());
+            }
+        }
+    }
+
+    GIVEN("a room with 9 MiB of state while other work holds the memory for what other servers send")
+    {
+        auto store = room_with_state_bytes(9U * 1024U * 1024U);
+        auto& budget = merovingian::core::ParseMemoryGate::process_wide();
+        auto held = budget.try_acquire(merovingian::core::parse_memory_budget);
+        REQUIRE(held.has_value());
+
+        WHEN("the state and the auth chain are asked for, now and once that memory is free")
+        {
+            auto const* const broken = &*store.events.find("$pad3");
+            auto const whole = broken->json;
+            REQUIRE(db::replace_event_json(store, "$pad3", std::string(whole.size(), '{')));
+            auto const state = fed::build_state_response(store, room_id, "$message", origin);
+            auto const auth = fed::build_event_auth_response(store, room_id, "$message", origin);
+            auto const small = fed::build_state_ids_response(store, room_id, "$message", origin);
+            held.reset();
+            REQUIRE(db::replace_event_json(store, "$pad3", whole));
+            auto const later = fed::build_state_response(store, room_id, "$message", origin);
+
+            THEN("both are refused for the time being before an event is parsed, and answered later")
+            {
+                REQUIRE(state.status == fed::RoomReadStatus::busy);
+                REQUIRE(state.body.empty());
+                REQUIRE(auth.status == fed::RoomReadStatus::busy);
+                REQUIRE(small.status == fed::RoomReadStatus::ok);
+                REQUIRE(later.status == fed::RoomReadStatus::ok);
+                REQUIRE(budget.held_bytes() == 0U);
             }
         }
     }

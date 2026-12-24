@@ -81,6 +81,11 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   paused (ADR-0896).
 * Up to 500 PDUs a room, 2,000 in all and 32 MiB are retained; at a limit the domain that holds most gives way, and the
   server of an event's sender takes it over from another (ADR-0896).
+* An answer with a room's state is chosen under the runtime lock and written without it: a first `/sync` of 18 MB grew
+  the server by 691 MiB, and now by 41 MiB (ADR-0936).
+* An invite and a knock parse only the events they show of a room's state, not the whole state (ADR-0936).
+* `/sync` and federation `/state` read the recorded state before a merge event; resolving it again took up to 1.2 GiB
+  for an answer of 5 KB (ADR-0936).
 * The server and the federation worker no longer keep the memory of large documents that they have read. On glibc that
   could be more than 1 GiB on a server with four processors, outside every limit (ADR-0911).
 * A join over federation holds its place in the limit on calls to other servers to its end, and has one deadline. One
@@ -255,6 +260,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Bug fixes
 
+* A stored event that cannot be read is left out of `GET /state`, which answered `{}` in its place, or 500 for the whole
+  room (ADR-0936).
 * Creating a direct chat no longer replaces the user's list of direct chats when the server has no memory to read it.
 * The list of threads leaves out a root event of an ignored user that cannot be redacted. It was sent as it was.
 * Over TLS an answer of more than 1.9 MB is no longer cut off on a link of 1 Mbit/s (ADR-0937).
@@ -418,8 +425,10 @@ transaction with a larger body takes several places, so a server that raised or 
 its value. A user who already stores more account data (8 MiB) or key backups (256 MiB) than the new limits keeps it all
 and is refused only growth: raise `server.client_api.max_key_backup_bytes_per_user` before the update if a user has a
 backup of more than about 297,000 sessions. Large answers can now get `429` with a time to wait while others fill the
-memory set aside for them; on a host with 4 GiB of memory, set `federation.worker.shards=1`. A ban or other event that
-an earlier version rejected wrongly is repaired when another server lists it again.
+memory set aside for them; on a host with 4 GiB of memory, set `federation.worker.shards=1`. A `/sync` or room state
+request that needs too much memory meanwhile gets `429` with `Retry-After`. Sliding sync `required_state` no longer
+carries `membership`, `prev_content` or `transaction_id` in `unsigned`. A ban or other event that an earlier version
+rejected wrongly is repaired when another server lists it again.
 
 # Version 1.1.2
 

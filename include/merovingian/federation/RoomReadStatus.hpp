@@ -11,7 +11,8 @@ namespace merovingian::federation
 // it with 403 M_FORBIDDEN and no room data. `too_large` means the complete
 // answer is longer than this server's bound for it (`/event_auth`, `/state`,
 // `/state_ids`; ADR-0284, ADR-0364, ADR-0935):
-// no part of it is sent, since a part is not the complete answer.
+// no part of it is sent, since a part is not the complete answer. `busy` means the memory the answer takes is held by
+// other work now (`/event_auth`, `/state`; ADR-0935): the same request can succeed later.
 enum class RoomReadStatus : unsigned char
 {
     ok,
@@ -19,6 +20,7 @@ enum class RoomReadStatus : unsigned char
     not_found,
     malformed,
     too_large,
+    busy,
 };
 
 } // namespace merovingian::federation

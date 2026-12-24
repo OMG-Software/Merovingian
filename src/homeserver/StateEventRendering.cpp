@@ -12,7 +12,9 @@
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 #include "merovingian/homeserver/StateEventRefs.hpp"
-#include "merovingian/observability/Observability.hpp"
+#include "merovingian/observability/LogEventSeverity.hpp"
+#include "merovingian/observability/SingleLog.hpp"
+#include "merovingian/observability/StructuredLogField.hpp"
 
 #include <algorithm>
 #include <mutex>
@@ -81,9 +83,10 @@ auto client_event_of(StoredClientEvent const& event) -> std::optional<canonicalj
         return std::nullopt;
     }
     auto client_event = *stored;
-    // Whoever relayed the event could put anything in `unsigned`, so it is never passed on (client_event_with_id).
+    // Whoever relayed the event could put anything in `unsigned`, so it is never passed on (client_event_with_id). The
+    // JSON of an old room version may carry an `event_id` already, and a key must not come twice.
     std::erase_if(client_event, [](canonicaljson::ObjectMember const& member) {
-        return member.key == "unsigned";
+        return member.key == "unsigned" || member.key == "event_id";
     });
     auto const names_room =
         std::ranges::contains(client_event, std::string_view{"room_id"}, &canonicaljson::ObjectMember::key);
@@ -114,7 +117,7 @@ auto client_event_of(StoredClientEvent const& event) -> std::optional<canonicalj
 }
 
 auto append_state_events(HomeserverRuntime const& runtime, StateEventRefs const& refs,
-                         canonicaljson::SerializedArrayWriter& events) -> bool
+                         canonicaljson::SerializedArrayWriter& events, StateEventPredicate const& wanted) -> bool
 {
     auto omitted = std::size_t{0U};
     auto const count = refs.refs().size();
@@ -128,6 +131,10 @@ auto append_state_events(HomeserverRuntime const& runtime, StateEventRefs const&
         for (auto const& stored : *batch)
         {
             auto const event = client_event_of(stored);
+            if (event.has_value() && wanted && !wanted(*event))
+            {
+                continue;
+            }
             omitted += event.has_value() && events.append(*event) ? 0U : 1U;
         }
         done += batch->size();

@@ -14,7 +14,7 @@ This is the largest and most complex module — read this file carefully before 
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
 | `HomeserverRuntime.cpp` | `HomeserverRuntime` — holds all live service references and runtime state; passed by reference to every handler |
-| `AnswerMemory.cpp` | `AnswerCost`, `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0937) |
+| `AnswerMemory.cpp` | `AnswerCost`, `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0936, ADR-0937) |
 | `StateEventRefs.cpp`, `StateEventRendering.cpp` | The events an answer has chosen, and `append_state_events`, which writes them in batches without `runtime.mutex` (ADR-0936) |
 | `RuntimeMutex.cpp` | The recursive mutex guarding `HomeserverRuntime` (ADR-0002) |
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |
@@ -994,6 +994,12 @@ client, sender or remote server controls, and per-user rows that requests scan m
   body is made and the tree is gone, `keep_memory_of_body` leaves the size of the body in the permit, which goes into
   `LocalHttpResponse::memory` and is given back when the answer has been sent. A row that is not JSON is an empty value,
   never an empty body (ADR-0932, ADR-0937).
+- An answer with a room's state chooses its events under `runtime.mutex` as `StateEventRefs`, by the type, state key and
+  sender of the rows and never by parsing. It asks `acquire_answer_memory` once, for everything it carries and before it
+  changes anything, lets the mutex go (`RuntimeLockRelease`) and writes them with `append_state_events`. After the release
+  use no reference, iterator or view into the runtime. Never keep the parsed trees of more than one event: append each to a
+  `SerializedArrayWriter`. False from `append_state_events` is a 500. Nothing in the main process may remove a row of the
+  event table while an answer can name it (ADR-0936).
 - `POST /keys/query` is refused whole with `413 M_TOO_LARGE` over the same cap and reads each requested local user's device keys with `database::for_each_user_device_key`, never by looping `device_keys` (run-3 C19, ADR-0671).
 - `POST /keys/claim` is refused whole with `413 M_TOO_LARGE` when it names more than `federation::max_key_request_entries` users plus devices, before any key is claimed, and merges a remote answer through a hash set of the users the response holds (run-3 C13, ADR-0670).
 - `POST /keys/claim` keeps a remote server's answer only for the users and devices asked of it
@@ -1069,6 +1075,15 @@ client, sender or remote server controls, and per-user rows that requests scan m
   `record_event_state`, so the state before is kept as a group and remembered for its distinct prev groups
   (`StateBeforeMemo`, ADR-0694); a rejected or non-state event then adds no state rows. Never chain an event's
   after-state off its first prev_event's group when the state before was resolved.
+- A read asks `recorded_state_before` for the state before an event with several `prev_events`, never
+  `compute_state_before`: that parses the whole state after each of them and keeps the trees (ADR-0936). A client's read
+  has a fallback for nullopt; federation resolves with a permit. Only `StateBookkeeping.cpp` reads meaning from the prefix
+  of a group ID.
+- A state group with the mark of a listed state (ADR-0917) is not the state before its event, not even a message's,
+  unless it is the event's own stored resolution. A client's fallback (`state_entries_at_timeline_start`) gives such a
+  group only as the room's own state corrects it: the one at the position of the answer, for a user who left the one at
+  the leave. What decides is whether the room's event is in the timeline that is sent, not whether it is older: the user
+  may not see it there. Never pass the group on as it is, and never correct a left room by the current state (ADR-0936).
 - A local event's depth comes from `depth_after_prev_events` over the `prev_events` it was built on (ADR-0314).
   Never derive it from every row of a room: rejected rows keep the depth their sender chose.
 - `GET /rooms/{roomId}/timestamp_to_event` and the federation `timestamp_to_event` provider seek the per-room

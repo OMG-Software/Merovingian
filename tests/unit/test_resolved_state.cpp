@@ -51,6 +51,34 @@ auto set_current(db::PersistentStore& store, std::string_view type, std::string_
         db::store_state(store, {std::string{room_id}, std::string{type}, std::string{state_key}, event_id}, causing));
 }
 
+// The IDs of the entries, for the comparisons below.
+[[nodiscard]] auto ids_of(std::optional<std::vector<db::PersistentStateGroupStateEntry>> const& entries)
+    -> std::optional<std::vector<std::string>>
+{
+    if (!entries.has_value())
+    {
+        return std::nullopt;
+    }
+    auto ids = std::vector<std::string>{};
+    for (auto const& entry : *entries)
+    {
+        ids.push_back(entry.event_id);
+    }
+    return ids;
+}
+
+[[nodiscard]] auto state_at(db::PersistentStore const& store, std::string_view room, std::uint64_t position)
+    -> std::optional<std::vector<std::string>>
+{
+    return ids_of(sync::resolved_state_at(store, room, position));
+}
+
+[[nodiscard]] auto state_changes(db::PersistentStore const& store, std::string_view room, std::uint64_t since,
+                                 std::uint64_t position) -> std::optional<std::vector<std::string>>
+{
+    return ids_of(sync::resolved_state_changes(store, room, since, position));
+}
+
 [[nodiscard]] auto sorted(std::vector<std::string> ids) -> std::vector<std::string>
 {
     std::ranges::sort(ids);
@@ -69,8 +97,8 @@ SCENARIO("Nothing is rebuilt while the state change log is inactive", "[sync][st
 
         THEN("no position is covered")
         {
-            REQUIRE_FALSE(sync::resolved_state_at(store, room_id, 5U).has_value());
-            REQUIRE_FALSE(sync::resolved_state_changes(store, room_id, 5U, 6U).has_value());
+            REQUIRE_FALSE(state_at(store, room_id, 5U).has_value());
+            REQUIRE_FALSE(state_changes(store, room_id, 5U, 6U).has_value());
             REQUIRE_FALSE(sync::resolved_state_event_at(store, room_id, "m.room.topic", "", 5U).has_value());
             REQUIRE(store.state_change_log.size() == 0U);
         }
@@ -97,16 +125,16 @@ SCENARIO("A key resolution moves back after a sync is sent to the client that wa
 
             THEN("each sync's state is the value it was told, and each delta is exact")
             {
-                REQUIRE(sync::resolved_state_at(store, room_id, 20U) == std::vector<std::string>{"$a"});
-                REQUIRE(sync::resolved_state_at(store, room_id, 30U) == std::vector<std::string>{"$b"});
-                REQUIRE(sync::resolved_state_at(store, room_id, 31U) == std::vector<std::string>{"$a"});
-                REQUIRE(sync::resolved_state_changes(store, room_id, 20U, 30U) == std::vector<std::string>{"$b"});
-                REQUIRE(sync::resolved_state_changes(store, room_id, 30U, 31U) == std::vector<std::string>{"$a"});
+                REQUIRE(state_at(store, room_id, 20U) == std::vector<std::string>{"$a"});
+                REQUIRE(state_at(store, room_id, 30U) == std::vector<std::string>{"$b"});
+                REQUIRE(state_at(store, room_id, 31U) == std::vector<std::string>{"$a"});
+                REQUIRE(state_changes(store, room_id, 20U, 30U) == std::vector<std::string>{"$b"});
+                REQUIRE(state_changes(store, room_id, 30U, 31U) == std::vector<std::string>{"$a"});
             }
 
             THEN("a client that slept through both is sent nothing: it already has A")
             {
-                REQUIRE(sync::resolved_state_changes(store, room_id, 20U, 31U) == std::vector<std::string>{});
+                REQUIRE(state_changes(store, room_id, 20U, 31U) == std::vector<std::string>{});
             }
 
             THEN("the topic as of each position is looked up by key")
@@ -137,9 +165,8 @@ SCENARIO("A change caused by an event ordered at or below a served position is s
 
             THEN("the state as of 30 still says A, and the next delta carries the change")
             {
-                REQUIRE(sync::resolved_state_at(store, room_id, 30U) == std::vector<std::string>{"$a"});
-                REQUIRE(sync::resolved_state_changes(store, room_id, 30U, 31U) ==
-                        std::vector<std::string>{"$backfilled"});
+                REQUIRE(state_at(store, room_id, 30U) == std::vector<std::string>{"$a"});
+                REQUIRE(state_changes(store, room_id, 30U, 31U) == std::vector<std::string>{"$backfilled"});
                 REQUIRE(store.state_change_log.has_change_after(room_id, 30U));
             }
         }
@@ -168,10 +195,17 @@ SCENARIO("A key removed from the current state is put back as of an earlier posi
 
             THEN("the state as of 20 still holds the name, and the delta sends nothing it cannot express")
             {
-                REQUIRE(sorted(*sync::resolved_state_at(store, room_id, 20U)) ==
-                        std::vector<std::string>{"$name", "$topic"});
-                REQUIRE(sync::resolved_state_at(store, room_id, 21U) == std::vector<std::string>{"$topic"});
-                REQUIRE(sync::resolved_state_changes(store, room_id, 20U, 21U) == std::vector<std::string>{});
+                auto const entries = sync::resolved_state_at(store, room_id, 20U);
+                REQUIRE(entries.has_value());
+                for (auto const& entry : *entries)
+                {
+                    // Every event is named with the key it is the value of, the one put back too.
+                    REQUIRE(entry.event_type == (entry.event_id == "$name" ? "m.room.name" : "m.room.topic"));
+                    REQUIRE(entry.state_key.empty());
+                }
+                REQUIRE(sorted(*state_at(store, room_id, 20U)) == std::vector<std::string>{"$name", "$topic"});
+                REQUIRE(state_at(store, room_id, 21U) == std::vector<std::string>{"$topic"});
+                REQUIRE(state_changes(store, room_id, 20U, 21U) == std::vector<std::string>{});
             }
         }
     }
@@ -188,9 +222,9 @@ SCENARIO("A position the log does not cover is not rebuilt", "[sync][state-chang
 
         THEN("a since at or below the start, which an earlier process answered, gives no delta")
         {
-            REQUIRE_FALSE(sync::resolved_state_changes(store, room_id, 10U, 12U).has_value());
-            REQUIRE_FALSE(sync::resolved_state_at(store, room_id, 10U).has_value());
-            REQUIRE(sync::resolved_state_at(store, room_id, 11U) == std::vector<std::string>{"$a"});
+            REQUIRE_FALSE(state_changes(store, room_id, 10U, 12U).has_value());
+            REQUIRE_FALSE(state_at(store, room_id, 10U).has_value());
+            REQUIRE(state_at(store, room_id, 11U) == std::vector<std::string>{"$a"});
         }
     }
 }
@@ -213,7 +247,7 @@ SCENARIO("A delta over a window with no state change reads none of the room's st
         {
             auto const rows_before = store.state_rows_examined.value();
             auto const log_before = store.state_change_log.rows_examined().value();
-            auto const changes = sync::resolved_state_changes(store, room_id, 20U, 40U);
+            auto const changes = state_changes(store, room_id, 20U, 40U);
 
             THEN("it is empty and reads no state row and no change")
             {
@@ -228,7 +262,7 @@ SCENARIO("A delta over a window with no state change reads none of the room's st
             store_state_event(store, "org.example.key", "7", "$k7b", 60U);
             set_current(store, "org.example.key", "7", "$k7b", 60U);
             auto const rows_before = store.state_rows_examined.value();
-            auto const changes = sync::resolved_state_changes(store, room_id, 20U, 60U);
+            auto const changes = state_changes(store, room_id, 20U, 60U);
 
             THEN("it names that key and reads one state row")
             {

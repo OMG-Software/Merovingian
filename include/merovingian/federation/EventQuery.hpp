@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/TimeDirection.hpp"
 #include "merovingian/events/StateResolutionLimits.hpp"
@@ -95,9 +96,11 @@ inline constexpr auto max_state_answer_event_bytes = std::size_t{64U * 1024U * 1
 // (the state before equals the state after), otherwise, with a single `prev_event`, its own group with
 // its own key's entry taken from the group of that `prev_event` (which is that group for any event but
 // one stored through the fallback, ADR-0373, and that group alone when it has none of its own), otherwise
-// the resolution of its several `prev_events` (`homeserver::compute_state_before` under a lowered
-// auth-walk budget). A rejected event is never in the answer; a soft-failed one is where resolution
-// admitted it. Holds no state of its own and returns owned data. Takes no lock: the caller guards `store`.
+// what was recorded for it (`homeserver::recorded_state_before`). Only when the records do not tell the one value it
+// replaced are its several `prev_events` resolved (`homeserver::compute_state_before` under a lowered auth-walk
+// budget), with leave from the budget of what other servers send, and `busy` without it. A rejected event is never in
+// the answer; a soft-failed one is where resolution admitted it. Holds no state of its own and returns owned data.
+// Takes no lock: the caller guards `store`.
 [[nodiscard]] auto state_before_event(database::PersistentStore const& store, std::string_view room_id,
                                       std::string_view at_event_id) -> StateAtEvent;
 
@@ -144,8 +147,10 @@ inline constexpr auto max_event_auth_chain_events = std::size_t{10000U};
 // `at_event_id` (ADR-0363): a rejected event's change is not in it. Falls back to the room's
 // current recorded state when `at_event_id` is empty or does not name a stored event belonging to
 // `room_id`; an event with no group, or one that cannot be served whole, gives an empty list.
-[[nodiscard]] auto resolve_state_event_ids_at(database::PersistentStore const& store, std::string_view room_id,
-                                              std::string_view at_event_id = {}) -> std::vector<std::string>;
+// Each entry says which key its event is the value of, so a reader need not parse the event to know (ADR-0936).
+[[nodiscard]] auto resolve_state_entries_at(database::PersistentStore const& store, std::string_view room_id,
+                                            std::string_view at_event_id = {})
+    -> std::vector<database::PersistentStateGroupStateEntry>;
 
 // Builds the PDU list for `GET /_matrix/federation/v1/backfill/{roomId}` by
 // starting at each requested event ID and walking `prev_events` until `limit`

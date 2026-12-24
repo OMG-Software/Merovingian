@@ -1105,6 +1105,7 @@ shell = find_program('sh')
       'integration/test_federation_edu_sink_cost_flow.cpp',
       'integration/test_key_backup_quota_flow.cpp',
       'integration/test_stored_user_data_bytes_flow.cpp',
+      'integration/test_room_state_bytes_flow.cpp',
       'integration/test_filter_cap_flow.cpp',
       'integration/test_homeserver_cross_signing_upload_flow.cpp',
       'integration/test_homeserver_password_policy_flow.cpp',

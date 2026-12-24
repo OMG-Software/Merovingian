@@ -71,3 +71,4 @@ The same backup grew the server by 456 MiB when it was read at full speed before
 ## Links
 
 * Refines [ADR-0932](0932-answers-with-a-users-stored-data-are-copied-as-text-and-share-a-budget-of-memory.md)
+* [ADR-0936](0936-an-answer-chooses-its-events-under-the-mutex-and-writes-them-without-it.md)

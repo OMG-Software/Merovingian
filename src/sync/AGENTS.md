@@ -35,8 +35,8 @@ Spec authority:
 | `ReadMarkers.cpp` | `ReadMarkers`, `read_markers_for()`, `event_thread_id()`: where a user has read up to, unthreaded and per thread; `event_relates_to()`: whether an event's relation chain reaches an event within 3 hops (ADR-0746) |
 | `EventReadBudget.cpp` | `EventReadBudget`: the bytes and rows the unread reads of one request, or the push badges of one lock hold, may spend, and the relation (`EventRelation`) of each thread parent they read (ADR-0904) |
 | `HistoryVisibility.cpp` | `HistoryVisibility`: the one per-request filter deciding which room events a user may see (Room History Visibility rules, state at the event, fail closed) |
-| `ResolvedState.cpp` | `resolved_state_at`, `resolved_state_changes`, `resolved_state_event_at`: a room's resolved state as of a sync position, the exact delta between two, and one key's value, rebuilt from the current state and `PersistentStore::state_change_log` (ADR-0827) |
-| `RoomReadAccess.cpp` | `room_read_access_for()` / `room_state_event_ids()`: the one predicate deciding which room state a user may read (current, as of departure, or none); the overload taking the user's own `PersistentMembership` row never walks the room's rows, and `room_state_event_id()` reads one key of that state by index |
+| `ResolvedState.cpp` | `resolved_state_at`, `resolved_state_changes`, `resolved_state_event_at`: a room's resolved state as of a sync position, the exact delta between two, and one key's value, rebuilt from the current state and `PersistentStore::state_change_log` (ADR-0827). Each entry names its event's type and state key, so nothing is parsed to learn them (ADR-0936) |
+| `RoomReadAccess.cpp` | `room_read_access_for()` / `room_state_entries()`: the one predicate deciding which room state a user may read (current, as of departure, or none); the overload taking the user's own `PersistentMembership` row never walks the room's rows, and `room_state_event_id()` reads one key of that state by index. `room_state_entries()` gives each event's type and state key with its ID: choose by those, never by parsing the events (ADR-0936) |
 | `SlidingSync.hpp` (header-only) | Core sliding-sync connection-state, request and response types shared by the files above |
 | `DeviceListDelta.cpp` | Device-list `changed` / `left` deltas for `/sync` and the e2ee extension |
 
@@ -260,7 +260,7 @@ sender can put anything in it (`m.relations`, `redacted_because`, `prev_content`
 `membership`). `client_event_with_id` and sliding sync's `client_event_json` drop it and build it from what the
 server computes: `replaces_state`, `redacted_because` and the viewer's values below (ADR-0402). A new client-event
 serializer does the same; a new `unsigned` field is added to what the server computes, never passed through.
-Sliding sync applies `ViewerEventUnsigned` too (`build_room_response` takes the request's `device_id`).
+Sliding sync applies `ViewerEventUnsigned` to its timelines too (`build_room_response` takes the request's `device_id`).
 
 `unsigned.membership` and `unsigned.transaction_id` depend on who asks, so they are added per
 request by `ViewerEventUnsigned`, never stored. `transaction_id` is given only to the device
@@ -378,7 +378,7 @@ nothing else decides what a user may see** (ADR-0084; audit CSAZ-2, CSAZ-3).
 - `room_read_access_for(store, room, user)` (`RoomReadAccess.hpp`) answers "what room state
   may this user read?": `current` (joined), `as_of` (was joined and left, was kicked or banned:
   the state recorded at the event that ended the join, `boundary_event_id`), or `none` (knock,
-  invite, declined invite, never joined, forgotten). `room_state_event_ids()` returns the state
+  invite, declined invite, never joined, forgotten). `room_state_entries()` returns the state
   for it, optionally at an `at` position, never later than the boundary. The state at a position is the state
   recorded for `state_anchor_event()`, the newest accepted event at or before it, and is readable only where that
   event is: a client-chosen `at` whose anchor `can_see` rejects is `403 M_FORBIDDEN` (ADR-0414, the lower bound
@@ -432,7 +432,7 @@ themselves (spec: a server may add a user to `changed` when they share a new roo
 What a client is told is the room's **resolved** state as of a position, rebuilt from the current state and the store's
 `state_change_log` (`ResolvedState.hpp`, ADR-0827); a delta (`joined_state_changes`) is `resolved_state_changes` between
 `since` and the position, and a whole state (initial, `full_state`, a join in the window) is
-`resolved_state_event_ids_at_position`. Never measure a delta from the state recorded for an event at `since`: on a forked
+`resolved_state_entries_at_position`. Never measure a delta from the state recorded for an event at `since`: on a forked
 room that is one branch's, not what the client was told (the 1.1.1 defect). Never list the window's state events either (a
 key state resolution moved back has none). `sync_json` calls `note_served(sync_position)` before it builds anything, so a
 change recorded afterwards is filed above the position and the state told as of it never changes; a new path that serves
@@ -515,6 +515,8 @@ path records with (tests move it with `PersistentStore::test_sticky_clock_ms`), 
 - **Lazy members (MSC4480):** in a room built with `$LAZY` members, the senders of the sticky events sent are timeline
   senders: `add_sticky_sender_members` adds their member events to `required_state` once per connection
   (`lazy_members_sent`), and a room whose only change is those events is still sent.
+- **`required_state` is a list of references** (`homeserver::StateEventRefs`), written after `runtime.mutex` is let go. It
+  carries none of the viewer's `membership`, `prev_content` and `transaction_id`; `timeline` does (ADR-0936).
 
 ## Long-poll behaviour
 

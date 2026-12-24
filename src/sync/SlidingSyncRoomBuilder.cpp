@@ -1070,13 +1070,10 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
                 {
                     break; // spec: invites from ignored users are not sent
                 }
-                if (auto client_json = client_event_json(store, ev, viewer_unsigned); !client_json.empty())
+                resp.required_state.add(store, ev, se.event_type, se.state_key);
+                if (se.event_type == "m.room.member")
                 {
-                    resp.required_state_json.push_back(std::move(client_json));
-                    if (se.event_type == "m.room.member")
-                    {
-                        resp.required_state_members.insert(se.state_key);
-                    }
+                    resp.required_state_members.insert(se.state_key);
                 }
                 if (lazy_load_room_members && se.event_type == "m.room.member" &&
                     timeline_membership.contains(se.state_key))
@@ -1099,7 +1096,7 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
 auto add_sticky_sender_members(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
                                std::unordered_set<std::string> const& senders,
                                std::unordered_set<std::string> const& lazy_members_already_sent,
-                               std::unordered_set<std::string> const& ignored_senders, ViewerEventUnsigned& viewer,
+                               std::unordered_set<std::string> const& ignored_senders,
                                SlidingSyncRoomResponse& room) -> std::size_t
 {
     if (!room.lazy_load_members)
@@ -1133,13 +1130,10 @@ auto add_sticky_sender_members(database::PersistentStore const& store, std::stri
         {
             continue;
         }
-        if (auto client_json = client_event_json(store, ev, viewer); !client_json.empty())
-        {
-            room.required_state_json.push_back(std::move(client_json));
-            room.required_state_members.insert(sender);
-            room.lazy_members_included.insert(sender);
-            ++added;
-        }
+        room.required_state.add(store, ev, "m.room.member", sender);
+        room.required_state_members.insert(sender);
+        room.lazy_members_included.insert(sender);
+        ++added;
     }
     return added;
 }
@@ -1296,10 +1290,7 @@ auto build_departed_room_response(database::PersistentStore const& store, std::s
         {
             continue;
         }
-        if (auto json = client_event_json(store, *found, viewer); !json.empty())
-        {
-            resp.required_state_json.push_back(std::move(json));
-        }
+        resp.required_state.add(store, *found, entry.event_type, entry.state_key);
     }
     for (auto const* const ev : kept)
     {

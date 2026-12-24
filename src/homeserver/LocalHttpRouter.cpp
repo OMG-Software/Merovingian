@@ -544,12 +544,14 @@ namespace
         return {status, std::move(body), std::move(headers)};
     }
 
-    [[nodiscard]] auto response_from_operation(OperationResult const& result, std::uint16_t ok_status = 200U)
+    [[nodiscard]] auto response_from_operation(OperationResult result, std::uint16_t ok_status = 200U)
         -> LocalHttpResponse
     {
         if (result.ok)
         {
-            return response(ok_status, result.value);
+            auto out = response(ok_status, std::move(result.value));
+            out.memory = std::move(result.memory);
+            return out;
         }
         auto out = response(result.status, result.reason);
         out.errcode = result.errcode;
@@ -559,15 +561,13 @@ namespace
     // A room operation's result, where a failure with no status is a refusal
     // (403). The errcode travels with it so the client API can return, for
     // example, M_TOO_LARGE rather than the generic code for its status.
-    [[nodiscard]] auto response_from_room_operation(OperationResult const& result) -> LocalHttpResponse
+    [[nodiscard]] auto response_from_room_operation(OperationResult result) -> LocalHttpResponse
     {
-        if (result.ok || result.status != 0U)
+        if (!result.ok && result.status == 0U)
         {
-            return response_from_operation(result);
+            result.status = 403U;
         }
-        auto refused = result;
-        refused.status = 403U;
-        return response_from_operation(refused);
+        return response_from_operation(std::move(result));
     }
 
     [[nodiscard]] auto response_from_media_operation(OperationResult const& result) -> LocalHttpResponse
@@ -7090,8 +7090,7 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
     {
         auto const room_id =
             core::percent_decode_path_component(suffix.substr(0U, suffix.size() - state_suffix.size()));
-        auto result = fetch_room_state(runtime, request.access_token, room_id);
-        return response_from_room_operation(result);
+        return response_from_room_operation(fetch_room_state(runtime, request.access_token, room_id));
     }
     if (request.method == "PUT")
     {

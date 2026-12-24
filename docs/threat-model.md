@@ -2197,6 +2197,14 @@ until the refresh).
   encryption, history visibility, server ACL) can be lost from it, and the members concerned are then soft failed until
   their membership is current again. A former moderator can keep a ban from taking effect with a forged list (CASA gap
   G9). States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
+- **A demotion can undo an earlier kick or ban (CASA gap G10):** state resolution applies events in reverse topological
+  power ordering. The demotion or removal of a moderator, sent with more power, can be applied before a kick or ban that
+  the moderator made, which then fails authorisation. A remote server with a joined user of power 0 can cause this; it
+  needs no forged list. In a public room (versions 10 to 12), and in an invite-only room of version 12, the removed user
+  then counts as joined again and can read new messages and send, also after a restart. In invite-only rooms of versions
+  10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
+  new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
+  another check, and is not decided.
 - **First mention (ADR-0919):** an event fetched because another event names it is an outlier, and is judged when the
   server of its sender delivers it. No other server can have it judged.
 - **Residual risk, unchanged by phase C:** the membership-acceptor path
@@ -3126,8 +3134,13 @@ nothing, all from trusting the worker's view or the hook's transport.
   chain is a 404 (or an empty `/context` `state`), and a merge of several `prev_events` is resolved under a lowered
   auth-walk budget (ADR-0365). A request costs one state-group chain and the state returned, never the room's history.
   The auth chain of `/state` and `/state_ids` is bounded at 65536 events and refused with 502 `M_TOO_LARGE`, never cut
-  (ADR-0364). **Residual risk:** a request still costs the size of the room's state (and, for `/state`, parsing every
-  state and auth event); there is no per-origin concurrency share on `local_pool` reads. Tests: `[state-at-event]`.
+  (ADR-0364). An answer that carries events (`/state`, `/event_auth`) holds at most 64 MiB of stored JSON. The sum is
+  taken before one of these events is parsed, each event's tree is freed before the next is parsed, and all such answers
+  share the parser's budget with the documents that other servers send, never the one for this server's users
+  (ADR-0935). The state before an event with several `prev_events` is read as recorded (ADR-0936). Only when it was not
+  recorded is it resolved, with leave from the same budget for the trees, else 503. **Residual risk:** a request still
+  costs the size of the room's state in CPU time; there is no per-origin concurrency share on `local_pool` reads. Tests:
+  `[state-at-event]`.
 
 ### What a joining server takes from a resident's answer (0.12.70, F-45, F-44)
 
@@ -3358,8 +3371,9 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
 - **Search context and notification pages.** The walks around search results had no limit, and the senders of events
   chose the size of a page of notifications. **Mitigation:** one budget of rows and bytes for the contexts of a search,
   16 MiB for its scan and at most 16 inner-wildcard patterns in a filter (ADR-0922); a page of notifications ends at
-  2 MiB of event JSON and never guesses `read` (ADR-0923). **Residual risk:** bundled aggregations and the state of
-  `include_state` are not inside these budgets.
+  2 MiB of event JSON and never guesses `read` (ADR-0923). The state of `include_state` is part of what the answer asks
+  memory for, together with the results. **Residual risk:** bundled aggregations are not limited by it before they are
+  made.
 - **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before
@@ -3378,6 +3392,17 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   has a budget of 512 MiB (ADR-0932). One that finds no memory is answered 429. **Residual risk:** an account that reads
   a large answer slowly keeps its share until the response's deadline (ADR-0937), and others with large answers can get
   429 for that long. All these budgets together can pass 4 GiB (ADR-0932).
+- **Reading a room's state (ADR-0936, ADR-0937).** Every reader of a room's events parsed all of them into trees with
+  the runtime lock held, and a sync that began at a merge of branches resolved their whole states. **Mitigation:** a
+  reader takes the state as recorded and chooses references under the lock, asks once for memory from the budget that
+  all answers share, and writes one event at a time without the lock. No limit is set on the state a room may hold:
+  honest rooms have more than the attack needs, and a write limit could be filled to shut out the moderators. A response
+  has one deadline for its body, 60 s and 1 s for each 128 KiB, and a user has at most two answers in progress that need
+  a permit, at most one of them over 64 MiB (ADR-0937). **Residual risk:** choosing events and making those of timelines
+  still takes CPU time under the lock: in a measurement a page of about 12 MB made another user wait about 0.6 s. An
+  event that merges branches still has the state before it calculated once when it is stored, under the lock and without
+  a budget: 1.2 s and 1.3 GiB for 200 state events of 55 KB with two branches. Several accounts can fill the budget with
+  answers they read slowly, each until the deadline.
 
 ## OAuth 2.0 API (1.1.0, ADR-0766 to ADR-0817)
 

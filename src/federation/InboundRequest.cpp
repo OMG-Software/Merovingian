@@ -2042,6 +2042,9 @@ namespace
             // ADR-0284: as the spec's media download answers content "too large for the server
             // to serve".
             return {502U, homeserver::matrix_error("M_TOO_LARGE", "The answer is too large for this server to serve")};
+        case RoomReadStatus::busy:
+            // The shortage is this server's own, so the answer blames nobody and invites a later try (ADR-0935).
+            return {503U, homeserver::matrix_error("M_UNAVAILABLE", "This server has no memory for the answer now")};
         case RoomReadStatus::not_found:
             break;
         }

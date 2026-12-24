@@ -11,6 +11,8 @@
 #include "merovingian/canonicaljson/ParseMemory.hpp"
 #include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/BoundedParallel.hpp"
@@ -73,6 +75,7 @@
 #include "merovingian/federation/ThirdPartyInviteExchange.hpp"
 #include "merovingian/federation/VerificationKeyResolution.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
+#include "merovingian/homeserver/AnswerMemory.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -123,6 +126,8 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StateContentCheck.hpp"
 #include "merovingian/homeserver/StateContentRefusal.hpp"
+#include "merovingian/homeserver/StateEventRefs.hpp"
+#include "merovingian/homeserver/StateEventRendering.hpp"
 #include "merovingian/homeserver/StickyEventRecording.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
@@ -1155,8 +1160,17 @@ namespace
         -> std::vector<std::string>
     {
         auto events = std::vector<std::string>{};
-        auto const strip = [&](std::optional<std::string> const& event_json) {
-            if (!event_json.has_value())
+        // Matrix v1.19 #stripped-state: persist a room summary, not the roster
+        // or private state. The exact type allowlist is our disclosure policy. It
+        // is judged on the state's row, so the other events are never parsed
+        // (ADR-0936).
+        auto const strip = [&](std::string_view type, std::string_view state_key,
+                               std::optional<std::string> const& event_json) {
+            auto const is_summary =
+                state_key.empty() && (type == "m.room.create" || type == "m.room.name" || type == "m.room.avatar" ||
+                                      type == "m.room.topic" || type == "m.room.join_rules" ||
+                                      type == "m.room.canonical_alias" || type == "m.room.encryption");
+            if (!event_json.has_value() || (!is_summary && !(type == "m.room.member" && state_key == invitee)))
             {
                 return;
             }
@@ -1170,29 +1184,17 @@ namespace
             {
                 return;
             }
-            auto const* type = string_member(*event, "type");
-            auto const* state_key = string_member(*event, "state_key");
             auto const* sender = string_member(*event, "sender");
             auto const* content = object_member(*event, "content");
-            if (type == nullptr || state_key == nullptr || sender == nullptr || content == nullptr ||
+            if (sender == nullptr || content == nullptr ||
                 !std::holds_alternative<canonicaljson::Object>(content->storage()))
-            {
-                return;
-            }
-            // Matrix v1.19 #stripped-state: persist a room summary, not the roster
-            // or private state. The exact type allowlist is our disclosure policy.
-            auto const is_summary =
-                state_key->empty() && (*type == "m.room.create" || *type == "m.room.name" || *type == "m.room.avatar" ||
-                                       *type == "m.room.topic" || *type == "m.room.join_rules" ||
-                                       *type == "m.room.canonical_alias" || *type == "m.room.encryption");
-            if (!is_summary && !(*type == "m.room.member" && *state_key == invitee))
             {
                 return;
             }
             auto stripped = canonicaljson::Object{};
             stripped.push_back(canonicaljson::make_member("sender", canonicaljson::Value{*sender}));
-            stripped.push_back(canonicaljson::make_member("type", canonicaljson::Value{*type}));
-            stripped.push_back(canonicaljson::make_member("state_key", canonicaljson::Value{*state_key}));
+            stripped.push_back(canonicaljson::make_member("type", canonicaljson::Value{std::string{type}}));
+            stripped.push_back(canonicaljson::make_member("state_key", canonicaljson::Value{std::string{state_key}}));
             stripped.push_back(canonicaljson::make_member("content", *content));
             auto const serialized = serialize_canonical_string(canonicaljson::Value{std::move(stripped)});
             if (serialized.has_value())
@@ -1204,15 +1206,15 @@ namespace
         database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
             if (pending_invite_json.has_value() && state.event_type == "m.room.member" && state.state_key == invitee)
             {
-                strip(std::string{*pending_invite_json});
+                strip(state.event_type, state.state_key, std::string{*pending_invite_json});
                 pending_used = true;
                 return;
             }
-            strip(event_json_for_id(store, state.event_id));
+            strip(state.event_type, state.state_key, event_json_for_id(store, state.event_id));
         });
         if (pending_invite_json.has_value() && !pending_used)
         {
-            strip(std::string{*pending_invite_json});
+            strip("m.room.member", invitee, std::string{*pending_invite_json});
         }
         return events;
     }
@@ -10496,10 +10498,7 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
                                     std::string_view room_id) -> OperationResult
 {
     // `authenticated_user` is non-const because the audit-routing helper
-    // (0.5.0) writes a row to audit_log on token rejection. The caller
-    // (the read-only fetch path) does not hold the runtime mutex; the
-    // const cast is safe because `audit_log` is an append-only log
-    // that does not race with the read-only state query.
+    // (0.5.0) writes a row to audit_log on token rejection.
     auto const user_id = authenticated_user(const_cast<HomeserverRuntime&>(runtime), access_token);
     if (!user_id.has_value())
     {
@@ -10520,32 +10519,42 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
     {
         return make_operation_result(false, {}, "not joined", 403U);
     }
-    auto const state_ids = sync::room_state_event_ids(runtime.database.persistent_store, room_id, access, std::nullopt);
-    if (!state_ids.has_value())
+    auto const& store = runtime.database.persistent_store;
+    auto const entries = sync::room_state_entries(store, room_id, access, std::nullopt);
+    if (!entries.has_value())
     {
         // The state as of the user's departure cannot be determined: fail closed.
         return make_operation_result(false, {}, "not joined", 403U);
     }
 
-    // Build a JSON array of the state events the user may read.
+    // The events are chosen while the caller holds the runtime, and written without it (ADR-0936).
     // Spec v1.19: GET /rooms/{roomId}/state returns an array of ClientEvent,
     // so each entry must carry event_id and unsigned.replaces_state.
-    auto state_array = canonicaljson::Array{};
-    for (auto const& state_event_id : *state_ids)
+    auto chosen = StateEventRefs{};
+    for (auto const& entry : *entries)
     {
-        auto const& events = runtime.database.persistent_store.events;
-        auto const event = events.find(state_event_id);
-        if (event != events.end())
+        if (auto const event = store.events.find(entry.event_id); event != store.events.end())
         {
-            state_array.push_back(client_event_with_id(runtime.database.persistent_store, *event));
+            chosen.add(store, *event, entry.event_type, entry.state_key);
         }
     }
-    auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(state_array)});
-    if (serialized.error != canonicaljson::CanonicalJsonError::none)
+    auto cost = AnswerCost{};
+    cost.add_state_events(chosen);
+    auto memory = acquire_answer_memory(*user_id, cost);
+    if (memory == nullptr)
     {
-        return make_operation_result(false, {}, "state serialization failed", 500U);
+        return make_operation_result(false, {}, "no memory for the answer", 429U);
     }
-    return make_operation_result(true, std::move(serialized.output));
+    auto const released = RuntimeLockRelease{};
+    auto events = canonicaljson::SerializedArrayWriter{static_cast<std::size_t>(cost.body_bytes())};
+    if (!append_state_events(runtime, chosen, events))
+    {
+        return make_operation_result(false, {}, "the state of the room could not be read", 500U);
+    }
+    auto result = make_operation_result(true, std::string{events.finish().text()});
+    keep_memory_of_body(memory, result.value);
+    result.memory = std::move(memory);
+    return result;
 }
 
 // Converts a stored persistent event into a client-facing event value,

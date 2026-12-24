@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 
 #include <cstdint>
@@ -16,9 +17,11 @@ namespace merovingian::sync
 // A room's resolved state as of a sync position, rebuilt from its current state and the store's state change log
 // (ADR-0827): each key the log shows changed above `position` takes the value its first such change replaced, a key
 // with no value then is left out. nullopt when the log does not cover `position` for the room (before this process
-// started, or past what it still holds). Reads the room's state rows once, plus its changes above `position`.
+// started, or past what it still holds). Reads the room's state rows once, plus its changes above `position`. Each
+// entry says which key the event is the value of, so that a reader need not parse the event to know (ADR-0936).
 [[nodiscard]] auto resolved_state_at(database::PersistentStore const& store, std::string_view room_id,
-                                     std::uint64_t position) -> std::optional<std::vector<std::string>>;
+                                     std::uint64_t position)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
 
 // The event (`event_type`, `state_key`) of the room held as of `position`, empty when it held none: the value its first
 // change above `position` replaced, else its current one. nullopt when the log does not cover `position`. Costs the
@@ -36,6 +39,6 @@ namespace merovingian::sync
 // key they name. Nothing for a window with no state change, never a read of the room's whole state.
 [[nodiscard]] auto resolved_state_changes(database::PersistentStore const& store, std::string_view room_id,
                                           std::uint64_t since, std::uint64_t position)
-    -> std::optional<std::vector<std::string>>;
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
 
 } // namespace merovingian::sync

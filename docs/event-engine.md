@@ -1158,7 +1158,8 @@ or a rejected one, or a resolution over its budget is answered `404 M_NOT_FOUND`
 server doesn't know about the state at that event"). The cost of a request is the state
 groups on at most two chains plus the size of the state, not the length of the room's history. The
 auth chain is bounded at `max_state_auth_chain_events` (65536) and a longer one is refused
-with `502 M_TOO_LARGE`, never cut (ADR-0364).
+with `502 M_TOO_LARGE`, never cut (ADR-0364). An answer over 64 MiB of stored event JSON
+(`max_state_answer_event_bytes`) is refused in the same way, and so is `/event_auth` (ADR-0935).
 When `event_id` is absent the handler rejects the request with
 `400 M_MISSING_PARAM`; an `event_id` that is unknown, or that belongs to another
 room, answers `404 M_NOT_FOUND` (there is no fallback to the current state, 0.12.15).
@@ -1189,18 +1190,17 @@ with no state group (an outlier) or a broken group chain is redacted. `/state`,
 authorisation and a joining or catching-up server needs them whole to compute state and
 authorise events. The `origin_may_read_room` gate still runs first.
 
-The client-server `GET /rooms/{roomId}/context/{eventId}` endpoint populates its `state`
-field (`federation::resolve_state_event_ids_at()`) with the room state at the last event
-the response actually returns, rather than the room's current state, per CS API: "The
-state of the room at the last event returned." That is the event's *own* recorded group
-(ADR-0363), the state after it: a state event's own change is in it, a rejected event's is
-not. An event with no recorded group, or a group that cannot be served whole, gives an
-empty `state` (never a walk, never current state). It reads one group chain under
-`runtime.mutex` and resolves nothing.
-`GET /rooms/{roomId}/messages` was not
-changed: its `state` field is spec'd around chunk-relevance/lazy-loading, not
-a DAG position, so this reconstruction does not apply to it in the same way;
-see `docs/todos/capability-gaps.md` for that tracked divergence.
+The client-server `GET /rooms/{roomId}/context/{eventId}` endpoint populates its `state` field
+(`federation::resolve_state_entries_at()`, which gives the type and state key of each event, so that
+a reader need not parse it) with the room state at the last event the response actually returns,
+rather than the room's current state, per CS API: "The state of the room at the last event
+returned." That is the event's *own* recorded group (ADR-0363), the state after it: a state event's
+own change is in it, a rejected event's is not. An event with no recorded group, or a group that
+cannot be served whole, gives an empty `state` (never a walk, never current state). It reads one
+group chain under `runtime.mutex` and resolves nothing. `GET /rooms/{roomId}/messages` was not
+changed: its `state` field is spec'd around chunk-relevance/lazy-loading, not a DAG position, so
+this reconstruction does not apply to it in the same way; see `docs/todos/capability-gaps.md` for
+that tracked divergence.
 
 ## Redaction
 

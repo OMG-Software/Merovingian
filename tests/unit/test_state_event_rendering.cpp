@@ -132,6 +132,20 @@ SCENARIO("a state event written from a reference has the client form every other
                 REQUIRE(text.find(R"("room_id":"!room:example.org")") != std::string::npos);
             }
         }
+        WHEN("its JSON names an event ID, as that of an old room version may")
+        {
+            auto const& event = store_event(
+                store, "$own", R"({"content":{},"event_id":"$forged","state_key":"","type":"m.room.topic"})");
+            auto refs = hs::StateEventRefs{};
+            refs.add(store, event, "m.room.topic", "");
+
+            THEN("the text has the one it is stored under, once")
+            {
+                auto const text = rendered(runtime, refs);
+                REQUIRE(text.find(R"("event_id":"$own")") != std::string::npos);
+                REQUIRE(text.find(R"("event_id")") == text.rfind(R"("event_id")"));
+            }
+        }
         WHEN("it is sticky")
         {
             store.test_sticky_clock_ms = 10'000;

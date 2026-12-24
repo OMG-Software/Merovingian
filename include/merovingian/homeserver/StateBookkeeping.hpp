@@ -78,6 +78,21 @@ namespace merovingian::homeserver
                                         std::vector<std::string> const& prev_event_ids,
                                         events::StateResolutionLimits const& limits = {}) -> StateBeforeResult;
 
+// The state before a stored `event`, taken from the state groups recorded for it and for its prev_events: nothing is
+// parsed and nothing is resolved, so it is what a read asks (ADR-0936). An event that sets no key in its own group, a
+// message or a rejected one, has its own group as the state before. For any other the own group holds all but one
+// value, the one that `event` replaced. That comes from the states after its prev_events when they agree on an event
+// for the key, or else from the stored result of resolving them (`sb:`, ADR-0694).
+//
+// nullopt when the groups do not tell that value for certain, or a group is missing. A key that no prev_event's state
+// holds is such a case when there are several states: resolving them can bring in an event of their auth chains.
+//
+// Also nullopt, for messages and rejected events too, when the own group rests on a state that one server listed
+// (`state_group_is_asserted`) and is not on the stored resolution of the event's own prev_events. The event may have
+// been placed on that list, or on the state held here in its place (ADR-0918), and neither is the state before it.
+[[nodiscard]] auto recorded_state_before(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
+
 // State after an event = the state before it, plus the event itself when it
 // is a state event (state_key has a value): upserts (event_type, state_key)
 // -> event_id into a copy of `state_before`. Returns `state_before`

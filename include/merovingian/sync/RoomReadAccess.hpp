@@ -53,7 +53,7 @@ struct RoomReadAccess final
 [[nodiscard]] auto room_read_access_for(database::PersistentStore const& store,
                                         database::PersistentMembership const& own_row) -> RoomReadAccess;
 
-// The event whose recorded state `room_state_event_ids` returns for `access` and `at`: the newest
+// The event whose recorded state `room_state_entries` returns for `access` and `at`: the newest
 // accepted event of the room whose stream ordering is at or before `at`, and for `as_of` never later
 // than the boundary event. Null when `access` is `none` or the room has no such event (the position is
 // before its first event). One scan of the store, not one per member.
@@ -70,23 +70,18 @@ struct RoomReadAccess final
 [[nodiscard]] auto state_entries_after(database::PersistentStore const& store, database::PersistentEvent const& event)
     -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
 
-// The IDs of the state events recorded (ADR-0064 state group) for `event`, or nullopt when it has no
-// state group or the group cannot be read (fail closed). The caller has decided the user may read it.
-[[nodiscard]] auto state_event_ids_after(database::PersistentStore const& store, database::PersistentEvent const& event)
-    -> std::optional<std::vector<std::string>>;
-
-// The IDs of the state events `access` entitles the user to read, or nullopt when `access` is
-// `none` or the state cannot be determined (fail closed).
+// The state events `access` entitles the user to read, one entry for each (type, state key), or nullopt when `access`
+// is `none` or the state cannot be determined (fail closed).
 //
 // `current` without `at` is the room's current state. Otherwise the state is the one recorded
 // (ADR-0064 state group) for the newest accepted event whose stream ordering is at or before
 // `at`, and for `as_of` never later than the boundary event, so a departed user's `at` is
 // capped at their leave.
-[[nodiscard]] auto room_state_event_ids(database::PersistentStore const& store, std::string_view room_id,
-                                        RoomReadAccess const& access,
-                                        std::optional<std::uint64_t> at) -> std::optional<std::vector<std::string>>;
+[[nodiscard]] auto room_state_entries(database::PersistentStore const& store, std::string_view room_id,
+                                      RoomReadAccess const& access, std::optional<std::uint64_t> at)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>;
 
-// One key of the state `room_state_event_ids` returns for `access` with no `at`: the current state's by its index for
+// One key of the state `room_state_entries` returns for `access` with no `at`: the current state's by its index for
 // `current`, the departure anchor's recorded group's for `as_of`, nullopt for `none`, when the key is unset, or when
 // the group cannot be read (fail closed). Never later than the boundary, and never the whole state.
 [[nodiscard]] auto room_state_event_id(database::PersistentStore const& store, std::string_view room_id,
