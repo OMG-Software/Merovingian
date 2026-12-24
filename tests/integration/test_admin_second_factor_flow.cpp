@@ -740,14 +740,22 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
                 // The row holds the secret the URI hands out: it opens under the server's master key to those bytes.
                 auto const opened =
                     merovingian::crypto::open_admin_totp_secret(sealed, merovingian::tests::shared_master_key_file());
-                REQUIRE(opened.has_value());
+                if (!opened.has_value())
+                {
+                    FAIL("the stored secret does not open under the server's master key");
+                    return;
+                }
                 REQUIRE(merovingian::crypto::base32_encode_unpadded(opened->bytes()) == secret);
                 // The stored form is the prefix and base64url. Decoded, the payload holds no copy of the raw secret,
                 // so it is not the secret in another encoding: it is ciphertext.
                 REQUIRE(sealed.starts_with(merovingian::crypto::admin_totp_storage_prefix));
                 auto const payload = merovingian::crypto::base64_urlsafe_decode(
                     std::string_view{sealed}.substr(merovingian::crypto::admin_totp_storage_prefix.size()));
-                REQUIRE(payload.has_value());
+                if (!payload.has_value())
+                {
+                    FAIL("the stored payload is not base64url");
+                    return;
+                }
                 auto const raw = std::string{opened->bytes().begin(), opened->bytes().end()};
                 REQUIRE(payload->size() > raw.size());
                 REQUIRE(payload->find(raw) == std::string::npos);
