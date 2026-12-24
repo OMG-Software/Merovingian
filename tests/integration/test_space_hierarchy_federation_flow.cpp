@@ -765,6 +765,128 @@ SCENARIO("Rooms past the remote requests of one page are on the next page",
     }
 }
 
+// The outbound requests of one page share one deadline (ADR-0260). A room that is left when it has passed is not absent
+// (ADR-0902), also when it is the server asked for that room that used the time up.
+SCENARIO("A room whose only server uses up the time of a page is asked for again by the next page",
+         "[integration][space-hierarchy][federation][pagination]")
+{
+    GIVEN("a user of a space, and a server that takes connections and does not answer")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        auto& deadline_seconds = runtime.homeserver.client_outbound_proxy_policy.directory_deadline_seconds;
+        auto const usual_deadline = deadline_seconds;
+        auto& resolutions = runtime.homeserver.test_forced_outbound_resolution;
+        auto const slow_server = std::string{"slow.example.org"};
+        auto silent = merovingian::net::TcpAcceptor{};
+        REQUIRE(silent.bind("127.0.0.1", 0U).ok);
+        auto const to_silent = merovingian::homeserver::TestOnlyForcedOutboundResolution{
+            "localhost", silent.bound_port(), {"127.0.0.1"}, {}};
+        auto const next_of = [](merovingian::homeserver::LocalHttpResponse const& response) {
+            auto const body = parse_object(response.body);
+            auto const* next = string_member(body, "next_batch");
+            return next == nullptr ? std::string{} : merovingian::core::percent_encode_path_component(*next);
+        };
+
+        WHEN("a room of the space is on that server, which answers again when the next page is asked for")
+        {
+            link_child(runtime, alice, space, "!remoteroom:remote.example.org");
+            resolutions[std::string{remote_server}] = to_silent;
+            deadline_seconds = 1U;
+            auto const first = hierarchy(runtime, alice, space);
+            deadline_seconds = usual_deadline;
+            auto const next = next_of(first);
+            auto remote = RemoteServer{
+                runtime,
+                {{"remoteroom", hierarchy_response(summary_json("!remoteroom:remote.example.org", "public", false))}}};
+            auto const second = hierarchy(runtime, alice, space, "?from=" + next);
+
+            THEN("the first page ends before the room, and the second lists it")
+            {
+                CHECK(room_ids(first) == std::vector{space});
+                REQUIRE_FALSE(next.empty());
+                CHECK(room_ids(second) == std::vector<std::string>{"!remoteroom:remote.example.org"});
+                CHECK(next_of(second).empty());
+            }
+        }
+
+        WHEN("a page goes on in a space of that server after another room, and so does the next page")
+        {
+            auto const link = [](std::string_view child) {
+                return R"({"content":{"via":["remote.example.org"]},"origin_server_ts":1,)"
+                       R"("sender":"@r:remote.example.org","type":"m.space.child","state_key":")" +
+                       std::string{child} + R"("})";
+            };
+            auto const remote_space = hierarchy_response(
+                summary_json("!remotespace:remote.example.org", "public", false,
+                             R"("room_type":"m.space","children_state":[)" + link("!first:remote.example.org") + "," +
+                                 link("!second:remote.example.org") + "]"),
+                "[" + summary_json("!second:remote.example.org", "public", false) + "]");
+            // The page starts at the first room of the remote space. It asks for the space when it goes on after it.
+            auto const from = merovingian::crypto::base64_urlsafe_encode(
+                R"({"max_depth":3,"room_id":")" + space + R"(","spaces":"","suggested_only":false,"visits":2,)" +
+                R"("at":{"room_id":"!first:remote.example.org","via":["remote.example.org"]},"stack":[{"room_id":")" +
+                space + R"(","via":[]},{"room_id":"!remotespace:remote.example.org","via":[")" + slow_server +
+                R"("],"link":1}]})");
+            REQUIRE(from.has_value());
+            resolutions[slow_server] = to_silent;
+            // Enough for the first room, whose server answers at once.
+            deadline_seconds = 3U;
+            auto const first = std::invoke([&] {
+                auto remote = RemoteServer{
+                    runtime,
+                    {{"first", hierarchy_response(summary_json("!first:remote.example.org", "public", false))}}};
+                return hierarchy(runtime, alice, space,
+                                 "?from=" + merovingian::core::percent_encode_path_component(*from));
+            });
+            deadline_seconds = usual_deadline;
+            auto const next = next_of(first);
+            auto remote = RemoteServer{runtime, {{"remotespace", remote_space}}};
+            resolutions[slow_server] = resolutions.at(std::string{remote_server});
+            auto const second = hierarchy(runtime, alice, space, "?from=" + next);
+
+            THEN("the rest of the space is on the second page")
+            {
+                CHECK(room_ids(first) == std::vector<std::string>{"!first:remote.example.org"});
+                REQUIRE_FALSE(next.empty());
+                CHECK(room_ids(second) == std::vector<std::string>{"!second:remote.example.org"});
+                CHECK(next_of(second).empty());
+            }
+        }
+
+        WHEN("the server never answers, and alice asks for page after page")
+        {
+            link_child(runtime, alice, space, "!remoteroom:remote.example.org");
+            resolutions[std::string{remote_server}] = to_silent;
+            deadline_seconds = 1U;
+            auto listed = std::vector<std::string>{};
+            auto pages = 0;
+            auto query = std::string{};
+            for (auto more = true; more && pages < 5; ++pages)
+            {
+                auto const response = hierarchy(runtime, alice, space, query);
+                for (auto& id : room_ids(response))
+                {
+                    listed.push_back(std::move(id));
+                }
+                auto const next = next_of(response);
+                query = "?from=" + next;
+                more = !next.empty();
+            }
+
+            THEN("the page that starts at the room gives it up, so paging ends")
+            {
+                CHECK(pages == 2);
+                CHECK(listed == std::vector{space});
+            }
+        }
+    }
+}
+
 // A room can be known only from the answer about its parent, so a page that starts at it asks that server (ADR-0902).
 SCENARIO("A page that starts at a described room asks the server that described it",
          "[integration][space-hierarchy][federation][pagination]")

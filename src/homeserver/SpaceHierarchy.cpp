@@ -1155,6 +1155,12 @@ namespace
                 {
                     return {RemoteStatus::found, keep(server, std::move(*asked.answer))};
                 }
+                if (m_deadline->expired())
+                {
+                    // The walk's time ended while this server was asked. That does not make the room absent, also when
+                    // no other server is left to ask (ADR-0902).
+                    return {RemoteStatus::postponed, {}};
+                }
             }
             return {};
         }
