@@ -6,18 +6,19 @@
 // on the same database and asserts the loaded state. A scenario skips, visibly, when
 // MEROVINGIAN_TEST_POSTGRESQL_URI is not set; a skip is not a pass.
 
+#include "merovingian/database/BoundValue.hpp"
+#include "merovingian/database/DelayedEventOutcomeResult.hpp"
+#include "merovingian/database/DelayedEventStatus.hpp"
+#include "merovingian/database/DelayedEventStore.hpp"
+#include "merovingian/database/LiveKitDelegationStore.hpp"
+#include "merovingian/database/OAuthClientStoreResult.hpp"
+#include "merovingian/database/OAuthStore.hpp"
+#include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/PostgresqlStore.hpp"
+#include "merovingian/database/PreparedStatement.hpp"
+#include "merovingian/database/StickyEventStore.hpp"
+
 #include <catch2/catch_test_macros.hpp>
-#include <merovingian/database/BoundValue.hpp>
-#include <merovingian/database/DelayedEventOutcomeResult.hpp>
-#include <merovingian/database/DelayedEventStatus.hpp>
-#include <merovingian/database/DelayedEventStore.hpp>
-#include <merovingian/database/LiveKitDelegationStore.hpp>
-#include <merovingian/database/OAuthClientStoreResult.hpp>
-#include <merovingian/database/OAuthStore.hpp>
-#include <merovingian/database/PersistentStore.hpp>
-#include <merovingian/database/PostgresqlStore.hpp>
-#include <merovingian/database/PreparedStatement.hpp>
-#include <merovingian/database/StickyEventStore.hpp>
 
 #include <algorithm>
 #include <chrono>

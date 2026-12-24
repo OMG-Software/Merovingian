@@ -12,7 +12,7 @@ Shared test utilities used across unit, conformance, and integration tests.
 | `CatchReportArguments.hpp` | `catch_report_arguments()`: the command line a `test_main.cpp` hands to Catch2, plus an XML reporter writing `<dir>/<binary>-<pid>.xml` when `MEROVINGIAN_CATCH_REPORT_DIR` is set (unchanged otherwise); read by `scripts/check_expected_skips.py` (ADR-0546) |
 | `NonCapturingXmlReporter.hpp` | `NonCapturingXmlReporter`, registered as `merovingian-xml` by each `test_main.cpp`: Catch2's XML reporter without stdout capture, which `catch_report_arguments()` asks for. The stock one redirects stdout and breaks tests that swap `std::cout.rdbuf()` (ADR-0546) |
 | `JsonTestSupport.hpp` | JSON assertion helpers: `require_json_key()`, `parse_or_fail()` |
-| `MasterKey.hpp` | `master_key_file()` writes a unique random 256-bit master key file (mode 0400) to the temp directory; `shared_master_key_file()` returns one such file per test process, so a restarted runtime can decrypt what the first run stored. Test-only; it writes a file, so it is an I/O exception |
+| `MasterKey.hpp` | `master_key_file()` writes a unique random 256-bit master key file (mode 0400) to the temp directory; `shared_master_key_file()` returns one such file per test process, so a restarted runtime can decrypt what the first run stored. Each file is removed when the process that wrote it exits normally (`FilesRemovedByOwner`, `master_key_files_removed_at_exit()`), never by a child forked from it; a killed or aborted process leaves its files. Test-only; it writes a file, so it is an I/O exception |
 | `OwnerReadOnlyFile.hpp` | `write_owner_read_only_file(path, contents)`: writes a file and calls `make_owner_read_only` on it, throwing if the write fails. `make_owner_read_only(path)`: sets mode 0400 on a file a test wrote, as the server requires of every secret file, an application-service registration file included (CASA 6.7.1, ADR-0888); throws if it cannot. It changes a file's mode, so it is an I/O exception |
 | `RealPasswordHashCost.hpp` / `.cpp` | The minimum-cost `crypto_pwhash_str` the unit, conformance and integration binaries link through `--wrap` (ADR-0510), and `RealPasswordHashCost`, the guard for a scenario that races another request against password verification |
 | `UnhardenedTestProcess.cpp` | Calls `homeserver::test_only_leave_process_unhardened()` during static initialisation, so `start_runtime()` never hardens the test process that runs every scenario (ADR-0884). Listed in the sources of every Catch2 test executable that links `homeserver_lib`; the fuzz targets, which never start the runtime, do not list it. `hardening-opt-out-tooling` checks both. No header: nothing calls it |
@@ -69,7 +69,7 @@ first rather than assuming every shared helper lives under `tests/support/`.
 ## Rules
 
 - **`MasterKey.hpp` is for tests only.** `master_key_file()` writes a random test key file to
-  the temp directory. Nothing in the header stops it being linked into a non-test binary, so
+  the temp directory, removed when the test process exits. Nothing in the header stops it being linked into a non-test binary, so
   use it only from tests.
 - Add helpers here only when they are used by **two or more** test files. Single-use helpers
   belong in an anonymous namespace in the test file that uses them.

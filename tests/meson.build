@@ -357,6 +357,7 @@ shell = find_program('sh')
       'support/RealPasswordHashCost.cpp',
       'support/PasswordHashPause.cpp',
       'unit/test_password_hash_cost.cpp',
+      'unit/test_master_key_support.cpp',
       'unit/test_redaction_validity.cpp',
       'unit/test_room_alias_table.cpp',
       'unit/test_forward_extremity_table.cpp',
@@ -1186,10 +1187,14 @@ shell = find_program('sh')
     priority: 100,
   )
 
+  # Its one scenario skips wherever the server cannot start under full hardening (root, a debug or sanitizer build,
+  # no CAP_SETPCAP), and Catch2 exits 4 when every test it selects skips. --allow-running-no-tests keeps that from
+  # failing the suite; the skip still reaches the skip gate's report (ADR-0546), and integration-shard-coverage
+  # still fails a [serial] filter that selects nothing (ADR-0890).
   test(
     'integration-tests-serial',
     integration_tests,
-    args: ['[serial]'],
+    args: ['[serial]', '--allow-running-no-tests'],
     timeout: integration_tests_timeout,
     depends: thumbnail_test_depends,
     is_parallel: false,

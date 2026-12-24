@@ -52,6 +52,10 @@ Rules for future changes:
 * The scenario depends on the decision's log format (`accepted=<bool> reason=<text>`, logged at info). A change to
   that line must change the scenario with it.
 * Jobs that run as root (containers, BSD VMs) still only skip; the decision check runs only as an ordinary user.
+* The scenario is the only one tagged `[serial]`, and Catch2 exits 4 when every test it selects skips. The
+  `integration-tests-serial` Meson test therefore passes `--allow-running-no-tests`. A `[serial]` filter that
+  selects nothing is still refused by `integration-shard-coverage`, and the skip still reaches the skip gate's
+  report. `ubuntu-hardened-listener-coverage` runs the binary without that option, so a skip fails that job.
 
 ## Pros and Cons of the Options
 

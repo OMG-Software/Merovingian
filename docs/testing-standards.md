@@ -124,6 +124,9 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   sockets could take that port in between. Tag a scenario `[serial]` when it needs a port, or another machine-wide
   resource, to stay free between choosing it and using it. A scenario that reserves a port, closes it and expects
   connection refused is accepted: it would need a listener on that exact port to fail.
+  The test passes `--allow-running-no-tests`: Catch2 exits 4 when every test it selects skips, and the one serial
+  scenario skips wherever the server cannot start under full hardening. The skip still reaches the skip gate, and
+  `integration-shard-coverage` fails a `[serial]` filter that selects nothing (ADR-0890).
 - `integration-shard-coverage`: `scripts/check-integration-shards.sh` lists what the tests above select and fails unless
   every scenario of the binary is selected exactly once. Changing the shard count, seed or filters means changing them
   in the one place `tests/meson.build` defines them; `tests/tooling/test_integration_shards.py` checks the registration.

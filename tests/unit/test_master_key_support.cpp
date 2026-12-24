@@ -1,0 +1,90 @@
+// SPDX-FileCopyrightText: 2026 James Chapman
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// The test master key files (tests/support/MasterKey.hpp) are removed when the process that wrote them exits, and
+// never by a child forked from it.
+
+#include "../support/MasterKey.hpp"
+#include "../support/TempDirectory.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <unistd.h>
+
+#include <filesystem>
+#include <fstream>
+#include <optional>
+#include <system_error>
+#include <tuple>
+
+namespace
+{
+
+[[nodiscard]] auto written_scratch_file() -> std::filesystem::path
+{
+    auto const path = merovingian::tests::unique_temporary_path("merovingian-removed-by-owner", ".key");
+    auto output = std::ofstream{path, std::ios::binary};
+    output << "key";
+    output.close();
+    REQUIRE(output.good());
+    REQUIRE(std::filesystem::exists(path));
+    return path;
+}
+
+} // namespace
+
+SCENARIO("A test master key file is removed when the process that wrote it exits, and only by that process",
+         "[test-support][master-key]")
+{
+    GIVEN("a file held for removal by this process")
+    {
+        auto const path = written_scratch_file();
+        auto files = std::optional<merovingian::tests::FilesRemovedByOwner>{};
+        files.emplace(::getpid());
+        files->add(path);
+
+        WHEN("the holder is destroyed, as it is when the process exits")
+        {
+            files.reset();
+
+            THEN("the file is gone")
+            {
+                auto const left = std::filesystem::exists(path);
+                auto error = std::error_code{};
+                std::ignore = std::filesystem::remove(path, error);
+                REQUIRE_FALSE(left);
+            }
+        }
+    }
+
+    GIVEN("a file held for removal by another process, as a forked child holds its parent's files")
+    {
+        auto const path = written_scratch_file();
+        auto files = std::optional<merovingian::tests::FilesRemovedByOwner>{};
+        files.emplace(::getppid());
+        files->add(path);
+
+        WHEN("the holder is destroyed in this process")
+        {
+            files.reset();
+
+            THEN("the file is left for the process that wrote it")
+            {
+                auto const kept = std::filesystem::exists(path);
+                auto error = std::error_code{};
+                std::ignore = std::filesystem::remove(path, error);
+                REQUIRE(kept);
+            }
+        }
+    }
+
+    GIVEN("a master key file written by this process")
+    {
+        auto const path = std::filesystem::path{merovingian::tests::master_key_file()};
+
+        THEN("it is held for removal when this process exits")
+        {
+            REQUIRE(std::filesystem::exists(path));
+            REQUIRE(merovingian::tests::master_key_files_removed_at_exit().holds(path));
+        }
+    }
+}

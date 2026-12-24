@@ -262,6 +262,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 * The binary start-up hardening scenario fails unless the server logs its hardening plan as applied in full, and
   skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0890).
+* `integration-tests-serial` passes `--allow-running-no-tests`, so its one scenario's recorded skip does not fail
+  the suite: Catch2 exits 4 when every test it selects skips (ADR-0890).
 * The admin second-factor enrolment test opens the stored secret and proves it holds the secret in no encoding and
   that another master key cannot open it; its scrape-token and SQLite files are removed after each scenario.
 * The admin TOTP secret and registration-token restart scenarios also run on PostgreSQL, so a non-empty
@@ -270,6 +272,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   room aliases or redaction (CASA 3.3.1, ADR-0887).
 * `check_dependency_advisories.py` refuses a wrap whose version and source name different releases, so it never
   queries OSV for a release the wrap does not build (CASA 6.1.1).
+* The test master key files are removed when the test process that wrote them exits; every run left one or more
+  0400 key files in the temporary directory.
+* Project headers are included in quotes everywhere, and a test now runs `rewrite_merovingian_includes.py --check`
+  over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The test that every CI artifact stages its docs with the one stager reads the job's steps, so a disabled step or a
   stager chained to `|| true` fails it; `tests/tooling/workflow_steps.py` holds the shared step reader.
 
