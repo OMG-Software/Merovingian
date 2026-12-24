@@ -161,12 +161,21 @@ def docs_staging_problems(job_text: str) -> list[str]:
 
     The job sets no `defaults` (which can change the shell of every step) and no `continue-on-error`.
     Its `if` is not judged: a job that does not run ships no artifact. Exactly one step runs the
-    stager, and nothing else mentions it. That step has no `if`, no `continue-on-error` and no
-    `shell` (the default shell stops at the first failed command), does not turn errexit off, and runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own. No step
-    copies Markdown itself."""
+    stager. That step has no `if`, no `continue-on-error` and no `shell` (the default shell stops
+    at the first failed command), does not turn errexit off, and runs CI_CONFIG_STEP and then
+    CI_DOCS_STEP, each as a line of its own.
+
+    Nothing else in the job names the stager or copies Markdown. That is judged on the job's text
+    without its comment lines, not on the steps, so a VM action's script or a block that
+    workflow_steps does not read cannot hide it."""
     problems: list[str] = []
     for key in re.findall(r"^    (defaults|continue-on-error):", job_text, re.MULTILINE):
         problems.append(f"the job sets {key}")
+    text = "\n".join(line for line in job_text.splitlines() if not line.lstrip().startswith("#"))
+    if text.count("stage_release_docs.py") > 1:
+        problems.append("the job names the stager more than once")
+    if re.search(r"\bcp\s.*\.md\b", text):
+        problems.append("the job copies Markdown of its own")
     steps = workflow_steps(job_text)
     commands = [(index, line) for index, step in enumerate(steps) for line in str(step.get("run", "")).splitlines()]
     stager = [(index, line) for index, line in commands if "stage_release_docs.py" in line]
@@ -189,10 +198,6 @@ def docs_staging_problems(job_text: str) -> list[str]:
             problems.append("the stager's step does not copy the example config first")
         elif CI_DOCS_STEP in lines and lines.index(CI_CONFIG_STEP) > lines.index(CI_DOCS_STEP):
             problems.append("the stager runs before the example config is copied")
-    for step in steps:
-        for value in [step.get("run", ""), *step["with"].values()]:  # type: ignore[union-attr]
-            if re.search(r"^\s*cp .*\.md\b", str(value), re.MULTILINE):
-                problems.append("a step copies Markdown of its own")
     return problems
 
 
@@ -356,6 +361,23 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             # WHEN its steps are judged. THEN the job is refused.
             with self.subTest(name):
                 self.assertNotEqual(docs_staging_problems(job), [])
+
+    def test_a_second_stager_or_a_markdown_copy_cannot_hide_from_the_step_reader(self) -> None:
+        # GIVEN a sound staging step beside a VM action whose script runs the stager again or copies
+        # Markdown, or beside a step whose folded block, which workflow_steps does not read, does so.
+        vm = "      - uses: vmactions/freebsd-vm@v1\n        with:\n          {key}: |\n            {command}\n"
+        folded = "      - run: >\n          {command}\n"
+        for command in (CI_DOCS_STEP, "cp README.md artifacts/"):
+            extras = {
+                "with.run": vm.format(key="run", command=command),
+                "with.prepare": vm.format(key="prepare", command=command),
+                "folded run": folded.format(command=command),
+                "folded with.run": vm.format(key="run", command=command).replace("run: |", "run: >"),
+            }
+            for name, extra in extras.items():
+                # WHEN the job is judged. THEN it is refused.
+                with self.subTest(where=name, command=command):
+                    self.assertNotEqual(docs_staging_problems(self.job() + extra), [])
 
     def test_a_stager_before_the_config_copy_or_beside_copied_markdown_is_refused(self) -> None:
         # GIVEN a job that stages the docs before the config is copied, and one that also copies Markdown.

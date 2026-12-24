@@ -8,6 +8,7 @@
 #include "../support/MasterKey.hpp"
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
+#include "../support/UmaskScope.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <sys/stat.h>
@@ -110,12 +111,11 @@ SCENARIO("A test secret file is its owner's alone before anything is written to 
         auto const path = merovingian::tests::unique_temporary_path("merovingian-owner-only", ".key");
         auto files = merovingian::tests::FilesRemovedByOwner{::getpid()};
         files.add(path);
-        auto const previous = ::umask(0022);
+        auto const mask = merovingian::tests::UmaskScope{0022};
 
         WHEN("the file is created, before its contents are written")
         {
             merovingian::tests::create_owner_only_file(path);
-            std::ignore = ::umask(previous);
 
             THEN("only its owner may open it, and it cannot be created again over the first")
             {
@@ -127,7 +127,6 @@ SCENARIO("A test secret file is its owner's alone before anything is written to 
         WHEN("the file is written")
         {
             merovingian::tests::write_owner_read_only_file(path, "secret");
-            std::ignore = ::umask(previous);
 
             THEN("it is read-only to its owner")
             {
