@@ -40,7 +40,7 @@ namespace hs = merovingian::homeserver;
 constexpr auto room = "!room:example.org";
 constexpr auto alice = "@alice:example.org";
 
-auto store_event(db::PersistentStore& store, std::string event_id, std::string json) -> db::PersistentEvent const&
+auto store_event(db::PersistentStore& store, std::string event_id, std::string json) -> db::EventTable::const_iterator
 {
     auto event = db::PersistentEvent{};
     event.event_id = event_id;
@@ -49,7 +49,7 @@ auto store_event(db::PersistentStore& store, std::string event_id, std::string j
     event.json = std::move(json);
     event.stream_ordering = store.events.size() + 1U;
     REQUIRE(store.events.insert(std::move(event)));
-    return *store.events.find(event_id);
+    return store.events.find(event_id);
 }
 
 // The stored JSON of a state event with `padding` bytes in its content.
@@ -105,7 +105,7 @@ SCENARIO("a state event written from a reference has the client form every other
         {
             std::ignore = store_event(store, "$old", state_json("m.room.topic", "", 1U));
             make_current(store, "m.room.topic", "", "$old");
-            auto const& event = store_event(store, "$new", state_json("m.room.topic", "", 2U));
+            auto const& event = *store_event(store, "$new", state_json("m.room.topic", "", 2U));
             make_current(store, "m.room.topic", "", "$new");
             auto refs = hs::StateEventRefs{};
             refs.add(store, event, "m.room.topic", "");
@@ -120,7 +120,7 @@ SCENARIO("a state event written from a reference has the client form every other
         }
         WHEN("it is the create event of a version 12 room, which names no room")
         {
-            auto const& event = store_event(
+            auto const& event = *store_event(
                 store, "$create", R"({"content":{"room_version":"12"},"state_key":"","type":"m.room.create"})");
             auto refs = hs::StateEventRefs{};
             refs.add(store, event, "m.room.create", "");
@@ -134,7 +134,7 @@ SCENARIO("a state event written from a reference has the client form every other
         }
         WHEN("its JSON names an event ID, as that of an old room version may")
         {
-            auto const& event = store_event(
+            auto const& event = *store_event(
                 store, "$own", R"({"content":{},"event_id":"$forged","state_key":"","type":"m.room.topic"})");
             auto refs = hs::StateEventRefs{};
             refs.add(store, event, "m.room.topic", "");
@@ -149,7 +149,7 @@ SCENARIO("a state event written from a reference has the client form every other
         WHEN("it is sticky")
         {
             store.test_sticky_clock_ms = 10'000;
-            auto const& event = store_event(store, "$sticky", state_json("org.example.sticky", "", 1U));
+            auto const& event = *store_event(store, "$sticky", state_json("org.example.sticky", "", 1U));
             REQUIRE(db::record_sticky_event(store, {"$sticky", room, alice, 10'000, 12'500}, {60U, 1000U}, 10'000)
                         .recorded);
             auto refs = hs::StateEventRefs{};
@@ -164,7 +164,7 @@ SCENARIO("a state event written from a reference has the client form every other
         }
         WHEN("it is redacted after it was chosen")
         {
-            auto const& event = store_event(store, "$topic", state_json("m.room.topic", "", 100U));
+            auto const& event = *store_event(store, "$topic", state_json("m.room.topic", "", 100U));
             auto refs = hs::StateEventRefs{};
             refs.add(store, event, "m.room.topic", "");
             redact(store, "$topic", "m.room.topic");
@@ -180,9 +180,9 @@ SCENARIO("a state event written from a reference has the client form every other
         WHEN("the JSON of one of three events is damaged")
         {
             auto refs = hs::StateEventRefs{};
-            refs.add(store, store_event(store, "$a", state_json("org.example.a", "", 1U)), "org.example.a", "");
-            refs.add(store, store_event(store, "$b", R"({"type":)"), "org.example.b", "");
-            refs.add(store, store_event(store, "$c", state_json("org.example.c", "", 1U)), "org.example.c", "");
+            refs.add(store, *store_event(store, "$a", state_json("org.example.a", "", 1U)), "org.example.a", "");
+            refs.add(store, *store_event(store, "$b", R"({"type":)"), "org.example.b", "");
+            refs.add(store, *store_event(store, "$c", state_json("org.example.c", "", 1U)), "org.example.c", "");
 
             THEN("the other two are written")
             {
@@ -206,7 +206,7 @@ SCENARIO("chosen state events are counted with their IDs as the JSON writes them
         auto const second = "$2" + std::string(250U, '\x01');
         std::ignore = store_event(store, first, state_json("m.room.topic", "", 1U));
         make_current(store, "m.room.topic", "", first);
-        auto const& event = store_event(store, second, state_json("m.room.topic", "", 1U));
+        auto const& event = *store_event(store, second, state_json("m.room.topic", "", 1U));
         make_current(store, "m.room.topic", "", second);
 
         WHEN("the second is chosen, counted and written")
@@ -239,7 +239,7 @@ SCENARIO("the text of chosen state events is copied a bounded batch at a time", 
             for (auto index = std::size_t{0U}; index < count; ++index)
             {
                 auto const key = std::to_string(padding) + "-" + std::to_string(index);
-                auto const& event = store_event(store, "$" + key, state_json("org.example.row", key, padding));
+                auto const& event = *store_event(store, "$" + key, state_json("org.example.row", key, padding));
                 stored_bytes += event.json.size() + event.event_id.size() + event.room_id.size();
                 refs.add(store, event, "org.example.row", key);
             }
