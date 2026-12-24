@@ -993,6 +993,7 @@ namespace
     // A copy of `value` in which every list named `events` lacks the entries the serialiser refuses, however deep the
     // list is; `omitted` is raised by their number. For an answer that response_text refused: one stored row
     // the serialiser cannot write must cost the reader that row, not the whole answer (ADR-0913).
+    // NOLINTNEXTLINE(misc-no-recursion): as deep as the answer that this server built.
     [[nodiscard]] auto without_unserialisable_events(canonicaljson::Value const& value,
                                                      std::size_t& omitted) -> canonicaljson::Value
     {
@@ -10362,6 +10363,7 @@ namespace
 
     // `display_name` is the device's name when it has one. A caller with many devices reads the names once
     // (`federation::DeviceDisplayNames`): this function never searches a device table.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): two IDs and a name, in the order of every key function.
     auto normalize_device_key_object_for_client(canonicaljson::Object& device_object, std::string_view user_id,
                                                 std::string_view device_id, std::string_view display_name) -> void
     {
@@ -13446,7 +13448,7 @@ namespace
     // The event JSON one search may parse to find its matches, beside `max_search_events_scanned` rows (ADR-0922). It
     // holds the default 10,000 rows at 1.6 KB each, more than ordinary messages need, and takes about 0.3 s to parse.
     // Without it, rows of 62 KB would make the same scan parse 600 MB.
-    constexpr std::size_t kSearchScanBytes = 16U * 1024U * 1024U;
+    constexpr std::size_t kSearchScanBytes = std::size_t{16U} * 1024U * 1024U;
 
     struct SearchMatch final
     {
@@ -16961,7 +16963,7 @@ namespace
     // The event JSON one page of GET /notifications may parse and hold: its events, and the thread parents its `read`
     // flags need (ADR-0923). A parsed event takes many times its JSON in memory until the answer is written, and a page
     // of 1,000 rows of 62 KB took more than 2 GiB. A page of 1,000 ordinary messages fits.
-    constexpr auto max_notifications_page_event_bytes = std::size_t{2U * 1024U * 1024U};
+    constexpr auto max_notifications_page_event_bytes = std::size_t{2U} * 1024U * 1024U;
 
     // The answer to a device display name over `ClientApiLimits::max_device_display_name_bytes` (F-05, ADR-0582).
     constexpr auto device_display_name_too_large_reason = std::string_view{"the device display name is too long"};
