@@ -1261,6 +1261,43 @@ SCENARIO("a request that needs a costly parse is answered 429 while others hold 
     }
 }
 
+SCENARIO("a PUT of key backup sessions with a body of the wrong form is the client's error",
+         "[integration][key-backup][e2ee]")
+{
+    GIVEN("alice, with a key backup")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        create_backup(runtime, token);
+
+        WHEN("she uploads for one room without the sessions object, or a session with a number no event may hold")
+        {
+            auto const put = [&](std::string const& path, std::string const& body) {
+                return call(runtime, token, "PUT", std::string{backup_path} + path + "?version=1", body);
+            };
+            auto const answers = std::vector{
+                put("/!r:x.org", "{}"),
+                put("/!r:x.org", R"({"sessions":[]})"),
+                put("/!r:x.org", R"({"sessions":{"s":{"k":1.5}}})"),
+                put("", R"({"rooms":{"!r:x.org":{"sessions":{"s":{"k":1.5}}}}})"),
+            };
+
+            THEN("each answer is 400 M_BAD_JSON, and nothing is stored")
+            {
+                for (auto const& answer : answers)
+                {
+                    CAPTURE(answer.body);
+                    CHECK(answer.status == 400U);
+                    CHECK(answer.body.find("M_BAD_JSON") != std::string::npos);
+                }
+                CHECK(sessions_held(runtime) == 0U);
+            }
+        }
+    }
+}
+
 // ADR-0910: one parse of a body can be refused and the next one succeed. A check that reads the body again must not
 // take that for a body within its limit.
 SCENARIO("a request over a limit is never served because its limit check found no memory",
