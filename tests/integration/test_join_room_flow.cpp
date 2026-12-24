@@ -4399,10 +4399,11 @@ public:
         : m_room_id{"!" + localpart + ":" + resident_server}
         , m_chain{resident_room_chain(m_room_id, std::string{"@creator:"} + resident_server,
                                       *merovingian::rooms::find_room_version_policy("10"))}
-        , m_tls_context{merovingian::homeserver::make_tls_server_context(fixture.certificate().certificate_file,
-                                                                         fixture.certificate().private_key_file)}
+        , m_tls_context{merovingian::tests::require_value(
+              merovingian::homeserver::make_tls_server_context(fixture.certificate().certificate_file,
+                                                               fixture.certificate().private_key_file)
+                  .context)}
     {
-        REQUIRE(m_tls_context.ok());
         REQUIRE(m_acceptor.bind("127.0.0.1", 0U).ok);
         fixture.started().runtime.test_forced_outbound_resolution[host] =
             merovingian::homeserver::TestOnlyForcedOutboundResolution{
@@ -4423,7 +4424,7 @@ public:
 
     auto serve(std::function<void(std::string const&)> const& before_send = {}) -> void
     {
-        run_resident_server(m_acceptor, *m_tls_context.context, m_make_join_response, m_send_join_response, m_requests,
+        run_resident_server(m_acceptor, m_tls_context, m_make_join_response, m_send_join_response, m_requests,
                             before_send);
     }
 
@@ -4442,7 +4443,7 @@ public:
         return m_chain;
     }
 
-    [[nodiscard]] auto tls_context() -> merovingian::homeserver::TlsServerContextResult&
+    [[nodiscard]] auto tls_context() -> merovingian::homeserver::TlsServerContext&
     {
         return m_tls_context;
     }
@@ -4470,7 +4471,7 @@ public:
 private:
     std::string m_room_id;
     ResidentRoomChain m_chain;
-    merovingian::homeserver::TlsServerContextResult m_tls_context;
+    merovingian::homeserver::TlsServerContext m_tls_context;
     merovingian::net::TcpAcceptor m_acceptor{};
     std::string m_make_join_response{};
     std::string m_send_join_response{};
@@ -5977,8 +5978,8 @@ SCENARIO("A call that was discovered without the cache confirms nothing in it",
             {
                 auto server = merovingian::tests::JoiningThreads{};
                 server.emplace_back([&] {
-                    run_resident_server(resident.acceptor(), *resident.tls_context().context,
-                                        resident.make_join_response(), {}, resident.requests(), {}, {}, 1);
+                    run_resident_server(resident.acceptor(), resident.tls_context(), resident.make_join_response(), {},
+                                        resident.requests(), {}, {}, 1);
                 });
                 auto const transaction = merovingian::federation::make_outbound_transaction(
                     resident_server, "GET", "/_matrix/federation/v1/version", runtime.config.server().server_name, "");
@@ -6063,8 +6064,8 @@ SCENARIO("Only a successful answer over main's own verified connection confirms 
                 if (!answer.worker || answer.trust == unverified)
                 {
                     server.emplace_back([&] {
-                        run_resident_server(resident.acceptor(), *resident.tls_context().context,
-                                            resident.make_join_response(), {}, resident.requests(), {}, {}, 1);
+                        run_resident_server(resident.acceptor(), resident.tls_context(), resident.make_join_response(),
+                                            {}, resident.requests(), {}, {}, 1);
                     });
                 }
                 auto const transaction = merovingian::federation::make_outbound_transaction(

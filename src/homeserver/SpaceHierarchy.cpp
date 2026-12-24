@@ -1137,12 +1137,13 @@ namespace
                     m_deadline.emplace(effective_client_outbound_deadline(
                         m_runtime, m_runtime.client_outbound_proxy_policy.directory_deadline_seconds));
                 }
-                if (m_deadline->expired())
+                auto const& deadline = *m_deadline;
+                if (deadline.expired())
                 {
                     return {RemoteStatus::postponed, {}};
                 }
                 ++m_requests;
-                auto asked = ask(server, room_id, *m_deadline);
+                auto asked = ask(server, room_id, deadline);
                 if (asked.no_memory)
                 {
                     return {RemoteStatus::refused, {}};
@@ -1155,7 +1156,7 @@ namespace
                 {
                     return {RemoteStatus::found, keep(server, std::move(*asked.answer))};
                 }
-                if (m_deadline->expired())
+                if (deadline.expired())
                 {
                     // The walk's time ended while this server was asked. That does not make the room absent, also when
                     // no other server is left to ask (ADR-0902).
