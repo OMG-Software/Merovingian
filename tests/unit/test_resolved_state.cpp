@@ -5,6 +5,7 @@
 // the state a `state_after` client is told, and the exact delta between two such positions, whatever made the state
 // change and in whatever order.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -196,14 +197,14 @@ SCENARIO("A key removed from the current state is put back as of an earlier posi
             THEN("the state as of 20 still holds the name, and the delta sends nothing it cannot express")
             {
                 auto const entries = sync::resolved_state_at(store, room_id, 20U);
-                REQUIRE(entries.has_value());
-                for (auto const& entry : *entries)
+                for (auto const& entry : merovingian::tests::require_value(entries))
                 {
                     // Every event is named with the key it is the value of, the one put back too.
                     REQUIRE(entry.event_type == (entry.event_id == "$name" ? "m.room.name" : "m.room.topic"));
                     REQUIRE(entry.state_key.empty());
                 }
-                REQUIRE(sorted(*state_at(store, room_id, 20U)) == std::vector<std::string>{"$name", "$topic"});
+                REQUIRE(sorted(merovingian::tests::require_value(state_at(store, room_id, 20U))) ==
+                        std::vector<std::string>{"$name", "$topic"});
                 REQUIRE(state_at(store, room_id, 21U) == std::vector<std::string>{"$topic"});
                 REQUIRE(state_changes(store, room_id, 20U, 21U) == std::vector<std::string>{});
             }

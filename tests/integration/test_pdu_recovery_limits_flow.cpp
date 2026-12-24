@@ -13,6 +13,7 @@
 #include "../support/FreeParseMemory.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/RemoteRoomFixture.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
@@ -104,22 +105,37 @@ class SendingServers final
 {
 public:
     // The PDU whose missing parent is served, as the body of its /get_missing_events answer.
-    std::map<std::string, std::string> parents{};
+    [[nodiscard]] auto parents() -> std::map<std::string, std::string>&
+    {
+        return m_parents;
+    }
+
     // The events that /event/{eventId} serves, by the ID as the URL has it.
-    std::map<std::string, std::string> events{};
+    [[nodiscard]] auto events() -> std::map<std::string, std::string>&
+    {
+        return m_events;
+    }
+
     // PDUs whose recovery does not end until release().
-    std::set<std::string> held{};
+    [[nodiscard]] auto held() -> std::set<std::string>&
+    {
+        return m_held;
+    }
+
     // PDUs whose server never answers: the fetch runs into its own timeout.
-    std::set<std::string> silent{};
+    [[nodiscard]] auto silent() -> std::set<std::string>&
+    {
+        return m_silent;
+    }
 
     [[nodiscard]] auto answer(http::OutboundRequest const& request) -> http::OutboundResult
     {
         constexpr auto single = std::string_view{"/_matrix/federation/v1/event/"};
         if (auto const start = request.url.find(single); start != std::string::npos)
         {
-            auto const event = events.find(request.url.substr(start + single.size()));
-            return event == events.end() ? http_answer(404U, R"({"errcode":"M_NOT_FOUND"})")
-                                         : http_answer(200U, R"({"pdus":[)" + event->second + "]}");
+            auto const event = m_events.find(request.url.substr(start + single.size()));
+            return event == m_events.end() ? http_answer(404U, R"({"errcode":"M_NOT_FOUND"})")
+                                           : http_answer(200U, R"({"pdus":[)" + event->second + "]}");
         }
         constexpr auto marker = std::string_view{R"("latest_events":[")"};
         auto const at = request.body.find(marker);
@@ -133,21 +149,21 @@ public:
             auto lock = std::unique_lock{m_mutex};
             m_asked.push_back(pdu);
             m_changed.notify_all();
-            if (held.contains(pdu))
+            if (m_held.contains(pdu))
             {
                 m_changed.wait(lock, [this] {
                     return m_released;
                 });
             }
         }
-        if (silent.contains(pdu))
+        if (m_silent.contains(pdu))
         {
             std::this_thread::sleep_for(std::chrono::seconds{request.total_timeout_seconds});
             return {false, {}, http::OutboundError::timeout, "no answer"};
         }
-        auto const parent = parents.find(pdu);
-        return parent == parents.end() ? http_answer(404U, R"({"errcode":"M_NOT_FOUND"})")
-                                       : http_answer(200U, R"({"events":[)" + parent->second + "]}");
+        auto const parent = m_parents.find(pdu);
+        return parent == m_parents.end() ? http_answer(404U, R"({"errcode":"M_NOT_FOUND"})")
+                                         : http_answer(200U, R"({"events":[)" + parent->second + "]}");
     }
 
     // The PDUs whose recovery was started, in order.
@@ -176,6 +192,10 @@ public:
     }
 
 private:
+    std::map<std::string, std::string> m_parents{};
+    std::map<std::string, std::string> m_events{};
+    std::set<std::string> m_held{};
+    std::set<std::string> m_silent{};
     mutable std::mutex m_mutex{};
     std::condition_variable m_changed{};
     std::vector<std::string> m_asked{};
@@ -210,19 +230,25 @@ class ScratchDirectory final
 public:
     ScratchDirectory()
     {
-        std::filesystem::create_directory(path);
+        std::filesystem::create_directory(m_path);
     }
     ~ScratchDirectory() noexcept
     {
         auto ignored = std::error_code{};
-        std::ignore = std::filesystem::remove_all(path, ignored);
+        std::ignore = std::filesystem::remove_all(m_path, ignored);
     }
     ScratchDirectory(ScratchDirectory const&) = delete;
     auto operator=(ScratchDirectory const&) -> ScratchDirectory& = delete;
     ScratchDirectory(ScratchDirectory&&) = delete;
     auto operator=(ScratchDirectory&&) -> ScratchDirectory& = delete;
 
-    std::filesystem::path path{tests::unique_temporary_path("merovingian-recovery-limits", "")};
+    [[nodiscard]] auto path() const -> std::filesystem::path const&
+    {
+        return m_path;
+    }
+
+private:
+    std::filesystem::path m_path{tests::unique_temporary_path("merovingian-recovery-limits", "")};
 };
 
 // A room with a joined remote member, and PDUs of that member with a gap. The server that carries a PDU
@@ -231,7 +257,7 @@ class LimitsFixture final
 {
 public:
     LimitsFixture()
-        : m_started{homeserver::start_runtime(config_with_sqlite(m_directory.path / "limits.sqlite3"))}
+        : m_started{homeserver::start_runtime(config_with_sqlite(m_directory.path() / "limits.sqlite3"))}
     {
         REQUIRE(m_started.started);
         homeserver::wire_federation_callbacks(runtime());
@@ -245,12 +271,12 @@ public:
                                                   events::matrix_base64_from_bytes(remote.signing_key.public_key_bytes),
                                                   remote.signing_key.valid_until_ts}));
         runtime().federation.remotes.push_back(remote);
-        seed_room_with_genesis_state_group(runtime(), room_id);
+        seed_room_with_genesis_state_group(runtime(), room_id());
         runtime().deferred_pdu_retry_wake = [this] {
-            ++retry_wakes;
+            ++m_retry_wakes;
         };
         runtime().test_worker_outbound_route = [this](http::OutboundRequest const& request) {
-            return servers.answer(request);
+            return m_servers.answer(request);
         };
     }
     LimitsFixture(LimitsFixture const&) = delete;
@@ -265,7 +291,7 @@ public:
     }
 
     // A PDU carried by `origin` whose parent no server has.
-    [[nodiscard]] auto unfillable(std::string const& origin, std::string const& room = room_id,
+    [[nodiscard]] auto unfillable(std::string const& origin, std::string const& room = room_id(),
                                   std::size_t body_bytes = 1U) -> InboundPduEnvelope
     {
         ++m_sequence;
@@ -276,9 +302,9 @@ public:
     // A PDU carried by `origin` with one missing parent, which `origin` serves.
     [[nodiscard]] auto fillable(std::string const& origin) -> InboundPduEnvelope
     {
-        auto const parent = message(origin, room_id, room_id + ":member", 1U);
-        auto pdu = message(origin, room_id, parent.event_id, 1U);
-        servers.parents[pdu.event_id] = parent.json;
+        auto const parent = message(origin, room_id(), room_id() + ":member", 1U);
+        auto pdu = message(origin, room_id(), parent.event_id, 1U);
+        m_servers.parents()[pdu.event_id] = parent.json;
         return pdu;
     }
 
@@ -288,11 +314,11 @@ public:
         auto parents = std::vector<std::string>{};
         for (auto number = std::size_t{0U}; number < count; ++number)
         {
-            auto const parent = message(origin, room_id, room_id + ":member", 1U);
-            servers.events["%24" + parent.event_id.substr(1U)] = parent.json;
+            auto const parent = message(origin, room_id(), room_id() + ":member", 1U);
+            m_servers.events()["%24" + parent.event_id.substr(1U)] = parent.json;
             parents.push_back(parent.event_id);
         }
-        return message(origin, room_id, parents, 1U);
+        return message(origin, room_id(), parents, 1U);
     }
 
     // As fillable, but the parent is signed with a key this server has never seen, of a server that does not answer
@@ -300,7 +326,7 @@ public:
     [[nodiscard]] auto fillable_with_silent_key(std::string const& origin) -> InboundPduEnvelope
     {
         auto pdu = fillable(origin);
-        auto& parent = servers.parents.at(pdu.event_id);
+        auto& parent = m_servers.parents().at(pdu.event_id);
         auto const at = parent.find(remote_key_id);
         REQUIRE(at != std::string::npos);
         // The key ID is not part of what is signed, so the event keeps its ID.
@@ -314,7 +340,7 @@ public:
         runtime().federation.remote_key_resolver =
             [this](std::string_view /*server*/,
                    std::string_view key_id) -> std::optional<federation::FederationRemoteRuntime> {
-            keys_asked.emplace_back(key_id);
+            m_keys_asked.emplace_back(key_id);
             std::this_thread::sleep_until(federation::RecoveryKeyScope::lookup_deadline().value_or(
                 std::chrono::steady_clock::now() + ordinary_key_timeout));
             return std::nullopt;
@@ -332,7 +358,7 @@ public:
         runtime().federation.remote_key_resolver =
             [this, genuine](std::string_view server,
                             std::string_view key_id) -> std::optional<federation::FederationRemoteRuntime> {
-            keys_asked.emplace_back(key_id);
+            m_keys_asked.emplace_back(key_id);
             auto const deadline = federation::RecoveryKeyScope::lookup_deadline();
             if (deadline.has_value() && *deadline < std::chrono::steady_clock::now() + ordinary_key_timeout)
             {
@@ -373,12 +399,29 @@ public:
         std::ignore = homeserver::retry_deferred_pdus(runtime(), homeserver::StopFlag{});
     }
 
-    inline static auto const room_id = std::string{"!recovery-limits:local.example.org"};
+    [[nodiscard]] static auto room_id() -> std::string const&
+    {
+        static auto const id = std::string{"!recovery-limits:local.example.org"};
+        return id;
+    }
+
     // What a lookup outside any recovery takes here when it is not answered.
     static constexpr auto ordinary_key_timeout = std::chrono::seconds{4};
-    SendingServers servers{};
-    std::size_t retry_wakes{0U};
-    std::vector<std::string> keys_asked{};
+
+    [[nodiscard]] auto servers() -> SendingServers&
+    {
+        return m_servers;
+    }
+
+    [[nodiscard]] auto retry_wakes() const -> std::size_t
+    {
+        return m_retry_wakes;
+    }
+
+    [[nodiscard]] auto keys_asked() -> std::vector<std::string>&
+    {
+        return m_keys_asked;
+    }
 
 private:
     [[nodiscard]] auto message(std::string const& origin, std::string const& room, std::string const& prev_event_id,
@@ -401,11 +444,14 @@ private:
             room, "m.room.message", std::nullopt, remote_member, std::move(content), prev_event_ids,
             {room + ":create", room + ":pl", room + ":member:bob"}, 9, static_cast<std::int64_t>(m_sequence));
         auto envelope = federation::parse_inbound_pdu_envelope(json, room_version);
-        REQUIRE(envelope.has_value());
-        envelope->origin = origin;
-        return *envelope;
+        auto kept = tests::require_value(std::move(envelope));
+        kept.origin = origin;
+        return kept;
     }
 
+    SendingServers m_servers{};
+    std::size_t m_retry_wakes{0U};
+    std::vector<std::string> m_keys_asked{};
     ScratchDirectory m_directory{};
     homeserver::RuntimeStartResult m_started;
     std::size_t m_sequence{0U};
@@ -489,13 +535,13 @@ SCENARIO("One origin has one recovery running and the others are not kept waitin
             more.push_back(fixture.unfillable(slow));
         }
         auto const other = fixture.fillable("other.example");
-        fixture.servers.held.insert(first.event_id);
+        fixture.servers().held().insert(first.event_id);
         auto threads = tests::JoiningThreads{};
-        auto const release = ReleaseOnExit{fixture.servers};
+        auto const release = ReleaseOnExit{fixture.servers()};
         threads.emplace_back([&] {
             std::ignore = fixture.ingest(first);
         });
-        REQUIRE(fixture.servers.wait_until_asked(1U));
+        REQUIRE(fixture.servers().wait_until_asked(1U));
 
         WHEN("more PDUs with a gap arrive from the same server")
         {
@@ -507,12 +553,12 @@ SCENARIO("One origin has one recovery running and the others are not kept waitin
 
             THEN("none starts a recovery, and each is retained for the retry job, which is woken")
             {
-                CHECK(fixture.servers.asked() == std::vector<std::string>{first.event_id});
+                CHECK(fixture.servers().asked() == std::vector<std::string>{first.event_id});
                 CHECK(std::ranges::count(statuses, PduIngestionStatus::deferred) == 5);
                 CHECK(std::ranges::all_of(more, [&](auto const& pdu) {
                     return fixture.retained(pdu.event_id).has_value();
                 }));
-                CHECK(fixture.retry_wakes == more.size());
+                CHECK(fixture.retry_wakes() == more.size());
             }
         }
 
@@ -529,7 +575,7 @@ SCENARIO("One origin has one recovery running and the others are not kept waitin
 
         WHEN("the server's recovery has ended and it sends another gap, this time one it fills")
         {
-            fixture.servers.release();
+            fixture.servers().release();
             threads.join();
             auto const later = fixture.fillable(slow);
 
@@ -548,24 +594,24 @@ SCENARIO("All origins together hold a fixed number of recoveries and the retry j
     {
         auto fixture = LimitsFixture{};
         REQUIRE(fixture.ingest(fixture.fillable("known.example")) == PduIngestionStatus::accepted);
-        auto const asked_before = fixture.servers.asked().size();
+        auto const asked_before = fixture.servers().asked().size();
         auto slow = std::vector<InboundPduEnvelope>{};
         for (auto number = 0; number < 4; ++number)
         {
             slow.push_back(fixture.unfillable("slow" + std::to_string(number) + ".example"));
-            fixture.servers.held.insert(slow.back().event_id);
+            fixture.servers().held().insert(slow.back().event_id);
         }
         auto const honest = fixture.fillable("honest.example");
         auto const known = fixture.fillable("known.example");
         auto threads = tests::JoiningThreads{};
-        auto const release = ReleaseOnExit{fixture.servers};
+        auto const release = ReleaseOnExit{fixture.servers()};
         for (auto const& pdu : slow)
         {
             threads.emplace_back([&fixture, &pdu] {
                 std::ignore = fixture.ingest(pdu);
             });
         }
-        REQUIRE(fixture.servers.wait_until_asked(asked_before + slow.size()));
+        REQUIRE(fixture.servers().wait_until_asked(asked_before + slow.size()));
 
         WHEN("the server that has answered before sends a PDU with a gap")
         {
@@ -582,9 +628,9 @@ SCENARIO("All origins together hold a fixed number of recoveries and the retry j
             THEN("no further recovery starts and the PDU is retained, not lost")
             {
                 CHECK(status == PduIngestionStatus::deferred);
-                CHECK(fixture.servers.asked().size() == asked_before + slow.size());
+                CHECK(fixture.servers().asked().size() == asked_before + slow.size());
                 CHECK(fixture.retained(honest.event_id).has_value());
-                CHECK(fixture.retry_wakes == 1U);
+                CHECK(fixture.retry_wakes() == 1U);
             }
 
             AND_WHEN("the retry job runs while the four are still held")
@@ -614,7 +660,7 @@ SCENARIO("The PDUs of one transaction share the time for one recovery", "[pdu_in
             for (auto count = 0; count < 4; ++count)
             {
                 pdus.push_back(fixture.unfillable(remote_server));
-                fixture.servers.silent.insert(pdus.back().event_id);
+                fixture.servers().silent().insert(pdus.back().event_id);
             }
 
             WHEN("the transaction is received")
@@ -627,7 +673,7 @@ SCENARIO("The PDUs of one transaction share the time for one recovery", "[pdu_in
                     INFO(response.body);
                     CHECK(response.status == 200U);
                     CHECK(response.body.find("error") == std::string::npos);
-                    CHECK(fixture.servers.asked() == std::vector<std::string>{pdus.front().event_id});
+                    CHECK(fixture.servers().asked() == std::vector<std::string>{pdus.front().event_id});
                     CHECK(std::ranges::all_of(pdus, [&](auto const& pdu) {
                         return fixture.retained(pdu.event_id).has_value();
                     }));
@@ -676,7 +722,7 @@ SCENARIO("A relayed PDU gets the recovery time its transaction has not used yet"
             THEN("main starts no recovery and retains the PDU")
             {
                 CHECK(result.status == PduIngestionStatus::deferred);
-                CHECK(fixture.servers.asked().empty());
+                CHECK(fixture.servers().asked().empty());
                 CHECK(fixture.retained(pdu.event_id).has_value());
             }
         }
@@ -719,17 +765,17 @@ SCENARIO("A retained PDU is retried although another origin's older rows would u
             hostile.push_back(pdu.event_id);
         }
         auto const honest = fixture.fillable("honest.example");
-        auto const parent = std::exchange(fixture.servers.parents[honest.event_id], "{}");
+        auto const parent = std::exchange(fixture.servers().parents()[honest.event_id], "{}");
         REQUIRE(fixture.ingest(honest) == PduIngestionStatus::deferred);
-        fixture.servers.parents[honest.event_id] = parent; // its server can answer from now on
-        fixture.servers.silent.insert(hostile.begin(), hostile.end());
+        fixture.servers().parents()[honest.event_id] = parent; // its server can answer from now on
+        fixture.servers().silent().insert(hostile.begin(), hostile.end());
         fixture.runtime().federation.config.backfill_timeout_seconds = 2U;
-        auto const asked_before = fixture.servers.asked().size();
+        auto const asked_before = fixture.servers().asked().size();
 
         WHEN("the retry job runs once")
         {
             fixture.retry();
-            auto const asked = fixture.servers.asked();
+            auto const asked = fixture.servers().asked();
 
             THEN("the other server's PDU is placed, and the silent server had the time of one recovery")
             {
@@ -763,10 +809,10 @@ SCENARIO("The origins of retained PDUs take turns, the one that waited longest f
                 origin_of[pdu.event_id] = origin;
             }
         }
-        auto const before = fixture.servers.asked().size();
+        auto const before = fixture.servers().asked().size();
         auto const origins_asked = [&] {
             auto origins = std::set<std::string>{};
-            auto const asked = fixture.servers.asked();
+            auto const asked = fixture.servers().asked();
             for (auto index = before; index < asked.size(); ++index)
             {
                 origins.insert(origin_of.at(asked[index]));
@@ -855,7 +901,7 @@ SCENARIO("A server that asks for the first time is served before one that has co
         WHEN("both have a PDU with a gap to be retried, and the costly server sends another")
         {
             fixture.retry();
-            auto const order = fixture.servers.asked();
+            auto const order = fixture.servers().asked();
             auto const another = fixture.ingest(fixture.unfillable("costly.example"));
 
             THEN("the unknown server comes first, and the costly one is asked in its turn only")
@@ -863,7 +909,7 @@ SCENARIO("A server that asks for the first time is served before one that has co
                 CHECK(order == std::vector<std::string>{unknown.event_id, costly.event_id});
                 CHECK(fixture.stored(unknown.event_id));
                 CHECK(another == PduIngestionStatus::deferred);
-                CHECK(fixture.servers.asked() == order);
+                CHECK(fixture.servers().asked() == order);
             }
         }
     }
@@ -892,7 +938,7 @@ SCENARIO("One sender cannot keep the others out of the retained PDUs of a room",
             {
                 CHECK(status == PduIngestionStatus::deferred);
                 CHECK(fixture.retained(other.event_id).has_value());
-                CHECK_FALSE(fixture.retained(rows.back().event_id).has_value());
+                CHECK(!fixture.retained(rows.back().event_id).has_value());
                 CHECK(fixture.retained(rows.front().event_id).has_value());
                 CHECK(fixture.runtime().database.persistent_store.deferred_pdus.size() ==
                       database::max_deferred_pdus_per_room);
@@ -981,14 +1027,15 @@ SCENARIO("A retained PDU stays with the server that sent it first",
 
             THEN("it is still asked of the first")
             {
-                CHECK(fixture.retained(pdu.event_id)->origin == "honest.example");
+                auto const row = tests::require_value(fixture.retained(pdu.event_id));
+                CHECK(row.origin == "honest.example");
             }
         }
 
         WHEN("the first server fails to answer, and then others send the PDU again")
         {
             auto const silent = fixture.unfillable("honest.example");
-            fixture.servers.silent.insert(silent.event_id);
+            fixture.servers().silent().insert(silent.event_id);
             REQUIRE(fixture.ingest(silent) == PduIngestionStatus::deferred);
             REQUIRE(homeserver::PduRecoveryLedger::process()
                         .view("honest.example", std::chrono::steady_clock::now())
@@ -997,7 +1044,8 @@ SCENARIO("A retained PDU stays with the server that sent it first",
             THEN("one that answers takes it over")
             {
                 send_again("other.example");
-                CHECK(fixture.retained(pdu.event_id)->origin == "other.example");
+                auto const row = tests::require_value(fixture.retained(pdu.event_id));
+                CHECK(row.origin == "other.example");
             }
         }
     }
@@ -1058,8 +1106,8 @@ SCENARIO("A server that does not answer for its keys costs the servers that deli
 
             THEN("the key server is waited for once, and the next gap of the honest server is filled at once")
             {
-                CHECK(fixture.keys_asked.size() == 1U);
-                CHECK_FALSE(standing().failed);
+                CHECK(fixture.keys_asked().size() == 1U);
+                CHECK(!standing().failed);
                 CHECK(standing().used < std::chrono::seconds{1});
                 CHECK(standing().standing == homeserver::PduRecoveryLedger::Standing::trusted);
                 CHECK(fixture.ingest(fixture.fillable(honest)) == PduIngestionStatus::accepted);
@@ -1067,10 +1115,10 @@ SCENARIO("A server that does not answer for its keys costs the servers that deli
 
             THEN("a lookup outside any recovery is made as before, also for a key the recovery could not wait for")
             {
-                auto const asked = fixture.keys_asked.front();
+                auto const asked = fixture.keys_asked().front();
                 std::ignore =
                     federation::resolve_verification_key(fixture.runtime().federation, {}, remote_server, asked);
-                CHECK(fixture.keys_asked == std::vector<std::string>{asked, asked});
+                CHECK(fixture.keys_asked() == std::vector<std::string>{asked, asked});
             }
         }
     }
@@ -1089,7 +1137,7 @@ SCENARIO("A server that does not answer for its keys costs the servers that deli
             {
                 auto const seen = homeserver::PduRecoveryLedger::process().view(own, std::chrono::steady_clock::now());
                 CHECK(seen.used >= std::chrono::milliseconds{2900});
-                CHECK_FALSE(seen.failed);
+                CHECK(!seen.failed);
             }
         }
     }
@@ -1105,7 +1153,7 @@ SCENARIO("The server of a PDU's own sender takes the retained PDU over, with all
         auto const other = std::string{"evil.example"};
         auto const pdu = fixture.fillable(author);
         std::ignore = fixture.unfillable(other); // makes it reachable
-        auto const parent = std::exchange(fixture.servers.parents[pdu.event_id], "{}");
+        auto const parent = std::exchange(fixture.servers().parents()[pdu.event_id], "{}");
         auto sent_by_other = pdu;
         sent_by_other.origin = other;
         REQUIRE(fixture.ingest(sent_by_other) == PduIngestionStatus::deferred);
@@ -1123,25 +1171,25 @@ SCENARIO("The server of a PDU's own sender takes the retained PDU over, with all
                 fixture.runtime().deferred_pdu_next_attempt.clear();
                 fixture.retry();
             }
-            auto const before = fixture.retained(pdu.event_id);
-            REQUIRE(before.has_value());
-            REQUIRE(before->attempts == 9U);
+            auto const before = tests::require_value(fixture.retained(pdu.event_id));
+            REQUIRE(before.attempts == 9U);
             send_while_busy(pdu);
             auto const taken_over = fixture.retained(pdu.event_id);
 
             THEN("it is asked of that server, with all its attempts and the time it was first received")
             {
-                REQUIRE(taken_over.has_value());
-                CHECK(taken_over->origin == author);
-                CHECK(taken_over->attempts == 0U);
-                CHECK(taken_over->received_at_ms == before->received_at_ms);
+                auto const& row = tests::require_value(taken_over);
+                CHECK(row.origin == author);
+                CHECK(row.attempts == 0U);
+                CHECK(row.received_at_ms == before.received_at_ms);
             }
 
             THEN("the other server cannot take it back, and it is placed")
             {
                 send_while_busy(sent_by_other);
-                CHECK(fixture.retained(pdu.event_id)->origin == author);
-                fixture.servers.parents[pdu.event_id] = parent;
+                auto const row = tests::require_value(fixture.retained(pdu.event_id));
+                CHECK(row.origin == author);
+                fixture.servers().parents()[pdu.event_id] = parent;
                 fixture.retry();
                 CHECK(fixture.stored(pdu.event_id));
             }
@@ -1149,24 +1197,25 @@ SCENARIO("The server of a PDU's own sender takes the retained PDU over, with all
 
         WHEN("the author's server sends it while the other one is being asked")
         {
-            fixture.servers.held.insert(pdu.event_id);
+            fixture.servers().held().insert(pdu.event_id);
             fixture.runtime().deferred_pdu_next_attempt.clear();
-            auto const asked = fixture.servers.asked().size();
+            auto const asked = fixture.servers().asked().size();
             auto threads = tests::JoiningThreads{};
-            auto const release = ReleaseOnExit{fixture.servers};
+            auto const release = ReleaseOnExit{fixture.servers()};
             threads.emplace_back([&fixture] {
                 fixture.retry();
             });
-            REQUIRE(fixture.servers.wait_until_asked(asked + 1U));
+            REQUIRE(fixture.servers().wait_until_asked(asked + 1U));
             send_while_busy(pdu);
-            fixture.servers.release();
+            fixture.servers().release();
             threads.join();
 
             THEN("the author's server is asked at once, and only that is one of its attempts")
             {
-                CHECK(fixture.servers.asked().size() == asked + 2U);
-                CHECK(fixture.retained(pdu.event_id)->origin == author);
-                CHECK(fixture.retained(pdu.event_id)->attempts == 1U);
+                CHECK(fixture.servers().asked().size() == asked + 2U);
+                auto const row = tests::require_value(fixture.retained(pdu.event_id));
+                CHECK(row.origin == author);
+                CHECK(row.attempts == 1U);
             }
         }
     }
@@ -1180,9 +1229,9 @@ SCENARIO("Every name and port of one domain shares one recovery and its time, bu
         auto fixture = LimitsFixture{};
         fixture.runtime().federation.config.backfill_timeout_seconds = 2U;
         auto const silent = fixture.unfillable("evil.example:9001");
-        fixture.servers.silent.insert(silent.event_id);
+        fixture.servers().silent().insert(silent.event_id);
         REQUIRE(fixture.ingest(silent) == PduIngestionStatus::deferred);
-        REQUIRE(fixture.servers.asked().size() == 1U);
+        REQUIRE(fixture.servers().asked().size() == 1U);
 
         WHEN("other names of its domain send a PDU with a gap, and the retry job runs")
         {
@@ -1194,8 +1243,9 @@ SCENARIO("Every name and port of one domain shares one recovery and its time, bu
             {
                 CHECK(renamed == PduIngestionStatus::deferred);
                 CHECK(below == PduIngestionStatus::deferred);
-                CHECK(fixture.servers.asked().size() == 3U);
-                CHECK(fixture.retained(silent.event_id)->attempts == 0U);
+                CHECK(fixture.servers().asked().size() == 3U);
+                auto const row = tests::require_value(fixture.retained(silent.event_id));
+                CHECK(row.attempts == 0U);
                 auto const& rows = fixture.runtime().database.persistent_store.deferred_pdus;
                 CHECK(std::ranges::count(rows, std::uint32_t{1U}, &database::PersistentDeferredPdu::attempts) == 2);
             }
@@ -1204,18 +1254,18 @@ SCENARIO("Every name and port of one domain shares one recovery and its time, bu
         WHEN("what one of its retained PDUs missed arrives from elsewhere, and the retry job runs")
         {
             auto const waiting = fixture.fillable("evil.example:9001");
-            auto const parent_json = fixture.servers.parents.at(waiting.event_id);
+            auto const parent_json = fixture.servers().parents().at(waiting.event_id);
             REQUIRE(fixture.ingest(waiting) == PduIngestionStatus::deferred);
             auto parent = federation::parse_inbound_pdu_envelope(parent_json, room_version);
-            REQUIRE(parent.has_value());
-            parent->origin = "other.example";
-            REQUIRE(fixture.ingest(*parent) == PduIngestionStatus::accepted);
+            auto elsewhere = tests::require_value(std::move(parent));
+            elsewhere.origin = "other.example";
+            REQUIRE(fixture.ingest(elsewhere) == PduIngestionStatus::accepted);
             fixture.retry();
 
             THEN("the PDU is placed although its server may not be asked now")
             {
                 CHECK(fixture.stored(waiting.event_id));
-                CHECK(fixture.servers.asked().size() == 1U);
+                CHECK(fixture.servers().asked().size() == 1U);
             }
         }
     }
@@ -1269,7 +1319,7 @@ SCENARIO("A silent server does not keep the others that share its account from b
         auto fixture = LimitsFixture{};
         fixture.runtime().federation.config.backfill_timeout_seconds = 1U;
         auto const silent = fixture.unfillable("silent.com.es");
-        fixture.servers.silent.insert(silent.event_id);
+        fixture.servers().silent().insert(silent.event_id);
         REQUIRE(fixture.ingest(silent) == PduIngestionStatus::deferred);
         auto pdus = std::vector<InboundPduEnvelope>{};
         for (auto const* origin : {"a.com.es", "b.com.es", "c.com.es"})
@@ -1287,8 +1337,8 @@ SCENARIO("A silent server does not keep the others that share its account from b
                 CHECK(std::ranges::all_of(pdus, [&fixture](InboundPduEnvelope const& pdu) {
                     return fixture.stored(pdu.event_id);
                 }));
-                REQUIRE(fixture.retained(silent.event_id).has_value());
-                CHECK(fixture.retained(silent.event_id)->attempts == 0U);
+                auto const row = tests::require_value(fixture.retained(silent.event_id));
+                CHECK(row.attempts == 0U);
             }
         }
     }
@@ -1306,19 +1356,19 @@ SCENARIO("A silent server does not keep the others that share its account from b
         for (auto number = 0; number < 5; ++number)
         {
             auto const pdu = fixture.unfillable("silent" + std::to_string(number) + ".com.es");
-            fixture.servers.silent.insert(pdu.event_id);
+            fixture.servers().silent().insert(pdu.event_id);
             send_without_time(pdu);
         }
         auto const known = fixture.fillable("a.com.es");
         auto const first_time = fixture.fillable("b.com.es");
         send_without_time(known);
         send_without_time(first_time);
-        auto const before = fixture.servers.asked().size();
+        auto const before = fixture.servers().asked().size();
 
         WHEN("the retry job runs once")
         {
             fixture.retry();
-            auto const asked = fixture.servers.asked();
+            auto const asked = fixture.servers().asked();
 
             THEN("the one that has answered is asked first, and the one that never has right after the older ones")
             {
@@ -1344,8 +1394,8 @@ SCENARIO("A silent server does not keep the others that share its account from b
 
             THEN("the one that has answered is still asked first")
             {
-                REQUIRE(fixture.servers.asked().size() > before);
-                CHECK(fixture.servers.asked()[before] == known.event_id);
+                REQUIRE(fixture.servers().asked().size() > before);
+                CHECK(fixture.servers().asked()[before] == known.event_id);
             }
         }
 
@@ -1366,8 +1416,8 @@ SCENARIO("A silent server does not keep the others that share its account from b
 
             THEN("the neighbour goes before it, so that it is asked at some time")
             {
-                REQUIRE(fixture.servers.asked().size() > before);
-                CHECK(fixture.servers.asked()[before] == first_time.event_id);
+                REQUIRE(fixture.servers().asked().size() > before);
+                CHECK(fixture.servers().asked()[before] == first_time.event_id);
             }
         }
 
@@ -1381,8 +1431,8 @@ SCENARIO("A silent server does not keep the others that share its account from b
 
             THEN("the one that has answered is asked first, however long the other has waited")
             {
-                REQUIRE(fixture.servers.asked().size() > before);
-                CHECK(fixture.servers.asked()[before] == known.event_id);
+                REQUIRE(fixture.servers().asked().size() > before);
+                CHECK(fixture.servers().asked()[before] == known.event_id);
             }
         }
 
@@ -1433,7 +1483,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
         WHEN("a PDU arrives whose history needs a new key of it, and the queued lookups are made")
         {
             REQUIRE(fixture.ingest(pdu) == PduIngestionStatus::deferred);
-            REQUIRE(fixture.keys_asked.size() == 1U);
+            REQUIRE(fixture.keys_asked().size() == 1U);
             auto wakes = 0;
             fixture.runtime().deferred_pdu_retry_wake = [&wakes] {
                 ++wakes;
@@ -1446,7 +1496,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
             {
                 CHECK(wakes == 1);
                 CHECK(fixture.stored(pdu.event_id));
-                CHECK(fixture.keys_asked.size() == 2U);
+                CHECK(fixture.keys_asked().size() == 2U);
                 CHECK(federation::RecoveryKeyQueue::process().size() == 0U);
             }
         }
@@ -1468,7 +1518,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
             THEN("a server whose key is stored is asked all the same")
             {
                 CHECK(status == PduIngestionStatus::deferred);
-                CHECK(fixture.keys_asked.size() == 1U);
+                CHECK(fixture.keys_asked().size() == 1U);
             }
         }
 
@@ -1488,7 +1538,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
 
             THEN("no lookup starts after the one that was running")
             {
-                CHECK(fixture.keys_asked.size() == 1U);
+                CHECK(fixture.keys_asked().size() == 1U);
                 CHECK(federation::RecoveryKeyQueue::process().size() == 1U);
             }
         }
@@ -1510,13 +1560,13 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
                 REQUIRE(fixture.ingest(fixture.fillable_with_silent_key("honest.example")) ==
                         PduIngestionStatus::deferred);
             }
-            CHECK(fixture.keys_asked.empty());
+            CHECK(fixture.keys_asked().empty());
             servers.answered(remote_server, std::chrono::steady_clock::now());
             REQUIRE(fixture.ingest(fixture.fillable_with_silent_key("honest.example")) == PduIngestionStatus::deferred);
 
             THEN("the refused lookups have used nothing of that budget")
             {
-                CHECK(fixture.keys_asked.size() == 1U);
+                CHECK(fixture.keys_asked().size() == 1U);
             }
         }
     }
@@ -1532,7 +1582,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
             REQUIRE(fixture.ingest(fixture.fillable_with_silent_key("honest.example")) == PduIngestionStatus::deferred);
             REQUIRE(queue.size() == 1U);
             fixture.runtime().federation.remote_key_resolver = [&fixture](std::string_view, std::string_view key_id) {
-                fixture.keys_asked.emplace_back(key_id);
+                fixture.keys_asked().emplace_back(key_id);
                 return std::optional<federation::FederationRemoteRuntime>{};
             };
             std::ignore = homeserver::look_up_waiting_keys(fixture.runtime(), homeserver::StopFlag{});
@@ -1540,7 +1590,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
 
             THEN("it was asked once more, and is not queued again in its pause")
             {
-                CHECK(fixture.keys_asked.size() == 2U);
+                CHECK(fixture.keys_asked().size() == 2U);
                 CHECK(queue.size() == 0U);
             }
         }
@@ -1609,7 +1659,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
         auto fixture = LimitsFixture{};
         fixture.runtime().federation.config.key_resolution_per_ip_rate = {1U, 60U};
         fixture.runtime().federation.remote_key_resolver = [&fixture](std::string_view, std::string_view key_id) {
-            fixture.keys_asked.emplace_back(key_id);
+            fixture.keys_asked().emplace_back(key_id);
             return std::optional<federation::FederationRemoteRuntime>{};
         };
         std::ignore = federation::resolve_verification_key(fixture.runtime().federation, {}, "a.example", "ed25519:a");
@@ -1624,7 +1674,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
 
             THEN("it is made: the queue has a budget of its own")
             {
-                CHECK(fixture.keys_asked == std::vector<std::string>{"ed25519:a", "ed25519:c"});
+                CHECK(fixture.keys_asked() == std::vector<std::string>{"ed25519:a", "ed25519:c"});
             }
         }
     }
@@ -1644,7 +1694,7 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
             THEN("a name queued after that wakes no thread of it")
             {
                 CHECK(while_running);
-                CHECK_FALSE(queue.has_wake());
+                CHECK(!queue.has_wake());
             }
         }
     }
@@ -1663,7 +1713,7 @@ SCENARIO("One domain that delivers events of ever new names leaves room for the 
             [&fixture, genuine,
              has_keys](std::string_view server,
                        std::string_view key_id) -> std::optional<federation::FederationRemoteRuntime> {
-            fixture.keys_asked.emplace_back(key_id);
+            fixture.keys_asked().emplace_back(key_id);
             auto found = *has_keys ? genuine(server, remote_key_id) : std::nullopt;
             if (found.has_value())
             {
@@ -1683,7 +1733,7 @@ SCENARIO("One domain that delivers events of ever new names leaves room for the 
         };
         // Its parent is held back until the budget is used.
         auto const waiting = fixture.fillable_with_silent_key("m0.evil.example");
-        auto const parent = std::exchange(fixture.servers.parents[waiting.event_id], "{}");
+        auto const parent = std::exchange(fixture.servers().parents()[waiting.event_id], "{}");
         REQUIRE(fixture.ingest(waiting) == PduIngestionStatus::deferred);
         // Nobody else asks yet, so the domain has the whole budget.
         REQUIRE(send_new_names(5) ==
@@ -1711,30 +1761,30 @@ SCENARIO("One domain that delivers events of ever new names leaves room for the 
                                       std::pair{PduIngestionStatus::main_overloaded, 3}
                 });
                 CHECK(in_the_next == PduIngestionStatus::accepted);
-                CHECK(fixture.keys_asked.size() == 7U);
+                CHECK(fixture.keys_asked().size() == 7U);
             }
         }
 
         WHEN("a retained PDU of the first domain is retried")
         {
-            fixture.servers.parents[waiting.event_id] = parent;
+            fixture.servers().parents()[waiting.event_id] = parent;
             fixture.runtime().deferred_pdu_next_attempt.clear();
             auto& rows = fixture.runtime().database.persistent_store.deferred_pdus;
             auto const row = std::ranges::find(rows, waiting.event_id, &database::PersistentDeferredPdu::event_id);
             REQUIRE(row != rows.end());
             row->received_at_ms -= std::chrono::milliseconds{std::chrono::minutes{10}}.count();
-            auto const before = fixture.servers.asked().size();
+            auto const before = fixture.servers().asked().size();
             fixture.retry();
             auto const now = std::chrono::steady_clock::now();
 
             THEN("the refusal is not one of its attempts, and it waits as long again as it has been kept")
             {
-                auto const asked = fixture.servers.asked();
+                auto const asked = fixture.servers().asked();
                 CHECK(std::ranges::count(asked.begin() + static_cast<std::ptrdiff_t>(before), asked.end(),
                                          waiting.event_id) == 1);
-                CHECK(fixture.keys_asked.size() == 4U);
-                REQUIRE(fixture.retained(waiting.event_id).has_value());
-                CHECK(fixture.retained(waiting.event_id)->attempts == 0U);
+                CHECK(fixture.keys_asked().size() == 4U);
+                auto const kept = tests::require_value(fixture.retained(waiting.event_id));
+                CHECK(kept.attempts == 0U);
                 auto const next = fixture.runtime().deferred_pdu_next_attempt.at(waiting.event_id);
                 CHECK(next > now + std::chrono::minutes{9});
                 CHECK(next < now + std::chrono::minutes{11});
@@ -1749,7 +1799,7 @@ SCENARIO("Silent servers hold up only their own retries", "[pdu_ingestion][pdu_r
     {
         auto fixture = LimitsFixture{};
         auto const honest = fixture.fillable("honest.example");
-        auto const parent = std::exchange(fixture.servers.parents[honest.event_id], "{}");
+        auto const parent = std::exchange(fixture.servers().parents()[honest.event_id], "{}");
         auto held = std::vector<std::string>{};
         for (auto number = 0; number < 5; ++number)
         {
@@ -1761,16 +1811,16 @@ SCENARIO("Silent servers hold up only their own retries", "[pdu_ingestion][pdu_r
             held.push_back(pdu.event_id);
         }
         REQUIRE(fixture.ingest(honest) == PduIngestionStatus::deferred);
-        fixture.servers.parents[honest.event_id] = parent;
-        fixture.servers.held.insert(held.begin(), held.end());
-        auto const asked_before = fixture.servers.asked().size();
+        fixture.servers().parents()[honest.event_id] = parent;
+        fixture.servers().held().insert(held.begin(), held.end());
+        auto const asked_before = fixture.servers().asked().size();
         auto job = homeserver::DeferredPduRetryJob{fixture.runtime()};
-        auto const release = ReleaseOnExit{fixture.servers};
+        auto const release = ReleaseOnExit{fixture.servers()};
 
         WHEN("the retry job runs")
         {
             REQUIRE(job.start());
-            REQUIRE(fixture.servers.wait_until_asked(asked_before + 3U));
+            REQUIRE(fixture.servers().wait_until_asked(asked_before + 3U));
 
             THEN("the PDU of the server that answers is placed while the others are still held")
             {
@@ -1778,7 +1828,7 @@ SCENARIO("Silent servers hold up only their own retries", "[pdu_ingestion][pdu_r
                     auto const guard = homeserver::RuntimeLock{fixture.runtime().mutex};
                     return fixture.stored(honest.event_id);
                 }));
-                CHECK(fixture.servers.asked().size() == asked_before + 3U); // it and two silent ones
+                CHECK(fixture.servers().asked().size() == asked_before + 3U); // it and two silent ones
             }
         }
     }
@@ -1791,10 +1841,10 @@ SCENARIO("A retry whose answer this server has no memory to read is not an attem
     {
         auto fixture = LimitsFixture{};
         auto const pdu = fixture.fillable("honest.example");
-        auto const parent = std::exchange(fixture.servers.parents[pdu.event_id], "{}");
+        auto const parent = std::exchange(fixture.servers().parents()[pdu.event_id], "{}");
         REQUIRE(fixture.ingest(pdu) == PduIngestionStatus::deferred);
         // The body becomes {"events":[<parent>],"pad":["xxx..."]}.
-        fixture.servers.parents[pdu.event_id] =
+        fixture.servers().parents()[pdu.event_id] =
             parent + R"(],"pad":[")" + std::string(std::size_t{6U} * 1024U * 1024U, 'x') + "\"";
         fixture.runtime().deferred_pdu_next_attempt.clear();
         auto others = std::optional<core::ParseMemoryPermit>{};
@@ -1810,8 +1860,8 @@ SCENARIO("A retry whose answer this server has no memory to read is not an attem
 
             THEN("the first try costs it no attempt, and the second places it")
             {
-                REQUIRE(refused.has_value());
-                CHECK(refused->attempts == 0U);
+                auto const& row = tests::require_value(refused);
+                CHECK(row.attempts == 0U);
                 CHECK(fixture.stored(pdu.event_id));
             }
         }

@@ -1,16 +1,17 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../FederationSigningTestSupport.hpp"
-#include "../support/ScopedThreadJoin.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
+#include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
@@ -26,22 +27,22 @@
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/events/EventSigner.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
-#include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
+#include "merovingian/federation/PduIngestionStatus.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/OutboundSlotShare.hpp"
+#include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
-#include "merovingian/homeserver/AuthService.hpp"
-#include "merovingian/homeserver/LocalHttpRouter.hpp"
-#include "merovingian/homeserver/RoomService.hpp"
-#include "merovingian/homeserver/StateBookkeeping.hpp"
-#include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -420,8 +421,7 @@ SCENARIO("A local user who meets a condition joins through another resident when
             {
                 auto slots = merovingian::homeserver::admit_membership_exchange(
                     runtime, "198.51.100." + std::to_string(index), carol_reg.value);
-                REQUIRE(slots.has_value());
-                held.push_back(std::move(*slots));
+                held.push_back(merovingian::tests::require_value(std::move(slots)));
             }
             auto const result =
                 merovingian::homeserver::join_room(runtime, carol_login.value, std::string{restricted_room},

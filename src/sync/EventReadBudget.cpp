@@ -31,6 +31,7 @@ EventReadBudget::EventReadBudget() noexcept
     m_per_room = true;
 }
 
+// NOLINTNEXTLINE(bugprone-easily-swappable-parameters): three limits, each named by the constant its caller passes.
 EventReadBudget::EventReadBudget(std::size_t bytes, std::size_t rows, std::size_t kept_bytes) noexcept
     : m_per_room{false}
     , m_pool_left{bytes}

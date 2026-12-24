@@ -440,7 +440,7 @@ SCENARIO("the memory of a large document goes back after the runtime mutex is re
 
         WHEN("it is parsed twice under a mutex that is held twice")
         {
-            auto returns_while_held = before;
+            auto returns_while_held = std::uint64_t{0U};
             auto held_after_two = std::uint64_t{0U};
             {
                 auto const outer = RuntimeLock{mutex};
@@ -465,7 +465,7 @@ SCENARIO("the memory of a large document goes back after the runtime mutex is re
 
         WHEN("the mutex is released around slow work after the parse")
         {
-            auto returns_while_released = before;
+            auto returns_while_released = std::uint64_t{0U};
             {
                 auto lock = RuntimeLock{mutex};
                 parse_and_free();

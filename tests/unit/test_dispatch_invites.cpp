@@ -234,25 +234,38 @@ private:
 };
 
 // A worker with a durable queue whose every destination fails discovery, on a clock the test moves.
-struct SilentNetwork final
+class SilentNetwork final
 {
-    database::PersistentStoreOpenResult opened{database::open_persistent_store()};
-    merovingian::http::OutboundClient client{};
-    std::uint64_t now{start_ms};
-
+public:
     [[nodiscard]] auto worker(std::size_t depth = 64U) -> federation::DispatchWorker
     {
         auto config = worker_config();
         config.max_queue_depth = depth;
         return federation::DispatchWorker{std::move(config),
-                                          client,
+                                          m_client,
                                           {},
                                           [this] {
-                                              return now;
+                                              return m_now;
                                           },
                                           {},
-                                          &opened.store};
+                                          &m_opened.store};
     }
+
+    [[nodiscard]] auto opened() -> database::PersistentStoreOpenResult&
+    {
+        return m_opened;
+    }
+
+    // The clock of the worker, which the test moves.
+    [[nodiscard]] auto now() -> std::uint64_t&
+    {
+        return m_now;
+    }
+
+private:
+    database::PersistentStoreOpenResult m_opened{database::open_persistent_store()};
+    merovingian::http::OutboundClient m_client{};
+    std::uint64_t m_now{start_ms};
 };
 
 [[nodiscard]] auto has_row(database::PersistentStore const& store, std::string_view id) -> bool
@@ -491,7 +504,7 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
         {
             REQUIRE(worker.enqueue(sending("s" + std::to_string(index), std::string{peer})));
         }
-        REQUIRE(has_row(network.opened.store, "invite"));
+        REQUIRE(has_row(network.opened().store, "invite"));
 
         WHEN("the withdrawal is refused for want of a place")
         {
@@ -500,8 +513,8 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
 
             THEN("the invite is dropped all the same")
             {
-                REQUIRE_FALSE(accepted);
-                REQUIRE_FALSE(has_row(network.opened.store, "invite"));
+                REQUIRE(!accepted);
+                REQUIRE(!has_row(network.opened().store, "invite"));
                 REQUIRE(worker.summary().pending == 16U);
             }
         }
@@ -513,7 +526,7 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
         auto worker = network.worker();
         REQUIRE(worker.enqueue(invite("invite", std::string{peer}, "@bob:peer.example.org")));
         REQUIRE(worker.run_once());
-        database::force_next_persist_failures(network.opened.store, 1U);
+        database::force_next_persist_failures(network.opened().store, 1U);
 
         WHEN("the withdrawal cannot be stored")
         {
@@ -522,8 +535,8 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
 
             THEN("the invite is dropped all the same")
             {
-                REQUIRE_FALSE(accepted);
-                REQUIRE_FALSE(has_row(network.opened.store, "invite"));
+                REQUIRE(!accepted);
+                REQUIRE(!has_row(network.opened().store, "invite"));
                 REQUIRE(worker.summary().pending == 0U);
             }
         }
@@ -532,7 +545,7 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
     GIVEN("a server that answered before, with a failed invite and its withdrawal queued last, and 32 invented names")
     {
         auto network = SilentNetwork{};
-        REQUIRE(database::store_federation_destination(network.opened.store,
+        REQUIRE(database::store_federation_destination(network.opened().store,
                                                        {std::string{peer}, "ok", 0U, start_ms - 1U, 0U}));
         auto worker = network.worker();
         REQUIRE(worker.replay_pending() == 0U);
@@ -555,9 +568,9 @@ SCENARIO("A withdrawal and the invite it withdraws leave the queue together",
 
             THEN("the invite went with the withdrawal")
             {
-                REQUIRE_FALSE(has_row(network.opened.store, "kick"));
-                REQUIRE_FALSE(has_row(network.opened.store, "invite"));
-                REQUIRE(has_row(network.opened.store, "s0"));
+                REQUIRE(!has_row(network.opened().store, "kick"));
+                REQUIRE(!has_row(network.opened().store, "invite"));
+                REQUIRE(has_row(network.opened().store, "s0"));
             }
         }
     }
@@ -569,7 +582,7 @@ SCENARIO("An invite waits only for the transactions that are older than it",
     GIVEN("after a restart, invites for two servers that fill the unproven share, each with a later transaction")
     {
         auto network = SilentNetwork{};
-        auto& store = network.opened.store;
+        auto& store = network.opened().store;
         auto stamp = start_ms - 1000U;
         auto const servers = std::vector<std::string>{"one.example", "two.example"};
         for (auto const& server : servers)
@@ -665,7 +678,7 @@ SCENARIO("An invite whose retry cannot be stored can still be withdrawn",
             THEN("the invite is not sent after it")
             {
                 REQUIRE(pending == 1U);
-                REQUIRE_FALSE(has_row(scripted.store(), "first"));
+                REQUIRE(!has_row(scripted.store(), "first"));
                 REQUIRE(scripted.received() == std::vector<std::string>{"kick"});
             }
         }
@@ -679,7 +692,7 @@ SCENARIO("What a withdrawal costs does not grow with the invites of its server",
          "[federation][dispatch-worker][dispatch-invite][security]")
 {
     auto const add_invites = [](SilentNetwork& network, federation::DispatchWorker& worker, std::size_t count) {
-        REQUIRE(database::store_federation_destination(network.opened.store,
+        REQUIRE(database::store_federation_destination(network.opened().store,
                                                        {std::string{peer}, "backoff", start_ms + 1U, 1U, 1U}));
         REQUIRE(worker.replay_pending() == 0U);
         // As large as an invite to a big room: its state is most of the body.
@@ -695,7 +708,8 @@ SCENARIO("What a withdrawal costs does not grow with the invites of its server",
             auto const place = transaction.body.find("[]");
             REQUIRE(place != std::string::npos);
             transaction.body.insert(place + 1U, state);
-            REQUIRE(worker.enqueue(std::move(transaction)));
+            auto const queued = worker.enqueue(std::move(transaction));
+            REQUIRE(queued);
         }
     };
     auto const kick = [](std::size_t index) {
@@ -710,7 +724,7 @@ SCENARIO("What a withdrawal costs does not grow with the invites of its server",
 
     GIVEN("servers with 32 and with 256 large invites, and as many withdrawals of others as they may have queued")
     {
-        auto const without_fill = tests::WithoutAllocationFill{};
+        auto const without_fill = merovingian::tests::WithoutAllocationFill{};
         auto refused = std::map<std::size_t, double>{
             {32U,  1e9},
             {256U, 1e9}
@@ -734,10 +748,11 @@ SCENARIO("What a withdrawal costs does not grow with the invites of its server",
                     {
                         auto more = kick(1000U + index);
                         refused[count] = std::min(refused[count], time_of([&worker, &more] {
-                                                      REQUIRE_FALSE(worker.enqueue(std::move(more)));
+                                                      auto const queued = worker.enqueue(std::move(more));
+                                                      REQUIRE(!queued);
                                                   }));
                     }
-                    network.now += 25U * 60U * 60U * 1000U;
+                    network.now() += std::uint64_t{25U} * 60U * 60U * 1000U;
                     swept[count] = std::min(swept[count], time_of([&worker] {
                                                 std::ignore = worker.run_once();
                                             }));
@@ -800,7 +815,7 @@ SCENARIO("Invites hold at most the share of the destinations that do not answer"
                  "and the other half takes transactions")
             {
                 REQUIRE(accepted == 32U);
-                REQUIRE_FALSE(dead);
+                REQUIRE(!dead);
                 REQUIRE(live);
                 REQUIRE(worker.summary().pending == 32U);
                 for (auto index = std::size_t{0U}; index < 16U; ++index)
@@ -831,7 +846,7 @@ SCENARIO("Invites hold at most the share of the destinations that do not answer"
 
             THEN("the invite is refused, and the transaction is not refused for the invites' sake")
             {
-                REQUIRE_FALSE(another);
+                REQUIRE(!another);
                 REQUIRE(message);
             }
         }

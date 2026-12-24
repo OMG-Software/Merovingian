@@ -13,6 +13,7 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
@@ -58,33 +59,55 @@ class ScriptedDiscoveryNetwork final : public merovingian::federation::ServerDis
 {
 public:
     // Calls that reached the network, across all three lookups.
-    std::atomic<std::uint64_t> calls{0U};
-    std::atomic<bool> reachable{true};
-    // How long the well-known fetch takes, unless the time it is given ends first, and that time.
-    std::atomic<std::uint32_t> well_known_ms{0U};
-    std::atomic<std::uint32_t> well_known_timeout_seconds{0U};
+    [[nodiscard]] auto calls() -> std::atomic<std::uint64_t>&
+    {
+        return m_calls;
+    }
+
+    [[nodiscard]] auto reachable() -> std::atomic<bool>&
+    {
+        return m_reachable;
+    }
+
+    // How long the well-known fetch takes, unless the time it is given ends first.
+    [[nodiscard]] auto well_known_ms() -> std::atomic<std::uint32_t>&
+    {
+        return m_well_known_ms;
+    }
+
+    // The time the last well-known fetch was given.
+    [[nodiscard]] auto well_known_timeout_seconds() -> std::atomic<std::uint32_t>&
+    {
+        return m_well_known_timeout_seconds;
+    }
 
     [[nodiscard]] auto fetch_well_known(std::string_view, std::uint32_t timeout_seconds)
         -> merovingian::federation::WellKnownServerResult override
     {
-        ++calls;
-        well_known_timeout_seconds = timeout_seconds;
+        ++m_calls;
+        m_well_known_timeout_seconds = timeout_seconds;
         std::this_thread::sleep_for(std::chrono::milliseconds{
-            std::min(std::uint64_t{well_known_ms.load()}, std::uint64_t{timeout_seconds} * 1'000U)});
+            std::min(std::uint64_t{m_well_known_ms.load()}, std::uint64_t{timeout_seconds} * 1'000U)});
         return {};
     }
     [[nodiscard]] auto lookup_srv(std::string_view) -> std::vector<merovingian::federation::SrvRecord> override
     {
-        ++calls;
+        ++m_calls;
         return {};
     }
     [[nodiscard]] auto lookup_addresses(std::string_view, std::uint16_t)
         -> merovingian::federation::ResolvedAddressSet override
     {
-        ++calls;
-        auto const up = reachable.load();
+        ++m_calls;
+        auto const up = m_reachable.load();
         return {up, up ? std::vector<std::string>{"203.0.113.10"} : std::vector<std::string>{}, "unreachable"};
     }
+
+private:
+    std::atomic<std::uint64_t> m_calls{0U};
+    std::atomic<bool> m_reachable{true};
+    std::atomic<std::uint32_t> m_well_known_ms{0U};
+    std::atomic<std::uint32_t> m_well_known_timeout_seconds{0U};
 };
 
 [[nodiscard]] auto runtime_config() -> merovingian::config::Config
@@ -140,13 +163,13 @@ SCENARIO("Both calls of a federated join resolve the destination once",
         WHEN("make_join and send_join are sent to the same destination in turn")
         {
             auto const make_join = join_exchange_call(runtime, "/_matrix/federation/v1/make_join/!r:x/@u:y");
-            auto const after_make = scripted->calls.load();
+            auto const after_make = scripted->calls().load();
             auto const send_join = join_exchange_call(runtime, "/_matrix/federation/v2/send_join/!r:x/$e");
 
             THEN("the second call does not repeat the discovery cascade")
             {
                 REQUIRE(after_make > 0U);
-                REQUIRE(scripted->calls.load() == after_make);
+                REQUIRE(scripted->calls().load() == after_make);
                 // Both got past discovery: the refusal is the missing signing secret.
                 REQUIRE_FALSE(make_join.first);
                 REQUIRE_FALSE(send_join.first);
@@ -168,7 +191,7 @@ SCENARIO("A join retried after its destination recovers is not refused by a reme
         auto& runtime = started.runtime;
         auto network = std::make_unique<ScriptedDiscoveryNetwork>();
         auto* const scripted = network.get();
-        scripted->reachable = false;
+        scripted->reachable() = false;
         runtime.discovery_network = std::move(network);
         runtime.cached_discovery =
             std::make_unique<merovingian::federation::CachedServerDiscovery>(*runtime.discovery_network, 60'000U, [] {
@@ -180,7 +203,7 @@ SCENARIO("A join retried after its destination recovers is not refused by a reme
 
         WHEN("the destination recovers and the join is retried")
         {
-            scripted->reachable = true;
+            scripted->reachable() = true;
             auto const retried = join_exchange_call(runtime, "/_matrix/federation/v1/make_join/!r:x/@u:y");
 
             THEN("discovery succeeds on the retry")
@@ -205,10 +228,10 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         auto& runtime = started.runtime;
         auto network = std::make_unique<ScriptedDiscoveryNetwork>();
         auto* const scripted = network.get();
-        scripted->well_known_ms = 1'100U;
+        scripted->well_known_ms() = 1'100U;
         runtime.discovery_network = std::move(network);
-        auto const key = merovingian::homeserver::ensure_runtime_server_signing_key(runtime);
-        REQUIRE(key.has_value());
+        auto const key =
+            merovingian::tests::require_value(merovingian::homeserver::ensure_runtime_server_signing_key(runtime));
         auto request_timeout = std::optional<std::uint32_t>{};
         runtime.test_worker_outbound_route = [&](merovingian::http::OutboundRequest const& request) {
             request_timeout = request.total_timeout_seconds;
@@ -233,28 +256,28 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         {
             auto const [ok, body] = merovingian::homeserver::perform_sync_outbound_call(
                 runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
-                transaction, key->key_id, secret(), "test.diagnostic", 30U);
+                transaction, key.key_id, secret(), "test.diagnostic", 30U);
 
             THEN("the request gets what discovery left of them")
             {
                 REQUIRE(ok);
                 REQUIRE(body == "{}");
                 // Half: a well-known server that takes twelve of thirty seconds is still heard.
-                REQUIRE(scripted->well_known_timeout_seconds > 12U);
-                REQUIRE(scripted->well_known_timeout_seconds <= 15U);
-                REQUIRE(request_timeout.has_value());
-                REQUIRE(*request_timeout > 0U);
-                REQUIRE(*request_timeout < 30U);
+                REQUIRE(scripted->well_known_timeout_seconds() > 12U);
+                REQUIRE(scripted->well_known_timeout_seconds() <= 15U);
+                auto const given = merovingian::tests::require_value(request_timeout);
+                REQUIRE(given > 0U);
+                REQUIRE(given < 30U);
             }
         }
 
         WHEN("the well-known host drops every packet and the call has two seconds")
         {
-            scripted->well_known_ms = 60'000U;
+            scripted->well_known_ms() = 60'000U;
             auto const caller_has_deadline = GENERATE(false, true);
             auto const call = merovingian::homeserver::perform_outbound_call(
                 runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
-                transaction, key->key_id, secret(), "test.diagnostic", caller_has_deadline ? 180U : 2U, 0U,
+                transaction, key.key_id, secret(), "test.diagnostic", caller_has_deadline ? 180U : 2U, 0U,
                 caller_has_deadline ? std::optional{merovingian::homeserver::BoundedOutboundLimits{
                                           merovingian::homeserver::OutboundDeadline{2U}, std::chrono::seconds{1}}}
                                     : std::nullopt);
@@ -263,9 +286,9 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
             {
                 CAPTURE(caller_has_deadline, call.body);
                 CHECK(call.ok);
-                CHECK(scripted->well_known_timeout_seconds == 1U);
-                REQUIRE(request_timeout.has_value());
-                REQUIRE(*request_timeout == 1U);
+                CHECK(scripted->well_known_timeout_seconds() == 1U);
+                auto const given = merovingian::tests::require_value(request_timeout);
+                REQUIRE(given == 1U);
             }
         }
 
@@ -273,16 +296,16 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         {
             auto const call = merovingian::homeserver::perform_outbound_call(
                 runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
-                transaction, key->key_id, secret(), "test.diagnostic", 0U, 0U,
+                transaction, key.key_id, secret(), "test.diagnostic", 0U, 0U,
                 merovingian::homeserver::BoundedOutboundLimits{merovingian::homeserver::OutboundDeadline{30U},
                                                                std::chrono::seconds{1}});
 
             THEN("the deadline limits the request, which is never sent without a limit")
             {
                 REQUIRE(call.ok);
-                REQUIRE(request_timeout.has_value());
-                REQUIRE(*request_timeout > 0U);
-                REQUIRE(*request_timeout < 30U);
+                auto const given = merovingian::tests::require_value(request_timeout);
+                REQUIRE(given > 0U);
+                REQUIRE(given < 30U);
             }
         }
 
@@ -290,12 +313,12 @@ SCENARIO("Server discovery and the request share the time-out of one outbound ca
         {
             auto const call = merovingian::homeserver::perform_outbound_call(
                 runtime, merovingian::homeserver::OutboundAnswerTrust::signature_verified, "!room:remote.example.org",
-                transaction, key->key_id, secret(), "test.diagnostic", 0U, 0U, std::nullopt);
+                transaction, key.key_id, secret(), "test.diagnostic", 0U, 0U, std::nullopt);
 
             THEN("discovery and the request each keep a limit of their own")
             {
                 REQUIRE(call.ok);
-                REQUIRE(scripted->well_known_timeout_seconds ==
+                REQUIRE(scripted->well_known_timeout_seconds() ==
                         merovingian::federation::dispatch_discovery_timeout_seconds);
                 REQUIRE(request_timeout == merovingian::federation::OutboundCall{}.total_timeout_seconds);
             }

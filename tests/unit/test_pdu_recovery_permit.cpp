@@ -3,6 +3,7 @@
 // ADR-0949: the places among the recoveries of missing PDU history, and the time a request gives them.
 // Tags: [pdu_recovery].
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/federation/RecoveryKeyQueue.hpp"
 #include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/federation/RecoveryKeyServers.hpp"
@@ -94,8 +95,8 @@ SCENARIO("A recovery permit is one place for its account and one of the server's
         {
             THEN("it is refused, another origin is not, and the end of the first frees the place")
             {
-                CHECK_FALSE(acquire("a.example").has_value());
-                CHECK_FALSE(acquire("sub.A.example:9001").has_value());
+                CHECK(!acquire("a.example").has_value());
+                CHECK(!acquire("sub.A.example:9001").has_value());
                 CHECK(acquire("b.example").has_value());
                 running.reset();
                 CHECK(acquire("a.example").has_value());
@@ -113,7 +114,7 @@ SCENARIO("A recovery permit is one place for its account and one of the server's
 
             THEN("no request gets a further one, and the retry job still gets its own")
             {
-                CHECK_FALSE(acquire("late.example").has_value());
+                CHECK(!acquire("late.example").has_value());
                 CHECK(PduRecoveryPermit::reserve_for_retry("late.example", timeout).has_value());
             }
         }
@@ -139,18 +140,18 @@ SCENARIO("The retry job's recovery uses the place it reserved, and one it did no
             THEN("it has the reserved place once")
             {
                 CHECK(first.has_value());
-                CHECK_FALSE(second.has_value());
+                CHECK(!second.has_value());
             }
         }
 
         WHEN("the retry needs no recovery")
         {
-            place.reset();
+            place = std::nullopt;
 
             THEN("the place is free and nothing was learnt of the domain")
             {
                 auto const view = PduRecoveryLedger::process().view("a.example", steady_clock::now());
-                CHECK_FALSE(view.busy);
+                CHECK(!view.busy);
                 CHECK(view.standing == PduRecoveryLedger::Standing::unknown);
             }
         }
@@ -171,11 +172,10 @@ SCENARIO("A recovery ends with the time of its request", "[homeserver][pdu_recov
                 auto const outer = PduRecoveryScope{PduRecoveryScope::Work::inbound_request, four_seconds};
                 {
                     auto const spent = PduRecoveryScope{PduRecoveryScope::Work::inbound_request, steady_clock::now()};
-                    CHECK_FALSE(acquire("a.example").has_value());
+                    CHECK(!acquire("a.example").has_value());
                 }
                 auto const permit = acquire("a.example");
-                REQUIRE(permit.has_value());
-                CHECK(permit->deadline() == four_seconds);
+                CHECK(merovingian::tests::require_value(permit).deadline() == four_seconds);
             }
         }
     }
@@ -191,9 +191,9 @@ SCENARIO("A recovery ends with the time of its request", "[homeserver][pdu_recov
 
             THEN("it has the time of a domain nothing is known of")
             {
-                REQUIRE(permit.has_value());
-                CHECK(permit->deadline() >= before + PduRecoveryLedger::short_time);
-                CHECK(permit->deadline() < before + timeout);
+                auto const& held = merovingian::tests::require_value(permit);
+                CHECK(held.deadline() >= before + PduRecoveryLedger::short_time);
+                CHECK(held.deadline() < before + timeout);
                 CHECK(PduRecoveryScope::current_deadline() == std::nullopt);
             }
         }
@@ -234,7 +234,7 @@ SCENARIO("A recovery that used up its time is a failure of its domain, unless it
 
             THEN("the domain has not")
             {
-                CHECK_FALSE(ledger.view("a.example", steady_clock::now()).failed);
+                CHECK(!ledger.view("a.example", steady_clock::now()).failed);
             }
         }
     }
@@ -256,7 +256,7 @@ SCENARIO("Waiting for the keys of others is not the time of the server that is a
             REQUIRE(permit.has_value());
             {
                 auto lookup = RecoveryKeyScope::Lookup{key_server, "ed25519:a"};
-                REQUIRE_FALSE(lookup.refused());
+                REQUIRE(!lookup.refused());
                 std::this_thread::sleep_until(permit->deadline() - allotted / 4);
                 std::ignore = lookup.ended(false);
             }
@@ -270,7 +270,7 @@ SCENARIO("Waiting for the keys of others is not the time of the server that is a
 
             THEN("the server asked has neither failed nor used that time")
             {
-                CHECK_FALSE(seen.failed);
+                CHECK(!seen.failed);
                 CHECK(seen.standing == PduRecoveryLedger::Standing::unknown);
                 CHECK(seen.used < allotted * 3 / 4);
             }
@@ -283,7 +283,7 @@ SCENARIO("Waiting for the keys of others is not the time of the server that is a
 
             THEN("it has not failed, but the domain used all the time")
             {
-                CHECK_FALSE(seen.failed);
+                CHECK(!seen.failed);
                 CHECK(seen.used >= allotted);
             }
         }

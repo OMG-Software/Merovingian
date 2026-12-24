@@ -30,7 +30,10 @@ namespace
     // AuthChainEvents allows and still costs little.
     constexpr auto max_named_events = std::size_t{10'000U};
 
-    auto const create_key = StateKey{"m.room.create", ""};
+    [[nodiscard]] auto create_key() -> StateKey
+    {
+        return {"m.room.create", ""};
+    }
 
     [[nodiscard]] auto auth_event_ids_of(canonicaljson::Value const& event) -> std::vector<std::string>
     {
@@ -100,8 +103,8 @@ namespace
             return index;
         };
         auto indexes = AuthEventIndexes{};
-        indexes.create = slot(create_key);
-        auto const create_id = state.find(create_key).value_or(std::string{});
+        indexes.create = slot(create_key());
+        auto const create_id = state.find(create_key()).value_or(std::string{});
         indexes.create_event_id = create_id;
         indexes.power_levels = slot({"m.room.power_levels", ""});
         indexes.sender_member = slot({"m.room.member", event.sender});
@@ -134,7 +137,7 @@ namespace
                 std::ignore = events.find(*held);
             }
         };
-        read_held(create_key);
+        read_held(create_key());
         read_held({"m.room.power_levels", ""});
         read_held({"m.room.join_rules", ""});
         auto chain = Chain{};

@@ -5,6 +5,7 @@
 // runtime.mutex is held, then copied in small batches under short locks and turned into JSON text without it, one tree
 // at a time. Before, every event was parsed and kept as a tree under one hold of the lock.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
@@ -48,7 +49,8 @@ auto store_event(db::PersistentStore& store, std::string event_id, std::string j
     event.sender_user_id = alice;
     event.json = std::move(json);
     event.stream_ordering = store.events.size() + 1U;
-    REQUIRE(store.events.insert(std::move(event)));
+    auto const inserted = store.events.insert(std::move(event));
+    REQUIRE(inserted);
     return store.events.find(event_id);
 }
 
@@ -62,7 +64,8 @@ auto store_event(db::PersistentStore& store, std::string event_id, std::string j
 
 auto make_current(db::PersistentStore& store, std::string_view type, std::string_view key, std::string event_id) -> void
 {
-    REQUIRE(db::store_state(store, {room, std::string{type}, std::string{key}, std::move(event_id)}));
+    auto const stored = db::store_state(store, {room, std::string{type}, std::string{key}, std::move(event_id)});
+    REQUIRE(stored);
 }
 
 auto redact(db::PersistentStore& store, std::string const& target, std::string const& type) -> void
@@ -256,17 +259,17 @@ SCENARIO("the text of chosen state events is copied a bounded batch at a time", 
             while (taken < refs.refs().size())
             {
                 auto const batch = hs::copy_state_event_batch(store, refs, taken);
-                REQUIRE(batch.has_value());
-                REQUIRE_FALSE(batch->empty());
+                auto const& events = merovingian::tests::require_value(batch);
+                REQUIRE(!events.empty());
                 auto bytes = std::size_t{0U};
-                for (auto const& event : *batch)
+                for (auto const& event : events)
                 {
                     bytes += event.json.size();
                 }
-                alone += bytes > hs::state_event_batch_bytes ? batch->size() : 0U;
-                within_limits = within_limits && (bytes <= hs::state_event_batch_bytes || batch->size() == 1U) &&
-                                batch->size() <= hs::state_event_batch_events;
-                taken += batch->size();
+                alone += bytes > hs::state_event_batch_bytes ? events.size() : 0U;
+                within_limits = within_limits && (bytes <= hs::state_event_batch_bytes || events.size() == 1U) &&
+                                events.size() <= hs::state_event_batch_events;
+                taken += events.size();
             }
 
             THEN("none passes the limits but the one event that is larger than a batch, and every event is in one")
@@ -286,8 +289,8 @@ SCENARIO("the text of chosen state events is copied a bounded batch at a time", 
             THEN("nothing is written, for every position could name another event now")
             {
                 auto writer = cj::SerializedArrayWriter{};
-                REQUIRE_FALSE(hs::copy_state_event_batch(store, refs, 0U).has_value());
-                REQUIRE_FALSE(hs::append_state_events(runtime, refs, writer));
+                REQUIRE(!hs::copy_state_event_batch(store, refs, 0U).has_value());
+                REQUIRE(!hs::append_state_events(runtime, refs, writer));
                 REQUIRE(writer.size() == 0U);
             }
         }

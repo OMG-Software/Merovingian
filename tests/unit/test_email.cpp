@@ -6,10 +6,11 @@
 // Spec: ../../docs/matrix-v1.19-spec/client-server-api.md, POST /_matrix/client/v3/pushers/set —
 // kind "email" "makes a pusher that emails the user with unread notifications".
 
-#include "merovingian/email/SmtpEndpoint.hpp"
-#include "merovingian/email/UnreadNotificationEmail.hpp"
+#include "../support/RequireValue.hpp"
 #include "merovingian/email/MailboxAddress.hpp"
 #include "merovingian/email/NotificationEmail.hpp"
+#include "merovingian/email/SmtpEndpoint.hpp"
+#include "merovingian/email/UnreadNotificationEmail.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -289,10 +290,10 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             THEN("both say that there are at least three")
             {
-                REQUIRE(message.has_value());
-                REQUIRE(header_block(*message).find("Subject: At least 3 unread notifications on example.org\r\n") !=
+                auto const& email_text = merovingian::tests::require_value(message);
+                REQUIRE(header_block(email_text).find("Subject: At least 3 unread notifications on example.org\r\n") !=
                         std::string::npos);
-                REQUIRE(body_of(*message).find("You have at least 3 unread notifications on example.org.") !=
+                REQUIRE(body_of(email_text).find("You have at least 3 unread notifications on example.org.") !=
                         std::string::npos);
             }
         }
@@ -308,10 +309,10 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             THEN("neither gives a number")
             {
-                REQUIRE(message.has_value());
-                REQUIRE(header_block(*message).find("Subject: Unread notifications on example.org\r\n") !=
+                auto const& email_text = merovingian::tests::require_value(message);
+                REQUIRE(header_block(email_text).find("Subject: Unread notifications on example.org\r\n") !=
                         std::string::npos);
-                REQUIRE(body_of(*message).find("You may have unread notifications on example.org.") !=
+                REQUIRE(body_of(email_text).find("You may have unread notifications on example.org.") !=
                         std::string::npos);
             }
         }

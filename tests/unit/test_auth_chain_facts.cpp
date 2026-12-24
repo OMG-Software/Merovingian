@@ -35,11 +35,35 @@ namespace
 
 using namespace merovingian;
 
-auto const admin = std::string{"@admin:example.org"};
-auto const carol = std::string{"@carol:example.org"};
-auto const bob = std::string{"@bob:example.org"};
-auto const levels_key = events::StateKey{"m.room.power_levels", ""};
-auto const rules_key = events::StateKey{"m.room.join_rules", ""};
+[[nodiscard]] auto admin() -> std::string const&
+{
+    static auto const id = std::string{"@admin:example.org"};
+    return id;
+}
+
+[[nodiscard]] auto carol() -> std::string const&
+{
+    static auto const id = std::string{"@carol:example.org"};
+    return id;
+}
+
+[[nodiscard]] auto bob() -> std::string const&
+{
+    static auto const id = std::string{"@bob:example.org"};
+    return id;
+}
+
+[[nodiscard]] auto levels_key() -> events::StateKey const&
+{
+    static auto const key = events::StateKey{"m.room.power_levels", ""};
+    return key;
+}
+
+[[nodiscard]] auto rules_key() -> events::StateKey const&
+{
+    static auto const key = events::StateKey{"m.room.join_rules", ""};
+    return key;
+}
 
 [[nodiscard]] auto member_key(std::string const& user) -> events::StateKey
 {
@@ -54,23 +78,23 @@ public:
         : m_policy{rooms::find_room_version_policy(std::string{version})}
     {
         REQUIRE(m_policy != nullptr);
-        std::ignore = add("$create", {"m.room.create", ""}, admin,
-                          R"({"creator":")" + admin + R"(","room_version":")" + std::string{version} + "\"}", {}, 1U);
-        std::ignore = add("$admin", member_key(admin), admin, R"({"membership":"join"})", {"$create"}, 2U);
-        std::ignore = add("$levels", levels_key, admin, levels({}), {"$create", "$admin"}, 3U);
+        std::ignore = add("$create", {"m.room.create", ""}, admin(),
+                          R"({"creator":")" + admin() + R"(","room_version":")" + std::string{version} + "\"}", {}, 1U);
+        std::ignore = add("$admin", member_key(admin()), admin(), R"({"membership":"join"})", {"$create"}, 2U);
+        std::ignore = add("$levels", levels_key(), admin(), levels({}), {"$create", "$admin"}, 3U);
         std::ignore =
-            add("$public", rules_key, admin, R"({"join_rule":"public"})", {"$create", "$admin", "$levels"}, 4U);
+            add("$public", rules_key(), admin(), R"({"join_rule":"public"})", {"$create", "$admin", "$levels"}, 4U);
+        std::ignore = add("$carol", member_key(carol()), carol(), R"({"membership":"join"})",
+                          {"$create", "$levels", "$public"}, 5U);
         std::ignore =
-            add("$carol", member_key(carol), carol, R"({"membership":"join"})", {"$create", "$levels", "$public"}, 5U);
-        std::ignore =
-            add("$bob", member_key(bob), bob, R"({"membership":"join"})", {"$create", "$levels", "$public"}, 6U);
-        held = {
-            {"m.room.create|",         "$create"},
-            {"m.room.member|" + admin, "$admin" },
-            {"m.room.power_levels|",   "$levels"},
-            {"m.room.join_rules|",     "$public"},
-            {"m.room.member|" + carol, "$carol" },
-            {"m.room.member|" + bob,   "$bob"   }
+            add("$bob", member_key(bob()), bob(), R"({"membership":"join"})", {"$create", "$levels", "$public"}, 6U);
+        m_held = {
+            {"m.room.create|",           "$create"},
+            {"m.room.member|" + admin(), "$admin" },
+            {"m.room.power_levels|",     "$levels"},
+            {"m.room.join_rules|",       "$public"},
+            {"m.room.member|" + carol(), "$carol" },
+            {"m.room.member|" + bob(),   "$bob"   }
         };
     }
 
@@ -79,7 +103,7 @@ public:
     {
         if (!m_policy->create_event_is_room_id)
         {
-            users.emplace_back(admin, 100);
+            users.emplace_back(admin(), 100);
         }
         auto entries = std::string{};
         for (auto const& [user, level] : users)
@@ -112,16 +136,16 @@ public:
         event.origin_server_ts = static_cast<std::int64_t>(depth);
         event.depth = depth;
         event.event_json = parsed.value;
-        stored.insert_or_assign(id, std::move(event));
+        m_stored.insert_or_assign(id, std::move(event));
         return id;
     }
 
     [[nodiscard]] auto lookup() const -> events::EventLookupFn
     {
         return [this](std::string_view id) -> std::optional<events::StateEventReference> {
-            ++reads;
-            auto const found = stored.find(std::string{id});
-            return found == stored.end() ? std::nullopt : std::optional{found->second};
+            ++m_reads;
+            auto const found = m_stored.find(std::string{id});
+            return found == m_stored.end() ? std::nullopt : std::optional{found->second};
         };
     }
 
@@ -130,8 +154,8 @@ public:
     {
         return {lookup(),
                 [this](std::string const& id) {
-                    auto const size = sizes.find(id);
-                    return size == sizes.end() ? std::size_t{1000U} : size->second;
+                    auto const size = m_sizes.find(id);
+                    return size == m_sizes.end() ? std::size_t{1000U} : size->second;
                 },
                 events::power_level_encoding(*m_policy)};
     }
@@ -144,8 +168,8 @@ public:
         for (auto const& fact : events::newer_facts_of_auth_chain(
                  auth_events,
                  [this](events::StateKey const& key) {
-                     auto const entry = held.find(key.event_type + "|" + key.state_key);
-                     return entry == held.end() ? std::nullopt : std::optional{entry->second};
+                     auto const entry = m_held.find(key.event_type + "|" + key.state_key);
+                     return entry == m_held.end() ? std::nullopt : std::optional{entry->second};
                  },
                  events_read, *m_policy))
         {
@@ -160,19 +184,38 @@ public:
         for (auto added = std::size_t{0U}; added < count; ++added)
         {
             ++m_changes;
-            previous = add("$change" + std::to_string(m_changes), levels_key, admin, levels({}),
+            previous = add("$change" + std::to_string(m_changes), levels_key(), admin(), levels({}),
                            {"$create", "$admin", previous}, 10U + m_changes);
         }
         return previous;
     }
 
-    std::map<std::string, events::StateEventReference> stored{};
-    std::map<std::string, std::string> held{};
-    std::map<std::string, std::size_t> sizes{};
+    [[nodiscard]] auto stored() -> std::map<std::string, events::StateEventReference>&
+    {
+        return m_stored;
+    }
+
+    [[nodiscard]] auto held() -> std::map<std::string, std::string>&
+    {
+        return m_held;
+    }
+
+    [[nodiscard]] auto sizes() -> std::map<std::string, std::size_t>&
+    {
+        return m_sizes;
+    }
+
     // Events read so far.
-    mutable std::size_t reads{0U};
+    [[nodiscard]] auto reads() -> std::size_t&
+    {
+        return m_reads;
+    }
 
 private:
+    std::map<std::string, events::StateEventReference> m_stored{};
+    std::map<std::string, std::string> m_held{};
+    std::map<std::string, std::size_t> m_sizes{};
+    mutable std::size_t m_reads{0U};
     std::size_t m_changes{0U};
     rooms::RoomVersionPolicy const* m_policy;
 };
@@ -188,9 +231,9 @@ SCENARIO("The auth chain of an event supplies what the held state has not seen",
     GIVEN("a room and a promotion of carol it does not hold")
     {
         auto room = Room{version};
-        std::ignore = room.add("$promoted", levels_key, admin,
+        std::ignore = room.add("$promoted", levels_key(), admin(),
                                room.levels({
-                                   {carol, 100}
+                                   {carol(), 100}
         }),
                                {"$create", "$admin", "$levels"}, 10U);
 
@@ -204,7 +247,7 @@ SCENARIO("The auth chain of an event supplies what the held state has not seen",
 
         WHEN("an event names a ban that only the promotion allows")
         {
-            std::ignore = room.add("$ban", member_key(bob), carol, R"({"membership":"ban"})",
+            std::ignore = room.add("$ban", member_key(bob()), carol(), R"({"membership":"ban"})",
                                    {"$create", "$promoted", "$carol", "$bob"}, 11U);
 
             THEN("both are facts, the promotion first")
@@ -215,14 +258,14 @@ SCENARIO("The auth chain of an event supplies what the held state has not seen",
 
         WHEN("the held state lacks a member whose join the chain names")
         {
-            room.held.erase("m.room.member|" + carol);
+            room.held().erase("m.room.member|" + carol());
 
             THEN("the join is a fact while the room is public, and not when it is invite-only")
             {
                 CHECK(room.facts({"$carol"}) == Ids{"$carol"});
-                std::ignore = room.add("$invite_only", rules_key, admin, R"({"join_rule":"invite"})",
+                std::ignore = room.add("$invite_only", rules_key(), admin(), R"({"join_rule":"invite"})",
                                        {"$create", "$levels", "$admin"}, 12U);
-                room.held["m.room.join_rules|"] = "$invite_only";
+                room.held()["m.room.join_rules|"] = "$invite_only";
                 CHECK(room.facts({"$carol"}) == Ids{});
             }
         }
@@ -237,13 +280,14 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
     GIVEN("a room that demoted carol after her promotion")
     {
         auto room = Room{version};
-        std::ignore = room.add("$promoted", levels_key, admin,
+        std::ignore = room.add("$promoted", levels_key(), admin(),
                                room.levels({
-                                   {carol, 100}
+                                   {carol(), 100}
         }),
                                {"$create", "$admin", "$levels"}, 10U);
-        std::ignore = room.add("$demoted", levels_key, admin, room.levels({}), {"$create", "$admin", "$promoted"}, 11U);
-        room.held["m.room.power_levels|"] = "$demoted";
+        std::ignore =
+            room.add("$demoted", levels_key(), admin(), room.levels({}), {"$create", "$admin", "$promoted"}, 11U);
+        room.held()["m.room.power_levels|"] = "$demoted";
 
         WHEN("an event names the promotion")
         {
@@ -255,9 +299,9 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
 
         WHEN("an event names levels she made from the promotion, with a greater depth and time")
         {
-            std::ignore = room.add("$seized", levels_key, carol,
+            std::ignore = room.add("$seized", levels_key(), carol(),
                                    room.levels({
-                                       {carol, 100}
+                                       {carol(), 100}
             }),
                                    {"$create", "$carol", "$promoted"}, 1000U);
 
@@ -269,9 +313,9 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
 
         WHEN("an event names levels she made from the demotion")
         {
-            std::ignore = room.add("$seized", levels_key, carol,
+            std::ignore = room.add("$seized", levels_key(), carol(),
                                    room.levels({
-                                       {carol, 100}
+                                       {carol(), 100}
             }),
                                    {"$create", "$carol", "$demoted"}, 1000U);
 
@@ -285,12 +329,12 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
     GIVEN("a room that banned bob")
     {
         auto room = Room{version};
-        std::ignore = room.add("$ban", member_key(bob), admin, R"({"membership":"ban"})",
+        std::ignore = room.add("$ban", member_key(bob()), admin(), R"({"membership":"ban"})",
                                {"$create", "$admin", "$levels", "$bob"}, 10U);
-        room.held["m.room.member|" + bob] = "$ban";
-        std::ignore = room.add("$again", member_key(bob), bob, R"({"membership":"join"})",
+        room.held()["m.room.member|" + bob()] = "$ban";
+        std::ignore = room.add("$again", member_key(bob()), bob(), R"({"membership":"join"})",
                                {"$create", "$levels", "$public", "$bob"}, 20U);
-        std::ignore = room.add("$over_ban", member_key(bob), bob, R"({"membership":"join"})",
+        std::ignore = room.add("$over_ban", member_key(bob()), bob(), R"({"membership":"join"})",
                                {"$create", "$levels", "$public", "$ban"}, 21U);
 
         THEN("neither his old join nor a new one is a fact")
@@ -304,12 +348,12 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
     GIVEN("a chain with a rejected event and one with an event that is not stored")
     {
         auto room = Room{version};
-        std::ignore = room.add("$promoted", levels_key, admin,
+        std::ignore = room.add("$promoted", levels_key(), admin(),
                                room.levels({
-                                   {carol, 100}
+                                   {carol(), 100}
         }),
                                {"$create", "$admin", "$levels"}, 10U);
-        room.stored.at("$promoted").rejected = true;
+        room.stored().at("$promoted").rejected = true;
 
         THEN("neither is a fact")
         {
@@ -321,16 +365,16 @@ SCENARIO("The auth chain of an event never brings back what the held state has r
     GIVEN("join rules in the chain, with a greater depth and time than the held one")
     {
         auto room = Room{version};
-        std::ignore =
-            room.add("$closed", rules_key, admin, R"({"join_rule":"invite"})", {"$create", "$admin", "$levels"}, 1U);
-        room.held["m.room.join_rules|"] = "$closed";
-        room.held.erase("m.room.member|" + bob);
+        std::ignore = room.add("$closed", rules_key(), admin(), R"({"join_rule":"invite"})",
+                               {"$create", "$admin", "$levels"}, 1U);
+        room.held()["m.room.join_rules|"] = "$closed";
+        room.held().erase("m.room.member|" + bob());
 
         THEN("they are no fact, in place of a held rule or of none, and a join only they allow is none")
         {
             CHECK(room.facts({"$public"}) == Ids{});
             CHECK(room.facts({"$public", "$bob"}) == Ids{});
-            room.held.erase("m.room.join_rules|");
+            room.held().erase("m.room.join_rules|");
             CHECK(room.facts({"$public", "$bob"}) == Ids{});
         }
     }
@@ -353,12 +397,12 @@ SCENARIO("What is read of an auth chain is limited, and what is cut off gives no
 
         THEN("a long line below what is held is not read")
         {
-            room.held["m.room.power_levels|"] = room.change_levels(last, 500U);
-            auto const newest = room.change_levels(room.held["m.room.power_levels|"], 3U);
-            room.reads = 0U;
+            room.held()["m.room.power_levels|"] = room.change_levels(last, 500U);
+            auto const newest = room.change_levels(room.held()["m.room.power_levels|"], 3U);
+            room.reads() = 0U;
             CHECK(room.facts({newest}) == Ids{newest});
             // The three changes, what is held for four keys, and nothing else.
-            CHECK(room.reads == 7U);
+            CHECK(room.reads() == 7U);
         }
     }
 
@@ -367,16 +411,16 @@ SCENARIO("What is read of an auth chain is limited, and what is cut off gives no
         auto room = Room{"11"};
         auto const few = room.change_levels("$levels", 25U);
         auto const many = room.change_levels(few, 25U);
-        for (auto const& [id, event] : room.stored)
+        for (auto const& [id, event] : room.stored())
         {
-            room.sizes[id] = event.key == levels_key ? 40'000U : 1000U;
+            room.sizes()[id] = event.key == levels_key() ? 40'000U : 1000U;
         }
 
         THEN("it is read up to 1 MiB")
         {
             CHECK(room.facts({few}) == Ids{few});
             CHECK(room.facts({many}) == Ids{});
-            room.held["m.room.power_levels|"] = few;
+            room.held()["m.room.power_levels|"] = few;
             CHECK(room.facts({many}) == Ids{many});
         }
     }
@@ -384,12 +428,12 @@ SCENARIO("What is read of an auth chain is limited, and what is cut off gives no
     GIVEN("held power levels too large to be read, which take the power of the room's creator away")
     {
         auto room = Room{"11"};
-        std::ignore =
-            room.add("$lowered", levels_key, admin, R"({"ban":50,"users":{}})", {"$create", "$admin", "$levels"}, 7U);
-        room.held["m.room.power_levels|"] = "$lowered";
-        std::ignore = room.add("$ban", member_key(bob), admin, R"({"membership":"ban"})",
+        std::ignore = room.add("$lowered", levels_key(), admin(), R"({"ban":50,"users":{}})",
+                               {"$create", "$admin", "$levels"}, 7U);
+        room.held()["m.room.power_levels|"] = "$lowered";
+        std::ignore = room.add("$ban", member_key(bob()), admin(), R"({"membership":"ban"})",
                                {"$create", "$admin", "$levels", "$bob"}, 8U);
-        room.sizes["$lowered"] = events::AuthChainEvents::max_json_bytes + 1U;
+        room.sizes()["$lowered"] = events::AuthChainEvents::max_json_bytes + 1U;
 
         THEN("nothing is allowed as if there were none")
         {
@@ -400,29 +444,30 @@ SCENARIO("What is read of an auth chain is limited, and what is cut off gives no
     GIVEN("a moderator who was demoted, and a chain she made so long that the demotion is not read")
     {
         auto room = Room{"11"};
-        std::ignore = room.add("$promoted", levels_key, admin,
+        std::ignore = room.add("$promoted", levels_key(), admin(),
                                room.levels({
-                                   {carol, 100}
+                                   {carol(), 100}
         }),
                                {"$create", "$admin", "$levels"}, 7U);
-        std::ignore = room.add("$carol2", member_key(carol), carol, R"({"membership":"join"})",
+        std::ignore = room.add("$carol2", member_key(carol()), carol(), R"({"membership":"join"})",
                                {"$create", "$promoted", "$public", "$carol"}, 8U);
-        std::ignore = room.add("$demoted", levels_key, admin, room.levels({}), {"$create", "$admin", "$promoted"}, 9U);
+        std::ignore =
+            room.add("$demoted", levels_key(), admin(), room.levels({}), {"$create", "$admin", "$promoted"}, 9U);
         auto padding = std::string{"$carol2"};
         for (auto index = 0; index < 1100; ++index)
         {
-            padding = room.add("$padding" + std::to_string(index), member_key(carol), carol, R"({"membership":"join"})",
-                               {"$create", "$demoted", "$public", padding}, 10U);
+            padding = room.add("$padding" + std::to_string(index), member_key(carol()), carol(),
+                               R"({"membership":"join"})", {"$create", "$demoted", "$public", padding}, 10U);
         }
 
         THEN("she gains no fact by it that the chain without the padding does not give")
         {
             // Where the demotion is held, nothing brings the promotion back.
-            room.held["m.room.power_levels|"] = "$demoted";
+            room.held()["m.room.power_levels|"] = "$demoted";
             CHECK(room.facts({"$promoted", padding}) == Ids{});
             CHECK(room.facts({"$promoted", "$carol2"}) == Ids{"$carol2"});
             // Where it is not, she has what this server knows of the room without it: the padding only costs her.
-            room.held["m.room.power_levels|"] = "$levels";
+            room.held()["m.room.power_levels|"] = "$levels";
             CHECK(room.facts({"$promoted"}) == Ids{"$promoted"});
             CHECK_FALSE(std::ranges::contains(room.facts({"$promoted", padding}), padding));
         }

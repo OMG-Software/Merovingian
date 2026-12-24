@@ -3517,6 +3517,7 @@ namespace
                                    observability::LogEventSeverity::error);
                 }
             }
+            // NOLINTNEXTLINE(bugprone-empty-catch): a destructor may not throw, and there is nothing left to do.
             catch (std::exception const&)
             {
                 // Out of memory: a write that failed, with no memory for its log line. The next write heals it too.

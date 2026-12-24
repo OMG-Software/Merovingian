@@ -47,6 +47,7 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -761,7 +762,12 @@ SCENARIO("A client that reads a large response slowly is cut off at the response
         auto const read_all = [&](std::uint16_t port, std::chrono::milliseconds pause) {
             auto socket = connect_main(port);
             REQUIRE(send_all(socket.fd(), request));
-            auto buffer = std::vector<char>(64U * 1024U);
+            // send_all has shown the descriptor to be open; clang-tidy does not see that.
+            if (socket.fd() < 0)
+            {
+                throw std::logic_error{"no socket to read from"};
+            }
+            auto buffer = std::vector<char>(std::size_t{64U} * 1024U);
             auto received = std::size_t{0U};
             for (auto count = ::recv(socket.fd(), buffer.data(), buffer.size(), 0); count > 0;
                  count = ::recv(socket.fd(), buffer.data(), buffer.size(), 0))
@@ -783,7 +789,7 @@ SCENARIO("A client that reads a large response slowly is cut off at the response
             auto const in_time = read_all(ordinary.port(), 20ms);
             auto tuning = HttpServeTuning{};
             tuning.response_write_grace = 200ms;
-            tuning.response_min_bytes_per_second = 1024U * 1024U * 1024U;
+            tuning.response_min_bytes_per_second = std::uint64_t{1024U} * 1024U * 1024U;
             auto strict = Listener{runtime, tuning};
             auto const too_late = read_all(strict.port(), 20ms);
 

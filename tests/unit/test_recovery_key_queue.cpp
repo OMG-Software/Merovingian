@@ -4,6 +4,7 @@
 // ADR-0949: in what order the key servers that a recovery could not wait for are asked, with a clock of the test's
 // own.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/federation/RecoveryKeyQueue.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -114,12 +115,12 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             {
                 CHECK(wakes == 1);
                 CHECK(queue.size() == 1U);
-                REQUIRE(item.has_value());
-                CHECK(item->key_id == "ed25519:1");
-                CHECK(item->patience == Patience::brief);
-                CHECK_FALSE(queue.take(start).has_value());
-                CHECK_FALSE(queue.waiting());
-                queue.done(*item, Result::finished, start);
+                auto const& found = merovingian::tests::require_value(item);
+                CHECK(found.key_id == "ed25519:1");
+                CHECK(found.patience == Patience::brief);
+                CHECK(!queue.take(start).has_value());
+                CHECK(!queue.waiting());
+                queue.done(found, Result::finished, start);
                 CHECK(queue.size() == 0U);
             }
         }
@@ -129,12 +130,12 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             queue.push("a.example", key_id, "o.example", start);
             CHECK(ask(queue, start, Result::needs_longer) == "a.example");
             auto const longer = queue.take(start);
-            REQUIRE(longer.has_value());
-            queue.done(*longer, Result::needs_longer, start);
+            auto const& taken_longer = merovingian::tests::require_value(longer);
+            queue.done(taken_longer, Result::needs_longer, start);
 
             THEN("there is no third")
             {
-                CHECK(longer->patience == Patience::thorough);
+                CHECK(taken_longer.patience == Patience::thorough);
                 CHECK(queue.size() == 0U);
             }
         }
@@ -147,10 +148,10 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             THEN("it is made a little later, as the brief one it was")
             {
                 CHECK(queue.waiting());
-                CHECK_FALSE(queue.take(start).has_value());
+                CHECK(!queue.take(start).has_value());
                 auto const again = queue.take(start + RecoveryKeyQueue::retry_delay);
-                REQUIRE(again.has_value());
-                CHECK(again->patience == Patience::brief);
+                auto const& retried = merovingian::tests::require_value(again);
+                CHECK(retried.patience == Patience::brief);
             }
         }
     }
@@ -183,8 +184,8 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
             for (auto count = std::size_t{0U}; count < RecoveryKeyQueue::max_lookups; ++count)
             {
                 auto const item = queue.take(start);
-                REQUIRE(item.has_value());
-                thorough += item->patience == Patience::thorough ? 1 : 0;
+                auto const& found = merovingian::tests::require_value(item);
+                thorough += found.patience == Patience::thorough ? 1 : 0;
             }
 
             THEN("one of them is a long one")
@@ -228,8 +229,8 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
             for (auto count = 0; count < 3; ++count)
             {
                 auto const item = queue.take(start + 1s);
-                REQUIRE(item.has_value());
-                taken.push_back(item->server_name);
+                auto const& found = merovingian::tests::require_value(item);
+                taken.push_back(found.server_name);
             }
 
             THEN("the second is for the other server's name")
@@ -244,41 +245,41 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
         auto queue = RecoveryKeyQueue{};
         queue.push("x.example", key_id, "other.example", start);
         auto const other = queue.take(start);
-        REQUIRE(other.has_value());
-        queue.done(*other, Result::needs_longer, start);
+        auto const& taken_other = merovingian::tests::require_value(other);
+        queue.done(taken_other, Result::needs_longer, start);
         queue.push("g1.example", key_id, "good.example", start);
         queue.push("e1.example", key_id, "evil.example", start + 1s);
         auto const other_longer = queue.take(start + 1s);
         auto const first = queue.take(start + 1s);
         auto const second = queue.take(start + 1s);
-        REQUIRE(other_longer.has_value());
-        REQUIRE(other_longer->patience == Patience::thorough);
-        REQUIRE(first.has_value());
-        REQUIRE(first->server_name == "g1.example");
-        REQUIRE(second.has_value());
-        REQUIRE(second->server_name == "e1.example");
-        queue.done(*first, Result::needs_longer, start + 11s);
-        queue.done(*second, Result::needs_longer, start + 12s);
+        auto const& running_longer = merovingian::tests::require_value(other_longer);
+        REQUIRE(running_longer.patience == Patience::thorough);
+        auto const& taken_first = merovingian::tests::require_value(first);
+        REQUIRE(taken_first.server_name == "g1.example");
+        auto const& taken_second = merovingian::tests::require_value(second);
+        REQUIRE(taken_second.server_name == "e1.example");
+        queue.done(taken_first, Result::needs_longer, start + 11s);
+        queue.done(taken_second, Result::needs_longer, start + 12s);
 
         WHEN("a brief lookup for the first one runs, or has just ended, when a longer one may start")
         {
             queue.push("g2.example", key_id, "good.example", start + 13s);
             auto const brief = queue.take(start + 13s);
-            REQUIRE(brief.has_value());
-            REQUIRE(brief->patience == Patience::brief);
+            auto const& taken_brief = merovingian::tests::require_value(brief);
+            REQUIRE(taken_brief.patience == Patience::brief);
             auto const has_ended = GENERATE(false, true);
             if (has_ended)
             {
-                queue.done(*brief, Result::finished, start + 14s);
+                queue.done(taken_brief, Result::finished, start + 14s);
             }
-            queue.done(*other_longer, Result::finished, start + 14s);
+            queue.done(running_longer, Result::finished, start + 14s);
             auto const longer = queue.take(start + 14s);
 
             THEN("that does not cost the first one its turn")
             {
-                REQUIRE(longer.has_value());
-                CHECK(longer->patience == Patience::thorough);
-                CHECK(longer->server_name == "g1.example");
+                auto const& taken_longer = merovingian::tests::require_value(longer);
+                CHECK(taken_longer.patience == Patience::thorough);
+                CHECK(taken_longer.server_name == "g1.example");
             }
         }
     }
@@ -298,8 +299,8 @@ SCENARIO("Delivering domains take turns with the key lookups, and so do the part
             for (auto count = 0; count < 4; ++count)
             {
                 auto const item = queue.take(start + 2s + std::chrono::seconds{count});
-                REQUIRE(item.has_value());
-                taken.push_back(item->server_name);
+                auto const& found = merovingian::tests::require_value(item);
+                taken.push_back(found.server_name);
             }
 
             THEN("each domain has one, and the rest are for the one that still waits")
@@ -348,8 +349,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 60s);
+                CHECK(merovingian::tests::require_value(after) <= 60s);
             }
         }
 
@@ -365,8 +365,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 60s);
+                CHECK(merovingian::tests::require_value(after) <= 60s);
             }
         }
 
@@ -381,8 +380,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 60s);
+                CHECK(merovingian::tests::require_value(after) <= 60s);
             }
         }
 
@@ -397,8 +395,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 60s);
+                CHECK(merovingian::tests::require_value(after) <= 60s);
             }
         }
 
@@ -415,8 +412,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 60s);
+                CHECK(merovingian::tests::require_value(after) <= 60s);
             }
         }
 
@@ -460,8 +456,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
 
             THEN("the honest server is asked after them, 10 seconds for each")
             {
-                REQUIRE(after.has_value());
-                CHECK(*after <= 5min);
+                CHECK(merovingian::tests::require_value(after) <= 5min);
             }
         }
     }
@@ -488,7 +483,7 @@ SCENARIO("An honest server is asked within minutes although a neighbour queues e
                 CHECK(asked.size() == RecoveryKeyQueue::max_brief);
                 CHECK(asked.contains("a.example"));
                 CHECK(asked.contains("n0.evil.example"));
-                CHECK_FALSE(asked.contains("n" + std::to_string(RecoveryKeyQueue::max_brief - 1U) + ".evil.example"));
+                CHECK(!asked.contains("n" + std::to_string(RecoveryKeyQueue::max_brief - 1U) + ".evil.example"));
             }
         }
     }

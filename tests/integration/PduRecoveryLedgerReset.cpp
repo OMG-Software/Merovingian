@@ -32,4 +32,5 @@ public:
 
 } // namespace
 
+// NOLINTNEXTLINE(cert-err58-cpp): the macro registers through a static object; a throw there ends the test run.
 CATCH_REGISTER_LISTENER(PduRecoveryLedgerReset)

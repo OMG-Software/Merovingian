@@ -5,6 +5,7 @@
 // all such answers may take, and one user has at most two of them in progress, so that a peer that reads slowly does
 // not keep the data of others from them.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
@@ -38,7 +39,7 @@ SCENARIO("one user has a limited number of costly answers in progress", "[homese
 {
     GIVEN("a user with two answers of 10 MiB that are not written yet")
     {
-        constexpr auto large = std::uint64_t{10U * 1024U * 1024U};
+        constexpr auto large = std::uint64_t{10U} * 1024U * 1024U;
         REQUIRE(ParseMemoryGate::for_answers().held_bytes() == 0U);
         auto first = hs::acquire_answer_memory("@alice:example.org", cost_of(large));
         auto const second = hs::acquire_answer_memory("@alice:example.org", cost_of(large));
@@ -112,7 +113,8 @@ SCENARIO("an answer holds the memory of its body once nothing else of it is left
 
         WHEN("the body of the answer is made and read slowly, and another user asks for one as large")
         {
-            auto const body = std::string(80'000'000U, 'x');
+            auto body = std::string{};
+            body.resize(80'000'000U, 'x');
             auto const before = hs::acquire_answer_memory("@alice:example.org", cost_of(80'000'000U));
             hs::keep_memory_of_body(large, body);
             auto const held = gate.held_bytes();
@@ -172,7 +174,7 @@ SCENARIO("an answer with a large backup and all other answers never take each ot
         WHEN("the largest answer that the limits of a user allow is asked for beside a slow reader of a small one")
         {
             // 256 MiB of sessions, and the sixteenth that better copies of them may take (ADR-0931).
-            auto cost = cost_of(272U * 1024U * 1024U);
+            auto cost = cost_of(std::uint64_t{272U} * 1024U * 1024U);
             for (auto row = 0; row < 500'000; ++row)
             {
                 cost.add_copied({}, {});
@@ -184,7 +186,7 @@ SCENARIO("an answer with a large backup and all other answers never take each ot
             {
                 REQUIRE(slow != nullptr);
                 REQUIRE(largest != nullptr);
-                REQUIRE(cost.bytes() / (1024U * 1024U) == 999U);
+                REQUIRE(cost.bytes() / (std::uint64_t{1024U} * 1024U) == 999U);
             }
         }
     }
@@ -208,8 +210,8 @@ SCENARIO("an answer is counted with its names as the JSON writes them",
                 auto const name = session_id + std::to_string(index);
                 cost.add_copied(json, {room_id, name});
                 members.push_back(merovingian::canonicaljson::make_member(
-                    name,
-                    merovingian::canonicaljson::Value{*merovingian::canonicaljson::SerializedJson::from_text(json)}));
+                    name, merovingian::canonicaljson::Value{merovingian::tests::require_value(
+                              merovingian::canonicaljson::SerializedJson::from_text(json))}));
             }
             auto const body =
                 merovingian::canonicaljson::serialize_response(merovingian::canonicaljson::Value{std::move(members)});

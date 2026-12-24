@@ -8,6 +8,7 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "BoundedConnect.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -26,9 +27,10 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
-#include "merovingian/federation/RemoteKeyResponse.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/RemoteKeyCache.hpp"
+#include "merovingian/federation/RemoteKeyResponse.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
@@ -36,7 +38,6 @@
 #include "merovingian/homeserver/FederationProxy.hpp"
 #include "merovingian/homeserver/HttpConnectionDispatcher.hpp"
 #include "merovingian/homeserver/HttpServeStats.hpp"
-#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/HttpServer.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/net/ShutdownSignal.hpp"
@@ -856,24 +857,23 @@ SCENARIO("Federation proxy socket HTTP refuses NUL components with a healthy sep
                     INFO(component.name);
                     auto client = connect_loopback(port);
                     auto const refused = signed_get(client.get(), component.prefix + bad + component.suffix, keypair);
-                    REQUIRE(refused.has_value());
-                    CHECK(refused->status == 400U);
-                    CHECK(refused->keep_alive);
-                    auto const invalid_parameter = refused->body.find("M_INVALID_PARAM") != std::string::npos;
+                    auto const& answered = merovingian::tests::require_value(refused);
+                    CHECK(answered.status == 400U);
+                    CHECK(answered.keep_alive);
+                    auto const invalid_parameter = answered.body.find("M_INVALID_PARAM") != std::string::npos;
                     CHECK(invalid_parameter);
-                    auto const names_the_reason = refused->body.find("UTF-8") != std::string::npos;
+                    auto const names_the_reason = answered.body.find("UTF-8") != std::string::npos;
                     CHECK(names_the_reason);
                     auto const follow = signed_get(client.get(), component.control, keypair);
-                    REQUIRE(follow.has_value());
-                    CHECK(follow->status == 200U);
+                    CHECK(merovingian::tests::require_value(follow).status == 200U);
                 }
                 {
                     // No handler judges the text of a media ID, so only this check refuses one.
                     auto client = connect_loopback(port);
                     auto const refused =
                         signed_get(client.get(), "/_matrix/federation/v1/media/download/m%FF", keypair);
-                    REQUIRE(refused.has_value());
-                    CHECK(refused->status == 400U);
+                    auto const& answered = merovingian::tests::require_value(refused);
+                    CHECK(answered.status == 400U);
                 }
                 guard.stop();
                 CHECK(listener_error == nullptr);

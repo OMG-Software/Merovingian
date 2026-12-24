@@ -8,6 +8,7 @@
 // MEROVINGIAN_TEST_POSTGRESQL_URI is not set; a skip is not a pass.
 
 #include "../support/RefusedSyncBatch.hpp"
+#include "../support/RequireValue.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/database/BoundValue.hpp"
 #include "merovingian/database/OneTimeKeyClaim.hpp"
@@ -186,7 +187,8 @@ SCENARIO("PostgreSQL finds a replaced device-list row by its whole primary key",
             rows.push_back(
                 {0U, "@alice:example.org", "@peer" + std::to_string(index) + ":remote.example.org", "changed"});
         }
-        REQUIRE(db::record_device_list_changes(store, std::move(rows)));
+        auto const recorded = db::record_device_list_changes(store, std::move(rows));
+        REQUIRE(recorded);
         db::enable_statement_capture(store, 16U);
 
         WHEN("one pair changes")
@@ -212,7 +214,7 @@ SCENARIO("PostgreSQL finds a replaced device-list row by its whole primary key",
                 INFO(plan);
                 REQUIRE(plan.contains("Index Cond"));
                 REQUIRE(plan.contains("stream_id = "));
-                REQUIRE_FALSE(plan.contains("Seq Scan"));
+                REQUIRE(!plan.contains("Seq Scan"));
             }
         }
     }
@@ -239,11 +241,13 @@ SCENARIO("PostgreSQL keeps one request's keys in one transaction", "[database][p
             keys.push_back({"@a:example.org", "DEV", "signed_curve25519:K" + std::to_string(index), "{\"key\":1}"});
         }
         auto const commits = db::committed_transaction_count(store);
-        REQUIRE(db::store_uploaded_keys(store, std::move(keys),
-                                        {
-                                            {"@a:example.org", "DEV", "signed_curve25519:F1", "{\"key\":1}"},
-                                            {"@a:example.org", "DEV", "signed_curve25519:F2", "{\"key\":2}"}
-        }));
+        auto const uploaded =
+            db::store_uploaded_keys(store, std::move(keys),
+                                    {
+                                        {"@a:example.org", "DEV", "signed_curve25519:F1", "{\"key\":1}"},
+                                        {"@a:example.org", "DEV", "signed_curve25519:F2", "{\"key\":2}"}
+        });
+        REQUIRE(uploaded);
         REQUIRE(db::committed_transaction_count(store) - commits == 1U);
 
         WHEN("one request claims two keys and then one message goes to thirty devices")
@@ -258,15 +262,15 @@ SCENARIO("PostgreSQL keeps one request's keys in one transaction", "[database][p
             {
                 messages.push_back({0U, "@a:example.org", "@b:example.org", "D" + std::to_string(index), "m.t", "{}"});
             }
-            REQUIRE(db::enqueue_to_device_messages(store, std::move(messages)));
+            auto const enqueued = db::enqueue_to_device_messages(store, std::move(messages));
+            REQUIRE(enqueued);
 
             THEN("there were two transactions, and a reload has what they left")
             {
                 REQUIRE(db::committed_transaction_count(store) - before == 2U);
-                REQUIRE(claimed.has_value());
-                REQUIRE(claimed->front().has_value());
-                REQUIRE(claimed->back().has_value());
-                REQUIRE(claimed->front()->key_id != claimed->back()->key_id);
+                auto const& keys_claimed = merovingian::tests::require_value(claimed);
+                REQUIRE(merovingian::tests::require_value(keys_claimed.front()).key_id !=
+                        merovingian::tests::require_value(keys_claimed.back()).key_id);
                 auto const position = store.next_sync_stream_id;
                 auto const reloaded = db::open_postgresql_persistent_store(scratch.conninfo());
                 REQUIRE(reloaded.ok);
@@ -303,7 +307,7 @@ SCENARIO("a batch PostgreSQL refuses does not let a restart give its sync positi
         WHEN("the batch is refused and the server starts again")
         {
             auto const before = opened.store.next_sync_stream_id;
-            REQUIRE_FALSE(batch.write(opened.store, poison));
+            REQUIRE(!batch.write(opened.store, poison));
             auto const given_out = opened.store.next_sync_stream_id;
             REQUIRE(given_out > before);
             opened = {};
@@ -456,11 +460,11 @@ SCENARIO("a PostgreSQL database whose encoding is not UTF8 is refused",
 
             THEN("each is refused, the reason names the encoding, and no table was made")
             {
-                REQUIRE_FALSE(refused.ok);
+                REQUIRE(!refused.ok);
                 REQUIRE(refused.reason.contains("must be UTF8, but it is SQL_ASCII"));
-                REQUIRE_FALSE(refused_latin.ok);
+                REQUIRE(!refused_latin.ok);
                 REQUIRE(refused_latin.reason.contains("must be UTF8, but it is LATIN1"));
-                REQUIRE_FALSE(refused_migration.ok);
+                REQUIRE(!refused_migration.ok);
                 REQUIRE(run(ascii.conninfo(), "SELECT count(*) FROM pg_tables WHERE schemaname = 'public'") == "0\n");
             }
         }

@@ -3,6 +3,7 @@
 
 // ADR-0910: the memory of costly JSON documents is bounded for the whole process, and ordinary documents never notice.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
 
@@ -19,7 +20,7 @@
 
 namespace
 {
-constexpr auto mib = std::uint64_t{1024U * 1024U};
+constexpr auto mib = std::uint64_t{1024U} * 1024U;
 } // namespace
 
 SCENARIO("Costly documents are admitted up to the budget", "[core][parse-memory]")
@@ -38,7 +39,7 @@ SCENARIO("Costly documents are admitted up to the budget", "[core][parse-memory]
             THEN("the one that fits is admitted and the other is refused at once")
             {
                 REQUIRE(second.has_value());
-                REQUIRE_FALSE(third.has_value());
+                REQUIRE(!third.has_value());
                 REQUIRE(gate.held_bytes() == 100U * mib);
             }
         }
@@ -51,7 +52,7 @@ SCENARIO("Costly documents are admitted up to the budget", "[core][parse-memory]
 
             THEN("it is refused first and admitted then")
             {
-                REQUIRE_FALSE(refused);
+                REQUIRE(!refused);
                 REQUIRE(admitted);
                 REQUIRE(gate.held_bytes() == 0U);
             }
@@ -63,7 +64,7 @@ SCENARIO("Costly documents are admitted up to the budget", "[core][parse-memory]
                 auto const target = std::move(first);
                 REQUIRE(gate.held_bytes() == 60U * mib);
             }
-            first.reset();
+            first = std::nullopt;
 
             THEN("the bytes are given back once")
             {
@@ -88,8 +89,8 @@ SCENARIO("A document that costs more than the whole budget can still be parsed",
             THEN("it is admitted alone and nothing costly is admitted beside it")
             {
                 REQUIRE(alone.has_value());
-                REQUIRE_FALSE(beside_it.has_value());
-                REQUIRE_FALSE(second.has_value());
+                REQUIRE(!beside_it.has_value());
+                REQUIRE(!second.has_value());
             }
         }
     }
@@ -110,9 +111,8 @@ SCENARIO("An ordinary document needs nothing of the budget", "[core][parse-memor
 
             THEN("the first is admitted and holds nothing, the second is refused")
             {
-                REQUIRE(ordinary.has_value());
-                REQUIRE(ordinary->held_bytes() == 0U);
-                REQUIRE_FALSE(costly.has_value());
+                REQUIRE(merovingian::tests::require_value(ordinary).held_bytes() == 0U);
+                REQUIRE(!costly.has_value());
                 REQUIRE(gate.held_bytes() == 100U * mib);
             }
         }
@@ -146,7 +146,7 @@ SCENARIO("A thread can tell that it was refused while it did something else", "[
             THEN("each thread counts its own refusals and nothing else")
             {
                 REQUIRE(small_admitted);
-                REQUIRE_FALSE(costly_admitted);
+                REQUIRE(!costly_admitted);
                 REQUIRE(after_small == before);
                 REQUIRE(after_costly == before + 1U);
                 REQUIRE(refusals_there == 1U);
@@ -174,12 +174,11 @@ SCENARIO("Each gate has its own threshold and its own budget", "[core][parse-mem
 
             THEN("only the larger one is counted, and the parser's budget is not touched")
             {
-                REQUIRE(small.has_value());
-                REQUIRE(small->held_bytes() == 0U);
+                REQUIRE(merovingian::tests::require_value(small).held_bytes() == 0U);
                 REQUIRE(metered.has_value());
                 REQUIRE(gate.held_bytes() == (2U * mib) + 1U);
                 REQUIRE(whole.has_value());
-                REQUIRE_FALSE(refused.has_value());
+                REQUIRE(!refused.has_value());
                 REQUIRE(parsed.has_value());
             }
         }

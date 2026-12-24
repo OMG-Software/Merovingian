@@ -10,17 +10,18 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/JoiningThreads.hpp"
-#include "../support/TlsTestCertificate.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/MembershipFixtureSupport.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TlsMockServer.hpp"
+#include "../support/TlsTestCertificate.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
@@ -42,11 +43,11 @@
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/OutboundSlotShare.hpp"
+#include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
-#include "merovingian/homeserver/LocalHttpRouter.hpp"
-#include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -491,8 +492,7 @@ SCENARIO("Rejecting a remote invite takes a client-outbound slot and gives it ba
             {
                 auto slot = merovingian::homeserver::admit_leave_exchange(
                     homeserver, "another-client", of_her_own ? alice.user_id : "@other" + std::to_string(index));
-                REQUIRE(slot.has_value());
-                leaves.push_back(std::move(*slot));
+                leaves.push_back(merovingian::tests::require_value(std::move(slot)));
             }
             auto const left = call(runtime, "POST", leave_target, alice.token, "{}");
 
@@ -521,8 +521,7 @@ SCENARIO("Rejecting a remote invite takes a client-outbound slot and gives it ba
             {
                 auto slots = merovingian::homeserver::admit_membership_exchange(
                     homeserver, "198.51.100." + std::to_string(index), by_others ? "@bob" : alice.user_id);
-                REQUIRE(slots.has_value());
-                held.push_back(std::move(*slots));
+                held.push_back(merovingian::tests::require_value(std::move(slots)));
             }
             auto reserved_during_exchange = std::uint32_t{0U};
             auto captured = std::vector<std::string>{};

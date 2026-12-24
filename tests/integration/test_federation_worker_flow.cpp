@@ -17,6 +17,7 @@
 #include "../support/MasterKey.hpp"
 #include "../support/MembershipFixtureSupport.hpp"
 #include "../support/RemoteRoomFixture.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "BoundedConnect.hpp"
@@ -5481,21 +5482,21 @@ public:
     explicit CostlyTransaction(std::string_view name)
         : directory_{unique_temp_dir("merovingian-memory-refusal-")}
         , cleanup_{directory_}
-        , config{make_config(directory_)}
-        , config_path{(directory_ / "worker.conf").string()}
-        , room_id{"!" + std::string{name} + ":" + merovingian::tests::remote_room::local_server}
-        , target{"/_matrix/federation/v1/send/" + std::string{name}}
-        , started(merovingian::homeserver::start_client_server(config))
+        , m_config{make_config(directory_)}
+        , m_config_path{(directory_ / "worker.conf").string()}
+        , m_room_id{"!" + std::string{name} + ":" + merovingian::tests::remote_room::local_server}
+        , m_target{"/_matrix/federation/v1/send/" + std::string{name}}
+        , m_started(merovingian::homeserver::start_client_server(m_config))
     {
         using namespace merovingian;
         using namespace merovingian::tests::remote_room;
-        write_worker_config(config_path, config);
-        REQUIRE(started.started);
+        write_worker_config(m_config_path, m_config);
+        REQUIRE(m_started.started);
         auto& store = runtime().database.persistent_store;
         homeserver::wire_federation_callbacks(runtime());
-        fed10_persist_remote_room(runtime(), room_id);
+        fed10_persist_remote_room(runtime(), m_room_id);
         auto const sender = std::string{"@relay:"} + origin;
-        REQUIRE(database::store_membership(store, {room_id, sender, "join"}) ==
+        REQUIRE(database::store_membership(store, {m_room_id, sender, "join"}) ==
                 database::MembershipStoreResult::stored);
         auto user = database::PersistentUser{};
         user.user_id = recipient;
@@ -5518,13 +5519,15 @@ public:
         runtime().federation.remotes = {relay};
         runtime().federation.remote_key_resolver = genuine_key_resolver();
 
-        auto const pdu = make_remote_message_json(
-            room_id, {room_id + ":member"}, {room_id + ":create", room_id + ":pl", room_id + ":member:bob"}, 4, 50);
-        body = std::string{R"({"origin":")"} + origin + R"(","origin_server_ts":50,"pdus":[)" + pdu +
-               R"(],"edus":[{"edu_type":"m.typing","content":{"room_id":")" + room_id + R"(","user_id":")" + sender +
-               R"(","typing":true}},{"edu_type":"m.direct_to_device","content":)" + room_key_content() + "}]}";
+        auto const pdu =
+            make_remote_message_json(m_room_id, {m_room_id + ":member"},
+                                     {m_room_id + ":create", m_room_id + ":pl", m_room_id + ":member:bob"}, 4, 50);
+        m_body = std::string{R"({"origin":")"} + origin + R"(","origin_server_ts":50,"pdus":[)" + pdu +
+                 R"(],"edus":[{"edu_type":"m.typing","content":{"room_id":")" + m_room_id + R"(","user_id":")" +
+                 sender + R"(","typing":true}},{"edu_type":"m.direct_to_device","content":)" + room_key_content() +
+                 "}]}";
         auto call = federation::OutboundCall{};
-        call.transaction = federation::make_outbound_transaction(local_server, "PUT", target, origin, body);
+        call.transaction = federation::make_outbound_transaction(local_server, "PUT", m_target, origin, m_body);
         call.key_id = remote_key_id;
         call.secret_key = federation::test::secret_key_buffer(federation::test::keypair_from_seed(remote_key_seed));
         auto const outbound = federation::build_outbound_request(call);
@@ -5532,7 +5535,7 @@ public:
             return header.name == "Authorization";
         });
         REQUIRE(found != outbound.headers.end());
-        authorization = found->value;
+        m_authorization = found->value;
     }
     CostlyTransaction(CostlyTransaction const&) = delete;
     auto operator=(CostlyTransaction const&) -> CostlyTransaction& = delete;
@@ -5540,14 +5543,29 @@ public:
 
     [[nodiscard]] auto runtime() -> merovingian::homeserver::HomeserverRuntime&
     {
-        return started.runtime.homeserver;
+        return m_started.runtime.homeserver;
+    }
+
+    [[nodiscard]] auto config() -> Config&
+    {
+        return m_config;
+    }
+
+    [[nodiscard]] auto config_path() const -> std::string const&
+    {
+        return m_config_path;
+    }
+
+    [[nodiscard]] auto room_id() const -> std::string const&
+    {
+        return m_room_id;
     }
 
     // As main's listener hands it to the proxy.
     [[nodiscard]] auto request() const -> LocalHttpRequest
     {
-        auto result = make_fed_request("PUT", target, body);
-        result.access_token = authorization;
+        auto result = make_fed_request("PUT", m_target, m_body);
+        result.access_token = m_authorization;
         return result;
     }
 
@@ -5587,15 +5605,13 @@ private:
 
     std::filesystem::path directory_;
     Fed10TempDirectory cleanup_;
-
-public:
-    Config config;
-    std::string config_path;
-    std::string room_id;
-    std::string target;
-    merovingian::homeserver::ClientServerStartResult started;
-    std::string body{};
-    std::string authorization{};
+    Config m_config;
+    std::string m_config_path;
+    std::string m_room_id;
+    std::string m_target;
+    merovingian::homeserver::ClientServerStartResult m_started;
+    std::string m_body{};
+    std::string m_authorization{};
 };
 
 } // namespace
@@ -5614,8 +5630,7 @@ SCENARIO("handle_edu_ingest_request asks for a retry while other documents hold 
         auto const content = CostlyTransaction::room_key_content();
         auto const relay = std::string{R"({"type":"edu_ingest","edu_type":"m.direct_to_device","origin":")"} +
                            CostlyTransaction::origin + R"(","content_json":)" + ipc_escape_json_string(content) + "}";
-        auto const digest = federation::edu_relay_digest("m.direct_to_device", content);
-        REQUIRE(digest.has_value());
+        auto const digest = tests::require_value(federation::edu_relay_digest("m.direct_to_device", content));
         auto others = std::optional<core::ParseMemoryPermit>{};
         REQUIRE(take_free_parse_memory(others));
 
@@ -5624,7 +5639,7 @@ SCENARIO("handle_edu_ingest_request asks for a retry while other documents hold 
             auto channels = tests::make_edu_relay_channels();
             auto context = tests::EduRelayContext{*channels.main, *channels.worker};
             // One parent stands for the three transactions, so it admits the EDU three times.
-            REQUIRE(context.establish(CostlyTransaction::origin, {*digest, *digest, *digest}));
+            REQUIRE(context.establish(CostlyTransaction::origin, {digest, digest, digest}));
             auto const relayed = context.wrap(relay);
             auto const refused = homeserver::handle_edu_ingest_request(runtime, relayed, *channels.main);
             auto const stored_when_refused = server.room_keys_stored();
@@ -5690,7 +5705,7 @@ SCENARIO("A real worker's transaction is tried again when main cannot read one o
             return real_edu_sink(edu);
         };
         runtime.federation_proxy = std::make_unique<FederationProxy>(
-            server.config.federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path);
+            server.config().federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path());
         [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
         REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{15}));
 
@@ -5737,8 +5752,8 @@ SCENARIO("WorkerPool::handle asks for a retry when it cannot read the EDUs of a 
             ++deliveries;
             return real_edu_sink(edu);
         };
-        auto pool = WorkerPool{server.config.federation_worker(), runtime, std::string{worker_binary_path()},
-                               server.config_path};
+        auto pool = WorkerPool{server.config().federation_worker(), runtime, std::string{worker_binary_path()},
+                               server.config_path()};
         REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
         auto request = server.request();
         request.access_token.clear();
@@ -5751,10 +5766,10 @@ SCENARIO("WorkerPool::handle asks for a retry when it cannot read the EDUs of a 
         WHEN("the pool is given the transaction, and given it again when the memory is free")
         {
             auto refused = LocalHttpResponse{};
-            CHECK_NOTHROW(refused = pool.handle(request, server.room_id));
+            CHECK_NOTHROW(refused = pool.handle(request, server.room_id()));
             auto const delivered_when_refused = deliveries.load();
             others.reset();
-            auto const retried = pool.handle(request, server.room_id);
+            auto const retried = pool.handle(request, server.room_id());
 
             THEN("the first answer is a temporary error that reached no worker, and the retry is accepted")
             {
@@ -5799,9 +5814,9 @@ SCENARIO("A real worker's transaction is tried again when main is at its in-flig
             });
             return {federation::PduIngestionStatus::main_overloaded, "held by the test"};
         };
-        auto worker_config = server.config.federation_worker();
+        auto worker_config = server.config().federation_worker();
         worker_config.ipc_max_in_flight_requests = cap;
-        auto pool = WorkerPool{worker_config, runtime, std::string{worker_binary_path()}, server.config_path};
+        auto pool = WorkerPool{worker_config, runtime, std::string{worker_binary_path()}, server.config_path()};
         REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
         auto const send = [&](std::string const& name, std::string const& pdus, std::string const& edus) {
             auto request =
@@ -5811,13 +5826,13 @@ SCENARIO("A real worker's transaction is tried again when main is at its in-flig
             request.verified_origin = CostlyTransaction::origin;
             request.verified_key_id = tests::remote_room::remote_key_id;
             request.sig_verified = true;
-            return pool.handle(request, server.room_id);
+            return pool.handle(request, server.room_id());
         };
         auto holders = tests::JoiningThreads{};
         for (auto index = std::uint32_t{0U}; index < cap; ++index)
         {
             holders.emplace_back([&, index] {
-                auto const& room = server.room_id;
+                auto const& room = server.room_id();
                 std::ignore = send("holder" + std::to_string(index),
                                    tests::remote_room::make_remote_message_json(
                                        room, {room + ":member"}, {room + ":create", room + ":pl", room + ":member:bob"},
@@ -5867,8 +5882,8 @@ SCENARIO("A real worker gives the memory of large transactions back to the syste
     GIVEN("one actual worker that has answered a small transaction")
     {
         auto server = CostlyTransaction{"memory-back"};
-        auto pool = WorkerPool{server.config.federation_worker(), server.runtime(), std::string{worker_binary_path()},
-                               server.config_path};
+        auto pool = WorkerPool{server.config().federation_worker(), server.runtime(), std::string{worker_binary_path()},
+                               server.config_path()};
         REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
         auto const status_kib = [&pool](std::string const& name) {
             auto status = std::ifstream{"/proc/" + std::to_string(pool.worker_pid(0U)) + "/status"};
@@ -5887,7 +5902,7 @@ SCENARIO("A real worker gives the memory of large transactions back to the syste
         auto const send = [&](std::string const& name, std::size_t values) {
             auto body = std::string{R"({"origin":")"} + CostlyTransaction::origin +
                         R"(","origin_server_ts":50,"pdus":[],"edus":[{"edu_type":"m.typing","content":{"room_id":")" +
-                        server.room_id + R"(","user_id":"@relay:)" + CostlyTransaction::origin +
+                        server.room_id() + R"(","user_id":"@relay:)" + CostlyTransaction::origin +
                         R"(","typing":true,"x":[0)";
             for (auto index = std::size_t{1U}; index < values; ++index)
             {
@@ -5897,7 +5912,7 @@ SCENARIO("A real worker gives the memory of large transactions back to the syste
             request.verified_origin = CostlyTransaction::origin;
             request.verified_key_id = tests::remote_room::remote_key_id;
             request.sig_verified = true;
-            return pool.handle(request, server.room_id).status;
+            return pool.handle(request, server.room_id()).status;
         };
         REQUIRE(send("small", 1U) == 200U);
         auto const before = status_kib("VmRSS:");
@@ -5959,7 +5974,7 @@ SCENARIO("FederationProxy does not route a transaction whose rooms it cannot rea
             return hook;
         };
         runtime.federation_proxy = std::make_unique<FederationProxy>(
-            server.config.federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path);
+            server.config().federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path());
         [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
         REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{15}));
 
@@ -6057,13 +6072,20 @@ SCENARIO("A recovery's fetches start although the transaction it serves holds th
         auto connections = std::atomic<std::size_t>{0U};
         auto stop = std::atomic<bool>{false};
         auto peer = tests::JoiningThreads{};
-        struct StopPeer final
+        class StopPeer final
         {
-            std::atomic<bool>& stop;
+        public:
+            explicit StopPeer(std::atomic<bool>& stop) noexcept
+                : m_stop{stop}
+            {
+            }
             ~StopPeer() noexcept
             {
-                stop.store(true);
+                m_stop.store(true);
             }
+
+        private:
+            std::atomic<bool>& m_stop;
         };
         auto const stop_peer = StopPeer{stop};
         peer.emplace_back([&acceptor, &connections, &stop] {

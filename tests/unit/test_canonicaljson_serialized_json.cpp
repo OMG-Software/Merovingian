@@ -4,6 +4,7 @@
 // ADR-0909: a response may carry JSON text that is already serialised. These tests hold the two rules that make it
 // safe: only text proved to be one JSON value is spliced, and nothing that is hashed or signed accepts it.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
@@ -37,9 +38,8 @@ namespace canonicaljson = merovingian::canonicaljson;
 
 [[nodiscard]] auto spliced(std::string text) -> canonicaljson::Value
 {
-    auto serialized = canonicaljson::SerializedJson::from_text(std::move(text));
-    REQUIRE(serialized.has_value());
-    return canonicaljson::Value{*std::move(serialized)};
+    return canonicaljson::Value{
+        merovingian::tests::require_value(canonicaljson::SerializedJson::from_text(std::move(text)))};
 }
 
 [[nodiscard]] auto event_with(std::string key, canonicaljson::Value value) -> canonicaljson::Value
@@ -104,8 +104,7 @@ SCENARIO("A response writes serialised JSON out byte for byte", "[canonicaljson]
             {
                 REQUIRE(response.output == R"({"a":{"c":{},"d":"\u0001"},"b":[1,2.5,null,true]})");
                 REQUIRE(canonical.output == response.output);
-                REQUIRE(from_value.has_value());
-                REQUIRE(from_value->text() == response.output);
+                REQUIRE(merovingian::tests::require_value(from_value).text() == response.output);
             }
         }
     }
@@ -127,7 +126,7 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
 
             THEN("it is refused")
             {
-                REQUIRE_FALSE(serialized.has_value());
+                REQUIRE(!serialized.has_value());
             }
         }
     }
@@ -151,20 +150,21 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
 
             THEN("each is refused")
             {
-                REQUIRE_FALSE(from_duplicate.has_value());
-                REQUIRE_FALSE(from_bad_text.has_value());
-                REQUIRE_FALSE(from_infinity.has_value());
-                REQUIRE_FALSE(from_nan.has_value());
+                REQUIRE(!from_duplicate.has_value());
+                REQUIRE(!from_bad_text.has_value());
+                REQUIRE(!from_infinity.has_value());
+                REQUIRE(!from_nan.has_value());
             }
         }
     }
 
     GIVEN("raw numbers whose token is not one JSON number")
     {
-        auto moved = canonicaljson::RawNumber{"1234567890123456789012345678901234567890"};
-        auto const kept = std::move(moved);
+        auto moved =
+            std::vector<canonicaljson::RawNumber>{canonicaljson::RawNumber{"1234567890123456789012345678901234567890"}};
+        auto const kept = std::move(moved.front());
         // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved): the emptied token is what is tested.
-        auto tokens = std::vector<std::string>{moved.token};
+        auto tokens = std::vector<std::string>{moved.front().token};
         for (auto const* token : {"1,\"admin\":true", "-", "01", "1.", ".5", "1e", "1e+", "+1", "0x1", "1 ", " 1",
                                   "NaN", "Infinity", "\"1\"", "1}", "--1", "1.5.5", "1e5.0"})
         {
@@ -189,7 +189,7 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
 
             THEN("each is refused")
             {
-                REQUIRE_FALSE(kept.token.empty());
+                REQUIRE(!kept.token.empty());
                 REQUIRE(accepted.empty());
             }
         }
@@ -208,8 +208,7 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
 
             THEN("it is taken byte for byte")
             {
-                REQUIRE(made.has_value());
-                REQUIRE(made->text() == token);
+                REQUIRE(merovingian::tests::require_value(made).text() == token);
             }
         }
     }
@@ -217,10 +216,9 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
     GIVEN("serialised JSON whose text was moved away")
     {
         auto source = canonicaljson::SerializedJson::from_text("\"a text longer than the small string buffer\"");
-        REQUIRE(source.has_value());
-        auto const target = *std::move(source);
+        auto const target = merovingian::tests::require_value(std::move(source));
         // NOLINTNEXTLINE(bugprone-use-after-move,hicpp-invalid-access-moved): the emptied object is what is tested.
-        auto const emptied = canonicaljson::Value{*source};
+        auto const emptied = canonicaljson::Value{merovingian::tests::require_value(source)};
 
         WHEN("the emptied one is serialised")
         {
@@ -228,7 +226,7 @@ SCENARIO("Text that is not one valid JSON value cannot be made into serialised J
 
             THEN("the response is refused rather than sent with a hole in it")
             {
-                REQUIRE_FALSE(target.text().empty());
+                REQUIRE(!target.text().empty());
                 REQUIRE(result.error == canonicaljson::CanonicalJsonError::invalid_string);
                 REQUIRE(result.output.empty());
             }
@@ -319,11 +317,11 @@ SCENARIO("An event whose redacted form would lose serialised JSON gets no refere
 
             THEN("each refuses with an error and gives no bytes")
             {
-                CHECK_FALSE(redacted.error.empty());
+                CHECK(!redacted.error.empty());
                 CHECK(std::get_if<canonicaljson::Object>(&redacted.event.storage()) == nullptr);
-                CHECK_FALSE(hash.error.empty());
+                CHECK(!hash.error.empty());
                 CHECK(hash.sha256.empty());
-                CHECK_FALSE(event_id.error.empty());
+                CHECK(!event_id.error.empty());
                 CHECK(event_id.event_id.empty());
                 CHECK(payload.error != canonicaljson::CanonicalJsonError::none);
                 CHECK(payload.output.empty());
@@ -449,10 +447,10 @@ SCENARIO("An element the serialiser refuses leaves no trace in the array", "[can
 
             THEN("each is reported, and the array holds the good ones only")
             {
-                REQUIRE_FALSE(bad_first);
-                REQUIRE_FALSE(bad_middle);
-                REQUIRE_FALSE(bad_duplicate);
-                REQUIRE_FALSE(bad_last);
+                REQUIRE(!bad_first);
+                REQUIRE(!bad_middle);
+                REQUIRE(!bad_duplicate);
+                REQUIRE(!bad_last);
                 REQUIRE(good_first);
                 REQUIRE(good_last);
                 REQUIRE(written == 2U);

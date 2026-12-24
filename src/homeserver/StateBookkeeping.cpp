@@ -214,7 +214,8 @@ namespace
 
     // `wanted`, or the first free ID after it. An event recorded as an outlier can be placed again on another state
     // when its own server delivers it; its first group stays, because later groups may be deltas of it.
-    [[nodiscard]] auto unused_state_group_id(database::PersistentStore const& store, std::string wanted) -> std::string
+    [[nodiscard]] auto unused_state_group_id(database::PersistentStore const& store,
+                                             std::string const& wanted) -> std::string
     {
         auto candidate = wanted;
         for (auto number = std::size_t{2U}; store.state_groups.contains(candidate); ++number)
@@ -236,8 +237,8 @@ namespace
             return database::prepare_state_group(store, room_id, unused_state_group_id(store, group_id), parent, state);
         }
         auto marked_id = std::string{asserted_group_prefix} + group_id;
-        auto prepared = database::prepare_state_group(
-            store, room_id, unused_state_group_id(store, std::move(marked_id)), parent, state);
+        auto prepared =
+            database::prepare_state_group(store, room_id, unused_state_group_id(store, marked_id), parent, state);
         if (!prepared.has_value() || prepared->group.has_value() ||
             state_group_is_asserted(store, prepared->state_group_id))
         {
@@ -280,11 +281,16 @@ auto state_group_is_asserted(database::PersistentStore const& store, std::string
             return true;
         }
         auto const group = store.state_groups.find(current);
-        if (group == store.state_groups.end() || !group->parent_state_group_id.has_value())
+        if (group == store.state_groups.end())
         {
             return false;
         }
-        current = *group->parent_state_group_id;
+        auto const& parent = group->parent_state_group_id;
+        if (!parent.has_value())
+        {
+            return false;
+        }
+        current = *parent;
     }
     return false;
 }

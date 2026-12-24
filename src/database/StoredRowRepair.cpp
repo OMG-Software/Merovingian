@@ -62,17 +62,15 @@ namespace
         std::vector<StoredRowRepair> rules_{};
     };
 
-    // True for a decimal text column at or below the bound cutoff, named by its two parameters. The columns are TEXT,
-    // so a shorter number is smaller and numbers of one length compare as text. A value that is not digits is never
+    // True for a decimal text column at or below the cutoff, which is bound as both $1 and $2. The columns are TEXT, so
+    // a shorter number is smaller and numbers of one length compare as text. A value that is not digits is never
     // matched, so a row this server cannot read is not judged by its age.
-    [[nodiscard]] auto at_or_before(std::string_view column, std::string_view cutoff_length, std::string_view cutoff)
-        -> std::string
+    [[nodiscard]] auto at_or_before_cutoff(std::string_view column) -> std::string
     {
         auto const name = std::string{column};
-        auto const digits = "length(CAST(" + std::string{cutoff_length} + " AS TEXT))";
+        auto const digits = std::string{"length(CAST($1 AS TEXT))"};
         return name + " <> '' AND rtrim(" + name + ", '0123456789') = '' AND (length(" + name + ") < " + digits +
-               " OR (length(" + name + ") = " + digits + " AND " + name + " <= CAST(" + std::string{cutoff} +
-               " AS TEXT)))";
+               " OR (length(" + name + ") = " + digits + " AND " + name + " <= CAST($2 AS TEXT)))";
     }
 
 } // namespace
@@ -101,7 +99,7 @@ auto stored_row_repairs(PersistentStoreBackend backend, std::uint64_t now_ms) ->
                           "federation_destinations.server_name)"
                         : "server_name NOT IN (SELECT server_name FROM federation_transactions)"};
     repair.add("repair_federation_destinations_idle", "federation_destinations",
-               at_or_before("retry_after_ts", "$1", "$2") + " AND last_success_ts IN ('0', '') AND " + nothing_queued,
+               at_or_before_cutoff("retry_after_ts") + " AND last_success_ts IN ('0', '') AND " + nothing_queued,
                {cutoff, cutoff});
 
     // Client-chosen IDs that were stored before their length was checked.

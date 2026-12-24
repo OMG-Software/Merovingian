@@ -8,6 +8,7 @@
 // Spec: Matrix Client-Server API v1.19, "Filtering": the filter schema; a server may refuse a definition it cannot
 // serve. URL:  ../../docs/matrix-v1.19-spec/client-server-api.md#filtering
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/sync/PreparedRoomEventFilter.hpp"
 #include "merovingian/sync/RoomFilter.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
@@ -229,9 +230,9 @@ SCENARIO("the patterns of a filter are kept in a form whose length does not depe
             {
                 REQUIRE(filter.room.state.types == std::vector<std::string>{"m.*room*"});
                 REQUIRE(filter.room.state.not_types == std::vector<std::string>{"*"});
-                REQUIRE(flat.has_value());
-                REQUIRE(flat->timeline.types == std::vector<std::string>{"m.room*"});
-                REQUIRE(sync::event_passes_filter(flat->timeline, "m.room.message", "@a:example.org"));
+                auto const& parsed_flat = merovingian::tests::require_value(flat);
+                REQUIRE(parsed_flat.timeline.types == std::vector<std::string>{"m.room*"});
+                REQUIRE(sync::event_passes_filter(parsed_flat.timeline, "m.room.message", "@a:example.org"));
             }
         }
 
@@ -239,8 +240,8 @@ SCENARIO("the patterns of a filter are kept in a form whose length does not depe
         {
             auto const only_types = sync::parse_room_event_filter_argument(R"({"types":["*)" + letters + R"(*"]})");
             auto const only_not_types = sync::parse_room_event_filter_argument(R"({"not_types":["*)" + letters + R"(*"]})");
-            REQUIRE(only_types.has_value());
-            REQUIRE(only_not_types.has_value());
+            auto const& types_filter = merovingian::tests::require_value(only_types);
+            auto const& not_types_filter = merovingian::tests::require_value(only_not_types);
             auto const size_of = [](std::vector<std::string> const& list) {
                 return list.empty() ? std::size_t{0U} : list.front().size();
             };
@@ -254,10 +255,10 @@ SCENARIO("the patterns of a filter are kept in a form whose length does not depe
 
             THEN("their text is gone, the first filter passes nothing and the second everything")
             {
-                REQUIRE(size_of(only_types->timeline.types) == 0U);
-                REQUIRE(size_of(only_not_types->timeline.not_types) == 0U);
-                REQUIRE_FALSE(passes(*only_types));
-                REQUIRE(passes(*only_not_types));
+                REQUIRE(size_of(types_filter.timeline.types) == 0U);
+                REQUIRE(size_of(not_types_filter.timeline.not_types) == 0U);
+                REQUIRE_FALSE(passes(types_filter));
+                REQUIRE(passes(not_types_filter));
             }
         }
     }

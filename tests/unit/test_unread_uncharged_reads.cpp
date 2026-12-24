@@ -6,6 +6,7 @@
 //
 // Spec: client-server-api.md, "Receiving notifications" and "Room History Visibility".
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -20,13 +21,13 @@
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
-#include <ranges>
-#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <ranges>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -149,7 +150,7 @@ SCENARIO("finding the start of the user's join is charged to the unread budget",
 
             THEN("the reads end at the first join the receipt covers, and the count is exact")
             {
-                REQUIRE_FALSE(budget.refused());
+                REQUIRE(!budget.refused());
                 REQUIRE(count == 1U);
             }
         }
@@ -172,7 +173,7 @@ SCENARIO("finding the start of the user's join is charged to the unread budget",
             THEN("the count is exact")
             {
                 REQUIRE(count_room(store, budget) == 3U);
-                REQUIRE_FALSE(budget.refused());
+                REQUIRE(!budget.refused());
             }
         }
     }
@@ -209,8 +210,7 @@ SCENARIO("reading the history visibility of the counted events is charged to the
                     {std::string{}, "m.room.history_visibility", std::string{},      "$visibility" + std::to_string(number)},
                     {std::string{}, "m.room.member",             std::string{alice}, "$join"                               }
             });
-            REQUIRE(group.has_value());
-            REQUIRE(db::set_event_state_group(store, event_id, *group));
+            REQUIRE(db::set_event_state_group(store, event_id, merovingian::tests::require_value(group)));
         }
 
         WHEN("the room is counted with the filter that also decides the timeline")
@@ -296,7 +296,7 @@ SCENARIO("a room's large power levels are read once for all its unread events", 
 
             THEN("every message counts, the levels decide which notify the room, and they are parsed once")
             {
-                REQUIRE_FALSE(budget.refused());
+                REQUIRE(!budget.refused());
                 REQUIRE(count.notification_count == senders);
                 REQUIRE(count.highlight_count == 100U);
                 REQUIRE(budget.bytes_spent() > levels.size());
@@ -333,7 +333,7 @@ SCENARIO("a badge does not spend its bytes on the messages of an ignored sender"
 
             THEN("it is exact")
             {
-                REQUIRE_FALSE(badge.capped);
+                REQUIRE(!badge.capped);
                 REQUIRE(badge.unread == 1U);
             }
         }
@@ -391,7 +391,7 @@ SCENARIO("the unread reads of one request have a maximum that few rooms do not r
                                R"("msgtype":"m.text"},"sender":"@bob:example.org","type":"m.room.message"})";
                     }
                     add_event(store, event_id, room_id, bob, std::move(json), ++ordering);
-                    REQUIRE(db::set_event_state_group(store, event_id, *group));
+                    REQUIRE(db::set_event_state_group(store, event_id, merovingian::tests::require_value(group)));
                 }
             }
 
@@ -445,7 +445,7 @@ SCENARIO("one room never takes more than its share of the unread budget", "[sync
         WHEN("two walks of one room take all they can")
         {
             budget.begin_room_walk("!a:example.org");
-            REQUIRE(budget.spend_parse(100U * 1024U));
+            REQUIRE(budget.spend_parse(std::size_t{100U} * 1024U));
             budget.begin_room_walk("!b:example.org");
             auto const other = spend_all();
             budget.begin_room_walk("!a:example.org");
@@ -454,7 +454,7 @@ SCENARIO("one room never takes more than its share of the unread budget", "[sync
             THEN("they have 512 KiB together, and another room has its own")
             {
                 REQUIRE(other == room_bytes);
-                REQUIRE(rest == room_bytes - 100U * 1024U);
+                REQUIRE(rest == room_bytes - std::size_t{100U} * 1024U);
             }
         }
 
@@ -532,14 +532,14 @@ SCENARIO("every recipient of an event in an ordinary room gets an exact badge", 
                     auto const badge = homeserver::count_push_badge(runtime, recipient, ruleset, budget);
 
                     INFO("recipient " << recipient);
-                    REQUIRE(badge.has_value());
-                    REQUIRE_FALSE(badge->capped);
-                    REQUIRE(badge->unread == messages);
+                    auto const& counted = merovingian::tests::require_value(badge);
+                    REQUIRE(!counted.capped);
+                    REQUIRE(counted.unread == messages);
                 }
 
                 THEN("all of them fit the budget")
                 {
-                    REQUIRE_FALSE(budget.reads.refused());
+                    REQUIRE(!budget.reads.refused());
                 }
             }
         }

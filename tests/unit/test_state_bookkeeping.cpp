@@ -19,6 +19,7 @@
 // receipt of a PDU" (state resolution determines "current state", not
 // arrival order).
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/FederationStateResolutionConfig.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -1551,7 +1552,7 @@ public:
         before.asserted = before.asserted || listed;
         auto const after =
             status == "rejected" ? before.state : compute_state_after(before.state, event_id, type, state_key);
-        REQUIRE(record_event_state(store, room, event_id, prev, before, after, false).has_value());
+        REQUIRE(record_event_state(m_store, room, event_id, prev, before, after, false).has_value());
     }
 
     // The same for an event of this server, whose group hangs from the one of its first prev_event, or of `parent`.
@@ -1561,9 +1562,9 @@ public:
     {
         store_row(event_id, type, state_key, "{}", prev, "accepted");
         auto const after = compute_state_after(state_before(prev).state, event_id, type, state_key);
-        auto const group = merovingian::database::find_event_state_group(store, parent.value_or(prev.front()));
+        auto const group = merovingian::database::find_event_state_group(m_store, parent.value_or(prev.front()));
         REQUIRE(
-            merovingian::homeserver::record_event_state_with_parent(store, room, event_id, prev, group, after, false)
+            merovingian::homeserver::record_event_state_with_parent(m_store, room, event_id, prev, group, after, false)
                 .has_value());
     }
 
@@ -1579,7 +1580,7 @@ public:
         before.asserted = true;
         auto const after =
             status == "rejected" ? before.state : compute_state_after(before.state, event_id, type, state_key);
-        REQUIRE(record_event_state(store, room, event_id, prev, before, after, false).has_value());
+        REQUIRE(record_event_state(m_store, room, event_id, prev, before, after, false).has_value());
     }
 
     // The same for an event placed on the state held here, whose group hangs from the one of `tip` (ADR-0918). That
@@ -1588,7 +1589,7 @@ public:
                              std::vector<std::string> const& prev,
                              std::optional<std::string> const& state_key = std::string{}) -> void
     {
-        if (!store.events.contains(event_id))
+        if (!m_store.events.contains(event_id))
         {
             store_row(event_id, type, state_key, "{}", prev, "accepted");
         }
@@ -1597,16 +1598,16 @@ public:
         held.state = compute_state_after(state_before(prev).state, "$held", type, state_key);
         held.state = compute_state_after(held.state, "$other", "x.other", std::string{});
         held.asserted = true;
-        held.nearest_group_id = merovingian::database::find_event_state_group(store, tip);
+        held.nearest_group_id = merovingian::database::find_event_state_group(m_store, tip);
         REQUIRE(held.nearest_group_id.has_value());
         auto const after = compute_state_after(held.state, event_id, type, state_key);
-        REQUIRE(record_event_state(store, room, event_id, prev, held, after, false).has_value());
+        REQUIRE(record_event_state(m_store, room, event_id, prev, held, after, false).has_value());
     }
 
     [[nodiscard]] auto state_before(std::vector<std::string> const& prev) const
         -> merovingian::homeserver::StateBeforeResult
     {
-        auto before = compute_state_before(store, room, *m_policy, prev);
+        auto before = compute_state_before(m_store, room, *m_policy, prev);
         CAPTURE(before.reason);
         REQUIRE(before.ok);
         return before;
@@ -1615,24 +1616,28 @@ public:
     [[nodiscard]] auto recorded_before(std::string const& event_id) const
         -> std::optional<std::vector<PersistentStateGroupStateEntry>>
     {
-        return merovingian::homeserver::recorded_state_before(store, *store.events.find(event_id));
+        return merovingian::homeserver::recorded_state_before(m_store, *m_store.events.find(event_id));
     }
 
     [[nodiscard]] auto group_of(std::string const& event_id) const -> std::string
     {
-        return merovingian::database::find_event_state_group(store, event_id).value_or("none");
+        return merovingian::database::find_event_state_group(m_store, event_id).value_or("none");
     }
 
     [[nodiscard]] auto depth_of(std::string const& event_id) const -> std::uint32_t
     {
-        auto const group = merovingian::database::find_event_state_group(store, event_id);
-        REQUIRE(group.has_value());
-        return merovingian::database::find_state_group(store, *group)->delta_depth;
+        auto const group =
+            merovingian::tests::require_value(merovingian::database::find_event_state_group(m_store, event_id));
+        return merovingian::tests::require_value(merovingian::database::find_state_group(m_store, group)).delta_depth;
     }
 
-    PersistentStore store{};
+    [[nodiscard]] auto store() -> PersistentStore&
+    {
+        return m_store;
+    }
 
 private:
+    PersistentStore m_store{};
     static constexpr auto alice = "@alice:example.org";
     static constexpr auto room = "!create";
     static constexpr auto create = "$create";
@@ -1650,7 +1655,7 @@ private:
             }
             for (auto const* id : {"$alice", "$levels"})
             {
-                if (store.events.contains(id))
+                if (m_store.events.contains(id))
                 {
                     ids.emplace_back(id);
                 }
@@ -1669,12 +1674,12 @@ private:
             (state_key.has_value() ? R"(,"state_key":")" + *state_key + "\"" : std::string{}) +
             (event_id == create && m_policy->create_event_is_room_id ? std::string{}
                                                                      : std::string{R"(,"room_id":")"} + room + "\"") +
-            R"(,"sender":")" + alice + R"(","origin_server_ts":)" + std::to_string(store.events.size() + 1U) +
+            R"(,"sender":")" + alice + R"(","origin_server_ts":)" + std::to_string(m_store.events.size() + 1U) +
             R"(,"auth_events":[)" + auth + R"(],"prev_events":[],"content":)" + content + "}";
-        event.depth = store.events.size() + 1U;
+        event.depth = m_store.events.size() + 1U;
         event.prev_event_ids = prev;
         event.status = status;
-        store.events.push_back(event);
+        m_store.events.push_back(event);
     }
 
     merovingian::rooms::RoomVersionPolicy const* m_policy;
@@ -1713,20 +1718,18 @@ SCENARIO(
         WHEN("the state before it is read")
         {
             auto const expected = room.state_before(both).state;
-            auto const parsed = room.store.state_events_parsed.value();
-            auto const parsed_in_other = other.store.state_events_parsed.value();
+            auto const parsed = room.store().state_events_parsed.value();
+            auto const parsed_in_other = other.store().state_events_parsed.value();
             auto const merge = room.recorded_before("$merge");
             auto const message = other.recorded_before("$message");
 
             THEN("it is the resolution of both branches, and no event was parsed for it")
             {
-                REQUIRE(room.store.state_events_parsed.value() == parsed);
-                REQUIRE(other.store.state_events_parsed.value() == parsed_in_other);
+                REQUIRE(room.store().state_events_parsed.value() == parsed);
+                REQUIRE(other.store().state_events_parsed.value() == parsed_in_other);
                 REQUIRE(expected.size() == 8U);
-                REQUIRE(merge.has_value());
-                REQUIRE(same_state(*merge, expected));
-                REQUIRE(message.has_value());
-                REQUIRE(same_state(*message, expected));
+                REQUIRE(same_state(merovingian::tests::require_value(merge), expected));
+                REQUIRE(same_state(merovingian::tests::require_value(message), expected));
             }
         }
     }
@@ -1749,7 +1752,11 @@ SCENARIO(
             THEN("it is told, but not where the mark of a listed state may stand for another state")
             {
                 REQUIRE(before.has_value() == !listed);
-                REQUIRE((listed || same_state(*before, room.state_before(both).state)));
+                // A listed state tells nothing, so there is no state to compare then.
+                if (before.has_value())
+                {
+                    REQUIRE(same_state(*before, room.state_before(both).state));
+                }
             }
         }
     }
@@ -1767,8 +1774,8 @@ SCENARIO(
             THEN("the state before it is told, as for a message")
             {
                 auto const expected = room.state_before(both).state;
-                REQUIRE(same_state(room.recorded_before("$merge").value(), expected));
-                REQUIRE(same_state(room.recorded_before("$message").value(), expected));
+                REQUIRE(same_state(merovingian::tests::require_value(room.recorded_before("$merge")), expected));
+                REQUIRE(same_state(merovingian::tests::require_value(room.recorded_before("$message")), expected));
             }
         }
         WHEN("the branches do not agree on the key it sets, or none has it")
@@ -1908,7 +1915,7 @@ SCENARIO(
 
             THEN("it is told only where the branches agree")
             {
-                REQUIRE(same_state(agreed.value(), room.state_before(both).state));
+                REQUIRE(same_state(merovingian::tests::require_value(agreed), room.state_before(both).state));
                 REQUIRE_FALSE(conflicted.has_value());
             }
         }
@@ -1927,7 +1934,7 @@ SCENARIO(
 
             THEN("it is that state, and has no value where that has none")
             {
-                REQUIRE(same_state(before.value(), room.state_before({"$left"}).state));
+                REQUIRE(same_state(merovingian::tests::require_value(before), room.state_before({"$left"}).state));
             }
         }
     }
@@ -1937,12 +1944,12 @@ SCENARIO(
         auto room = ForkedRoom{version};
         room.fork();
         room.receive("$merge", "x.kept", std::string{}, "{}", both);
-        auto merge = *room.store.events.find("$merge");
+        auto merge = *room.store().events.find("$merge");
         merge.prev_event_ids.emplace_back("$not_held");
 
         WHEN("the state before the event is read")
         {
-            auto const before = merovingian::homeserver::recorded_state_before(room.store, merge);
+            auto const before = merovingian::homeserver::recorded_state_before(room.store(), merge);
 
             THEN("it is not told")
             {

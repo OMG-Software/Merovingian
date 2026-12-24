@@ -24,7 +24,7 @@ namespace
 #if defined(__GLIBC__)
     // More than the 64 KiB from which glibc looks at the end of an arena, and less than any size that is a mapping of
     // its own (128 KiB by default).
-    constexpr auto arena_trim_bytes = std::size_t{96U * 1024U};
+    constexpr auto arena_trim_bytes = std::size_t{96U} * 1024U;
 #endif
 
     // What this thread still has to give back once nothing defers it.

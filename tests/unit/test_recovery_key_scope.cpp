@@ -72,12 +72,12 @@ public:
     [[nodiscard]] auto fetch_well_known(std::string_view /*server_name*/, std::uint32_t timeout_seconds)
         -> merovingian::federation::WellKnownServerResult override
     {
-        waited.push_back(timeout_seconds);
-        if (mute)
+        m_waited.push_back(timeout_seconds);
+        if (m_mute)
         {
-            now += std::chrono::seconds{timeout_seconds};
+            m_now += std::chrono::seconds{timeout_seconds};
         }
-        if (auto const other = std::exchange(meanwhile, {}); other)
+        if (auto const other = std::exchange(m_meanwhile, {}); other)
         {
             other();
         }
@@ -86,23 +86,55 @@ public:
     [[nodiscard]] auto lookup_srv(std::string_view /*service_name*/)
         -> std::vector<merovingian::federation::SrvRecord> override
     {
-        now += srv_takes;
+        m_now += m_srv_takes;
         return {};
     }
     [[nodiscard]] auto lookup_addresses(std::string_view /*host*/,
                                         std::uint16_t /*port*/) -> merovingian::federation::ResolvedAddressSet override
     {
-        return {has_address, has_address ? std::vector<std::string>{"203.0.113.20"} : std::vector<std::string>{}, {}};
+        return {
+            m_has_address, m_has_address ? std::vector<std::string>{"203.0.113.20"} : std::vector<std::string>{}, {}};
     }
 
-    std::chrono::steady_clock::time_point now{std::chrono::hours{1}};
-    bool mute{true};
-    bool has_address{true};
-    std::chrono::seconds srv_takes{0};
+    [[nodiscard]] auto now() -> std::chrono::steady_clock::time_point&
+    {
+        return m_now;
+    }
+
+    [[nodiscard]] auto mute() -> bool&
+    {
+        return m_mute;
+    }
+
+    [[nodiscard]] auto has_address() -> bool&
+    {
+        return m_has_address;
+    }
+
+    [[nodiscard]] auto srv_takes() -> std::chrono::seconds&
+    {
+        return m_srv_takes;
+    }
+
     // What another thread does while the next .well-known request waits.
-    std::function<void()> meanwhile{};
+    [[nodiscard]] auto meanwhile() -> std::function<void()>&
+    {
+        return m_meanwhile;
+    }
+
     // The seconds of each .well-known request.
-    std::vector<std::uint32_t> waited{};
+    [[nodiscard]] auto waited() -> std::vector<std::uint32_t>&
+    {
+        return m_waited;
+    }
+
+private:
+    std::chrono::steady_clock::time_point m_now{std::chrono::hours{1}};
+    bool m_mute{true};
+    bool m_has_address{true};
+    std::chrono::seconds m_srv_takes{0};
+    std::function<void()> m_meanwhile{};
+    std::vector<std::uint32_t> m_waited{};
 };
 
 } // namespace
@@ -131,7 +163,7 @@ SCENARIO("A key lookup has three seconds inside a recovery and all its time outs
             });
         auto const look_up = [&resolver] {
             auto lookup = RecoveryKeyScope::Lookup{"keys.example", "ed25519:a"};
-            REQUIRE_FALSE(lookup.refused());
+            REQUIRE(!lookup.refused());
             auto const found = resolver("keys.example", "ed25519:a").has_value();
             std::ignore = lookup.ended(found);
         };
@@ -160,7 +192,7 @@ SCENARIO("A key lookup has three seconds inside a recovery and all its time outs
         {
             {
                 auto const instead = RecoveryKeyScope{RecoveryKeyScope::Clock::now() + 10s};
-                CHECK_FALSE(RecoveryKeyScope::made_for_recovery());
+                CHECK(!RecoveryKeyScope::made_for_recovery());
                 look_up();
                 look_up();
             }
@@ -192,7 +224,7 @@ SCENARIO("The .well-known request leaves time for the federation port", "[federa
         auto const forget = ForgetOnExit{};
         auto const well_known_wait = [] {
             auto const lookup = RecoveryKeyScope::Lookup{"keys.example", "ed25519:a"};
-            REQUIRE_FALSE(lookup.refused());
+            REQUIRE(!lookup.refused());
             return RecoveryKeyScope::well_known_wait();
         };
 
@@ -232,12 +264,12 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
                                            },
                                            1024U,
                                            [&network] {
-                                               return network.now;
+                                               return network.now();
                                            }};
         using Waits = std::vector<std::uint32_t>;
         // Discovers the server with time for every step. Whether it was found.
         auto const hurried = [&](std::uint32_t seconds) {
-            return cache.discover_until("a.example", seconds, network.now + 1h).discovery_allowed;
+            return cache.discover_until("a.example", seconds, network.now() + 1h).discovery_allowed;
         };
         auto const ordinary = [&](std::uint32_t seconds) {
             return cache.discover("a.example", seconds).discovery_allowed;
@@ -252,7 +284,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
                 CHECK(hurried(5U));
                 CHECK(hurried(1U));
                 CHECK(ordinary(5U));
-                CHECK(network.waited == Waits{5U});
+                CHECK(network.waited() == Waits{5U});
             }
 
             THEN("one who would wait longer does, and that result serves the longer wait")
@@ -260,7 +292,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
                 CHECK(hurried(6U));
                 CHECK(hurried(6U));
                 CHECK(hurried(5U));
-                CHECK(network.waited == Waits{5U, 6U});
+                CHECK(network.waited() == Waits{5U, 6U});
             }
 
             THEN("an ordinary lookup waits, and its result serves everybody, as it always has")
@@ -268,7 +300,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
                 CHECK(ordinary(6U));
                 CHECK(hurried(9U));
                 CHECK(ordinary(30U));
-                CHECK(network.waited == Waits{5U, 6U});
+                CHECK(network.waited() == Waits{5U, 6U});
             }
         }
 
@@ -279,7 +311,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("one that would wait for ten or more waits")
             {
                 CHECK(hurried(30U));
-                CHECK(network.waited == Waits{9U, 30U});
+                CHECK(network.waited() == Waits{9U, 30U});
             }
         }
 
@@ -291,7 +323,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             {
                 CHECK(hurried(30U));
                 CHECK(ordinary(30U));
-                CHECK(network.waited == Waits{10U});
+                CHECK(network.waited() == Waits{10U});
             }
         }
 
@@ -300,7 +332,7 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             REQUIRE(hurried(15U));
             auto const own_wait = [&](std::uint32_t seconds) {
                 return cache
-                    .discover_until("a.example", seconds, network.now + 1h,
+                    .discover_until("a.example", seconds, network.now() + 1h,
                                     merovingian::federation::DiscoveryCachePolicy::own_well_known_wait)
                     .discovery_allowed;
             };
@@ -309,49 +341,49 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             {
                 CHECK(own_wait(15U));
                 CHECK(own_wait(16U));
-                CHECK(network.waited == Waits{15U, 16U});
+                CHECK(network.waited() == Waits{15U, 16U});
             }
 
             THEN("a remembered failure serves it like any other")
             {
-                network.has_address = false;
-                CHECK_FALSE(cache.discover("b.example", 5U).discovery_allowed);
-                CHECK_FALSE(cache
-                                .discover_until("b.example", 30U, network.now + 1h,
-                                                merovingian::federation::DiscoveryCachePolicy::own_well_known_wait)
-                                .discovery_allowed);
-                CHECK(network.waited == Waits{15U, 5U});
+                network.has_address() = false;
+                CHECK(!cache.discover("b.example", 5U).discovery_allowed);
+                CHECK(!cache
+                           .discover_until("b.example", 30U, network.now() + 1h,
+                                           merovingian::federation::DiscoveryCachePolicy::own_well_known_wait)
+                           .discovery_allowed);
+                CHECK(network.waited() == Waits{15U, 5U});
             }
         }
 
         WHEN("no address is found after that wait")
         {
-            network.has_address = false;
+            network.has_address() = false;
             auto const found = hurried(5U);
 
             THEN("the failure is not kept, because the time may be its cause")
             {
-                CHECK_FALSE(found);
+                CHECK(!found);
                 CHECK(cache.size() == 0U);
             }
         }
 
         WHEN("the request fails long before its time is up")
         {
-            network.mute = false;
+            network.mute() = false;
             auto const found = hurried(3U);
 
             THEN("the result is as good as any other, and serves everybody")
             {
                 CHECK(found);
                 CHECK(hurried(30U));
-                CHECK(network.waited == Waits{3U});
+                CHECK(network.waited() == Waits{3U});
             }
         }
 
         WHEN("another call discovers the server at the same time, and waits longer")
         {
-            network.meanwhile = [&] {
+            network.meanwhile() = [&] {
                 CHECK(hurried(6U));
             };
             REQUIRE(hurried(3U));
@@ -359,13 +391,13 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("its result stays, although it came first")
             {
                 CHECK(hurried(6U));
-                CHECK(network.waited == Waits{3U, 6U});
+                CHECK(network.waited() == Waits{3U, 6U});
             }
         }
 
         WHEN("an ordinary lookup is made at the same time")
         {
-            network.meanwhile = [&] {
+            network.meanwhile() = [&] {
                 CHECK(ordinary(1U));
             };
             REQUIRE(hurried(3U));
@@ -373,13 +405,13 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("its result stays")
             {
                 CHECK(hurried(30U));
-                CHECK(network.waited == Waits{3U, 1U});
+                CHECK(network.waited() == Waits{3U, 1U});
             }
         }
 
         WHEN("another call discovers the server at the same time, and waits less")
         {
-            network.meanwhile = [&] {
+            network.meanwhile() = [&] {
                 CHECK(hurried(2U));
             };
             REQUIRE(hurried(3U));
@@ -387,30 +419,30 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
             THEN("the longer wait replaces it")
             {
                 CHECK(hurried(3U));
-                CHECK(network.waited == Waits{3U, 2U});
+                CHECK(network.waited() == Waits{3U, 2U});
             }
         }
 
         WHEN("the time is over before it begins")
         {
-            auto const result = cache.discover_until("a.example", 1U, network.now - 1s);
+            auto const result = cache.discover_until("a.example", 1U, network.now() - 1s);
 
             THEN("nothing is asked and nothing is kept")
             {
-                CHECK_FALSE(result.discovery_allowed);
-                CHECK(network.waited.empty());
+                CHECK(!result.discovery_allowed);
+                CHECK(network.waited().empty());
                 CHECK(cache.size() == 0U);
             }
         }
 
         WHEN("the time ends with the SRV record")
         {
-            network.srv_takes = 5s;
-            auto const result = cache.discover_until("a.example", 1U, network.now + 4s);
+            network.srv_takes() = 5s;
+            auto const result = cache.discover_until("a.example", 1U, network.now() + 4s);
 
             THEN("no address is asked for, and nothing is kept")
             {
-                CHECK_FALSE(result.discovery_allowed);
+                CHECK(!result.discovery_allowed);
                 CHECK(cache.size() == 0U);
             }
         }
@@ -431,18 +463,18 @@ SCENARIO("A server that is back is remembered although it does not answer for .w
                                            },
                                            1024U,
                                            [&network] {
-                                               return network.now;
+                                               return network.now();
                                            }};
-        network.mute = false;
-        network.has_address = false;
-        REQUIRE_FALSE(cache.discover("a.example", 1U).discovery_allowed);
+        network.mute() = false;
+        network.has_address() = false;
+        REQUIRE(!cache.discover("a.example", 1U).discovery_allowed);
         REQUIRE(cache.size() == 1U);
-        network.mute = true;
-        network.has_address = true;
-        network.waited.clear();
+        network.mute() = true;
+        network.has_address() = true;
+        network.waited().clear();
         auto const successes_only = [&](std::uint32_t seconds) {
             return cache
-                .discover_until("a.example", seconds, network.now + 1h,
+                .discover_until("a.example", seconds, network.now() + 1h,
                                 merovingian::federation::DiscoveryCachePolicy::successes_only)
                 .discovery_allowed;
         };
@@ -454,9 +486,9 @@ SCENARIO("A server that is back is remembered although it does not answer for .w
 
             THEN("only the first waits, and the failure is forgotten for everybody")
             {
-                CHECK(network.waited == std::vector<std::uint32_t>{3U});
+                CHECK(network.waited() == std::vector<std::uint32_t>{3U});
                 CHECK(cache.discover("a.example", 1U).discovery_allowed);
-                CHECK(network.waited == std::vector<std::uint32_t>{3U});
+                CHECK(network.waited() == std::vector<std::uint32_t>{3U});
             }
         }
     }
@@ -477,13 +509,13 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
                                            },
                                            1024U,
                                            [&network] {
-                                               return network.now;
+                                               return network.now();
                                            }};
         using Waits = std::vector<std::uint32_t>;
-        auto used = cache.discover_until("a.example", 1U, network.now + 1h);
+        auto used = cache.discover_until("a.example", 1U, network.now() + 1h);
         REQUIRE(used.discovery_allowed);
         auto const longer = [&] {
-            return cache.discover_until("a.example", 30U, network.now + 1h).discovery_allowed;
+            return cache.discover_until("a.example", 30U, network.now() + 1h).discovery_allowed;
         };
 
         WHEN("a request to that place is answered")
@@ -495,28 +527,28 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
             {
                 CHECK(longer());
                 CHECK(cache.discover("a.example", 30U).discovery_allowed);
-                CHECK(network.waited == Waits{1U});
+                CHECK(network.waited() == Waits{1U});
             }
 
             THEN("the result does not live longer for it")
             {
                 clock += 10000U;
                 CHECK(longer());
-                CHECK(network.waited == Waits{1U, 30U});
+                CHECK(network.waited() == Waits{1U, 30U});
             }
         }
 
         WHEN("the answer comes while another lookup, with less time than most, still waits")
         {
-            network.meanwhile = [&] {
+            network.meanwhile() = [&] {
                 cache.confirm("a.example", used);
             };
-            REQUIRE(cache.discover_until("a.example", 2U, network.now + 1h).discovery_allowed);
+            REQUIRE(cache.discover_until("a.example", 2U, network.now() + 1h).discovery_allowed);
 
             THEN("what that lookup finds does not take the proof back")
             {
                 CHECK(longer());
-                CHECK(network.waited == Waits{1U, 2U});
+                CHECK(network.waited() == Waits{1U, 2U});
             }
         }
 
@@ -541,7 +573,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
             {
                 CAPTURE(differs);
                 CHECK(longer());
-                CHECK(network.waited == Waits{1U, 30U});
+                CHECK(network.waited() == Waits{1U, 30U});
             }
         }
 
@@ -553,7 +585,7 @@ SCENARIO("An answer from the place that was found without .well-known makes the 
             {
                 CHECK(cache.size() == 1U);
                 CHECK(longer());
-                CHECK(network.waited == Waits{1U, 30U});
+                CHECK(network.waited() == Waits{1U, 30U});
             }
         }
 
@@ -599,7 +631,7 @@ SCENARIO("A scope for key lookups ends without a trace, and the one around it co
             THEN("lookups have the time of the outer one after the first, and all theirs after the second")
             {
                 CHECK(after_inner == outer_deadline);
-                CHECK_FALSE(RecoveryKeyScope::made_for_recovery());
+                CHECK(!RecoveryKeyScope::made_for_recovery());
                 CHECK(RecoveryKeyScope::delivering_domain().empty());
                 CHECK(deadline_of_a_lookup() == std::nullopt);
             }
@@ -658,7 +690,7 @@ SCENARIO("A lookup a recovery may not wait for is queued", "[federation][pdu_rec
             auto const recovery = RecoveryKeyScope{"origin.example", now + 1h};
             CHECK(RecoveryKeyScope::Lookup{"silent.example", "ed25519:a"}.refused());
             auto lookup = RecoveryKeyScope::Lookup{"other.example", "ed25519:a"};
-            CHECK_FALSE(lookup.ended(false));
+            CHECK(!lookup.ended(false));
 
             THEN("nothing is queued")
             {
@@ -729,7 +761,7 @@ SCENARIO("A key that any lookup got ends the pause of its server", "[federation]
 
             THEN("only the second is refused")
             {
-                CHECK_FALSE(RecoveryKeyScope::Lookup{"stored.nom.li", "ed25519:new"}.refused());
+                CHECK(!RecoveryKeyScope::Lookup{"stored.nom.li", "ed25519:new"}.refused());
                 CHECK(RecoveryKeyScope::Lookup{"new.nom.li", "ed25519:new"}.refused());
             }
         }
@@ -749,22 +781,22 @@ SCENARIO("A lookup from the queue waits for .well-known itself",
         auto runtime = merovingian::federation::make_federation_runtime_state(config);
         auto network = MuteWellKnown{};
         // The deadline of a lookup is on the real clock.
-        network.now = std::chrono::steady_clock::now();
+        network.now() = std::chrono::steady_clock::now();
         auto cache = CachedServerDiscovery{network, 60000U,
                                            [] {
                                                return std::uint64_t{1U};
                                            },
                                            1024U,
                                            [&network] {
-                                               return network.now;
+                                               return network.now();
                                            }};
-        REQUIRE(cache.discover_until("keys.example", 20U, network.now + 1h).discovery_allowed);
+        REQUIRE(cache.discover_until("keys.example", 20U, network.now() + 1h).discovery_allowed);
         auto store = merovingian::database::PersistentStore{};
         auto client = merovingian::http::OutboundClient{};
         runtime.remote_key_resolver =
             merovingian::federation::make_persistent_remote_key_resolver(store, client, cache, 60U, {});
-        network.has_address = false;
-        network.now = std::chrono::steady_clock::now();
+        network.has_address() = false;
+        network.now() = std::chrono::steady_clock::now();
         auto const look_up = [&runtime] {
             std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
         };
@@ -776,7 +808,7 @@ SCENARIO("A lookup from the queue waits for .well-known itself",
 
             THEN("it waits again, for its whole minute")
             {
-                CHECK(network.waited == std::vector<std::uint32_t>{20U, 60U});
+                CHECK(network.waited() == std::vector<std::uint32_t>{20U, 60U});
             }
         }
 
@@ -787,7 +819,7 @@ SCENARIO("A lookup from the queue waits for .well-known itself",
 
             THEN("it uses the place that is known")
             {
-                CHECK(network.waited == std::vector<std::uint32_t>{20U});
+                CHECK(network.waited() == std::vector<std::uint32_t>{20U});
             }
         }
     }
@@ -812,10 +844,10 @@ SCENARIO("No key at a place that was found without .well-known says little of th
                                            },
                                            1024U,
                                            [&network] {
-                                               return network.now;
+                                               return network.now();
                                            }};
         auto const discover = [&](std::string_view server_name) {
-            return cache.discover_until(server_name, 2U, network.now + 1h);
+            return cache.discover_until(server_name, 2U, network.now() + 1h);
         };
         auto const place = discover("keys.example");
         REQUIRE(place.well_known_ran_out);
@@ -840,7 +872,7 @@ SCENARIO("No key at a place that was found without .well-known says little of th
 
             THEN("the key is looked up with more time, and nothing is remembered")
             {
-                CHECK(network.waited.size() == 1U);
+                CHECK(network.waited().size() == 1U);
                 CHECK(runtime.key_resolution_failures.empty());
                 CHECK(RecoveryKeyQueue::process().size() == 1U);
             }
@@ -851,11 +883,11 @@ SCENARIO("No key at a place that was found without .well-known says little of th
             auto const recovery = RecoveryKeyScope{"origin.example", RecoveryKeyScope::Clock::now() + 1h};
             std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
             auto other = RecoveryKeyScope::Lookup{"other.example", "ed25519:a"};
-            REQUIRE_FALSE(other.refused());
+            REQUIRE(!other.refused());
 
             THEN("the first server's missing answer is not held against the other")
             {
-                CHECK_FALSE(other.ended(false));
+                CHECK(!other.ended(false));
                 CHECK(RecoveryKeyQueue::process().size() == 1U);
             }
         }
@@ -868,7 +900,7 @@ SCENARIO("No key at a place that was found without .well-known says little of th
 
             THEN("its word counts")
             {
-                CHECK(network.waited.size() == 1U);
+                CHECK(network.waited().size() == 1U);
                 CHECK(runtime.key_resolution_failures.size() == 1U);
                 CHECK(RecoveryKeyQueue::process().size() == 0U);
             }

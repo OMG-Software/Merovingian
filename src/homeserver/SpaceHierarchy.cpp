@@ -270,7 +270,7 @@ namespace
 
     private:
         // Two member events of the largest size, or some 250 ordinary ones.
-        static constexpr auto membership_reserve = std::size_t{128U * 1024U};
+        static constexpr auto membership_reserve = std::size_t{128U} * 1024U;
 
         std::size_t m_remaining{max_hierarchy_state_bytes};
         std::size_t m_read{0U};
@@ -390,19 +390,19 @@ namespace
         // each once.
         std::vector<std::string> conditions{};
         bool world_readable{false};
-
-        [[nodiscard]] auto is_space() const -> bool
-        {
-            return type.has_value() && *type == "m.space";
-        }
-
-        // A `public`, `knock` or `knock_restricted` join rule, or a `world_readable` history.
-        [[nodiscard]] auto open_to_anyone() const -> bool
-        {
-            return world_readable || (join_rule.has_value() && (*join_rule == "public" || *join_rule == "knock" ||
-                                                                *join_rule == "knock_restricted"));
-        }
     };
+
+    [[nodiscard]] auto is_space(RoomAccess const& room) -> bool
+    {
+        return room.type == "m.space";
+    }
+
+    // A `public`, `knock` or `knock_restricted` join rule, or a `world_readable` history.
+    [[nodiscard]] auto open_to_anyone(RoomAccess const& room) -> bool
+    {
+        return room.world_readable || room.join_rule == "public" || room.join_rule == "knock" ||
+               room.join_rule == "knock_restricted";
+    }
 
     auto read_allow_list(canonicaljson::Array const& allow, RoomAccess& access) -> void
     {
@@ -556,8 +556,7 @@ namespace
                                             std::optional<std::string> const& membership, NamedRoomAnswers& answers)
         -> bool
     {
-        return room.open_to_anyone() ||
-               (membership.has_value() && (*membership == "join" || *membership == "invite")) ||
+        return open_to_anyone(room) || (membership.has_value() && (*membership == "join" || *membership == "invite")) ||
                (room.join_rule == "restricted" && user_joined_to_any(store, budget, user_id, room.conditions, answers));
     }
 
@@ -566,7 +565,7 @@ namespace
                                             std::string_view user_id, RoomAccess const& room, NamedRoomAnswers& answers)
         -> bool
     {
-        return room.open_to_anyone() ||
+        return open_to_anyone(room) ||
                can_view_room_client(store, budget, user_id, room, read_membership(store, budget, room.room_id, user_id),
                                     answers);
     }
@@ -581,7 +580,7 @@ namespace
     {
         // A server with a user already joined to the room is in it, so it can peek it whatever the
         // join rule says; listing such a room as inaccessible would hide it from that server's members.
-        return room.open_to_anyone() || origin_joined(store, budget, room.room_id, origin) == true ||
+        return open_to_anyone(room) || origin_joined(store, budget, room.room_id, origin) == true ||
                (room.join_rule == "restricted" &&
                 joined_to_any(room.conditions, answers, [&](std::string const& named_room) {
                     return origin_joined(store, budget, named_room, origin);
@@ -788,7 +787,7 @@ namespace
     constexpr auto max_remote_allowed_rooms = std::size_t{32U};
     // The largest answer asked for: some thousand links and their rooms. The outbound default, 16 MiB, is far more than
     // may be parsed with the runtime lock held.
-    constexpr auto max_remote_answer_bytes = std::uint64_t{2U * 1024U * 1024U};
+    constexpr auto max_remote_answer_bytes = std::uint64_t{2U} * 1024U * 1024U;
 
     // One link to follow from a space, stored here or described by another server.
     struct WalkLink final
@@ -817,15 +816,15 @@ namespace
         bool has_links{false};
         // The server whose answer this is.
         std::string server{};
-
-        // `world_readable`, or a `public`, `knock` or `knock_restricted` join rule ("When not present, the room is
-        // assumed to be `public`").
-        [[nodiscard]] auto open_to_anyone() const -> bool
-        {
-            return world_readable || !join_rule.has_value() || *join_rule == "public" || *join_rule == "knock" ||
-                   *join_rule == "knock_restricted";
-        }
     };
+
+    // `world_readable`, or a `public`, `knock` or `knock_restricted` join rule ("When not present, the room is assumed
+    // to be `public`").
+    [[nodiscard]] auto open_to_anyone(RemoteRoom const& room) -> bool
+    {
+        return room.world_readable || !room.join_rule.has_value() || room.join_rule == "public" ||
+               room.join_rule == "knock" || room.join_rule == "knock_restricted";
+    }
 
     // Who may see a room this server holds no state for, from the summary another server gave of it: its own
     // `world_readable`, `join_rule` and `allowed_room_ids`. Invites cannot apply: an invite to a local user would have
@@ -834,8 +833,8 @@ namespace
                                               std::string_view user_id, RemoteRoom const& room,
                                               NamedRoomAnswers& answers) -> bool
     {
-        return room.open_to_anyone() || (room.join_rule == "restricted" &&
-                                         user_joined_to_any(store, budget, user_id, room.allowed_room_ids, answers));
+        return open_to_anyone(room) || (room.join_rule == "restricted" &&
+                                        user_joined_to_any(store, budget, user_id, room.allowed_room_ids, answers));
     }
 
     struct RemoteAnswer final
@@ -1011,6 +1010,7 @@ namespace
 
     // Spec (SS API, GET /hierarchy, 200): `room`, `children` and `inaccessible_children`. The answer
     // is accepted only for the room that was asked about.
+    // NOLINTNEXTLINE(bugprone-easily-swappable-parameters): a server name, a document and a room ID.
     [[nodiscard]] auto parse_remote_answer(std::string_view our_server, std::string_view body,
                                            std::string_view requested_room_id, bool suggested_only)
         -> std::optional<RemoteAnswer>
@@ -1126,7 +1126,7 @@ namespace
                 {
                     return {RemoteStatus::postponed, {}};
                 }
-                if (!m_slot.has_value())
+                if (!m_deadline.has_value())
                 {
                     auto taken = admit_client_outbound_proxy(m_runtime, m_client_key);
                     if (!taken.has_value())
@@ -1142,7 +1142,7 @@ namespace
                     return {RemoteStatus::postponed, {}};
                 }
                 ++m_requests;
-                auto asked = ask(server, room_id);
+                auto asked = ask(server, room_id, *m_deadline);
                 if (asked.no_memory)
                 {
                     return {RemoteStatus::refused, {}};
@@ -1175,7 +1175,8 @@ namespace
             bool no_memory{false};
         };
 
-        [[nodiscard]] auto ask(std::string const& server, std::string const& room_id) -> Asked
+        [[nodiscard]] auto ask(std::string const& server, std::string const& room_id,
+                               OutboundDeadline const& deadline) -> Asked
         {
             wire_federation_callbacks(m_runtime);
             auto const our_server = std::string{m_runtime.config.server().server_name};
@@ -1190,7 +1191,7 @@ namespace
                 target += "?suggested_only=true";
             }
             auto const transaction = federation::make_outbound_transaction(server, "GET", target, our_server, {});
-            auto const remaining = m_deadline->remaining_seconds();
+            auto const remaining = deadline.remaining_seconds();
             auto const bounds = BoundedOutboundLimits{
                 OutboundDeadline{remaining},
                 std::chrono::seconds{m_runtime.client_outbound_proxy_policy.worker_margin_seconds}};
@@ -1598,7 +1599,7 @@ namespace
             {
                 return false;
             }
-            m_stack.front().judged = root.is_space();
+            m_stack.front().judged = is_space(root);
             return true;
         }
 
@@ -1692,7 +1693,7 @@ namespace
                 {
                     auto const room = read_room_access(m_store, m_budget, frame.room_id);
                     frame.judged =
-                        room.is_space() && can_view_room_client(m_store, m_budget, m_user_id, room, m_answers);
+                        is_space(room) && can_view_room_client(m_store, m_budget, m_user_id, room, m_answers);
                 }
                 auto rows = frame.judged ? link_rows(m_store, frame.room_id, from, LinkKeys::room_ids) : LinkRows{};
                 std::ignore = m_budget.charge(rows.examined);
@@ -1764,14 +1765,14 @@ namespace
         }
 
         // Lists one room, when the user may see it, and goes into it when it is a space.
-        [[nodiscard]] auto look_at(Place const& place) -> WalkStep
+        [[nodiscard]] auto look_at(Place& place) -> WalkStep
         {
             ++m_rooms_visited;
             // Local state decides, never a remote answer about the same room.
             return room_exists(m_store, place.room_id) ? look_at_local(place) : look_at_remote(place);
         }
 
-        [[nodiscard]] auto look_at_local(Place const& place) -> WalkStep
+        [[nodiscard]] auto look_at_local(Place& place) -> WalkStep
         {
             auto const room = read_room_access(m_store, m_budget, place.room_id);
             auto const visible = can_view_room_client(m_store, m_budget, m_user_id, room, m_answers);
@@ -1789,9 +1790,8 @@ namespace
             }
             auto fields = room_summary_fields(m_store, m_budget, room);
             auto const goes_on = place.link.has_value();
-            auto const rows = room.is_space()
-                                  ? link_rows(m_store, place.room_id, place.link.value_or(0U), LinkKeys::any)
-                                  : LinkRows{};
+            auto const rows =
+                is_space(room) ? link_rows(m_store, place.room_id, place.link.value_or(0U), LinkKeys::any) : LinkRows{};
             std::ignore = m_budget.charge(rows.examined);
             if (out_of_budget())
             {
@@ -1838,7 +1838,7 @@ namespace
             }
             if (cut_at.has_value())
             {
-                m_at->link = cut_at;
+                place.link = cut_at;
                 return WalkStep::closed;
             }
             if (goes_on)
@@ -1848,10 +1848,10 @@ namespace
                 frame.rest = 0U;
                 frame.unread = true;
             }
-            return done(room.is_space() ? std::optional{std::move(frame)} : std::nullopt);
+            return done(is_space(room) ? std::optional{std::move(frame)} : std::nullopt);
         }
 
-        [[nodiscard]] auto look_at_remote(Place const& place) -> WalkStep
+        [[nodiscard]] auto look_at_remote(Place& place) -> WalkStep
         {
             auto found = ask_remote(place.room_id, place.servers);
             if (!found.room.server.empty())
@@ -1860,7 +1860,7 @@ namespace
                 // about its parent, while no server of the link's `via` answers.
                 auto servers = std::vector<std::string>{found.room.server};
                 servers.insert(servers.end(), place.servers.begin(), place.servers.end());
-                m_at->servers = candidate_servers(m_our_server, servers);
+                place.servers = candidate_servers(m_our_server, servers);
             }
             if (auto const ended = remote_step(found); ended.has_value())
             {
@@ -1889,8 +1889,10 @@ namespace
         // so the size of the stack is its depth.
         [[nodiscard]] auto done(std::optional<WalkFrame> space) -> WalkStep
         {
-            m_visited.insert(m_at->room_id);
-            m_at.reset();
+            if (auto const at = std::exchange(m_at, std::nullopt); at.has_value())
+            {
+                m_visited.insert(at->room_id);
+            }
             ++m_token.visits;
             if (space.has_value())
             {
@@ -2008,7 +2010,7 @@ namespace
         auto answers = NamedRoomAnswers{};
         if (found.status != RemoteStatus::found ||
             !(authenticated ? remote_room_visible_to(store, budget, user_id, found.room, answers)
-                            : found.room.open_to_anyone()))
+                            : open_to_anyone(found.room)))
         {
             return summary_refusal(authenticated);
         }
@@ -2151,9 +2153,9 @@ auto handle_client_space_hierarchy(HomeserverRuntime& runtime, std::string_view 
 
     auto response = JsonFields{};
     response.emplace("rooms", json_array_text(walk.rooms()));
-    if (walk.next().has_value())
+    if (auto const& next = walk.next(); next.has_value())
     {
-        auto const next_token = encode_bounded_token(*walk.next());
+        auto const next_token = encode_bounded_token(*next);
         if (next_token.empty())
         {
             return {500U, matrix_error("M_UNKNOWN", "failed to serialize hierarchy response")};
@@ -2210,7 +2212,7 @@ auto handle_client_room_summary(HomeserverRuntime& runtime, std::string_view use
     auto const membership = authenticated ? read_membership(store, budget, room_id, user_id) : std::nullopt;
     auto const visible = authenticated ? (can_view_room_client(store, budget, user_id, room, membership, answers) ||
                                           (membership.has_value() && *membership == "knock"))
-                                       : room.open_to_anyone();
+                                       : open_to_anyone(room);
     if (!visible)
     {
         auto refusal = refuse();
@@ -2255,7 +2257,7 @@ auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::st
     budget.require_payment();
 
     auto const links =
-        space.is_space() ? read_links_smallest_first(store, budget, our_server, room_id, suggested_only) : SpaceLinks{};
+        is_space(space) ? read_links_smallest_first(store, budget, our_server, room_id, suggested_only) : SpaceLinks{};
     fields.insert_or_assign("children_state", children_state_text(links));
 
     auto children = std::vector<std::string>{};
@@ -2286,8 +2288,8 @@ auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::st
             continue;
         }
         auto const child_links =
-            child.is_space() ? read_links_smallest_first(store, budget, our_server, child.room_id, suggested_only)
-                             : SpaceLinks{};
+            is_space(child) ? read_links_smallest_first(store, budget, our_server, child.room_id, suggested_only)
+                            : SpaceLinks{};
         if (child_links.complete)
         {
             child_fields.insert_or_assign("children_state", children_state_text(child_links));

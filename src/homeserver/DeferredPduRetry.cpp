@@ -126,15 +126,15 @@ namespace
         std::optional<std::chrono::steady_clock::time_point> last_retry{};
         // When its oldest due row was received.
         std::chrono::steady_clock::time_point oldest_due{std::chrono::steady_clock::time_point::max()};
-
-        // Since when the name has waited for a turn. One that was tried has waited since then, so that new names cannot
-        // stand before it for ever.
-        [[nodiscard]] auto waiting_since() const noexcept -> std::chrono::steady_clock::time_point
-        {
-            auto const tried = std::max(last_retry, view.last_ended);
-            return tried.value_or(oldest_due);
-        }
     };
+
+    // Since when the name has waited for a turn. One that was tried has waited since then, so that new names cannot
+    // stand before it for ever.
+    [[nodiscard]] auto waiting_since(NameRows const& name) noexcept -> std::chrono::steady_clock::time_point
+    {
+        auto const tried = std::max(name.last_retry, name.view.last_ended);
+        return tried.value_or(name.oldest_due);
+    }
 
     // How much later than a name nothing speaks against a costly one takes its turn. Without it, everyone who let
     // recoveries run out of time once would stand before a server whose first PDU with a gap arrives after that. Within
@@ -153,7 +153,7 @@ namespace
                    [](auto const& entry) {
                        auto const& name = entry.second;
                        auto const trusted = name.view.standing == PduRecoveryLedger::Standing::trusted;
-                       return std::pair{!trusted, name.waiting_since() +
+                       return std::pair{!trusted, waiting_since(name) +
                                                       (name.view.answered ? std::chrono::minutes{0} : costly_wait)};
                    })
             ->second;

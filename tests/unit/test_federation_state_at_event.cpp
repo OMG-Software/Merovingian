@@ -161,7 +161,7 @@ auto ingest(db::PersistentStore& store, NewEvent const& event) -> void
 // the join included, is `total_bytes` long, then the message $message, which names all of that state in `auth_events`.
 [[nodiscard]] auto room_with_state_bytes(std::size_t total_bytes) -> db::PersistentStore
 {
-    constexpr auto event_bytes = std::size_t{4U * 1024U * 1024U};
+    constexpr auto event_bytes = std::size_t{4U} * 1024U * 1024U;
     auto store = room_with_creator();
     auto left = total_bytes - store.events[0].json.size() - store.events[1].json.size();
     auto previous = std::string{"$join"};
@@ -643,7 +643,7 @@ SCENARIO(
 {
     // The state after `$pad...`, then two branches that both set the topic, the second also the name.
     auto const forked_room = [] {
-        auto store = room_with_state_bytes(1024U * 1024U);
+        auto store = room_with_state_bytes(std::size_t{1024U} * 1024U);
         auto const topic = [](std::string id, std::vector<std::string> prev) {
             return NewEvent{std::move(id), "m.room.topic", "", std::move(prev), 100U, "accepted", R"({"topic":"t"})"};
         };
@@ -741,7 +741,8 @@ SCENARIO(
         // Resolving 1 MiB of events on two branches may take 5 trees of each, 320 MiB. The answer takes four.
         WHEN("it is asked for while other work leaves too little memory for the trees, though enough for the answer")
         {
-            auto const held = budget.try_acquire(merovingian::core::parse_memory_budget - (300U * 1024U * 1024U));
+            auto const held =
+                budget.try_acquire(merovingian::core::parse_memory_budget - (std::size_t{300U} * 1024U * 1024U));
             REQUIRE(held.has_value());
             auto const ids = fed::build_state_ids_response(store, room_id, "$merge", origin);
             auto const state_after = fed::build_state_response(store, room_id, "$right", origin);
@@ -787,7 +788,7 @@ SCENARIO("A federation answer of whole state events is bounded in bytes",
 
     GIVEN("a room with 9 MiB of state while other work holds the memory for what other servers send")
     {
-        auto store = room_with_state_bytes(9U * 1024U * 1024U);
+        auto store = room_with_state_bytes(std::size_t{9U} * 1024U * 1024U);
         auto& budget = merovingian::core::ParseMemoryGate::process_wide();
         auto held = budget.try_acquire(merovingian::core::parse_memory_budget);
         REQUIRE(held.has_value());

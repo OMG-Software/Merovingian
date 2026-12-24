@@ -6,6 +6,7 @@
 // ends, not until the caller returns. Driven on one thread, so the order is exact.
 // Tags: [join][c33].
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/homeserver/MakeJoinRaceState.hpp"
 #include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/http/InFlightBudget.hpp"
@@ -146,12 +147,10 @@ SCENARIO("A make_join race keeps the request's client-outbound slot until its la
     {
         auto budget = merovingian::http::InFlightBudget{};
         auto accounts = merovingian::http::InFlightBudget{};
-        auto slot = budget.try_acquire("client", 1U, 1U);
-        auto account = accounts.try_acquire("@user:example.org", 1U, 1U);
-        REQUIRE(slot.has_value());
-        REQUIRE(account.has_value());
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
         auto race = MakeJoinRaceState{names(2U), 2U};
-        race.adopt_slot(OutboundSlotShare{std::move(*slot), std::move(*account)});
+        race.adopt_slot(OutboundSlotShare{std::move(slot), std::move(account)});
 
         WHEN("the caller has stopped waiting and returned, and one worker has ended")
         {
@@ -181,16 +180,14 @@ SCENARIO("A make_join race keeps the request's client-outbound slot until its la
     {
         auto budget = merovingian::http::InFlightBudget{};
         auto accounts = merovingian::http::InFlightBudget{};
-        auto slot = budget.try_acquire("client", 1U, 1U);
-        auto account = accounts.try_acquire("@user:example.org", 1U, 1U);
-        REQUIRE(slot.has_value());
-        REQUIRE(account.has_value());
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
         auto race = MakeJoinRaceState{names(1U), 1U};
         race.worker_finished();
 
         WHEN("the slot is adopted")
         {
-            race.adopt_slot(OutboundSlotShare{std::move(*slot), std::move(*account)});
+            race.adopt_slot(OutboundSlotShare{std::move(slot), std::move(account)});
 
             THEN("it is released at once, as there is nothing left to hold it for")
             {
@@ -207,12 +204,10 @@ SCENARIO("A client-outbound slot is held until both the request and its make_joi
     {
         auto budget = merovingian::http::InFlightBudget{};
         auto accounts = merovingian::http::InFlightBudget{};
-        auto slot = budget.try_acquire("client", 1U, 1U);
-        auto account = accounts.try_acquire("@user:example.org", 1U, 1U);
-        REQUIRE(slot.has_value());
-        REQUIRE(account.has_value());
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
         auto request = std::optional{
-            OutboundSlotShare{std::move(*slot), std::move(*account)}
+            OutboundSlotShare{std::move(slot), std::move(account)}
         };
         auto race = MakeJoinRaceState{names(1U), 1U};
         race.adopt_slot(request);

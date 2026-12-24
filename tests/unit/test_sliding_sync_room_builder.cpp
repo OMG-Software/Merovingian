@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -40,13 +41,12 @@ namespace
     -> std::vector<std::string>
 {
     auto const batch = merovingian::homeserver::copy_state_event_batch(store, response.required_state, 0U);
-    REQUIRE(batch.has_value());
     auto texts = std::vector<std::string>{};
-    for (auto const& stored : *batch)
+    for (auto const& stored : merovingian::tests::require_value(batch))
     {
         auto const event = merovingian::homeserver::client_event_of(stored);
-        REQUIRE(event.has_value());
-        texts.push_back(merovingian::canonicaljson::serialize_response(*event).output);
+        texts.push_back(
+            merovingian::canonicaljson::serialize_response(merovingian::tests::require_value(event)).output);
     }
     return texts;
 }
@@ -1308,8 +1308,8 @@ SCENARIO("A departed room's state is read by its recorded types, and only the ev
                 {std::string{}, "m.room.member", std::string{alice}, "$leave"},
                 {std::string{}, "x.pad",         "k",                "$pad"  },
         });
-        REQUIRE(group.has_value());
-        REQUIRE(merovingian::database::set_event_state_group(store, "$leave", *group));
+        REQUIRE(
+            merovingian::database::set_event_state_group(store, "$leave", merovingian::tests::require_value(group)));
         append_state(store, room, "m.room.member", alice, "$leave");
         auto const access = merovingian::sync::RoomReadAccess{merovingian::sync::RoomReadKind::as_of, "$leave", 4U};
         auto visibility = merovingian::sync::HistoryVisibility{store, alice};

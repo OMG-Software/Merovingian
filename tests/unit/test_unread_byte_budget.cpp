@@ -386,7 +386,7 @@ SCENARIO("a thousand replies to one large parent parse it once", "[sync][unread]
 SCENARIO("the unread reads of one request share one byte budget", "[sync][unread][security]")
 {
     // As numbers, so a change to the constants is a change to this test: 12 MiB, and 4 KiB for each of the 61 rooms.
-    constexpr auto request_bytes = std::size_t{(12U * 1024U + 61U * 4U) * 1024U};
+    constexpr auto request_bytes = ((std::size_t{12U} * 1024U) + (std::size_t{61U} * 4U)) * 1024U;
 
     GIVEN("sixty rooms with ten large unread messages each, and then a room with three ordinary ones")
     {
@@ -536,7 +536,7 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
                 auto const markers = sync::read_markers_for(store, room, alice, budget);
                 return sync::count_unread_by_thread(store, room, alice, markers, classifier, budget);
             };
-            auto const exact = count_with(1024U * 1024U, 1000U);
+            auto const exact = count_with(std::size_t{1024U} * 1024U, 1000U);
 
             THEN("the full budget counts $t6 and $r8 in the thread, and $m9 in the main timeline")
             {

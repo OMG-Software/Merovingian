@@ -6,6 +6,7 @@
 // one. The cost is shown with `committed_transaction_count`, never with time.
 
 #include "../support/RefusedSyncBatch.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/SqliteCloser.hpp"
 #include "../support/SqliteInsertFault.hpp"
 #include "../support/TempDirectory.hpp"
@@ -104,7 +105,7 @@ SCENARIO("one key upload is one transaction", "[database][keys][adr-0901]")
 
             THEN("nothing is written")
             {
-                REQUIRE_FALSE(stored);
+                REQUIRE(!stored);
                 REQUIRE(db::committed_transaction_count(store) == before);
                 REQUIRE(store.one_time_keys.size() == 1U);
             }
@@ -149,7 +150,7 @@ SCENARIO("a key upload whose commit fails leaves every earlier key in place", "[
 
             THEN("it is refused as a whole, in memory and in the file")
             {
-                REQUIRE_FALSE(stored);
+                REQUIRE(!stored);
                 REQUIRE(store.one_time_keys.size() == 1U);
                 REQUIRE(store.fallback_keys.front().key_id == "signed_curve25519:OLD");
                 opened = {};
@@ -185,19 +186,19 @@ SCENARIO("one key claim request is one transaction and gives no key twice", "[da
 
             THEN("the answers are in order, two different keys are gone from memory and file, in one transaction")
             {
-                REQUIRE(claimed.has_value());
-                REQUIRE(claimed->size() == 4U);
-                REQUIRE((*claimed)[0].has_value());
-                REQUIRE_FALSE((*claimed)[1].has_value());
-                REQUIRE_FALSE((*claimed)[2].has_value());
-                REQUIRE((*claimed)[3].has_value());
-                REQUIRE((*claimed)[0]->key_id != (*claimed)[3]->key_id);
+                auto const& answers = merovingian::tests::require_value(claimed);
+                REQUIRE(answers.size() == 4U);
+                auto const& first = merovingian::tests::require_value(answers[0]);
+                REQUIRE(!answers[1].has_value());
+                REQUIRE(!answers[2].has_value());
+                auto const& last = merovingian::tests::require_value(answers[3]);
+                REQUIRE(first.key_id != last.key_id);
                 REQUIRE(db::committed_transaction_count(store) - before == 1U);
                 REQUIRE(store.one_time_keys.size() == 1U);
                 REQUIRE(store.one_time_key_device_index.in_step(store.one_time_keys.size()));
                 auto const left = store.one_time_keys.front().key_id;
-                REQUIRE(left != (*claimed)[0]->key_id);
-                REQUIRE(left != (*claimed)[3]->key_id);
+                REQUIRE(left != first.key_id);
+                REQUIRE(left != last.key_id);
 
                 opened = {};
                 auto const reloaded = db::open_sqlite_persistent_store(path.string());
@@ -222,7 +223,7 @@ SCENARIO("one key claim request is one transaction and gives no key twice", "[da
 
             THEN("it says so, and every key is still held")
             {
-                REQUIRE_FALSE(claimed.has_value());
+                REQUIRE(!claimed.has_value());
                 REQUIRE(store.one_time_keys.size() == 3U);
             }
         }
@@ -307,7 +308,7 @@ SCENARIO("a refused batch does not let a restart give its sync positions out aga
         WHEN("the batch is refused and the server starts again")
         {
             auto const before = opened.store.next_sync_stream_id;
-            REQUIRE_FALSE(batch.write(opened.store, std::string(1U, '\0')));
+            REQUIRE(!batch.write(opened.store, std::string(1U, '\0')));
             auto const given_out = opened.store.next_sync_stream_id;
             REQUIRE(given_out > before);
             opened = {};
@@ -347,7 +348,7 @@ SCENARIO("a refused batch does not let a restart give its sync positions out aga
         {
             {
                 auto const fault = merovingian::tests::SqliteInsertFault{path, "to_device_messages", "refuse_rows"};
-                REQUIRE_FALSE(db::enqueue_to_device_messages(opened.store, messages(10U)));
+                REQUIRE(!db::enqueue_to_device_messages(opened.store, messages(10U)));
             }
             auto const given_out = opened.store.next_sync_stream_id;
             opened = {};

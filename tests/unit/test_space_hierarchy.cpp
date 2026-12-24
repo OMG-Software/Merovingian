@@ -10,6 +10,7 @@
 //   - The byte budget of a request (ADR-0902), and that paging still reaches every room and link
 
 #include "../support/JsonTestSupport.hpp"
+#include "../support/RequireValue.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -632,7 +633,7 @@ struct FollowedPages final
         request.from = *next;
         followed.longest_token = std::max(
             followed.longest_token, next->size() + 2U * static_cast<std::size_t>(std::ranges::count(*next, '=')));
-        followed.tokens.push_back(merovingian::crypto::base64_urlsafe_decode(*next).value());
+        followed.tokens.push_back(merovingian::tests::require_value(merovingian::crypto::base64_urlsafe_decode(*next)));
         REQUIRE(followed.pages < most_pages);
     }
 }

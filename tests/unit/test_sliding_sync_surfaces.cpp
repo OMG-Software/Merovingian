@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
@@ -609,11 +610,11 @@ SCENARIO("Sliding sync extensions build scoped to-device e2ee account-data recei
                 REQUIRE(responses.e2ee->device_unused_fallback_key_types ==
                         std::vector<std::string>{"signed_curve25519", "curve25519"});
 
-                REQUIRE(responses.account_data.has_value());
-                REQUIRE(responses.account_data->global_events.size() == 1U);
-                REQUIRE(responses.account_data->room_events.size() == 1U);
-                REQUIRE(responses.account_data->room_events.contains("!room-a:example.org"));
-                REQUIRE_FALSE(responses.account_data->room_events.contains("!room-b:example.org"));
+                auto const& account_data = merovingian::tests::require_value(responses.account_data);
+                REQUIRE(account_data.global_events.size() == 1U);
+                REQUIRE(account_data.room_events.size() == 1U);
+                REQUIRE(account_data.room_events.contains("!room-a:example.org"));
+                REQUIRE_FALSE(account_data.room_events.contains("!room-b:example.org"));
 
                 REQUIRE(responses.receipts.has_value());
                 REQUIRE(responses.receipts->rooms_json.size() == 1U);
@@ -692,12 +693,12 @@ SCENARIO("Sliding sync e2ee key counts read the device's own keys, whatever othe
 
             THEN("it counts that device's keys alone and reads no other row")
             {
-                REQUIRE(responses.e2ee.has_value());
-                auto const& counts = responses.e2ee->device_one_time_keys_count;
+                auto const& e2ee = merovingian::tests::require_value(responses.e2ee);
+                auto const& counts = e2ee.device_one_time_keys_count;
                 REQUIRE(counts.size() == 2U);
                 REQUIRE(counts.at("signed_curve25519") == 2U);
                 REQUIRE(counts.at("curve25519") == 1U);
-                REQUIRE(responses.e2ee->device_unused_fallback_key_types ==
+                REQUIRE(e2ee.device_unused_fallback_key_types ==
                         std::vector<std::string>{"curve25519", "signed_curve25519"});
                 // Three one-time keys and two fallback keys.
                 REQUIRE(store.key_rows_examined.value() - before == 5U);
@@ -711,12 +712,11 @@ SCENARIO("Sliding sync e2ee key counts read the device's own keys, whatever othe
 
             THEN("it counts that device's keys alone")
             {
-                REQUIRE(responses.e2ee.has_value());
-                auto const& counts = responses.e2ee->device_one_time_keys_count;
+                auto const& e2ee = merovingian::tests::require_value(responses.e2ee);
+                auto const& counts = e2ee.device_one_time_keys_count;
                 REQUIRE(counts.at("signed_curve25519") == 1U);
                 REQUIRE(counts.at("curve25519") == 2U);
-                REQUIRE(responses.e2ee->device_unused_fallback_key_types ==
-                        std::vector<std::string>{"signed_curve25519"});
+                REQUIRE(e2ee.device_unused_fallback_key_types == std::vector<std::string>{"signed_curve25519"});
             }
         }
     }
@@ -753,9 +753,9 @@ SCENARIO("Sliding sync account_data extension delivers content holding fractiona
 
             THEN("the tag arrives with its order")
             {
-                REQUIRE(responses.account_data.has_value());
-                REQUIRE(responses.account_data->room_events.contains("!room-a:example.org"));
-                auto const& events = responses.account_data->room_events.at("!room-a:example.org");
+                auto const& account_data = merovingian::tests::require_value(responses.account_data);
+                REQUIRE(account_data.room_events.contains("!room-a:example.org"));
+                auto const& events = account_data.room_events.at("!room-a:example.org");
                 REQUIRE(events.size() == 1U);
                 auto const parsed = merovingian::canonicaljson::parse_json(
                     merovingian::canonicaljson::serialize_response(

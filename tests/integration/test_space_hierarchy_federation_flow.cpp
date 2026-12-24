@@ -1033,7 +1033,7 @@ SCENARIO("A remote hierarchy answer over the cap is not used", "[integration][sp
         link_child(runtime, alice, space, "!remoteroom:remote.example.org");
         auto const answer =
             hierarchy_response(summary_json("!remoteroom:remote.example.org", "public", false,
-                                            R"("x":")" + std::string(3U * 1024U * 1024U, 'x') + R"(")"));
+                                            R"("x":")" + std::string(std::size_t{3U} * 1024U * 1024U, 'x') + R"(")"));
 
         WHEN("alice asks for the hierarchy")
         {

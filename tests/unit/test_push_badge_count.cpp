@@ -6,6 +6,7 @@
 // uncapped it must equal the sum of the exact per-room counts /sync reports; when capped it must
 // never count more than they would.
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
@@ -855,9 +856,9 @@ SCENARIO("A badge over many replies to one large message is exact and parses it 
 
             THEN("every message counts, for one parse of each parent")
             {
-                REQUIRE(count.has_value());
-                REQUIRE_FALSE(count->capped);
-                REQUIRE(count->unread == 903U);
+                auto const& badge = merovingian::tests::require_value(count);
+                REQUIRE_FALSE(badge.capped);
+                REQUIRE(badge.unread == 903U);
                 REQUIRE(budget.reads.bytes_spent() < 1024U * 1024U);
             }
         }
@@ -897,9 +898,9 @@ SCENARIO("The badges that share a budget share its bytes", "[push][push-badge][s
 
             THEN("the first is a lower bound, and the later ones get no count rather than a wrong one")
             {
-                REQUIRE(first.has_value());
-                REQUIRE(first->capped);
-                REQUIRE(first->unread > 0U);
+                auto const& badge = merovingian::tests::require_value(first);
+                REQUIRE(badge.capped);
+                REQUIRE(badge.unread > 0U);
                 REQUIRE(later == 0U);
                 REQUIRE(budget.reads.bytes_spent() <= 2U * 1024U * 1024U);
             }
@@ -950,12 +951,12 @@ SCENARIO("A badge that runs out of bytes never counts more than /sync would", "[
                 auto budget = merovingian::homeserver::PushBadgeBudget{};
                 budget.reads = merovingian::sync::EventReadBudget{bytes};
                 auto const count = merovingian::homeserver::count_push_badge(runtime, alice, ruleset, budget);
-                REQUIRE(count.has_value());
-                INFO("bytes " << bytes << ", badge " << count->unread << ", exact " << exact);
-                REQUIRE(count->unread <= exact);
-                REQUIRE((count->capped || count->unread == exact));
-                capped += count->capped ? 1U : 0U;
-                highest = std::max(highest, count->unread);
+                auto const& badge = merovingian::tests::require_value(count);
+                INFO("bytes " << bytes << ", badge " << badge.unread << ", exact " << exact);
+                REQUIRE(badge.unread <= exact);
+                REQUIRE((badge.capped || badge.unread == exact));
+                capped += badge.capped ? 1U : 0U;
+                highest = std::max(highest, badge.unread);
             }
 
             THEN("small budgets cap the badge and the largest gives the exact count")

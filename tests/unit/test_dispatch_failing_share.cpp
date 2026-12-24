@@ -87,23 +87,30 @@ constexpr auto live_peer = std::string_view{"live.example.org"};
 // Every peer fails discovery, so nothing reaches the network. The attempts made on each are counted.
 struct CountingPeers final
 {
-    std::map<std::string, std::size_t, std::less<>> attempts{};
-    std::vector<std::string> order{};
-
     [[nodiscard]] auto resolver() -> federation::DispatchResolver
     {
         return [this](std::string_view server_name) -> std::optional<federation::ServerDiscoveryResult> {
-            ++attempts[std::string{server_name}];
-            order.emplace_back(server_name);
+            ++m_attempts[std::string{server_name}];
+            m_order.emplace_back(server_name);
             return std::nullopt;
         };
     }
 
     [[nodiscard]] auto of(std::string_view server_name) const -> std::size_t
     {
-        auto const found = attempts.find(server_name);
-        return found == attempts.end() ? 0U : found->second;
+        auto const found = m_attempts.find(server_name);
+        return found == m_attempts.end() ? 0U : found->second;
     }
+
+    // Every server an attempt was made on, in the order of the attempts.
+    [[nodiscard]] auto order() const -> std::vector<std::string> const&
+    {
+        return m_order;
+    }
+
+private:
+    std::map<std::string, std::size_t, std::less<>> m_attempts{};
+    std::vector<std::string> m_order{};
 };
 
 // Queues `each` transactions for `peers` dead destinations and makes each fail once.
@@ -199,7 +206,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
             THEN("the live one is admitted and attempted, and the dead one is refused and counted")
             {
                 REQUIRE(live);
-                REQUIRE_FALSE(dead);
+                REQUIRE(!dead);
                 REQUIRE(worker.summary().rejected == rejected_before + 1U);
                 REQUIRE(worker.run_once());
                 REQUIRE(peers.of(live_peer) == 1U);
@@ -238,7 +245,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
             {
                 REQUIRE(static_cast<std::size_t>(std::ranges::count(accepted, true)) == 2048U);
                 REQUIRE(live);
-                REQUIRE(peers.order == std::vector<std::string>{std::string{live_peer}});
+                REQUIRE(peers.order() == std::vector<std::string>{std::string{live_peer}});
             }
         }
     }
@@ -256,7 +263,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
                                                  },
                                                  {}};
         fill_and_fail(worker, 8U, 1U);
-        now += 60U * 60U * 1000U;
+        now += std::uint64_t{60U} * 60U * 1000U;
 
         WHEN("each is offered another transaction")
         {
@@ -305,14 +312,14 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
                 return row.server_name == live_peer;
             });
             // Well within the 60 s after which the names' turn would come.
-            now += 10U * 1000U;
+            now += std::uint64_t{10U} * 1000U;
             REQUIRE(worker.run_once());
 
             THEN("it keeps half of the share, the names give up the rest, and its retry goes before their first tries")
             {
                 REQUIRE(worker.summary().pending == 8U);
                 REQUIRE(live_rows == 4);
-                REQUIRE(peers.order == std::vector<std::string>{std::string{live_peer}, std::string{live_peer}});
+                REQUIRE(peers.order() == std::vector<std::string>{std::string{live_peer}, std::string{live_peer}});
             }
         }
     }
@@ -344,7 +351,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
                 REQUIRE(before.dropped == 0U);
                 REQUIRE(before.pending == 30U);
                 REQUIRE(up_to_share);
-                REQUIRE_FALSE(past_share);
+                REQUIRE(!past_share);
                 REQUIRE(worker.summary().pending == 32U);
             }
         }
@@ -375,7 +382,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
                                                  &opened.store};
         REQUIRE(worker.replay_pending() == 0U);
         fill_and_fail(worker, 8U, 1U);
-        REQUIRE_FALSE(worker.enqueue(transaction_for(std::string{live_peer}, 0U)));
+        REQUIRE(!worker.enqueue(transaction_for(std::string{live_peer}, 0U)));
 
         WHEN("it is offered two transactions after its backoff")
         {
@@ -386,7 +393,7 @@ SCENARIO("Sixteen dead destinations leave room in the queue for a live one",
             THEN("one is admitted, because only a try can show that it has recovered")
             {
                 REQUIRE(admitted);
-                REQUIRE_FALSE(second);
+                REQUIRE(!second);
                 REQUIRE(worker.summary().pending == 9U);
             }
         }
@@ -448,7 +455,7 @@ SCENARIO("Destinations that never answered cannot hold every delivery thread",
                 REQUIRE(three_stalled);
                 REQUIRE(queued);
                 REQUIRE(tried);
-                REQUIRE_FALSE(fourth_stalled);
+                REQUIRE(!fourth_stalled);
             }
         }
     }
@@ -621,7 +628,7 @@ SCENARIO("Names that had their try in vain give up their place",
             REQUIRE(worker.enqueue(transaction_for(invented(index), 0U)));
         }
         REQUIRE(worker.run_once());
-        auto const failed = peers.order.front();
+        auto const failed = peers.order().front();
 
         WHEN("two servers that were never contacted get a transaction")
         {
@@ -631,7 +638,7 @@ SCENARIO("Names that had their try in vain give up their place",
             THEN("the first takes the place of the name that failed, and the second finds none")
             {
                 REQUIRE(first);
-                REQUIRE_FALSE(second);
+                REQUIRE(!second);
                 REQUIRE(worker.summary().pending == 32U);
                 REQUIRE(std::ranges::none_of(opened.store.federation_transactions, [&failed](auto const& row) {
                     return row.server_name == failed;
@@ -643,7 +650,7 @@ SCENARIO("Names that had their try in vain give up their place",
         {
             THEN("nobody makes room for it")
             {
-                REQUIRE_FALSE(worker.enqueue(transaction_for(invented(31U), 1U)));
+                REQUIRE(!worker.enqueue(transaction_for(invented(31U), 1U)));
                 REQUIRE(worker.summary().dropped == 0U);
             }
         }
@@ -759,7 +766,7 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
             THEN("the first takes a place of its own domain, not of another, and the second gets none")
             {
                 REQUIRE(first);
-                REQUIRE_FALSE(second);
+                REQUIRE(!second);
                 REQUIRE(worker.summary().pending == held);
                 REQUIRE(has_place("elsewhere.example"));
                 REQUIRE(attempts_until(worker, "honest.shared.example") <= 8U);
@@ -794,7 +801,7 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
 
             THEN("it gets the place of the one that stalled, keeps it, and does not wait for them all")
             {
-                REQUIRE_FALSE(too_early);
+                REQUIRE(!too_early);
                 REQUIRE(honest);
                 REQUIRE(has_place("honest.shared.example"));
                 REQUIRE(attempts_until(worker, "honest.shared.example") <= 8U);
@@ -833,7 +840,7 @@ SCENARIO("A server finds a place in a domain that somebody fills with names",
 
             THEN("it is refused, because both answered last time and keep what was accepted for them")
             {
-                REQUIRE_FALSE(third);
+                REQUIRE(!third);
                 REQUIRE(worker.summary().pending == 20U);
                 REQUIRE(worker.summary().dropped == 0U);
             }
@@ -959,7 +966,7 @@ SCENARIO("Sixteen requests to servers that never answer leave the queue to the o
 
     GIVEN("the production queue after sixteen requests with messages of 100 KB")
     {
-        send_requests(R"({"edus":[],"pad":")" + std::string(100U * 1024U, 'x') + R"(","pdus":[]})");
+        send_requests(R"({"edus":[],"pad":")" + std::string(std::size_t{100U} * 1024U, 'x') + R"(","pdus":[]})");
 
         WHEN("the bodies they left in the queue are added up, and a server that answered last time gets a transaction")
         {
@@ -1070,7 +1077,7 @@ SCENARIO("A domain that holds nothing takes one place from a domain that holds s
 
             THEN("only the smaller one finds room, or new domains could push each other's transactions out for ever")
             {
-                REQUIRE_FALSE(as_large);
+                REQUIRE(!as_large);
                 REQUIRE(dropped == 0U);
                 REQUIRE(smaller);
                 REQUIRE(worker.summary().dropped == 1U);
@@ -1122,14 +1129,16 @@ SCENARIO("What was accepted for a server that answers is not given to another",
         }
         auto worker = make_worker(4096U);
         REQUIRE(worker.replay_pending() == 0U);
-        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(honest)), true) == 2048);
+        auto const honest_accepted = worker.enqueue_batch(std::move(honest));
+        REQUIRE(std::ranges::count(honest_accepted, true) == 2048);
         auto invented = std::vector<federation::OutboundTransaction>{};
         for (auto index = std::size_t{0U}; index < 2048U; ++index)
         {
             invented.push_back(
                 transaction_for("n" + std::to_string(index) + ".evil" + std::to_string(index % 100U) + ".example", 0U));
         }
-        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(invented)), true) == 2048);
+        auto const invented_accepted = worker.enqueue_batch(std::move(invented));
+        REQUIRE(std::ranges::count(invented_accepted, true) == 2048);
 
         WHEN("300 invented names under the server's domain get a transaction, one by one")
         {
@@ -1182,7 +1191,7 @@ SCENARIO("What was accepted for a server that answers is not given to another",
 
             THEN("it is refused, and the three keep their places")
             {
-                REQUIRE_FALSE(third);
+                REQUIRE(!third);
                 REQUIRE(worker.summary().dropped == 0U);
                 REQUIRE(worker.summary().pending == 51U);
             }
@@ -1250,7 +1259,8 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
         {
             held.push_back(transaction_for(dead_peer(name), 0U));
         }
-        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+        auto const held_accepted = worker.enqueue_batch(std::move(held));
+        REQUIRE(std::ranges::count(held_accepted, true) == 2048);
 
         WHEN("one batch names 128 servers of its domain that never answered")
         {
@@ -1281,7 +1291,8 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
             // Read with the stored destinations, so by a worker that starts now.
             auto restarted = make_worker();
             REQUIRE(restarted.replay_pending() == 2048U);
-            REQUIRE(std::ranges::count(restarted.enqueue_batch(std::move(live)), true) == 2048);
+            auto const live_accepted = restarted.enqueue_batch(std::move(live));
+            REQUIRE(std::ranges::count(live_accepted, true) == 2048);
             auto const accepted = restarted.enqueue(transaction_for("other.shared.example", 0U));
 
             THEN("the failing one gives up one place for it and no more")
@@ -1305,7 +1316,8 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
         {
             held.push_back(transaction_for(dead_peer(name), 0U));
         }
-        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+        auto const held_accepted = worker.enqueue_batch(std::move(held));
+        REQUIRE(std::ranges::count(held_accepted, true) == 2048);
 
         WHEN("another server there that never answered gets a transaction")
         {
@@ -1338,7 +1350,8 @@ SCENARIO("A newcomer takes no more from its domain than the place it needs",
         }
         auto worker = make_worker();
         REQUIRE(worker.replay_pending() == 0U);
-        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+        auto const held_accepted = worker.enqueue_batch(std::move(held));
+        REQUIRE(std::ranges::count(held_accepted, true) == 2048);
 
         WHEN("one batch names 400 servers of other domains that never answered")
         {
@@ -1452,7 +1465,7 @@ SCENARIO("A new transaction does not pass an older one of its server that waits 
         WHEN("its backoff ends, and a new transaction for it is queued before anybody looks at the old one")
         {
             // Refused, but it makes the worker look at the waiting rows while the server is still backing off.
-            REQUIRE_FALSE(worker.enqueue(transaction_for("dead0.example", 0U)));
+            REQUIRE(!worker.enqueue(transaction_for("dead0.example", 0U)));
             now += 200U;
             auto const accepted = worker.enqueue(transaction_for("peer.example", 0U));
             auto const pending = worker.summary().pending;
@@ -1507,13 +1520,13 @@ SCENARIO("Rows that wait for a place get it when the queue empties without a del
 
         WHEN("the old rows pass the age limit")
         {
-            now += day_ms + 60U * 1000U + 1U;
+            now += day_ms + std::uint64_t{60U} * 1000U + 1U;
             auto const ran = worker.run_once();
 
             THEN("the waiting one is tried")
             {
                 REQUIRE(ran);
-                REQUIRE(peers.order == std::vector<std::string>{"untried.example"});
+                REQUIRE(peers.order() == std::vector<std::string>{"untried.example"});
             }
         }
     }

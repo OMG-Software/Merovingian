@@ -13,6 +13,7 @@
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/ForgedUnsigned.hpp"
 #include "../support/RemoteRoomFixture.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "../support/TlsTestCertificate.hpp"
@@ -1048,7 +1049,7 @@ SCENARIO("The get_missing_events request percent-encodes the room ID", "[pdu_ing
         auto tls_context_result = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
                                                                                    certificate.private_key_file);
         REQUIRE(tls_context_result.ok());
-        auto tls_context = std::move(*tls_context_result.context);
+        auto tls_context = merovingian::tests::require_value(std::move(tls_context_result.context));
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
         auto const port = acceptor.bound_port();

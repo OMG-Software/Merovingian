@@ -81,7 +81,8 @@ auto create_backup_version(ClientServerRuntime& runtime, std::string const& toke
 {
     auto const& store = runtime.homeserver.database.persistent_store;
     auto const before = db::committed_transaction_count(store);
-    REQUIRE(call(runtime, token, std::move(method), target, std::move(body)).status == 200U);
+    auto const status = call(runtime, token, std::move(method), target, std::move(body)).status;
+    REQUIRE(status == 200U);
     return static_cast<std::size_t>(db::committed_transaction_count(store) - before);
 }
 

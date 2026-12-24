@@ -17,6 +17,7 @@
 #include "../support/JoiningThreads.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MockAppservice.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TestAppservice.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
@@ -1285,8 +1286,7 @@ SCENARIO("an appservice's remote joins are limited for each user it acts for",
         {
             auto slots = merovingian::homeserver::admit_membership_exchange(
                 runtime.homeserver, "198.51.100." + std::to_string(index), user("_bridge_busy"));
-            REQUIRE(slots.has_value());
-            held.push_back(std::move(*slots));
+            held.push_back(merovingian::tests::require_value(std::move(slots)));
         }
         auto const join_as = [&](std::string const& localpart) {
             return call(

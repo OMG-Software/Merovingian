@@ -103,11 +103,12 @@ SCENARIO("one sendToDevice request names at most 256 remote servers that share n
                 REQUIRE(worker.summary().pending == 0U);
                 REQUIRE(store.federation_transactions.empty());
                 REQUIRE(store.to_device_messages.empty());
-                REQUIRE_FALSE(is_recorded(runtime, "wide"));
+                REQUIRE(!is_recorded(runtime, "wide"));
                 auto transaction = fed::make_outbound_transaction(
                     "live.example.net", "PUT", "/_matrix/federation/v1/send/t", "example.org", "{}");
                 transaction.transaction_id = "t";
-                REQUIRE(worker.enqueue(std::move(transaction)));
+                auto const queued = worker.enqueue(std::move(transaction));
+                REQUIRE(queued);
             }
         }
 
@@ -173,7 +174,8 @@ SCENARIO("a sendToDevice request reaches every server that shares a room with th
         install_unstarted_dispatch_worker(runtime, 4096U);
         auto& worker = *runtime.homeserver.dispatch_worker;
         auto const alice_is = [&store](db::PersistentMembership membership) {
-            REQUIRE(db::store_membership(store, std::move(membership)) == db::MembershipStoreResult::stored);
+            auto const stored = db::store_membership(store, std::move(membership));
+            REQUIRE(stored == db::MembershipStoreResult::stored);
         };
         // The users body_for() names, as members of `room`, or `user` of the same servers.
         auto const join_servers = [&store](std::string const& room, std::string const& membership,
@@ -342,7 +344,7 @@ SCENARIO("a sendToDevice request whose servers do not all fit the queue answers 
                 REQUIRE(queued_first > 0U);
                 REQUIRE(queued_first < 5U);
                 REQUIRE(stored_first == 0U);
-                REQUIRE_FALSE(recorded_first);
+                REQUIRE(!recorded_first);
                 REQUIRE(second.status == 200U);
                 REQUIRE(store.federation_transactions.size() == queued_first + 5U);
                 REQUIRE(store.to_device_messages.size() == 1U);

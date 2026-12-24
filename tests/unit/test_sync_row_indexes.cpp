@@ -173,7 +173,8 @@ SCENARIO("replacing one pair's change does not read the observer's other rows", 
         {
             rows.push_back(change("@alice:example.org", "@peer" + std::to_string(index) + ":remote.example.org"));
         }
-        REQUIRE(db::record_device_list_changes(store, std::move(rows)));
+        auto const recorded = db::record_device_list_changes(store, std::move(rows));
+        REQUIRE(recorded);
         db::enable_statement_capture(store, 16U);
 
         WHEN("one of them changes again, and then leaves")

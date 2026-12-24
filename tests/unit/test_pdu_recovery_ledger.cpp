@@ -3,6 +3,7 @@
 
 // Which servers may fetch missing PDU history (ADR-0949), with a clock of the test's own.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/federation/DestinationDomain.hpp"
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 
@@ -57,16 +58,16 @@ SCENARIO("A server that lets recoveries run out of time is asked ever more rarel
             for (auto count = 0; count < 6; ++count)
             {
                 auto const work = count == 0 ? Work::inbound_request : Work::retry_job;
-                auto const time = ledger.try_begin("silent.example", work, places, timeout, now);
-                REQUIRE(time.has_value());
-                now += *time;
-                ledger.finish("silent.example", work, Outcome::out_of_time, *time, now);
+                auto const time =
+                    merovingian::tests::require_value(ledger.try_begin("silent.example", work, places, timeout, now));
+                now += time;
+                ledger.finish("silent.example", work, Outcome::out_of_time, time, now);
                 auto const until = ledger.view("silent.example", now).paused_until;
-                CHECK_FALSE(ledger.try_begin("silent.example", Work::retry_job, places, timeout, until - seconds{1})
-                                .has_value());
-                CHECK_FALSE(ledger.try_begin("silent.example", Work::inbound_request, places, timeout, until)
-                                .has_value()); // from now on only in its turn with the retry job
-                allotted.push_back(std::chrono::duration_cast<seconds>(*time).count());
+                CHECK(!ledger.try_begin("silent.example", Work::retry_job, places, timeout, until - seconds{1})
+                           .has_value());
+                CHECK(!ledger.try_begin("silent.example", Work::inbound_request, places, timeout, until)
+                           .has_value()); // from now on only in its turn with the retry job
+                allotted.push_back(std::chrono::duration_cast<seconds>(time).count());
                 pauses.push_back(std::chrono::duration_cast<seconds>(until - now).count());
                 now = until;
             }
@@ -118,7 +119,7 @@ SCENARIO("A server that lets recoveries run out of time is asked ever more rarel
             {
                 auto const ended = start + seconds{45};
                 CHECK(ledger.view("known.example", ended).standing == Standing::costly);
-                CHECK_FALSE(ledger.view("known.example", ended).failed);
+                CHECK(!ledger.view("known.example", ended).failed);
                 CHECK(ledger.view("known.example", ended + std::chrono::minutes{35}).standing == Standing::trusted);
             }
         }
@@ -149,7 +150,7 @@ SCENARIO("Domains not known to answer hold at most half of the places", "[homese
             {
                 CHECK(held == 4);
                 CHECK(ledger.try_begin("known.example", Work::inbound_request, places, timeout, now) == timeout);
-                CHECK_FALSE(ledger.try_begin("known.example", Work::retry_job, 4U, timeout, now).has_value());
+                CHECK(!ledger.try_begin("known.example", Work::retry_job, 4U, timeout, now).has_value());
                 CHECK(ledger.try_begin("known2.example", Work::retry_job, 4U, timeout, now).has_value());
                 CHECK(ledger.try_begin("late.example", Work::retry_job, 4U, timeout, now) ==
                       PduRecoveryLedger::short_time);
@@ -257,8 +258,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
                     auto ledger = PduRecoveryLedger{};
                     REQUIRE(ledger.try_begin(name, Work::inbound_request, places, timeout, start).has_value());
                     CHECK(ledger.view("198.51.100.7", start).busy);
-                    CHECK_FALSE(
-                        ledger.try_begin("198.51.100.7", Work::inbound_request, places, timeout, start).has_value());
+                    CHECK(!ledger.try_begin("198.51.100.7", Work::inbound_request, places, timeout, start).has_value());
                 }
             }
         }
@@ -278,7 +278,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
 
             THEN("it waits for the place, and is not paused")
             {
-                CHECK_FALSE(before.has_value());
+                CHECK(!before.has_value());
                 CHECK(view_before.busy);
                 CHECK(after.has_value());
             }
@@ -305,11 +305,11 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
                 CHECK(trusted("203.0.113.9"));
                 CHECK(trusted("203.0.113.8"));
                 CHECK(trusted("[::ffff:203.0.113.1]"));
-                CHECK_FALSE(trusted("203.0.11.3"));
-                CHECK_FALSE(trusted("203.0.114.9"));
-                CHECK_FALSE(trusted("20.0.113.9"));
-                CHECK_FALSE(trusted("[2001:db8::1]"));
-                CHECK_FALSE(trusted("known.example"));
+                CHECK(!trusted("203.0.11.3"));
+                CHECK(!trusted("203.0.114.9"));
+                CHECK(!trusted("20.0.113.9"));
+                CHECK(!trusted("[2001:db8::1]"));
+                CHECK(!trusted("known.example"));
             }
         }
     }
@@ -366,8 +366,9 @@ SCENARIO("What a server did not answer is never held against another name of its
         {
             auto const time = ledger.try_begin(name, Work::retry_job, 4U, timeout, now);
             REQUIRE(time == PduRecoveryLedger::short_time); // no pause of a neighbour, and no longer time either
-            now += *time;
-            ledger.finish(name, Work::retry_job, Outcome::out_of_time, *time, now);
+            auto const allotted = merovingian::tests::require_value(time);
+            now += allotted;
+            ledger.finish(name, Work::retry_job, Outcome::out_of_time, allotted, now);
         }
 
         WHEN("each name asks")
@@ -382,7 +383,7 @@ SCENARIO("What a server did not answer is never held against another name of its
                 }
                 auto const view = ledger.view("a.nom.li", now);
                 CHECK(view.standing == Standing::trusted);
-                CHECK_FALSE(view.failed);
+                CHECK(!view.failed);
                 CHECK(view.paused_until <= now);
                 CHECK(ledger.has_trusted_name("nom.li", now));
                 CHECK(ledger.try_begin("a.nom.li", Work::inbound_request, places, timeout, now) == timeout);
@@ -390,7 +391,7 @@ SCENARIO("What a server did not answer is never held against another name of its
 
             THEN("a neighbour that has never answered is asked by the retry job at once")
             {
-                CHECK_FALSE(ledger.view("new.nom.li", now).failed);
+                CHECK(!ledger.view("new.nom.li", now).failed);
                 CHECK(ledger.try_begin("new.nom.li", Work::retry_job, 4U, timeout, now) ==
                       PduRecoveryLedger::short_time);
             }

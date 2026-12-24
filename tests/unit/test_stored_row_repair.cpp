@@ -211,7 +211,7 @@ SCENARIO("rows with client-chosen IDs over 255 bytes are removed when a store is
                 auto const log = capture.text();
                 REQUIRE(log.contains("store.rows_repaired"));
                 REQUIRE(log.contains("repair_key_signatures_long_id"));
-                REQUIRE_FALSE(log.contains("xxxx"));
+                REQUIRE(!log.contains("xxxx"));
             }
         }
         std::filesystem::remove(path);
@@ -228,19 +228,19 @@ SCENARIO("rows whose type is not UTF-8 are removed when a store is opened",
             return "INSERT INTO to_device_messages VALUES ('" + stream_id +
                    "', '@a:example.org', '@b:example.org', 'DEV', " + type + ", '{}', '" + epoch_ms_ago(1000) + "')";
         };
-        write_rows(path,
-                   {
-                       message("1", "'m.good'"),
-                       message("2", "CAST(X'FF' AS TEXT)"),
-                       message("3", "CAST(X'6DC3A9' AS TEXT)"),
-                       "INSERT INTO account_data VALUES ('@a:example.org', 'm.good', '{}', '1')",
-                       "INSERT INTO account_data VALUES ('@a:example.org', CAST(X'FF' AS TEXT), '{}', '1')",
-                       "INSERT INTO room_account_data VALUES ('@a:example.org', '!r:example.org', CAST(X'C3' AS TEXT), "
-                       "'1', '{}')",
-                       "INSERT INTO client_txn_ids VALUES ('@a:example.org', '!r:example.org', 'm.x', CAST(X'FF' AS "
-                       "TEXT), '$e', 'DEV', '" +
-                           epoch_ms_ago(1000) + "')",
-                   });
+        write_rows(
+            path, {
+                      message("1", "'m.good'"),
+                      message("2", "CAST(X'FF' AS TEXT)"),
+                      message("3", "CAST(X'6DC3A9' AS TEXT)"),
+                      "INSERT INTO account_data VALUES ('@a:example.org', 'm.good', '{}', '1')",
+                      "INSERT INTO account_data VALUES ('@a:example.org', CAST(X'FF' AS TEXT), '{}', '1')",
+                      ("INSERT INTO room_account_data VALUES ('@a:example.org', '!r:example.org', CAST(X'C3' AS TEXT), "
+                       "'1', '{}')"),
+                      "INSERT INTO client_txn_ids VALUES ('@a:example.org', '!r:example.org', 'm.x', CAST(X'FF' AS "
+                      "TEXT), '$e', 'DEV', '" +
+                          epoch_ms_ago(1000) + "')",
+                  });
 
         WHEN("the store is opened")
         {
@@ -277,7 +277,7 @@ SCENARIO("a store that cannot remove its harmful rows is not opened", "[database
 
             THEN("it is refused with the reason, instead of loading the rows")
             {
-                REQUIRE_FALSE(opened.ok);
+                REQUIRE(!opened.ok);
                 REQUIRE(opened.reason.contains("unable to remove unusable stored rows"));
             }
         }
@@ -298,7 +298,7 @@ SCENARIO("every repair statement passes the prepared-statement checks on both ba
 
             THEN("each counts and deletes the same rows of one table, and binds its values")
             {
-                REQUIRE_FALSE(rules.empty());
+                REQUIRE(!rules.empty());
                 REQUIRE(std::ranges::all_of(rules, [](db::StoredRowRepair const& rule) {
                     return db::prepared_statement_is_valid(rule.count).valid &&
                            db::prepared_statement_is_valid(rule.remove).valid &&

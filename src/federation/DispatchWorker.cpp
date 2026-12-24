@@ -1116,8 +1116,11 @@ auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const
     }
     auto const& turns = classes[*chosen];
     auto const waited_long = due_by >= turns.waiting_since && due_by - turns.waiting_since >= turn_wait_ms;
-    return std::pair{static_cast<DispatchTurn>(*chosen),
-                     waited_long && !turns_[*chosen].longest_wait_next ? *turns.latest : *turns.longest_wait};
+    auto const turn = static_cast<DispatchTurn>(*chosen);
+    return (waited_long && !turns_[*chosen].longest_wait_next ? turns.latest : turns.longest_wait)
+        .transform([turn](std::size_t position) {
+            return std::pair{turn, position};
+        });
 }
 
 auto DispatchWorker::add_withdrawn_locked(DispatchQueueEntry const& sending,

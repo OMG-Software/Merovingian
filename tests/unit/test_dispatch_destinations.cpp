@@ -62,38 +62,57 @@ constexpr auto kib = std::size_t{1024U};
 }
 
 // A durable queue whose every destination fails discovery, on a clock the test moves.
-struct UnreachableNetwork final
+class UnreachableNetwork final
 {
-    database::PersistentStoreOpenResult opened{database::open_persistent_store()};
-    merovingian::http::OutboundClient client{};
-    std::uint64_t now{start_ms};
-    std::vector<std::string> attempted{};
-
+public:
     [[nodiscard]] auto worker(federation::DispatchWorkerConfig config = worker_config()) -> federation::DispatchWorker
     {
         return federation::DispatchWorker{std::move(config),
-                                          client,
+                                          m_client,
                                           [this](std::string_view server_name) {
-                                              attempted.emplace_back(server_name);
+                                              m_attempted.emplace_back(server_name);
                                               return std::optional<federation::ServerDiscoveryResult>{};
                                           },
                                           [this] {
-                                              return now;
+                                              return m_now;
                                           },
                                           {},
-                                          &opened.store};
+                                          &m_opened.store};
     }
 
     [[nodiscard]] auto stored_names() const -> std::vector<std::string>
     {
         auto names = std::vector<std::string>{};
-        for (auto const& row : opened.store.federation_destinations)
+        for (auto const& row : m_opened.store.federation_destinations)
         {
             names.push_back(row.server_name);
         }
         std::ranges::sort(names);
         return names;
     }
+
+    [[nodiscard]] auto opened() -> database::PersistentStoreOpenResult&
+    {
+        return m_opened;
+    }
+
+    // The clock of the worker, which the test moves.
+    [[nodiscard]] auto now() -> std::uint64_t&
+    {
+        return m_now;
+    }
+
+    // The servers whose discovery was asked for, in order.
+    [[nodiscard]] auto attempted() const -> std::vector<std::string> const&
+    {
+        return m_attempted;
+    }
+
+private:
+    database::PersistentStoreOpenResult m_opened{database::open_persistent_store()};
+    merovingian::http::OutboundClient m_client{};
+    std::uint64_t m_now{start_ms};
+    std::vector<std::string> m_attempted{};
 };
 
 } // namespace
@@ -106,7 +125,7 @@ SCENARIO("A transaction for a destination that is no server name is refused befo
     GIVEN("a worker with a durable queue")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
+        REQUIRE(network.opened().ok);
         auto worker = network.worker();
 
         WHEN("names that cannot be a server's are offered, among them one of 1 MB, beside good ones")
@@ -125,7 +144,7 @@ SCENARIO("A transaction for a destination that is no server name is refused befo
             THEN("only the server names are queued and stored")
             {
                 REQUIRE(accepted == std::vector<bool>{false, false, false, false, false, true, true, true});
-                REQUIRE(network.opened.store.federation_transactions.size() == 3U);
+                REQUIRE(network.opened().store.federation_transactions.size() == 3U);
             }
         }
     }
@@ -133,14 +152,14 @@ SCENARIO("A transaction for a destination that is no server name is refused befo
     GIVEN("rows an older version stored: a name that is no server name, with a transaction, and a good one")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
+        REQUIRE(network.opened().ok);
         auto const bad = std::string(300U, 'a');
-        REQUIRE(database::store_federation_destination(network.opened.store, {bad, "backoff", 5000U, 0U, 3U}));
+        REQUIRE(database::store_federation_destination(network.opened().store, {bad, "backoff", 5000U, 0U, 3U}));
         for (auto const& name : {bad, std::string{"good.example.org"}})
         {
             REQUIRE(database::store_federation_transaction(
-                network.opened.store, {name, name, "PUT", "/_matrix/federation/v1/send/x", "origin.example.org",
-                                       std::to_string(start_ms), "{}", 0U, 0U}));
+                network.opened().store, {name, name, "PUT", "/_matrix/federation/v1/send/x", "origin.example.org",
+                                         std::to_string(start_ms), "{}", 0U, 0U}));
         }
         auto worker = network.worker();
 
@@ -152,8 +171,8 @@ SCENARIO("A transaction for a destination that is no server name is refused befo
             {
                 REQUIRE(replayed == 1U);
                 REQUIRE(network.stored_names().empty());
-                REQUIRE(network.opened.store.federation_transactions.size() == 1U);
-                REQUIRE(network.opened.store.federation_transactions.front().server_name == "good.example.org");
+                REQUIRE(network.opened().store.federation_transactions.size() == 1U);
+                REQUIRE(network.opened().store.federation_transactions.front().server_name == "good.example.org");
             }
         }
     }
@@ -165,8 +184,8 @@ SCENARIO("A destination that never answered is forgotten with its last transacti
     GIVEN("a destination that never answered and one that did, each with a transaction that fails")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
-        REQUIRE(database::store_federation_destination(network.opened.store,
+        REQUIRE(network.opened().ok);
+        REQUIRE(database::store_federation_destination(network.opened().store,
                                                        {"real.example.org", "ok", 0U, start_ms - 1000U, 0U}));
         auto worker = network.worker();
         REQUIRE(worker.replay_pending() == 0U);
@@ -185,7 +204,7 @@ SCENARIO("A destination that never answered is forgotten with its last transacti
 
         WHEN("their transactions have used up their tries")
         {
-            network.now += 3'600'000U;
+            network.now() += 3'600'000U;
             REQUIRE(worker.run_once());
             REQUIRE(worker.run_once());
 
@@ -198,12 +217,12 @@ SCENARIO("A destination that never answered is forgotten with its last transacti
 
         WHEN("their transactions pass the age limit instead")
         {
-            network.now += 25U * 3'600'000U;
+            network.now() += std::uint64_t{25U} * 3'600'000U;
             std::ignore = worker.run_once();
 
             THEN("only the one that answered before is remembered")
             {
-                REQUIRE(network.opened.store.federation_transactions.empty());
+                REQUIRE(network.opened().store.federation_transactions.empty());
                 REQUIRE(network.stored_names() == std::vector<std::string>{"real.example.org"});
             }
         }
@@ -212,8 +231,8 @@ SCENARIO("A destination that never answered is forgotten with its last transacti
     GIVEN("destinations an older version left behind without a transaction, and one with a transaction that failed")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
-        auto& store = network.opened.store;
+        REQUIRE(network.opened().ok);
+        auto& store = network.opened().store;
         for (auto index = 0; index < 50; ++index)
         {
             REQUIRE(database::store_federation_destination(
@@ -231,15 +250,15 @@ SCENARIO("A destination that never answered is forgotten with its last transacti
             REQUIRE(worker.replay_pending() == 1U);
             auto const names = network.stored_names();
             std::ignore = worker.run_once();
-            auto const attempted_early = network.attempted.size();
-            network.now += 60'000U;
+            auto const attempted_early = network.attempted().size();
+            network.now() += 60'000U;
             REQUIRE(worker.run_once());
 
             THEN("the others are gone from the database, and it kept its backoff over the restart")
             {
                 REQUIRE(names == std::vector<std::string>{"busy.example.org"});
                 REQUIRE(attempted_early == 0U);
-                REQUIRE(network.attempted.size() == 1U);
+                REQUIRE(network.attempted().size() == 1U);
                 REQUIRE(store.federation_destinations.front().consecutive_failures == 5U);
             }
         }
@@ -252,15 +271,15 @@ SCENARIO("The number of remembered destinations is bounded",
     GIVEN("five destinations that answered, the one that answered first with a transaction queued, and room for three")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
+        REQUIRE(network.opened().ok);
         for (auto index = std::uint64_t{0U}; index < 5U; ++index)
         {
             REQUIRE(database::store_federation_destination(
-                network.opened.store, {"d" + std::to_string(index) + ".example.org", "ok", 0U, 1000U + index, 0U}));
+                network.opened().store, {"d" + std::to_string(index) + ".example.org", "ok", 0U, 1000U + index, 0U}));
         }
         REQUIRE(database::store_federation_transaction(
-            network.opened.store, {"t", "d0.example.org", "PUT", "/_matrix/federation/v1/send/t", "origin.example.org",
-                                   std::to_string(start_ms), "{}", 0U, start_ms + 1000U}));
+            network.opened().store, {"t", "d0.example.org", "PUT", "/_matrix/federation/v1/send/t",
+                                     "origin.example.org", std::to_string(start_ms), "{}", 0U, start_ms + 1000U}));
         auto config = worker_config();
         config.max_remembered_destinations = 3U;
         auto worker = network.worker(std::move(config));
@@ -284,11 +303,11 @@ SCENARIO("The outbound queue is bounded in bytes as well as in transactions",
     GIVEN("a queue of 64 slots of 32 KiB and ten destinations of as many domains that answered last time")
     {
         auto network = UnreachableNetwork{};
-        REQUIRE(network.opened.ok);
+        REQUIRE(network.opened().ok);
         for (auto index = 0; index < 10; ++index)
         {
             REQUIRE(database::store_federation_destination(
-                network.opened.store, {"d" + std::to_string(index) + ".example", "ok", 0U, start_ms, 0U}));
+                network.opened().store, {"d" + std::to_string(index) + ".example", "ok", 0U, start_ms, 0U}));
         }
         auto worker = network.worker();
         REQUIRE(worker.replay_pending() == 0U);
@@ -317,10 +336,10 @@ SCENARIO("The outbound queue is bounded in bytes as well as in transactions",
 
             AND_WHEN("the queued ones have been dropped")
             {
-                network.now += 1U;
-                while (worker.summary().pending > 0U && network.attempted.size() < 1000U)
+                network.now() += 1U;
+                while (worker.summary().pending > 0U && network.attempted().size() < 1000U)
                 {
-                    network.now += 3'600'000U;
+                    network.now() += 3'600'000U;
                     std::ignore = worker.run_once();
                 }
 

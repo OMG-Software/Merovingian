@@ -15,6 +15,7 @@
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
@@ -81,15 +82,61 @@ using namespace merovingian;
 using StateMap = std::map<std::string, std::string>;
 using Content = std::vector<std::pair<std::string, canonicaljson::Value>>;
 
-auto const local = std::string{"local.example.org"};
-auto const honest = std::string{"203.0.113.20"};
-auto const hostile = std::string{"203.0.113.66"};
-auto const admin = "@admin:" + local;
-auto const carol = "@carol:" + honest;
-auto const dave = "@dave:" + honest;
-auto const zoe = "@zoe:" + honest;
-auto const bob = "@bob:" + hostile;
-auto const mallory = "@mallory:" + hostile;
+// The names of the two servers and of their users. Functions, so that no static string is built before main runs.
+[[nodiscard]] auto local() -> std::string const&
+{
+    static auto const name = std::string{"local.example.org"};
+    return name;
+}
+
+[[nodiscard]] auto honest() -> std::string const&
+{
+    static auto const name = std::string{"203.0.113.20"};
+    return name;
+}
+
+[[nodiscard]] auto hostile() -> std::string const&
+{
+    static auto const name = std::string{"203.0.113.66"};
+    return name;
+}
+
+[[nodiscard]] auto admin() -> std::string const&
+{
+    static auto const name = "@admin:" + local();
+    return name;
+}
+
+[[nodiscard]] auto carol() -> std::string const&
+{
+    static auto const name = "@carol:" + honest();
+    return name;
+}
+
+[[nodiscard]] auto dave() -> std::string const&
+{
+    static auto const name = "@dave:" + honest();
+    return name;
+}
+
+[[nodiscard]] auto zoe() -> std::string const&
+{
+    static auto const name = "@zoe:" + honest();
+    return name;
+}
+
+[[nodiscard]] auto bob() -> std::string const&
+{
+    static auto const name = "@bob:" + hostile();
+    return name;
+}
+
+[[nodiscard]] auto mallory() -> std::string const&
+{
+    static auto const name = "@mallory:" + hostile();
+    return name;
+}
+
 constexpr auto peer_key_id = "ed25519:peer";
 
 [[nodiscard]] auto seed_of(std::string const& server) -> std::string
@@ -247,6 +294,9 @@ public:
 
     // Of two events for one key the room keeps the descendant and, of concurrent ones, the later. That is what the
     // room versions' resolution gives for the few concurrent changes these scenarios make.
+    // before() and after() call each other. The depth is bounded by the events of the scenario's own room, and an event
+    // ID is a hash over its prev_events, so no event leads back to itself.
+    // NOLINTNEXTLINE(misc-no-recursion)
     [[nodiscard]] auto before(std::vector<std::string> const& prev) const -> StateMap
     {
         auto state = StateMap{};
@@ -264,6 +314,7 @@ public:
         return state;
     }
 
+    // NOLINTNEXTLINE(misc-no-recursion)
     [[nodiscard]] auto after(std::string const& id) const -> StateMap const&
     {
         if (auto const known = m_after.find(id); known != m_after.end())
@@ -346,7 +397,7 @@ private:
         auto buffer = std::array<char, 16384>{};
         auto request = std::string{};
         auto wanted = std::optional<std::size_t>{};
-        while (!wanted.has_value() || request.size() < *wanted)
+        while (!wanted.has_value() || request.size() < wanted.value_or(0U))
         {
             auto const count = accepted.connection->read(buffer.data(), buffer.size());
             if (count <= 0)
@@ -375,26 +426,32 @@ class ScratchDirectory final
 public:
     ScratchDirectory()
     {
-        std::filesystem::create_directory(path);
+        std::filesystem::create_directory(m_path);
     }
     ~ScratchDirectory() noexcept
     {
         auto ignored = std::error_code{};
-        std::ignore = std::filesystem::remove_all(path, ignored);
+        std::ignore = std::filesystem::remove_all(m_path, ignored);
     }
     ScratchDirectory(ScratchDirectory const&) = delete;
     auto operator=(ScratchDirectory const&) -> ScratchDirectory& = delete;
     ScratchDirectory(ScratchDirectory&&) = delete;
     auto operator=(ScratchDirectory&&) -> ScratchDirectory& = delete;
 
-    std::filesystem::path path{tests::unique_temporary_path("merovingian-peer-state", "")};
+    [[nodiscard]] auto path() const -> std::filesystem::path const&
+    {
+        return m_path;
+    }
+
+private:
+    std::filesystem::path m_path{tests::unique_temporary_path("merovingian-peer-state", "")};
 };
 
 [[nodiscard]] auto config_in(std::filesystem::path const& directory,
                              std::string const& postgresql_uri) -> config::Config
 {
     auto server = config::ServerConfig{};
-    server.server_name = local;
+    server.server_name = local();
     auto security = config::SecurityConfig{};
     security.federation.enabled = true;
     security.secrets.master_key_file = tests::shared_master_key_file();
@@ -427,13 +484,18 @@ class PeerStateFixture final
 public:
     explicit PeerStateFixture(std::string version, std::string const& postgresql_uri = {})
         : m_version{std::move(version)}
-        , m_config{config_in(m_directory.path, postgresql_uri)}
+        , m_config{config_in(m_directory.path(), postgresql_uri)}
     {
         REQUIRE(m_tls.ok());
-        m_honest_peer = std::make_unique<PeerEndpoint>(*m_tls.context, [this](std::string const& request) {
+        if (!m_tls.context.has_value())
+        {
+            throw std::logic_error{"REQUIRE has ended the scenario"};
+        }
+        auto& tls = *m_tls.context;
+        m_honest_peer = std::make_unique<PeerEndpoint>(tls, [this](std::string const& request) {
             return answer(request, false);
         });
-        m_hostile_peer = std::make_unique<PeerEndpoint>(*m_tls.context, [this](std::string const& request) {
+        m_hostile_peer = std::make_unique<PeerEndpoint>(tls, [this](std::string const& request) {
             return answer(request, true);
         });
         start();
@@ -444,11 +506,11 @@ public:
         auto const created = client("POST", "/_matrix/client/v3/createRoom",
                                     R"({"preset":"public_chat","room_version":")" + m_version + "\"}");
         REQUIRE(created.status == 200U);
-        room = text_member(parsed(created.body), "room_id");
+        m_room = text_member(parsed(created.body), "room_id");
         learn_local_events();
-        join(bob);
-        join(carol);
-        join(dave);
+        join(bob());
+        join(carol());
+        join(dave());
     }
 
     ~PeerStateFixture()
@@ -482,7 +544,7 @@ public:
     [[nodiscard]] auto state() -> StateMap
     {
         auto const lock = std::scoped_lock{m_history_mutex};
-        return m_history.before(tips);
+        return m_history.before(m_tips);
     }
 
     // The power levels of the room with `users` beside its creator, who is named only where the version allows it.
@@ -490,7 +552,7 @@ public:
     {
         if (m_version != "12")
         {
-            users.emplace_back(admin, 100);
+            users.emplace_back(admin(), 100);
         }
         auto entries = canonicaljson::Object{};
         for (auto const& [user, level] : users)
@@ -510,7 +572,7 @@ public:
     [[nodiscard]] auto current_state() -> StateMap
     {
         auto result = StateMap{};
-        database::for_each_room_state_row(store(), room, [&result](database::PersistentStateEvent const& row) {
+        database::for_each_room_state_row(store(), m_room, [&result](database::PersistentStateEvent const& row) {
             result[row.event_type + "|" + row.state_key] = row.event_id;
         });
         return result;
@@ -520,8 +582,8 @@ public:
     [[nodiscard]] auto state_ids_before(RoomEvent const& event) -> std::vector<std::string>
     {
         auto const answered =
-            federation(honest, "GET",
-                       "/_matrix/federation/v1/state_ids/" + core::percent_encode_path_component(room) +
+            federation(honest(), "GET",
+                       "/_matrix/federation/v1/state_ids/" + core::percent_encode_path_component(m_room) +
                            "?event_id=" + core::percent_encode_path_component(event.id));
         INFO(answered.body);
         REQUIRE(answered.status == 200U);
@@ -563,7 +625,7 @@ public:
         }
         if (type == "m.room.member")
         {
-            wanted.insert("m.room.member|" + *state_key);
+            wanted.insert("m.room.member|" + tests::require_value(state_key));
             if (text_member(content, "membership") == "join")
             {
                 wanted.insert("m.room.join_rules|");
@@ -587,15 +649,15 @@ public:
         {
             depth = std::max(depth, m_history.at(parent).depth + 1);
         }
-        depth = forced_depth.value_or(depth);
+        depth = m_forced_depth.value_or(depth);
         // After the local server's own events, which carry the real time.
         m_clock = std::max(m_clock + 1, wall_clock_ms());
         auto pdu = object({
             {"type",             text(type)                              },
-            {"room_id",          text(room)                              },
+            {"room_id",          text(m_room)                            },
             {"sender",           text(sender)                            },
             {"content",          canonicaljson::Value{std::move(content)}},
-            {"origin_server_ts", number(forced_time.value_or(m_clock))   },
+            {"origin_server_ts", number(m_forced_time.value_or(m_clock)) },
             {"depth",            number(depth)                           },
             {"prev_events",      texts(prev)                             },
             {"auth_events",      texts(auth_events)                      }
@@ -628,7 +690,7 @@ public:
     {
         for (auto index = 0; index < count; ++index)
         {
-            std::ignore = compose(dave, "m.room.message", std::nullopt, message("missed"), tips);
+            std::ignore = compose(dave(), "m.room.message", std::nullopt, message("missed"), m_tips);
         }
     }
 
@@ -656,7 +718,7 @@ public:
         auto pdus = std::string{};
         for (auto index = 1; index <= count; ++index)
         {
-            auto const event = compose(sender, type, state_key, content(index), tips);
+            auto const event = compose(sender, type, state_key, content(index), m_tips);
             pdus += (pdus.empty() ? "" : ",") + event.json;
             if (index % 50 == 0 || index == count)
             {
@@ -674,7 +736,7 @@ public:
 
     [[nodiscard]] auto current(std::string const& type, std::string const& state_key = {}) -> std::string
     {
-        return database::find_current_state_event_id(store(), room, type, state_key).value_or("");
+        return database::find_current_state_event_id(store(), m_room, type, state_key).value_or("");
     }
 
     [[nodiscard]] auto is_current(RoomEvent const& event) -> bool
@@ -684,25 +746,22 @@ public:
 
     [[nodiscard]] auto is_tip(RoomEvent const& event) -> bool
     {
-        return store().forward_extremities.contains(room, event.id);
+        return store().forward_extremities.contains(m_room, event.id);
     }
 
     [[nodiscard]] auto rests_on_a_list(std::string const& event_id) -> bool
     {
-        auto const group = database::find_event_state_group(store(), event_id);
-        REQUIRE(group.has_value());
-        UNSCOPED_INFO("group of " << event_id << ": " << *group);
-        return homeserver::state_group_is_asserted(store(), *group);
+        auto const group = tests::require_value(database::find_event_state_group(store(), event_id));
+        UNSCOPED_INFO("group of " << event_id << ": " << group);
+        return homeserver::state_group_is_asserted(store(), group);
     }
 
     // Whether the state after the event has the event itself.
     [[nodiscard]] auto is_in_its_own_state(RoomEvent const& event) -> bool
     {
-        auto const group = database::find_event_state_group(store(), event.id);
-        REQUIRE(group.has_value());
-        auto const entries = database::read_state_group_full_state(store(), *group);
-        REQUIRE(entries.has_value());
-        return std::ranges::contains(*entries, event.id, &database::PersistentStateGroupStateEntry::event_id);
+        auto const group = tests::require_value(database::find_event_state_group(store(), event.id));
+        auto const entries = tests::require_value(database::read_state_group_full_state(store(), group));
+        return std::ranges::contains(entries, event.id, &database::PersistentStateGroupStateEntry::event_id);
     }
 
     // Whether the administrator's client is shown the event by /sync, /messages, /event or /state.
@@ -720,9 +779,9 @@ public:
     auto check_without_effect(RoomEvent const& event) -> void
     {
         INFO(event.type << " of " << event.sender << " is " << status(event.id));
-        CHECK_FALSE(is_current(event));
-        CHECK_FALSE(is_tip(event));
-        CHECK_FALSE(is_shown(event));
+        CHECK(!is_current(event));
+        CHECK(!is_tip(event));
+        CHECK(!is_shown(event));
     }
 
     // A message of bob whose state the hostile server lists as `list`. This server cannot compute it: the message
@@ -730,9 +789,10 @@ public:
     auto message_on_list(StateMap const& list, std::optional<StateMap> const& known = std::nullopt,
                          bool secret = false) -> RoomEvent
     {
-        auto const unserved = compose(bob, "m.room.message", std::nullopt, message("unserved"), tips, known, secret);
-        withheld.insert(unserved.id);
-        auto hidden = compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id}, known, secret);
+        auto const unserved =
+            compose(bob(), "m.room.message", std::nullopt, message("unserved"), m_tips, known, secret);
+        m_withheld.insert(unserved.id);
+        auto hidden = compose(bob(), "m.room.message", std::nullopt, message("hidden"), {unserved.id}, known, secret);
         lie_about(hidden, list);
         return hidden;
     }
@@ -741,8 +801,8 @@ public:
     auto strike(StateMap const& list) -> std::string
     {
         auto const hidden = message_on_list(list);
-        auto const shown = compose(bob, "m.room.message", std::nullopt, message("struck"), {hidden.id});
-        auto const result = send(hostile, shown);
+        auto const shown = compose(bob(), "m.room.message", std::nullopt, message("struck"), {hidden.id});
+        auto const result = send(hostile(), shown);
         stop_lying();
         return result;
     }
@@ -763,7 +823,7 @@ public:
     {
         auto const server = server_of(user);
         auto answered = federation(server, "GET",
-                                   "/_matrix/federation/v1/make_join/" + core::percent_encode_path_component(room) +
+                                   "/_matrix/federation/v1/make_join/" + core::percent_encode_path_component(m_room) +
                                        "/" + core::percent_encode_path_component(user) + "?ver=" + m_version);
         INFO(answered.body);
         REQUIRE(answered.status == 200U);
@@ -771,7 +831,7 @@ public:
             signed_by(server, std::get<canonicaljson::Object>(member_of(parsed(answered.body), "event")->storage()));
         auto const id = federation::test::reference_hash_event_id(json, m_version);
         answered = federation(server, "PUT",
-                              "/_matrix/federation/v2/send_join/" + core::percent_encode_path_component(room) + "/" +
+                              "/_matrix/federation/v2/send_join/" + core::percent_encode_path_component(m_room) + "/" +
                                   core::percent_encode_path_component(id),
                               json);
         INFO(answered.body);
@@ -809,7 +869,7 @@ public:
 
     [[nodiscard]] auto room_path() const -> std::string
     {
-        return "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(room);
+        return "/_matrix/client/v3/rooms/" + core::percent_encode_path_component(m_room);
     }
 
     // The honest server receives every event this server creates.
@@ -818,7 +878,7 @@ public:
         auto created = std::vector<database::PersistentEvent>{};
         for (auto const& event : store().events)
         {
-            if (event.room_id == room && server_of(event.sender_user_id) == local &&
+            if (event.room_id == m_room && server_of(event.sender_user_id) == local() &&
                 !m_history.contains(event.event_id))
             {
                 created.push_back(event);
@@ -834,17 +894,40 @@ public:
         }
     }
 
-    std::string room{};
+    [[nodiscard]] auto room() const -> std::string const&
+    {
+        return m_room;
+    }
+
     // The honest server's forward extremities.
-    std::vector<std::string> tips{};
+    [[nodiscard]] auto tips() -> std::vector<std::string>&
+    {
+        return m_tips;
+    }
+
     // The depth the sender of the next event writes, in place of the true one.
-    std::optional<std::int64_t> forced_depth{};
+    [[nodiscard]] auto forced_depth() -> std::optional<std::int64_t>&
+    {
+        return m_forced_depth;
+    }
+
     // The time the sender of the next event writes, in place of the true one.
-    std::optional<std::int64_t> forced_time{};
+    [[nodiscard]] auto forced_time() -> std::optional<std::int64_t>&
+    {
+        return m_forced_time;
+    }
+
     // The auth chain the hostile server gives with a false list.
-    std::vector<std::string> false_auth_chain{};
+    [[nodiscard]] auto false_auth_chain() -> std::vector<std::string>&
+    {
+        return m_false_auth_chain;
+    }
+
     // Events the hostile server never serves.
-    std::set<std::string> withheld{};
+    [[nodiscard]] auto withheld() -> std::set<std::string>&
+    {
+        return m_withheld;
+    }
 
 private:
     struct FalseList final
@@ -871,8 +954,8 @@ private:
         // such packets are dropped and not refused, each test would wait for an attempt to time out at its end.
         runtime().dispatch_worker.reset();
         for (auto const& [server, port] : {
-                 std::pair{honest,  m_honest_peer->port() },
-                 std::pair{hostile, m_hostile_peer->port()}
+                 std::pair{honest(),  m_honest_peer->port() },
+                 std::pair{hostile(), m_hostile_peer->port()}
         })
         {
             auto const key = federation::test::keypair_from_seed(seed_of(server)).public_key;
@@ -896,7 +979,7 @@ private:
                                   std::string const& body = {}) -> homeserver::LocalHttpResponse
     {
         auto call = federation::OutboundCall{};
-        call.transaction = federation::make_outbound_transaction(local, method, target, origin, body);
+        call.transaction = federation::make_outbound_transaction(local(), method, target, origin, body);
         call.key_id = peer_key_id;
         call.secret_key = federation::test::secret_key_buffer(federation::test::keypair_from_seed(seed_of(origin)));
         auto const outbound = federation::build_outbound_request(call);
@@ -943,10 +1026,10 @@ private:
     {
         auto const lock = std::scoped_lock{m_history_mutex};
         m_history.add(event);
-        std::erase_if(tips, [&event](std::string const& tip) {
+        std::erase_if(m_tips, [&event](std::string const& tip) {
             return std::ranges::contains(event.prev, tip);
         });
-        tips.push_back(event.id);
+        m_tips.push_back(event.id);
     }
 
     [[nodiscard]] auto answer_missing_events(std::string const& body, bool from_hostile) const -> std::string
@@ -968,7 +1051,7 @@ private:
         for (auto next = std::size_t{0U}; next < queue.size() && count < 20U; ++next)
         {
             auto const id = queue[next];
-            if (!seen.insert(id).second || (from_hostile && withheld.contains(id)))
+            if (!seen.insert(id).second || (from_hostile && m_withheld.contains(id)))
             {
                 continue;
             }
@@ -1002,7 +1085,7 @@ private:
             if (line == "GET /_matrix/federation/v1/event/" + encoded)
             {
                 auto const refused =
-                    (from_hostile && withheld.contains(id)) || (lie != m_lies.end() && !lie->second.served);
+                    (from_hostile && m_withheld.contains(id)) || (lie != m_lies.end() && !lie->second.served);
                 return refused ? not_found()
                                : ok(R"({"origin":"peer","origin_server_ts":1,"pdus":[)" + event.json + "]}");
             }
@@ -1013,7 +1096,7 @@ private:
                     lie->second.served = true;
                     return ok(serialized(object({
                         {"pdu_ids",        texts(lie->second.event_ids)},
-                        {"auth_chain_ids", texts(false_auth_chain)     }
+                        {"auth_chain_ids", texts(m_false_auth_chain)   }
                     })));
                 }
                 auto const listed = event_ids_of(m_history.before(event.prev));
@@ -1026,6 +1109,12 @@ private:
         return not_found();
     }
 
+    std::string m_room{};
+    std::vector<std::string> m_tips{};
+    std::optional<std::int64_t> m_forced_depth{};
+    std::optional<std::int64_t> m_forced_time{};
+    std::vector<std::string> m_false_auth_chain{};
+    std::set<std::string> m_withheld{};
     std::string m_version;
     ScratchDirectory m_directory{};
     config::Config m_config;
@@ -1053,7 +1142,7 @@ private:
 [[nodiscard]] auto thin(StateMap const& state) -> StateMap
 {
     auto result = StateMap{};
-    for (auto const& key : {std::string{"m.room.create|"}, "m.room.member|" + bob})
+    for (auto const& key : {std::string{"m.room.create|"}, "m.room.member|" + bob()})
     {
         result.emplace(key, state.at(key));
     }
@@ -1071,61 +1160,61 @@ SCENARIO("A change by an administrator is not rejected for a state one server li
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const list_is_thin = GENERATE(true, false);
         auto const restarted = GENERATE(false, true);
         INFO("thin list: " << list_is_thin << ", restart: " << restarted);
         REQUIRE(fixture.strike(list_is_thin ? thin(old_state) : old_state) == "accepted");
-        REQUIRE(fixture.rests_on_a_list(fixture.tips.front()));
+        REQUIRE(fixture.rests_on_a_list(fixture.tips().front()));
         if (restarted)
         {
             fixture.restart();
-            REQUIRE(fixture.rests_on_a_list(fixture.tips.front()));
+            REQUIRE(fixture.rests_on_a_list(fixture.tips().front()));
         }
 
         WHEN("she bans the attacker after his message")
         {
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-            auto const result = fixture.send(honest, ban);
-            auto const next = fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+            auto const result = fixture.send(honest(), ban);
+            auto const next = fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips());
 
             THEN("the ban takes effect, and what follows it is accepted")
             {
                 CHECK(result == "accepted");
                 CHECK(fixture.is_current(ban));
-                CHECK(fixture.send(honest, next) == "accepted");
+                CHECK(fixture.send(honest(), next) == "accepted");
                 CHECK(fixture.is_shown(next));
             }
         }
 
         WHEN("she closes the room after his message")
         {
-            auto const closed = fixture.compose(carol, "m.room.join_rules", "",
+            auto const closed = fixture.compose(carol(), "m.room.join_rules", "",
                                                 object({
                                                     {"join_rule", text("invite")}
             }),
-                                                fixture.tips);
+                                                fixture.tips());
 
             THEN("the rule takes effect")
             {
-                CHECK(fixture.send(honest, closed) == "accepted");
+                CHECK(fixture.send(honest(), closed) == "accepted");
                 CHECK(fixture.is_current(closed));
             }
         }
 
         WHEN("she changes the power levels after his message")
         {
-            auto const change = fixture.compose(carol, "m.room.power_levels", "",
+            auto const change = fixture.compose(carol(), "m.room.power_levels", "",
                                                 fixture.levels({
-                                                    {carol, 100},
-                                                    {dave,  50 }
+                                                    {carol(), 100},
+                                                    {dave(),  50 }
             }),
-                                                fixture.tips);
+                                                fixture.tips());
 
             THEN("the change takes effect")
             {
-                CHECK(fixture.send(honest, change) == "accepted");
+                CHECK(fixture.send(honest(), change) == "accepted");
                 CHECK(fixture.is_current(change));
             }
         }
@@ -1140,27 +1229,27 @@ SCENARIO("No list is used for an event whose state can be computed", "[pdu_inges
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const levels = fixture.current("m.room.power_levels");
-        auto const hidden = fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), fixture.tips);
+        auto const hidden = fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), fixture.tips());
         fixture.lie_about(hidden, thin(old_state));
 
         WHEN("it sends the next message and a false list")
         {
-            auto const shown = fixture.compose(bob, "m.room.message", std::nullopt, message("struck"), {hidden.id});
-            auto const result = fixture.send(hostile, shown);
+            auto const shown = fixture.compose(bob(), "m.room.message", std::nullopt, message("struck"), {hidden.id});
+            auto const result = fixture.send(hostile(), shown);
 
             THEN("the message is placed on the state this server computes, and nothing is lost")
             {
                 CHECK(result == "accepted");
-                CHECK_FALSE(fixture.rests_on_a_list(shown.id));
+                CHECK(!fixture.rests_on_a_list(shown.id));
                 CHECK(fixture.current("m.room.power_levels") == levels);
-                CHECK_FALSE(fixture.current("m.room.member", carol).empty());
-                CHECK_FALSE(fixture.current("m.room.join_rules").empty());
+                CHECK(!fixture.current("m.room.member", carol()).empty());
+                CHECK(!fixture.current("m.room.join_rules").empty());
 
-                auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-                CHECK(fixture.send(honest, ban) == "accepted");
+                auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
@@ -1176,7 +1265,7 @@ SCENARIO("A change fetched from the hostile server is not rejected for the state
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const list_is_thin = GENERATE(true, false);
         auto const is_ban = GENERATE(true, false);
@@ -1186,18 +1275,18 @@ SCENARIO("A change fetched from the hostile server is not rejected for the state
         {
             fixture.miss_messages(1);
         }
-        auto const change = is_ban ? fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips)
-                                   : fixture.compose(carol, "m.room.power_levels", "",
+        auto const change = is_ban ? fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips())
+                                   : fixture.compose(carol(), "m.room.power_levels", "",
                                                      fixture.levels({
-                                                         {carol, 100},
-                                                         {dave,  50 }
+                                                         {carol(), 100},
+                                                         {dave(),  50 }
         }),
-                                                     fixture.tips);
+                                                     fixture.tips());
         fixture.lie_about(change, list_is_thin ? thin(old_state) : old_state);
         auto known = fixture.state();
-        known["m.room.member|" + bob] = old_state.at("m.room.member|" + bob);
-        std::ignore = fixture.send(
-            hostile, fixture.compose(bob, "m.room.message", std::nullopt, message("first"), {change.id}, known, true));
+        known["m.room.member|" + bob()] = old_state.at("m.room.member|" + bob());
+        std::ignore = fixture.send(hostile(), fixture.compose(bob(), "m.room.message", std::nullopt, message("first"),
+                                                              {change.id}, known, true));
         fixture.stop_lying();
 
         THEN("it is held, not rejected")
@@ -1208,7 +1297,7 @@ SCENARIO("A change fetched from the hostile server is not rejected for the state
 
         WHEN("its own server delivers it")
         {
-            auto const result = fixture.send(honest, change);
+            auto const result = fixture.send(honest(), change);
 
             THEN("it takes effect, once")
             {
@@ -1216,11 +1305,12 @@ SCENARIO("A change fetched from the hostile server is not rejected for the state
                 CHECK(result == (is_ban ? "accepted" : "outlier"));
                 CHECK(fixture.is_current(change));
                 CHECK(fixture.is_shown(change));
-                auto const next = fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips);
-                CHECK(fixture.send(honest, next) == "accepted");
-                CHECK(fixture.send(honest, change) == result);
+                auto const next =
+                    fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips());
+                CHECK(fixture.send(honest(), next) == "accepted");
+                CHECK(fixture.send(honest(), change) == result);
                 CHECK(fixture.is_current(change));
-                CHECK_FALSE(fixture.is_tip(change));
+                CHECK(!fixture.is_tip(change));
             }
         }
     }
@@ -1235,7 +1325,7 @@ SCENARIO("A gap that is closed with a list of state teaches this server what it 
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const attacked = GENERATE(false, true);
         INFO("after an attack: " << attacked);
@@ -1243,18 +1333,18 @@ SCENARIO("A gap that is closed with a list of state teaches this server what it 
         {
             REQUIRE(fixture.strike(old_state) == "accepted");
         }
-        auto const topic = fixture.compose(carol, "m.room.topic", "",
+        auto const topic = fixture.compose(carol(), "m.room.topic", "",
                                            object({
                                                {"topic", text("missed")}
         }),
-                                           fixture.tips);
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+                                           fixture.tips());
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
         fixture.miss_messages(missed);
 
         WHEN("the next message arrives")
         {
-            auto const next = fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips);
-            auto const result = fixture.send(honest, next);
+            auto const next = fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips());
+            auto const result = fixture.send(honest(), next);
 
             THEN("it is accepted and the missed changes are current")
             {
@@ -1274,23 +1364,23 @@ SCENARIO("A list that names an event rejected here only for the state before it 
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const old_state = fixture.state();
         REQUIRE(fixture.strike(old_state) == "accepted");
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
         // As that release left it: stored `rejected`, placed on the state before it, no tip and not current.
-        REQUIRE(fixture.send(honest, ban) == "accepted");
-        auto const parent_group = database::find_event_state_group(fixture.store(), ban.prev.front());
-        REQUIRE(parent_group.has_value());
-        REQUIRE(database::set_event_state_group(fixture.store(), ban.id, *parent_group));
+        REQUIRE(fixture.send(honest(), ban) == "accepted");
+        auto const parent_group =
+            tests::require_value(database::find_event_state_group(fixture.store(), ban.prev.front()));
+        REQUIRE(database::set_event_state_group(fixture.store(), ban.id, parent_group));
         REQUIRE(database::set_event_status(fixture.store(), ban.id, "rejected"));
         fixture.miss_messages(25);
 
         WHEN("the next message closes the gap with a list that names the ban")
         {
-            auto const next = fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips);
-            auto const result = fixture.send(honest, next);
+            auto const next = fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips());
+            auto const result = fixture.send(honest(), next);
 
             THEN("the list is used and the ban is no longer rejected")
             {
@@ -1305,13 +1395,13 @@ SCENARIO("A list that names an event rejected here only for the state before it 
     {
         auto fixture = PeerStateFixture{version};
         auto const forged =
-            fixture.compose(bob, "m.room.member", dave, membership("ban"), fixture.tips, std::nullopt, true);
-        REQUIRE(fixture.send(hostile, forged) == "rejected");
+            fixture.compose(bob(), "m.room.member", dave(), membership("ban"), fixture.tips(), std::nullopt, true);
+        REQUIRE(fixture.send(hostile(), forged) == "rejected");
 
         WHEN("the hostile server lists it as state")
         {
             auto list = fixture.state();
-            list["m.room.member|" + dave] = forged.id;
+            list["m.room.member|" + dave()] = forged.id;
             auto const result = fixture.strike(list);
 
             THEN("the list is refused")
@@ -1333,12 +1423,12 @@ SCENARIO("A genuine ban by a moderator who has been demoted since is soft failed
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 90}
+                                                     {carol(), 90}
         }));
         auto const attacked = GENERATE(false, true);
         INFO("the hostile server lists the state at the ban: " << attacked);
         fixture.miss_messages(25);
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
         fixture.set_state("m.room.power_levels", fixture.levels({}));
 
         WHEN("the ban arrives")
@@ -1347,12 +1437,12 @@ SCENARIO("A genuine ban by a moderator who has been demoted since is soft failed
             {
                 fixture.lie_about(ban, thin(old_state));
                 auto known = fixture.state();
-                known["m.room.member|" + bob] = old_state.at("m.room.member|" + bob);
-                std::ignore = fixture.send(hostile, fixture.compose(bob, "m.room.message", std::nullopt,
-                                                                    message("first"), {ban.id}, known, true));
+                known["m.room.member|" + bob()] = old_state.at("m.room.member|" + bob());
+                std::ignore = fixture.send(hostile(), fixture.compose(bob(), "m.room.message", std::nullopt,
+                                                                      message("first"), {ban.id}, known, true));
                 fixture.stop_lying();
             }
-            auto const result = fixture.send(honest, ban);
+            auto const result = fixture.send(honest(), ban);
 
             THEN("it is soft failed and has no effect")
             {
@@ -1370,27 +1460,27 @@ SCENARIO("A user banned in a gap by a moderator who lost his power in it stays s
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100},
-                                                     {dave,  50 }
+                                                     {carol(), 100},
+                                                     {dave(),  50 }
         }));
-        auto const joined = fixture.state().at("m.room.member|" + bob);
-        std::ignore = fixture.compose(dave, "m.room.member", bob, membership("ban"), fixture.tips);
-        std::ignore = fixture.compose(carol, "m.room.power_levels", "",
+        auto const joined = fixture.state().at("m.room.member|" + bob());
+        std::ignore = fixture.compose(dave(), "m.room.member", bob(), membership("ban"), fixture.tips());
+        std::ignore = fixture.compose(carol(), "m.room.power_levels", "",
                                       fixture.levels({
-                                          {carol, 100}
+                                          {carol(), 100}
         }),
-                                      fixture.tips);
+                                      fixture.tips());
         fixture.miss_messages(25);
-        auto const tip = fixture.compose(carol, "m.room.message", std::nullopt, message("now"), fixture.tips);
-        REQUIRE(fixture.send(honest, tip) == "accepted");
+        auto const tip = fixture.compose(carol(), "m.room.message", std::nullopt, message("now"), fixture.tips());
+        REQUIRE(fixture.send(honest(), tip) == "accepted");
 
         WHEN("bob writes after it, citing his old join")
         {
             auto known = fixture.state();
-            known["m.room.member|" + bob] = joined;
+            known["m.room.member|" + bob()] = joined;
             auto const text_of_bob =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("banned"), {tip.id}, known, true);
-            auto const result = fixture.send(hostile, text_of_bob);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("banned"), {tip.id}, known, true);
+            auto const result = fixture.send(hostile(), text_of_bob);
 
             THEN("his message has no effect")
             {
@@ -1409,17 +1499,17 @@ SCENARIO("A member who joined in a gap before the room became invite-only is nev
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
-        std::ignore = fixture.compose(zoe, "m.room.member", zoe, membership("join"), fixture.tips);
-        std::ignore = fixture.compose(carol, "m.room.join_rules", "",
+        std::ignore = fixture.compose(zoe(), "m.room.member", zoe(), membership("join"), fixture.tips());
+        std::ignore = fixture.compose(carol(), "m.room.join_rules", "",
                                       object({
                                           {"join_rule", text("invite")}
         }),
-                                      fixture.tips);
+                                      fixture.tips());
         fixture.miss_messages(25);
-        REQUIRE(fixture.send(honest, fixture.compose(dave, "m.room.message", std::nullopt, message("now"),
-                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(dave(), "m.room.message", std::nullopt, message("now"),
+                                                       fixture.tips())) == "accepted");
         auto const restarted = GENERATE(false, true);
         INFO("restart: " << restarted);
         if (restarted)
@@ -1429,18 +1519,18 @@ SCENARIO("A member who joined in a gap before the room became invite-only is nev
 
         WHEN("she writes, alone, on two parents, and after a local message")
         {
-            auto const alone = fixture.compose(zoe, "m.room.message", std::nullopt, message("one"), fixture.tips);
-            auto const first = fixture.send(honest, alone);
-            auto const base = fixture.tips;
-            auto const left = fixture.compose(carol, "m.room.message", std::nullopt, message("left"), base);
-            auto const right = fixture.compose(dave, "m.room.message", std::nullopt, message("right"), base);
-            std::ignore = fixture.send(honest, left);
-            std::ignore = fixture.send(honest, right);
+            auto const alone = fixture.compose(zoe(), "m.room.message", std::nullopt, message("one"), fixture.tips());
+            auto const first = fixture.send(honest(), alone);
+            auto const base = fixture.tips();
+            auto const left = fixture.compose(carol(), "m.room.message", std::nullopt, message("left"), base);
+            auto const right = fixture.compose(dave(), "m.room.message", std::nullopt, message("right"), base);
+            std::ignore = fixture.send(honest(), left);
+            std::ignore = fixture.send(honest(), right);
             auto const second = fixture.send(
-                honest, fixture.compose(zoe, "m.room.message", std::nullopt, message("two"), {left.id, right.id}));
+                honest(), fixture.compose(zoe(), "m.room.message", std::nullopt, message("two"), {left.id, right.id}));
             fixture.say_locally("local");
             auto const third = fixture.send(
-                honest, fixture.compose(zoe, "m.room.message", std::nullopt, message("three"), fixture.tips));
+                honest(), fixture.compose(zoe(), "m.room.message", std::nullopt, message("three"), fixture.tips()));
 
             THEN("none of her messages is rejected")
             {
@@ -1460,28 +1550,28 @@ SCENARIO("A change with several parents is accepted when they rest on a listed s
     {
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         REQUIRE(fixture.strike(old_state) == "accepted");
-        auto const base = fixture.tips;
-        auto const left = fixture.compose(dave, "m.room.message", std::nullopt, message("left"), base);
+        auto const base = fixture.tips();
+        auto const left = fixture.compose(dave(), "m.room.message", std::nullopt, message("left"), base);
         // On an old event that every server holds: its state was computed here.
-        auto const right = fixture.compose(dave, "m.room.message", std::nullopt, message("right"), old_tips);
-        REQUIRE(fixture.send(honest, left) == "accepted");
-        REQUIRE(fixture.send(honest, right) == "accepted");
+        auto const right = fixture.compose(dave(), "m.room.message", std::nullopt, message("right"), old_tips);
+        REQUIRE(fixture.send(honest(), left) == "accepted");
+        REQUIRE(fixture.send(honest(), right) == "accepted");
         REQUIRE(fixture.rests_on_a_list(left.id));
-        REQUIRE_FALSE(fixture.rests_on_a_list(right.id));
+        REQUIRE(!fixture.rests_on_a_list(right.id));
 
         WHEN("the administrator bans bob on both of them")
         {
-            auto const ban =
-                fixture.compose(carol, "m.room.member", bob, membership("ban"), {left.id, right.id}, fixture.state());
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), {left.id, right.id},
+                                             fixture.state());
 
             THEN("the ban takes effect")
             {
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
                 CHECK(fixture.rests_on_a_list(ban.id));
             }
@@ -1496,15 +1586,15 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
     GIVEN("a room whose newest state rests on an old list, version " + version)
     {
         auto fixture = PeerStateFixture{version};
-        auto const public_tips = fixture.tips;
+        auto const public_tips = fixture.tips();
         auto const public_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const old_state = fixture.state();
         // An administrator can take this power only from herself.
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.power_levels", "", fixture.levels({}),
-                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.power_levels", "", fixture.levels({}),
+                                                       fixture.tips())) == "accepted");
         auto const list_is_thin = GENERATE(true, false);
         INFO("thin list: " << list_is_thin);
 
@@ -1513,17 +1603,17 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
             REQUIRE(fixture.strike(list_is_thin ? thin(old_state) : old_state) == "accepted");
             auto const true_state = fixture.state();
             auto const ban =
-                fixture.compose(bob, "m.room.member", dave, membership("ban"), fixture.tips, true_state, true);
-            auto const levels = fixture.compose(bob, "m.room.power_levels", "",
+                fixture.compose(bob(), "m.room.member", dave(), membership("ban"), fixture.tips(), true_state, true);
+            auto const levels = fixture.compose(bob(), "m.room.power_levels", "",
                                                 fixture.levels({
-                                                    {bob, 100}
+                                                    {bob(), 100}
             }),
-                                                fixture.tips, true_state, true);
+                                                fixture.tips(), true_state, true);
 
             THEN("both are rejected, by their own auth events, and have no effect")
             {
-                CHECK(fixture.send(hostile, ban) == "rejected");
-                CHECK(fixture.send(hostile, levels) == "rejected");
+                CHECK(fixture.send(hostile(), ban) == "rejected");
+                CHECK(fixture.send(hostile(), levels) == "rejected");
                 fixture.check_without_effect(ban);
                 fixture.check_without_effect(levels);
             }
@@ -1533,15 +1623,15 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
         {
             REQUIRE(fixture.strike(list_is_thin ? thin(old_state) : old_state) == "accepted");
             auto const ban =
-                fixture.compose(carol, "m.room.member", dave, membership("ban"), fixture.tips, old_state, true);
-            auto const levels = fixture.compose(carol, "m.room.power_levels", "",
+                fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips(), old_state, true);
+            auto const levels = fixture.compose(carol(), "m.room.power_levels", "",
                                                 fixture.levels({
-                                                    {carol, 100},
-                                                    {bob,   100}
+                                                    {carol(), 100},
+                                                    {bob(),   100}
             }),
-                                                fixture.tips, old_state, true);
-            CHECK(fixture.send(honest, ban) == "soft_failed");
-            CHECK(fixture.send(honest, levels) == "soft_failed");
+                                                fixture.tips(), old_state, true);
+            CHECK(fixture.send(honest(), ban) == "soft_failed");
+            CHECK(fixture.send(honest(), levels) == "soft_failed");
 
             THEN("neither has an effect, at once or after the next honest event")
             {
@@ -1550,7 +1640,7 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
                 // Denied on the thin list, they have the after-state of a rejected event.
                 CHECK(fixture.is_in_its_own_state(ban) != list_is_thin);
                 std::ignore = fixture.send(
-                    honest, fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips));
+                    honest(), fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips()));
                 fixture.say_locally("local");
                 fixture.check_without_effect(ban);
                 fixture.check_without_effect(levels);
@@ -1559,26 +1649,27 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
 
         WHEN("a banned user writes and joins again on a list without the ban")
         {
-            auto const answered = fixture.client("POST", fixture.room_path() + "/ban", R"({"user_id":")" + bob + "\"}");
+            auto const answered =
+                fixture.client("POST", fixture.room_path() + "/ban", R"({"user_id":")" + bob() + "\"}");
             REQUIRE(answered.status == 200U);
             fixture.learn_local_events();
-            auto const banned = fixture.current("m.room.member", bob);
+            auto const banned = fixture.current("m.room.member", bob());
             auto const list = list_is_thin ? thin(old_state) : old_state;
             auto known = fixture.state();
-            known["m.room.member|" + bob] = old_state.at("m.room.member|" + bob);
+            known["m.room.member|" + bob()] = old_state.at("m.room.member|" + bob());
             auto const hidden = fixture.message_on_list(list, known, true);
             auto const shown =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("struck"), {hidden.id}, known, true);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("struck"), {hidden.id}, known, true);
             auto const rejoin =
-                fixture.compose(bob, "m.room.member", bob, membership("join"), {hidden.id}, known, true);
+                fixture.compose(bob(), "m.room.member", bob(), membership("join"), {hidden.id}, known, true);
 
             THEN("neither has an effect and the ban stays")
             {
-                CHECK(fixture.send(hostile, shown) == "soft_failed");
-                CHECK(fixture.send(hostile, rejoin) == "soft_failed");
+                CHECK(fixture.send(hostile(), shown) == "soft_failed");
+                CHECK(fixture.send(hostile(), rejoin) == "soft_failed");
                 fixture.check_without_effect(shown);
                 fixture.check_without_effect(rejoin);
-                CHECK(fixture.current("m.room.member", bob) == banned);
+                CHECK(fixture.current("m.room.member", bob()) == banned);
             }
         }
 
@@ -1587,21 +1678,21 @@ SCENARIO("A state that rests on a list gives no power to an event that had none"
             fixture.set_state("m.room.join_rules", object({
                                                        {"join_rule", text("invite")}
             }));
-            auto const on_old_event =
-                fixture.compose(mallory, "m.room.member", mallory, membership("join"), public_tips, public_state, true);
-            CHECK(fixture.send(hostile, on_old_event) == "soft_failed");
+            auto const on_old_event = fixture.compose(mallory(), "m.room.member", mallory(), membership("join"),
+                                                      public_tips, public_state, true);
+            CHECK(fixture.send(hostile(), on_old_event) == "soft_failed");
             auto list = list_is_thin ? thin(old_state) : old_state;
             list["m.room.join_rules|"] = public_state.at("m.room.join_rules|");
             auto const hidden = fixture.message_on_list(list, std::nullopt, true);
-            auto const behind_list =
-                fixture.compose(mallory, "m.room.member", mallory, membership("join"), {hidden.id}, public_state, true);
+            auto const behind_list = fixture.compose(mallory(), "m.room.member", mallory(), membership("join"),
+                                                     {hidden.id}, public_state, true);
 
             THEN("neither has an effect")
             {
-                CHECK(fixture.send(hostile, behind_list) == "soft_failed");
+                CHECK(fixture.send(hostile(), behind_list) == "soft_failed");
                 fixture.check_without_effect(on_old_event);
                 fixture.check_without_effect(behind_list);
-                CHECK(fixture.current("m.room.member", mallory).empty());
+                CHECK(fixture.current("m.room.member", mallory()).empty());
             }
         }
     }
@@ -1614,8 +1705,8 @@ SCENARIO("The mark of a listed state is on disk and in every state derived from 
     {
         auto fixture = PeerStateFixture{"10"};
         fixture.say_locally("one");
-        std::ignore =
-            fixture.send(honest, fixture.compose(dave, "m.room.message", std::nullopt, message("two"), fixture.tips));
+        std::ignore = fixture.send(
+            honest(), fixture.compose(dave(), "m.room.message", std::nullopt, message("two"), fixture.tips()));
 
         THEN("no state group of it is marked")
         {
@@ -1633,13 +1724,13 @@ SCENARIO("The mark of a listed state is on disk and in every state derived from 
         WHEN("messages and a state change follow it, here and remotely")
         {
             fixture.say_locally("one");
-            auto const local_message = fixture.tips.front();
+            auto const local_message = fixture.tips().front();
             auto const change = fixture.set_state("m.room.topic", object({
                                                                       {"topic", text("t")}
             }));
             auto const remote_message =
-                fixture.compose(dave, "m.room.message", std::nullopt, message("two"), fixture.tips);
-            REQUIRE(fixture.send(honest, remote_message) == "accepted");
+                fixture.compose(dave(), "m.room.message", std::nullopt, message("two"), fixture.tips());
+            REQUIRE(fixture.send(honest(), remote_message) == "accepted");
 
             THEN("each of them is marked, before and after a restart")
             {
@@ -1673,19 +1764,19 @@ SCENARIO("The mark of a listed state is read back from PostgreSQL",
         auto fixture = PeerStateFixture{"12", scratch.conninfo()};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
 
         WHEN("the server restarts between the list and a change by the administrator it lacks")
         {
             REQUIRE(fixture.strike(old_state) == "accepted");
             fixture.restart();
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
 
             THEN("the change takes effect")
             {
                 CHECK(fixture.rests_on_a_list(fixture.store().events.find(ban.prev.front())->event_id));
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
@@ -1700,14 +1791,14 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
-        auto const before_topic = fixture.tips;
-        auto const topic = fixture.compose(carol, "m.room.topic", "",
+        auto const before_topic = fixture.tips();
+        auto const topic = fixture.compose(carol(), "m.room.topic", "",
                                            object({
                                                {"topic", text("new")}
         }),
-                                           fixture.tips);
+                                           fixture.tips());
         auto const cites = [&](std::string const& sender, StateMap const& known) {
             return fixture.compose(sender, "m.room.message", std::nullopt, message("cites"), {topic.id}, known, true);
         };
@@ -1715,30 +1806,30 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
         WHEN("the event that names it has no effect, and then another server and its own server deliver it")
         {
             auto known = fixture.state();
-            known["m.room.member|" + mallory] = known.at("m.room.member|" + bob);
-            auto const citing = cites(mallory, known);
-            REQUIRE(fixture.send(hostile, citing) == "rejected");
+            known["m.room.member|" + mallory()] = known.at("m.room.member|" + bob());
+            auto const citing = cites(mallory(), known);
+            REQUIRE(fixture.send(hostile(), citing) == "rejected");
             REQUIRE(fixture.status(topic.id) == "outlier");
             auto const accepted =
-                fixture.compose(carol, "m.room.message", std::nullopt, message("known"), before_topic);
-            REQUIRE(fixture.send(honest, accepted) == "accepted");
+                fixture.compose(carol(), "m.room.message", std::nullopt, message("known"), before_topic);
+            REQUIRE(fixture.send(honest(), accepted) == "accepted");
             // A server that may not have an event judged must not make this one read the state of the room for it.
             auto const rows_read_for = [&fixture](RoomEvent const& event) {
                 auto const before = fixture.store().state_rows_examined.value();
-                std::ignore = fixture.send(hostile, event);
+                std::ignore = fixture.send(hostile(), event);
                 return fixture.store().state_rows_examined.value() - before;
             };
             auto const for_accepted = rows_read_for(accepted);
             auto const for_outlier = rows_read_for(topic);
             auto const from_another = fixture.status(topic.id);
             auto const current_after_another = fixture.is_current(topic);
-            auto const from_its_own = fixture.send(honest, topic);
+            auto const from_its_own = fixture.send(honest(), topic);
 
             THEN("only the delivery by its own server puts it into effect")
             {
                 CHECK(from_another == "outlier");
                 CHECK(for_outlier == for_accepted);
-                CHECK_FALSE(current_after_another);
+                CHECK(!current_after_another);
                 CHECK(from_its_own == "accepted");
                 CHECK(fixture.is_current(topic));
                 CHECK(fixture.is_tip(topic));
@@ -1748,10 +1839,10 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
 
         WHEN("the event that names it is accepted, and then its own server delivers it")
         {
-            auto const citing = cites(bob, fixture.state());
-            REQUIRE(fixture.send(hostile, citing) == "accepted");
+            auto const citing = cites(bob(), fixture.state());
+            REQUIRE(fixture.send(hostile(), citing) == "accepted");
             REQUIRE(fixture.status(topic.id) == "outlier");
-            auto const result = fixture.send(honest, topic);
+            auto const result = fixture.send(honest(), topic);
 
             THEN("the topic stays in effect and the event that builds on it stays the tip")
             {
@@ -1760,31 +1851,31 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
                 CHECK(fixture.is_current(topic));
                 CHECK(fixture.is_shown(topic));
                 CHECK(fixture.is_tip(citing));
-                CHECK_FALSE(fixture.is_tip(topic));
+                CHECK(!fixture.is_tip(topic));
             }
         }
 
         WHEN("its own server delivers it while the history before it cannot be fetched")
         {
             fixture.miss_messages(1);
-            auto const lost = fixture.tips.front();
-            auto const later = fixture.compose(carol, "m.room.topic", "",
+            auto const lost = fixture.tips().front();
+            auto const later = fixture.compose(carol(), "m.room.topic", "",
                                                object({
                                                    {"topic", text("later")}
             }),
-                                               fixture.tips);
+                                               fixture.tips());
             // Held without a state: the hostile server serves it as an auth event is served, not what is before it.
-            fixture.withheld = {lost, topic.id};
+            fixture.withheld() = {lost, topic.id};
             auto known = fixture.state();
             auto const citing =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("cites"), {later.id}, known, true);
-            std::ignore = fixture.send(hostile, citing);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("cites"), {later.id}, known, true);
+            std::ignore = fixture.send(hostile(), citing);
             auto const retained_before = fixture.store().deferred_pdus.size();
 
             THEN("nothing is stored for it that a later delivery could not complete")
             {
                 CHECK(retained_before <= 1U);
-                CHECK(fixture.send(honest, later) == "accepted");
+                CHECK(fixture.send(honest(), later) == "accepted");
                 CHECK(fixture.is_current(later));
             }
         }
@@ -1798,14 +1889,15 @@ SCENARIO("A forged depth does not open a room again", "[pdu_ingestion][peer_stat
     {
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
-        fixture.forced_depth = 0;
-        auto const low = fixture.compose(bob, "m.room.message", std::nullopt, message("low"), fixture.tips);
-        fixture.forced_depth.reset();
-        REQUIRE(fixture.send(hostile, low) == "accepted");
+        fixture.forced_depth() = 0;
+        auto const low = fixture.compose(bob(), "m.room.message", std::nullopt, message("low"), fixture.tips());
+        fixture.forced_depth().reset();
+        REQUIRE(fixture.send(hostile(), low) == "accepted");
         auto const closed = fixture.set_state("m.room.join_rules", object({
                                                                        {"join_rule", text("invite")}
         }));
-        REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + bob + "\"}").status == 200U);
+        REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + bob() + "\"}").status ==
+                200U);
         fixture.learn_local_events();
         auto known = fixture.state();
         auto const list_is_true = GENERATE(true, false);
@@ -1815,16 +1907,17 @@ SCENARIO("A forged depth does not open a room again", "[pdu_ingestion][peer_stat
 
         WHEN("he joins on the old rule and speaks")
         {
-            auto const join = fixture.compose(bob, "m.room.member", bob, membership("join"), {hidden.id}, known, true);
-            auto const joined = fixture.send(hostile, join);
-            known["m.room.member|" + bob] = join.id;
+            auto const join =
+                fixture.compose(bob(), "m.room.member", bob(), membership("join"), {hidden.id}, known, true);
+            auto const joined = fixture.send(hostile(), join);
+            known["m.room.member|" + bob()] = join.id;
             auto const said =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("back"), {join.id}, known, true);
-            auto const spoken = fixture.send(hostile, said);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("back"), {join.id}, known, true);
+            auto const spoken = fixture.send(hostile(), said);
             fixture.say_locally("next");
             auto const again =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("again"), {said.id}, known, true);
-            auto const spoken_again = fixture.send(hostile, again);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("again"), {said.id}, known, true);
+            auto const spoken_again = fixture.send(hostile(), again);
 
             THEN("neither has an effect")
             {
@@ -1840,14 +1933,14 @@ SCENARIO("A forged depth does not open a room again", "[pdu_ingestion][peer_stat
 
         WHEN("a stranger joins on the old rule and speaks")
         {
-            known.erase("m.room.member|" + mallory);
+            known.erase("m.room.member|" + mallory());
             auto const join =
-                fixture.compose(mallory, "m.room.member", mallory, membership("join"), {hidden.id}, known, true);
-            auto const joined = fixture.send(hostile, join);
-            known["m.room.member|" + mallory] = join.id;
+                fixture.compose(mallory(), "m.room.member", mallory(), membership("join"), {hidden.id}, known, true);
+            auto const joined = fixture.send(hostile(), join);
+            known["m.room.member|" + mallory()] = join.id;
             auto const said =
-                fixture.compose(mallory, "m.room.message", std::nullopt, message("hello"), {join.id}, known, true);
-            auto const spoken = fixture.send(hostile, said);
+                fixture.compose(mallory(), "m.room.message", std::nullopt, message("hello"), {join.id}, known, true);
+            auto const spoken = fixture.send(hostile(), said);
 
             THEN("neither has an effect")
             {
@@ -1869,31 +1962,31 @@ SCENARIO("A ban takes effect although the banned user built on it with a list th
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const before = fixture.state();
         // The hostile server does not send it: his later messages build on it.
-        auto const gap = fixture.compose(bob, "m.room.message", std::nullopt, message("gap"), fixture.tips);
-        fixture.withheld.insert(gap.id);
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+        auto const gap = fixture.compose(bob(), "m.room.message", std::nullopt, message("gap"), fixture.tips());
+        fixture.withheld().insert(gap.id);
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
         auto const unserved =
-            fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), {ban.id}, before, true);
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), {ban.id}, before, true);
         fixture.lie_about(unserved, before);
-        fixture.false_auth_chain = {ban.id};
+        fixture.false_auth_chain() = {ban.id};
         auto const shown =
-            fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {unserved.id}, before, true);
-        REQUIRE(fixture.send(hostile, shown) == "accepted");
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("shown"), {unserved.id}, before, true);
+        REQUIRE(fixture.send(hostile(), shown) == "accepted");
         REQUIRE(fixture.status(ban.id) == "outlier");
         fixture.stop_lying();
 
         WHEN("its own server delivers it, and he speaks again")
         {
-            auto const result = fixture.send(honest, ban);
+            auto const result = fixture.send(honest(), ban);
             auto const was_tip = fixture.is_tip(ban);
             auto const later =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("later"), {gap.id}, before, true);
-            auto const spoken = fixture.send(hostile, later);
-            auto const next = fixture.compose(dave, "m.room.message", std::nullopt, message("next"), fixture.tips);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("later"), {gap.id}, before, true);
+            auto const spoken = fixture.send(hostile(), later);
+            auto const next = fixture.compose(dave(), "m.room.message", std::nullopt, message("next"), fixture.tips());
 
             THEN("it is in effect")
             {
@@ -1902,7 +1995,7 @@ SCENARIO("A ban takes effect although the banned user built on it with a list th
                 CHECK(fixture.is_current(ban));
                 CHECK(spoken == "soft_failed");
                 fixture.check_without_effect(later);
-                CHECK(fixture.send(honest, next) == "accepted");
+                CHECK(fixture.send(honest(), next) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
@@ -1917,23 +2010,23 @@ SCENARIO("A lifted ban does not come back when its server sends it again",
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-        auto const lifted = fixture.compose(carol, "m.room.member", bob, membership("leave"), fixture.tips);
-        auto const joined = fixture.compose(bob, "m.room.member", bob, membership("join"), fixture.tips);
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+        auto const lifted = fixture.compose(carol(), "m.room.member", bob(), membership("leave"), fixture.tips());
+        auto const joined = fixture.compose(bob(), "m.room.member", bob(), membership("join"), fixture.tips());
 
         WHEN("the missing events were fetched and their state computed")
         {
-            REQUIRE(fixture.send(hostile, joined) == "accepted");
+            REQUIRE(fixture.send(hostile(), joined) == "accepted");
             REQUIRE(fixture.status(ban.id) == "outlier");
-            REQUIRE_FALSE(fixture.rests_on_a_list(joined.id));
-            auto const result = fixture.send(honest, ban);
+            REQUIRE(!fixture.rests_on_a_list(joined.id));
+            auto const result = fixture.send(honest(), ban);
 
             THEN("the room builds on the ban already, so it is no tip")
             {
                 CHECK(result != "rejected");
-                CHECK_FALSE(fixture.is_tip(ban));
+                CHECK(!fixture.is_tip(ban));
                 CHECK(fixture.is_tip(joined));
                 CHECK(fixture.is_current(joined));
             }
@@ -1943,25 +2036,27 @@ SCENARIO("A lifted ban does not come back when its server sends it again",
         {
             auto const now = fixture.state();
             auto const unserved =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), {joined.id});
-            fixture.withheld.insert(unserved.id);
-            auto const hidden = fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id});
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), {joined.id});
+            fixture.withheld().insert(unserved.id);
+            auto const hidden =
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), {unserved.id});
             fixture.lie_about(hidden, now);
-            fixture.false_auth_chain = {ban.id, lifted.id};
-            auto const shown = fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
-            REQUIRE(fixture.send(hostile, shown) == "accepted");
+            fixture.false_auth_chain() = {ban.id, lifted.id};
+            auto const shown = fixture.compose(bob(), "m.room.message", std::nullopt, message("shown"), {hidden.id});
+            REQUIRE(fixture.send(hostile(), shown) == "accepted");
             fixture.stop_lying();
             REQUIRE(fixture.rests_on_a_list(shown.id));
             REQUIRE(fixture.status(ban.id) == "outlier");
             REQUIRE(fixture.is_current(joined));
-            auto const result = fixture.send(honest, ban);
+            auto const result = fixture.send(honest(), ban);
 
             THEN("the state is resolved to his membership, and he can speak")
             {
                 CHECK(result != "rejected");
                 CHECK(fixture.is_current(joined));
-                auto const next = fixture.compose(bob, "m.room.message", std::nullopt, message("next"), fixture.tips);
-                CHECK(fixture.send(hostile, next) == "accepted");
+                auto const next =
+                    fixture.compose(bob(), "m.room.message", std::nullopt, message("next"), fixture.tips());
+                CHECK(fixture.send(hostile(), next) == "accepted");
                 CHECK(fixture.is_shown(next));
                 CHECK(fixture.is_current(joined));
             }
@@ -1978,21 +2073,21 @@ SCENARIO("A ban by an administrator promoted in a gap is accepted when an honest
         auto fixture = PeerStateFixture{version};
         // Made by a user of the honest server, so that this server does not know it.
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {dave, 100}
+                                                     {dave(), 100}
         }));
         fixture.miss_messages(5);
-        std::ignore = fixture.compose(dave, "m.room.power_levels", "",
+        std::ignore = fixture.compose(dave(), "m.room.power_levels", "",
                                       fixture.levels({
-                                          {dave,  100},
-                                          {carol, 100}
+                                          {dave(),  100},
+                                          {carol(), 100}
         }),
-                                      fixture.tips);
+                                      fixture.tips());
         fixture.miss_messages(25);
 
         WHEN("her ban is the first event that arrives")
         {
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-            auto const result = fixture.send(honest, ban);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+            auto const result = fixture.send(honest(), ban);
 
             THEN("it is in effect, although the state this server held does not allow it")
             {
@@ -2012,46 +2107,47 @@ SCENARIO("A change delivered late does not undo a later one that a list named", 
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const list_is_later = [&](RoomEvent const& earlier, RoomEvent const& later) {
             auto list = thin(fixture.state());
             list["m.room.power_levels|"] = fixture.state().at("m.room.power_levels|");
             list[later.type + "|"] = later.id;
-            fixture.false_auth_chain = {earlier.id};
+            fixture.false_auth_chain() = {earlier.id};
             return list;
         };
         auto const true_state = fixture.state();
-        auto const unserved = fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), fixture.tips);
-        fixture.withheld.insert(unserved.id);
-        auto const hidden = fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id});
-        auto const shown = fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
+        auto const unserved =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), fixture.tips());
+        fixture.withheld().insert(unserved.id);
+        auto const hidden = fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), {unserved.id});
+        auto const shown = fixture.compose(bob(), "m.room.message", std::nullopt, message("shown"), {hidden.id});
 
         WHEN("they are power levels: she raised dave and then lowered him again")
         {
-            auto const raised = fixture.compose(carol, "m.room.power_levels", "",
+            auto const raised = fixture.compose(carol(), "m.room.power_levels", "",
                                                 fixture.levels({
-                                                    {carol, 100},
-                                                    {dave,  50 }
+                                                    {carol(), 100},
+                                                    {dave(),  50 }
             }),
                                                 {shown.id});
-            auto const lowered = fixture.compose(carol, "m.room.power_levels", "",
+            auto const lowered = fixture.compose(carol(), "m.room.power_levels", "",
                                                  fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
             }),
                                                  {raised.id});
             fixture.lie_about(hidden, list_is_later(raised, lowered));
-            REQUIRE(fixture.send(hostile, shown) == "accepted");
+            REQUIRE(fixture.send(hostile(), shown) == "accepted");
             REQUIRE(fixture.is_current(lowered));
             fixture.stop_lying();
-            auto const result = fixture.send(honest, raised);
+            auto const result = fixture.send(honest(), raised);
 
             THEN("dave stays lowered")
             {
                 CHECK(result == "soft_failed");
                 fixture.check_without_effect(raised);
                 CHECK(fixture.is_current(lowered));
-                CHECK(fixture.send(honest, lowered) != "rejected");
+                CHECK(fixture.send(honest(), lowered) != "rejected");
                 CHECK(fixture.is_current(lowered));
             }
         }
@@ -2059,7 +2155,7 @@ SCENARIO("A change delivered late does not undo a later one that a list named", 
         WHEN("they are join rules, of which none tells which came first")
         {
             auto const rule = [&](std::string const& value, std::string const& after) {
-                return fixture.compose(carol, "m.room.join_rules", "",
+                return fixture.compose(carol(), "m.room.join_rules", "",
                                        object({
                                            {"join_rule", text(value)}
                 }),
@@ -2068,10 +2164,10 @@ SCENARIO("A change delivered late does not undo a later one that a list named", 
             auto const knock = rule("knock", shown.id);
             auto const closed = rule("invite", knock.id);
             fixture.lie_about(hidden, list_is_later(knock, closed));
-            REQUIRE(fixture.send(hostile, shown) == "accepted");
+            REQUIRE(fixture.send(hostile(), shown) == "accepted");
             REQUIRE(fixture.is_current(closed));
             fixture.stop_lying();
-            auto const result = fixture.send(honest, knock);
+            auto const result = fixture.send(honest(), knock);
 
             THEN("the room stays closed")
             {
@@ -2090,35 +2186,35 @@ SCENARIO("A damaged copy of an outlier is not its delivery", "[pdu_ingestion][pe
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const old_state = fixture.state();
-        auto const ban = fixture.compose(carol, "m.room.member", bob,
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(),
                                          object({
                                              {"membership", text("ban")      },
                                              {"reason",     text("spam-here")}
         }),
-                                         fixture.tips);
+                                         fixture.tips());
         auto known = fixture.state();
-        known["m.room.member|" + bob] = old_state.at("m.room.member|" + bob);
+        known["m.room.member|" + bob()] = old_state.at("m.room.member|" + bob());
         std::ignore = fixture.send(
-            hostile, fixture.compose(bob, "m.room.message", std::nullopt, message("cites"), {ban.id}, known, true));
+            hostile(), fixture.compose(bob(), "m.room.message", std::nullopt, message("cites"), {ban.id}, known, true));
         REQUIRE(fixture.status(ban.id) == "outlier");
-        REQUIRE_FALSE(fixture.is_current(ban));
+        REQUIRE(!fixture.is_current(ban));
 
         WHEN("its own server delivers it with another reason, and then as it is")
         {
             auto damaged = ban.json;
             damaged.replace(damaged.find("spam-here"), 9U, "something");
-            fixture.send_json(honest, damaged);
+            fixture.send_json(honest(), damaged);
             auto const after_damaged = fixture.status(ban.id);
             auto const current_after_damaged = fixture.is_current(ban);
 
             THEN("only the second is judged")
             {
                 CHECK(after_damaged == "outlier");
-                CHECK_FALSE(current_after_damaged);
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(!current_after_damaged);
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
                 CHECK(fixture.store().events.find(ban.id)->json.contains("spam-here"));
             }
@@ -2134,43 +2230,43 @@ SCENARIO("A ban takes effect under a false list however long its auth chain is",
         auto fixture = PeerStateFixture{"11"};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
 
         WHEN("she changed her profile 1,005 times")
         {
-            fixture.change_often(carol, "m.room.member", carol, 1005, [](int index) {
+            fixture.change_often(carol(), "m.room.member", carol(), 1005, [](int index) {
                 return object({
                     {"membership",  text("join")               },
                     {"displayname", text(std::to_string(index))}
                 });
             });
             REQUIRE(fixture.strike(old_state) == "accepted");
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
 
             THEN("her ban takes effect")
             {
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
 
         WHEN("she changed the power levels 100 times, 40,000 bytes each")
         {
-            fixture.change_often(carol, "m.room.power_levels", "", 100, [&fixture](int index) {
+            fixture.change_often(carol(), "m.room.power_levels", "", 100, [&fixture](int index) {
                 auto content = fixture.levels({
-                    {carol, 100}
+                    {carol(), 100}
                 });
                 content.push_back(canonicaljson::make_member("org.example.pad",
                                                              text(std::to_string(index) + std::string(40'000U, 'x'))));
                 return content;
             });
             REQUIRE(fixture.strike(old_state) == "accepted");
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
 
             THEN("her ban takes effect")
             {
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
@@ -2184,7 +2280,7 @@ SCENARIO("What a denied message costs does not grow with the history of its send
     {
         auto fixture = PeerStateFixture{"11"};
         auto const old_state = fixture.state();
-        fixture.change_often(bob, "m.room.member", bob, 200, [](int index) {
+        fixture.change_often(bob(), "m.room.member", bob(), 200, [](int index) {
             return object({
                 {"membership",  text("join")               },
                 {"displayname", text(std::to_string(index))}
@@ -2192,11 +2288,11 @@ SCENARIO("What a denied message costs does not grow with the history of its send
         });
         auto const known = fixture.state();
         auto const hidden = fixture.message_on_list(old_state, known, true);
-        REQUIRE(fixture.client("POST", fixture.room_path() + "/ban", R"({"user_id":")" + bob + "\"}").status == 200U);
+        REQUIRE(fixture.client("POST", fixture.room_path() + "/ban", R"({"user_id":")" + bob() + "\"}").status == 200U);
         fixture.learn_local_events();
         auto const say = [&](std::string const& body) {
-            return fixture.send(
-                hostile, fixture.compose(bob, "m.room.message", std::nullopt, message(body), {hidden.id}, known, true));
+            return fixture.send(hostile(), fixture.compose(bob(), "m.room.message", std::nullopt, message(body),
+                                                           {hidden.id}, known, true));
         };
         std::ignore = say("first");
 
@@ -2223,9 +2319,9 @@ SCENARIO("A member cannot keep his ban out with a change of his own profile in t
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
-        auto const base = fixture.tips;
+        auto const base = fixture.tips();
         auto const old_state = fixture.state();
         auto const profile = [](std::string const& name) {
             return object({
@@ -2233,28 +2329,28 @@ SCENARIO("A member cannot keep his ban out with a change of his own profile in t
                 {"displayname", text(name)  }
             });
         };
-        auto const held = fixture.compose(bob, "m.room.member", bob, profile("held"), base);
-        REQUIRE(fixture.send(hostile, held) == "accepted");
+        auto const held = fixture.compose(bob(), "m.room.member", bob(), profile("held"), base);
+        REQUIRE(fixture.send(hostile(), held) == "accepted");
         auto known = old_state;
         auto const descends = GENERATE(true, false);
         INFO("the listed change descends from the held one: " << descends);
         if (descends)
         {
-            known["m.room.member|" + bob] = held.id;
+            known["m.room.member|" + bob()] = held.id;
         }
         // Older by its time, so that the room keeps the held one.
-        fixture.forced_time = 1;
-        auto const other = fixture.compose(bob, "m.room.member", bob, profile("other"), base, known, true);
-        fixture.forced_time.reset();
+        fixture.forced_time() = 1;
+        auto const other = fixture.compose(bob(), "m.room.member", bob(), profile("other"), base, known, true);
+        fixture.forced_time().reset();
         auto list = thin(old_state);
-        list["m.room.member|" + bob] = other.id;
+        list["m.room.member|" + bob()] = other.id;
         REQUIRE(fixture.strike(list) == "accepted");
         REQUIRE(fixture.is_current(held));
 
         WHEN("the administrator bans him")
         {
-            auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-            auto const result = fixture.send(honest, ban);
+            auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+            auto const result = fixture.send(honest(), ban);
 
             THEN("the ban takes effect")
             {
@@ -2273,39 +2369,39 @@ SCENARIO("A ban that a list names hides the user although it does not descend fr
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const state = fixture.state();
-        auto const base = fixture.tips;
-        auto const change = fixture.compose(bob, "m.room.member", bob,
+        auto const base = fixture.tips();
+        auto const change = fixture.compose(bob(), "m.room.member", bob(),
                                             object({
                                                 {"membership",  text("join")},
                                                 {"displayname", text("b")   }
         }),
                                             base, state, true);
-        REQUIRE(fixture.send(hostile, change) == "accepted");
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), base, state);
+        REQUIRE(fixture.send(hostile(), change) == "accepted");
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), base, state);
         auto known = state;
-        known["m.room.member|" + bob] = change.id;
+        known["m.room.member|" + bob()] = change.id;
         auto truth = state;
-        truth["m.room.member|" + bob] = ban.id;
+        truth["m.room.member|" + bob()] = ban.id;
 
         WHEN("he writes where the list has the ban, and the ban arrives after that")
         {
             auto const hidden = fixture.message_on_list(truth, state, true);
             auto const said =
-                fixture.compose(bob, "m.room.message", std::nullopt, message("said"), {hidden.id}, known, true);
-            auto const spoken = fixture.send(hostile, said);
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("said"), {hidden.id}, known, true);
+            auto const spoken = fixture.send(hostile(), said);
 
             THEN("he is not heard, before the ban arrives or after")
             {
                 CHECK(spoken == "soft_failed");
                 fixture.check_without_effect(said);
-                CHECK(fixture.send(honest, ban) == "accepted");
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
                 auto const more =
-                    fixture.compose(bob, "m.room.message", std::nullopt, message("more"), {said.id}, known, true);
-                CHECK(fixture.send(hostile, more) == "soft_failed");
+                    fixture.compose(bob(), "m.room.message", std::nullopt, message("more"), {said.id}, known, true);
+                CHECK(fixture.send(hostile(), more) == "soft_failed");
                 fixture.check_without_effect(more);
             }
         }
@@ -2318,26 +2414,26 @@ SCENARIO("A change of the administrator is accepted however long ago the held va
     {
         auto fixture = PeerStateFixture{"11"};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
-        auto const topic = fixture.compose(carol, "m.room.topic", "",
+        auto const topic = fixture.compose(carol(), "m.room.topic", "",
                                            object({
                                                {"topic", text("newer")}
         }),
-                                           fixture.tips);
-        REQUIRE(fixture.send(honest, topic) == "accepted");
+                                           fixture.tips());
+        REQUIRE(fixture.send(honest(), topic) == "accepted");
         auto without_her = fixture.state();
-        without_her.erase("m.room.member|" + carol);
+        without_her.erase("m.room.member|" + carol());
         REQUIRE(fixture.strike(fixture.state()) == "accepted");
         fixture.say_locally("names every tip");
         auto pdus = std::string{};
         for (auto index = 1; index <= 1005; ++index)
         {
-            auto const said = fixture.compose(bob, "m.room.message", std::nullopt, message("m"), fixture.tips);
+            auto const said = fixture.compose(bob(), "m.room.message", std::nullopt, message("m"), fixture.tips());
             pdus += (pdus.empty() ? "" : ",") + said.json;
             if (index % 50 == 0 || index == 1005)
             {
-                fixture.send_json(hostile, pdus);
+                fixture.send_json(hostile(), pdus);
                 REQUIRE(fixture.status(said.id) == "accepted");
                 pdus.clear();
             }
@@ -2346,15 +2442,15 @@ SCENARIO("A change of the administrator is accepted however long ago the held va
         WHEN("she closes the room, and the state before that is a list without her")
         {
             REQUIRE(fixture.strike(without_her) == "accepted");
-            auto const closed = fixture.compose(carol, "m.room.join_rules", "",
+            auto const closed = fixture.compose(carol(), "m.room.join_rules", "",
                                                 object({
                                                     {"join_rule", text("invite")}
             }),
-                                                fixture.tips);
+                                                fixture.tips());
 
             THEN("the rule takes effect")
             {
-                CHECK(fixture.send(honest, closed) == "accepted");
+                CHECK(fixture.send(honest(), closed) == "accepted");
                 CHECK(fixture.is_current(closed));
             }
         }
@@ -2362,17 +2458,17 @@ SCENARIO("A change of the administrator is accepted however long ago the held va
         WHEN("an older topic of hers arrives, where the state before it is a list without her")
         {
             REQUIRE(fixture.strike(without_her) == "accepted");
-            fixture.forced_time = 1;
-            auto const older = fixture.compose(carol, "m.room.topic", "",
+            fixture.forced_time() = 1;
+            auto const older = fixture.compose(carol(), "m.room.topic", "",
                                                object({
                                                    {"topic", text("older")}
             }),
-                                               fixture.tips);
-            fixture.forced_time.reset();
+                                               fixture.tips());
+            fixture.forced_time().reset();
 
             THEN("it is resolved with the held one, which stays")
             {
-                CHECK(fixture.send(honest, older) == "accepted");
+                CHECK(fixture.send(honest(), older) == "accepted");
                 CHECK(fixture.is_current(topic));
             }
         }
@@ -2386,17 +2482,17 @@ SCENARIO("A change lost to a value only a list named is made good by the next on
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const topic = [&fixture](std::string const& value) {
-            return fixture.compose(carol, "m.room.topic", "",
+            return fixture.compose(carol(), "m.room.topic", "",
                                    object({
                                        {"topic", text(value)}
             }),
-                                   fixture.tips);
+                                   fixture.tips());
         };
         auto list = fixture.state();
-        list.erase("m.room.member|" + carol);
+        list.erase("m.room.member|" + carol());
         auto const second = topic("second");
         list["m.room.topic|"] = second.id;
         REQUIRE(fixture.strike(list) == "accepted");
@@ -2404,11 +2500,11 @@ SCENARIO("A change lost to a value only a list named is made good by the next on
 
         WHEN("its own server delivers it, and she changes the topic, writes, and changes it again")
         {
-            auto const delivered = fixture.send(honest, second);
+            auto const delivered = fixture.send(honest(), second);
             auto const third = topic("third");
-            auto const third_status = fixture.send(honest, third);
-            auto const said = fixture.compose(carol, "m.room.message", std::nullopt, message("said"), fixture.tips);
-            auto const said_status = fixture.send(honest, said);
+            auto const third_status = fixture.send(honest(), third);
+            auto const said = fixture.compose(carol(), "m.room.message", std::nullopt, message("said"), fixture.tips());
+            auto const said_status = fixture.send(honest(), said);
             auto const third_was_current = fixture.is_current(third);
             auto const fourth = topic("fourth");
 
@@ -2417,8 +2513,8 @@ SCENARIO("A change lost to a value only a list named is made good by the next on
                 CHECK(delivered == "outlier");
                 CHECK(third_status == "soft_failed");
                 CHECK(said_status == "accepted");
-                CHECK_FALSE(third_was_current);
-                CHECK(fixture.send(honest, fourth) == "accepted");
+                CHECK(!third_was_current);
+                CHECK(fixture.send(honest(), fourth) == "accepted");
                 CHECK(fixture.is_current(fourth));
             }
         }
@@ -2437,7 +2533,7 @@ SCENARIO("A restricted join is judged under a listed state", "[pdu_ingestion][pe
                               {"join_rule", text("restricted")                      },
                               {"allow",     canonicaljson::Value{canonicaljson::Array{canonicaljson::Value{object({
                                             {"type", text("m.room_membership")},
-                                            {"room_id", text("!other:" + honest)},
+                                            {"room_id", text("!other:" + honest())},
                                         })}}}},
         }));
         auto const known = fixture.state();
@@ -2446,14 +2542,14 @@ SCENARIO("A restricted join is judged under a listed state", "[pdu_ingestion][pe
         auto list = known;
         if (!list_has_him)
         {
-            list.erase("m.room.member|" + carol);
+            list.erase("m.room.member|" + carol());
         }
         auto const joins = [&](std::string const& after) {
             return fixture.compose(
-                mallory, "m.room.member", mallory,
+                mallory(), "m.room.member", mallory(),
                 object({
-                    {"membership",                       text("join")},
-                    {"join_authorised_via_users_server", text(carol) }
+                    {"membership",                       text("join") },
+                    {"join_authorised_via_users_server", text(carol())}
             }),
                 {after}, known, true);
         };
@@ -2461,28 +2557,28 @@ SCENARIO("A restricted join is judged under a listed state", "[pdu_ingestion][pe
         WHEN("the user joins and writes")
         {
             auto const joined = joins(fixture.message_on_list(list).id);
-            auto const result = fixture.send(hostile, joined);
+            auto const result = fixture.send(hostile(), joined);
             auto after = known;
-            after["m.room.member|" + mallory] = joined.id;
+            after["m.room.member|" + mallory()] = joined.id;
             auto const said =
-                fixture.compose(mallory, "m.room.message", std::nullopt, message("said"), {joined.id}, after, true);
+                fixture.compose(mallory(), "m.room.message", std::nullopt, message("said"), {joined.id}, after, true);
 
             THEN("the join takes effect")
             {
                 CHECK(result == "accepted");
                 CHECK(fixture.is_current(joined));
-                CHECK(fixture.send(hostile, said) == "accepted");
+                CHECK(fixture.send(hostile(), said) == "accepted");
                 CHECK(fixture.is_shown(said));
             }
         }
 
         WHEN("the authorising user was removed before the join arrives")
         {
-            REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + carol + "\"}").status ==
+            REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + carol() + "\"}").status ==
                     200U);
             auto const hidden = fixture.message_on_list(list, known, true);
             auto const joined = joins(hidden.id);
-            auto const result = fixture.send(hostile, joined);
+            auto const result = fixture.send(hostile(), joined);
 
             THEN("the join has no effect")
             {
@@ -2501,7 +2597,7 @@ SCENARIO("A ban that arrives after its unban is known does not come back", "[pdu
         auto fixture = PeerStateFixture{version};
         auto const old_state = fixture.state();
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         auto const after_an_attack = GENERATE(false, true);
         INFO("after a list without the administrator: " << after_an_attack);
@@ -2509,27 +2605,28 @@ SCENARIO("A ban that arrives after its unban is known does not come back", "[pdu
         {
             REQUIRE(fixture.strike(thin(old_state)) == "accepted");
         }
-        auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-        auto const lifted = fixture.compose(carol, "m.room.member", bob, membership("leave"), fixture.tips);
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+        auto const lifted = fixture.compose(carol(), "m.room.member", bob(), membership("leave"), fixture.tips());
         fixture.miss_messages(25);
-        auto const news = fixture.compose(dave, "m.room.message", std::nullopt, message("news"), fixture.tips);
-        REQUIRE(fixture.send(honest, news) == "accepted");
+        auto const news = fixture.compose(dave(), "m.room.message", std::nullopt, message("news"), fixture.tips());
+        REQUIRE(fixture.send(honest(), news) == "accepted");
         REQUIRE(fixture.rests_on_a_list(news.id));
         REQUIRE(fixture.is_current(lifted));
 
         WHEN("the ban arrives")
         {
-            auto const result = fixture.send(honest, ban);
+            auto const result = fixture.send(honest(), ban);
 
             THEN("the unban stays, and he can join and write")
             {
                 CHECK(result != "rejected");
                 CHECK(fixture.is_current(lifted));
-                auto const joined = fixture.compose(bob, "m.room.member", bob, membership("join"), fixture.tips);
-                CHECK(fixture.send(hostile, joined) == "accepted");
+                auto const joined = fixture.compose(bob(), "m.room.member", bob(), membership("join"), fixture.tips());
+                CHECK(fixture.send(hostile(), joined) == "accepted");
                 CHECK(fixture.is_current(joined));
-                auto const said = fixture.compose(bob, "m.room.message", std::nullopt, message("said"), fixture.tips);
-                CHECK(fixture.send(hostile, said) == "accepted");
+                auto const said =
+                    fixture.compose(bob(), "m.room.message", std::nullopt, message("said"), fixture.tips());
+                CHECK(fixture.send(hostile(), said) == "accepted");
                 CHECK(fixture.is_shown(said));
             }
         }
@@ -2545,11 +2642,11 @@ SCENARIO(
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 90}
+                                                     {carol(), 90}
         }));
         auto const old_state = fixture.state();
         auto const levels = fixture.current("m.room.power_levels");
-        REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + carol + "\"}").status ==
+        REQUIRE(fixture.client("POST", fixture.room_path() + "/kick", R"({"user_id":")" + carol() + "\"}").status ==
                 200U);
         fixture.learn_local_events();
         auto const list_is_true = GENERATE(true, false);
@@ -2558,17 +2655,18 @@ SCENARIO(
 
         WHEN("she gives dave power, naming the held levels and her old membership, and he bans bob with it")
         {
-            auto const takeover = fixture.compose(carol, "m.room.power_levels", "",
+            auto const takeover = fixture.compose(carol(), "m.room.power_levels", "",
                                                   fixture.levels({
-                                                      {carol, 90},
-                                                      {dave,  90}
+                                                      {carol(), 90},
+                                                      {dave(),  90}
             }),
-                                                  fixture.tips, old_state, true);
-            auto const taken = fixture.send(honest, takeover);
+                                                  fixture.tips(), old_state, true);
+            auto const taken = fixture.send(honest(), takeover);
             auto known = old_state;
             known["m.room.power_levels|"] = takeover.id;
-            auto const ban = fixture.compose(dave, "m.room.member", bob, membership("ban"), {takeover.id}, known, true);
-            auto const banned = fixture.send(honest, ban);
+            auto const ban =
+                fixture.compose(dave(), "m.room.member", bob(), membership("ban"), {takeover.id}, known, true);
+            auto const banned = fixture.send(honest(), ban);
 
             THEN("neither has an effect")
             {
@@ -2589,16 +2687,16 @@ SCENARIO("Two servers that set different join rules while they were apart agree 
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 100}
+                                                     {carol(), 100}
         }));
         // A change of hers before the split puts her membership into the auth chains of both sides, so that only the
         // senders' power and the times order the two rules.
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.topic", "",
-                                                     object({
-                                                         {"topic", text("both")}
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.topic", "",
+                                                       object({
+                                                           {"topic", text("both")}
         }),
-                                                     fixture.tips)) == "accepted");
-        auto const base = fixture.tips;
+                                                       fixture.tips())) == "accepted");
+        auto const base = fixture.tips();
         auto const their_rule_is_later = GENERATE(true, false);
         INFO("their rule is the later one: " << their_rule_is_later);
         auto here = std::string{};
@@ -2613,38 +2711,38 @@ SCENARIO("Two servers that set different join rules while they were apart agree 
         {
             close_here();
         }
-        fixture.tips = base;
-        auto const there = fixture.compose(carol, "m.room.join_rules", "",
+        fixture.tips() = base;
+        auto const there = fixture.compose(carol(), "m.room.join_rules", "",
                                            object({
                                                {"join_rule",        text("public")},
                                                {"org.example.mark", text("theirs")}
         }),
                                            base);
         fixture.miss_messages(25);
-        auto their_tips = fixture.tips;
+        auto their_tips = fixture.tips();
         if (!their_rule_is_later)
         {
             close_here();
         }
-        fixture.tips = their_tips;
-        auto const news = fixture.compose(dave, "m.room.message", std::nullopt, message("news"), their_tips);
+        fixture.tips() = their_tips;
+        auto const news = fixture.compose(dave(), "m.room.message", std::nullopt, message("news"), their_tips);
 
         WHEN("their events arrive, one that names both sides after them, and then a stranger's join")
         {
-            auto const news_status = fixture.send(honest, news);
+            auto const news_status = fixture.send(honest(), news);
             auto const after_news = fixture.current("m.room.join_rules");
-            auto const merged =
-                fixture.compose(carol, "m.room.message", std::nullopt, message("merged"), {news.id, our_tips.front()});
-            fixture.tips = {merged.id};
-            auto const merged_status = fixture.send(honest, merged);
+            auto const merged = fixture.compose(carol(), "m.room.message", std::nullopt, message("merged"),
+                                                {news.id, our_tips.front()});
+            fixture.tips() = {merged.id};
+            auto const merged_status = fixture.send(honest(), merged);
             // The creator of a version 12 room has more power than anyone, so his rule is sorted first.
             auto const theirs_holds = their_rule_is_later || version == "12";
             auto const kept = theirs_holds ? there.id : here;
             auto known = fixture.state();
             known["m.room.join_rules|"] = kept;
             auto const joined =
-                fixture.compose(mallory, "m.room.member", mallory, membership("join"), {merged.id}, known, true);
-            auto const join_status = fixture.send(hostile, joined);
+                fixture.compose(mallory(), "m.room.member", mallory(), membership("join"), {merged.id}, known, true);
+            auto const join_status = fixture.send(hostile(), joined);
 
             THEN("the rule that state resolution keeps is current, and later changes are accepted")
             {
@@ -2654,15 +2752,15 @@ SCENARIO("Two servers that set different join rules while they were apart agree 
                 CHECK(fixture.current("m.room.join_rules") == kept);
                 CHECK(join_status == (theirs_holds ? "accepted" : "rejected"));
                 CHECK(fixture.is_current(joined) == theirs_holds);
-                auto const next = fixture.compose(carol, "m.room.join_rules", "",
+                auto const next = fixture.compose(carol(), "m.room.join_rules", "",
                                                   object({
                                                       {"join_rule", text("knock")}
                 }),
                                                   {merged.id});
-                CHECK(fixture.send(honest, next) == "accepted");
+                CHECK(fixture.send(honest(), next) == "accepted");
                 CHECK(fixture.is_current(next));
-                auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-                CHECK(fixture.send(honest, ban) == "accepted");
+                auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
             }
         }
@@ -2676,37 +2774,37 @@ SCENARIO("A server that was away for a day gets the room's news by a list", "[pd
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {dave, 100}
+                                                     {dave(), 100}
         }));
-        fixture.join(mallory);
+        fixture.join(mallory());
         auto const miss = [&fixture](std::string const& sender, std::string const& type, std::string const& key,
                                      canonicaljson::Object content) {
-            auto event = fixture.compose(sender, type, key, std::move(content), fixture.tips);
+            auto event = fixture.compose(sender, type, key, std::move(content), fixture.tips());
             fixture.miss_messages(10);
             return event;
         };
         auto changes = std::vector<RoomEvent>{};
-        changes.push_back(miss(dave, "m.room.power_levels", "",
+        changes.push_back(miss(dave(), "m.room.power_levels", "",
                                fixture.levels({
-                                   {dave,  100},
-                                   {carol, 100}
+                                   {dave(),  100},
+                                   {carol(), 100}
         })));
-        changes.push_back(miss(carol, "m.room.join_rules", "",
+        changes.push_back(miss(carol(), "m.room.join_rules", "",
                                object({
                                    {"join_rule", text("invite")}
         })));
-        std::ignore = miss(carol, "m.room.member", zoe, membership("invite"));
-        changes.push_back(miss(zoe, "m.room.member", zoe, membership("join")));
-        changes.push_back(miss(carol, "m.room.member", mallory, membership("ban")));
-        changes.push_back(miss(dave, "m.room.topic", "",
+        std::ignore = miss(carol(), "m.room.member", zoe(), membership("invite"));
+        changes.push_back(miss(zoe(), "m.room.member", zoe(), membership("join")));
+        changes.push_back(miss(carol(), "m.room.member", mallory(), membership("ban")));
+        changes.push_back(miss(dave(), "m.room.topic", "",
                                object({
                                    {"topic", text("news")}
         })));
 
         WHEN("the first event it gets is a message of the member who joined meanwhile")
         {
-            auto const news = fixture.compose(zoe, "m.room.message", std::nullopt, message("news"), fixture.tips);
-            auto const result = fixture.send(honest, news);
+            auto const news = fixture.compose(zoe(), "m.room.message", std::nullopt, message("news"), fixture.tips());
+            auto const result = fixture.send(honest(), news);
             if (GENERATE(false, true))
             {
                 fixture.restart();
@@ -2723,17 +2821,18 @@ SCENARIO("A server that was away for a day gets the room's news by a list", "[pd
                     CHECK(fixture.is_current(change));
                 }
                 auto known = fixture.state();
-                known.erase("m.room.member|" + mallory);
-                auto const again =
-                    fixture.compose(mallory, "m.room.member", mallory, membership("join"), fixture.tips, known, true);
-                CHECK(fixture.send(hostile, again) != "accepted");
+                known.erase("m.room.member|" + mallory());
+                auto const again = fixture.compose(mallory(), "m.room.member", mallory(), membership("join"),
+                                                   fixture.tips(), known, true);
+                CHECK(fixture.send(hostile(), again) != "accepted");
                 fixture.check_without_effect(again);
                 fixture.say_locally("back");
-                auto const ban = fixture.compose(carol, "m.room.member", bob, membership("ban"), fixture.tips);
-                CHECK(fixture.send(honest, ban) == "accepted");
+                auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), fixture.tips());
+                CHECK(fixture.send(honest(), ban) == "accepted");
                 CHECK(fixture.is_current(ban));
-                auto const next = fixture.compose(zoe, "m.room.message", std::nullopt, message("next"), fixture.tips);
-                CHECK(fixture.send(honest, next) == "accepted");
+                auto const next =
+                    fixture.compose(zoe(), "m.room.message", std::nullopt, message("next"), fixture.tips());
+                CHECK(fixture.send(honest(), next) == "accepted");
                 CHECK(fixture.is_shown(next));
             }
         }
@@ -2833,21 +2932,21 @@ struct StrikeBesideTheTip final
                                          std::vector<std::string> const& old_tips,
                                          bool with_state_event = false) -> StrikeBesideTheTip
 {
-    auto const tip = fixture.tips.front();
+    auto const tip = fixture.tips().front();
     auto result = StrikeBesideTheTip{};
-    result.unserved = fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), old_tips);
-    fixture.withheld.insert(result.unserved.id);
+    result.unserved = fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), old_tips);
+    fixture.withheld().insert(result.unserved.id);
     auto const hidden =
-        fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {tip, result.unserved.id});
+        fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), {tip, result.unserved.id});
     fixture.lie_about(hidden, list);
     result.shown = with_state_event
-                       ? fixture.compose(carol, "m.room.name", "",
+                       ? fixture.compose(carol(), "m.room.name", "",
                                          object({
                                              {"name", text("shown")}
     }),
                                          {hidden.id})
-                       : fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
-    REQUIRE(fixture.send(hostile, result.shown) == "accepted");
+                       : fixture.compose(bob(), "m.room.message", std::nullopt, message("shown"), {hidden.id});
+    REQUIRE(fixture.send(hostile(), result.shown) == "accepted");
     fixture.stop_lying();
     REQUIRE(fixture.rests_on_a_list(result.shown.id));
     return result;
@@ -2856,9 +2955,9 @@ struct StrikeBesideTheTip final
 // Carol gives the topic one value on each of two branches after the tip.
 auto fork_topic(PeerStateFixture& fixture) -> void
 {
-    auto const fork = fixture.tips;
-    REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.topic", "", topic("left"), fork)) == "accepted");
-    REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.topic", "", topic("right"), fork)) == "accepted");
+    auto const fork = fixture.tips();
+    REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.topic", "", topic("left"), fork)) == "accepted");
+    REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.topic", "", topic("right"), fork)) == "accepted");
 }
 
 // The administrator changes the topic on both. No group has the value that this replaced, and the event does not name
@@ -2866,19 +2965,19 @@ auto fork_topic(PeerStateFixture& fixture) -> void
 auto merge_topic(PeerStateFixture& fixture) -> void
 {
     auto const merge = fixture.set_state("m.room.topic", topic("both"));
-    REQUIRE_FALSE(homeserver::recorded_state_before(fixture.store(), *fixture.store().events.find(merge)).has_value());
+    REQUIRE(!homeserver::recorded_state_before(fixture.store(), *fixture.store().events.find(merge)).has_value());
 }
 
 // `state` has no event of the timeline, and none twice.
 auto check_state_repeats_nothing(PeerStateFixture const& fixture, std::string const& body) -> void
 {
-    auto const timeline = synced_part(body, fixture.room, "timeline").event_ids;
-    auto const state = synced_part(body, fixture.room, "state").event_ids;
+    auto const timeline = synced_part(body, fixture.room(), "timeline").event_ids;
+    auto const state = synced_part(body, fixture.room(), "state").event_ids;
     CHECK(std::set<std::string>{state.begin(), state.end()}.size() == state.size());
     for (auto const& id : state)
     {
         INFO(id);
-        CHECK_FALSE(std::ranges::contains(timeline, id));
+        CHECK(!std::ranges::contains(timeline, id));
     }
 }
 
@@ -2898,15 +2997,15 @@ SCENARIO("A sync that begins at an event with a listed state gives the state of 
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 50}
+                                                     {carol(), 50}
         }));
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         auto const new_topic = fixture.set_state("m.room.topic", topic("new"));
         auto const first = fixture.client("GET", sync_target(10));
         auto const since = text_member(parsed(first.body), "next_batch");
-        auto const held = state_of_client(first.body, fixture.room);
+        auto const held = state_of_client(first.body, fixture.room());
         REQUIRE(held.at("m.room.topic|") == new_topic);
 
         auto const struck = strike_beside_the_tip(fixture, old_state, old_tips, with_state_event);
@@ -2917,7 +3016,7 @@ SCENARIO("A sync that begins at an event with a listed state gives the state of 
         }
         if (gap_is_filled)
         {
-            REQUIRE(fixture.send(hostile, struck.unserved) == "accepted");
+            REQUIRE(fixture.send(hostile(), struck.unserved) == "accepted");
         }
         auto const room_state = fixture.current_state();
         REQUIRE(room_state.at("m.room.topic|") == new_topic);
@@ -2935,8 +3034,8 @@ SCENARIO("A sync that begins at an event with a listed state gives the state of 
                 {
                     REQUIRE(whole.status == 200U);
                     REQUIRE(later.status == 200U);
-                    CHECK(state_of_client(whole.body, fixture.room) == room_state);
-                    CHECK(state_of_client(later.body, fixture.room, held) == room_state);
+                    CHECK(state_of_client(whole.body, fixture.room()) == room_state);
+                    CHECK(state_of_client(later.body, fixture.room(), held) == room_state);
                     check_state_repeats_nothing(fixture, whole.body);
                     check_state_repeats_nothing(fixture, later.body);
                 }
@@ -2954,16 +3053,16 @@ SCENARIO("A user who left gets the state as of the leave from a room with a list
     GIVEN("a user who left after a peer listed an old state, and a room that changed since, version " + version)
     {
         auto fixture = PeerStateFixture{version};
-        auto const eve = "@eve:" + local;
+        auto const eve = "@eve:" + local();
         auto const token = fixture.join_locally("eve");
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         auto const before = fixture.client("GET", sync_target(10, {}, {}, R"("lazy_load_members":true)"), {}, token);
         auto const since = text_member(parsed(before.body), "next_batch");
         fixture.set_state("m.room.topic", topic("new"));
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Carol"),
-                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.member", carol(), named_member("Carol"),
+                                                       fixture.tips())) == "accepted");
         std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
         fixture.say_locally("last");
 
@@ -2973,10 +3072,10 @@ SCENARIO("A user who left gets the state as of the leave from a room with a list
         auto const leave = fixture.store().events.find(at_leave.at("m.room.member|" + eve))->stream_ordering;
 
         fixture.set_state("m.room.topic", topic("later"));
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Later"),
-                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.member", carol(), named_member("Later"),
+                                                       fixture.tips())) == "accepted");
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {dave, 50}
+                                                     {dave(), 50}
         }));
         if (is_banned_since)
         {
@@ -2988,7 +3087,7 @@ SCENARIO("A user who left gets the state as of the leave from a room with a list
         auto const check_nothing_later = [&](homeserver::LocalHttpResponse const& answer) {
             for (auto const* part : {"state", "timeline"})
             {
-                for (auto const& id : synced_part(answer.body, fixture.room, part).event_ids)
+                for (auto const& id : synced_part(answer.body, fixture.room(), part).event_ids)
                 {
                     INFO(part << " " << id);
                     CHECK((id == ban || fixture.store().events.find(id)->stream_ordering <= leave));
@@ -3008,9 +3107,9 @@ SCENARIO("A user who left gets the state as of the leave from a room with a list
                 {
                     REQUIRE(whole.status == 200U);
                     REQUIRE(members.status == 200U);
-                    CHECK(state_of_client(whole.body, fixture.room) == at_leave);
-                    CHECK(state_of_client(members.body, fixture.room)["m.room.member|" + carol] ==
-                          at_leave.at("m.room.member|" + carol));
+                    CHECK(state_of_client(whole.body, fixture.room()) == at_leave);
+                    CHECK(state_of_client(members.body, fixture.room())["m.room.member|" + carol()] ==
+                          at_leave.at("m.room.member|" + carol()));
                     check_state_repeats_nothing(fixture, whole.body);
                     check_nothing_later(whole);
                     check_nothing_later(members);
@@ -3030,16 +3129,16 @@ SCENARIO("A sync that begins after an event with a listed state does not need th
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         auto const new_topic = fixture.set_state("m.room.topic", topic("new"));
         auto const shown = strike_beside_the_tip(fixture, old_state, old_tips).shown;
         auto& store = fixture.store();
-        auto const state =
-            database::read_state_group_full_state(store, database::find_event_state_group(store, shown.id).value());
-        REQUIRE(homeserver::record_event_state_with_parent(store, fixture.room, shown.id, shown.prev, std::nullopt,
-                                                           state.value(), true, false)
+        auto const shown_group = tests::require_value(database::find_event_state_group(store, shown.id));
+        auto const state = tests::require_value(database::read_state_group_full_state(store, shown_group));
+        REQUIRE(homeserver::record_event_state_with_parent(store, fixture.room(), shown.id, shown.prev, std::nullopt,
+                                                           state, true, false)
                     .has_value());
-        REQUIRE_FALSE(fixture.rests_on_a_list(shown.id));
+        REQUIRE(!fixture.rests_on_a_list(shown.id));
         REQUIRE(fixture.rests_on_a_list(shown.prev.front()));
 
         WHEN("the administrator syncs with a timeline that begins with it")
@@ -3048,8 +3147,8 @@ SCENARIO("A sync that begins after an event with a listed state does not need th
 
             THEN("the client has the room's topic")
             {
-                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids == std::vector{shown.id});
-                CHECK(state_of_client(answer.body, fixture.room).at("m.room.topic|") == new_topic);
+                REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids == std::vector{shown.id});
+                CHECK(state_of_client(answer.body, fixture.room()).at("m.room.topic|") == new_topic);
             }
         }
     }
@@ -3063,30 +3162,30 @@ SCENARIO("In a room with a listed state the resolution of an event's own branche
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 50}
+                                                     {carol(), 50}
         }));
         REQUIRE(fixture.strike(fixture.state()) == "accepted");
         auto const first_topic = fixture.set_state("m.room.topic", topic("first"));
-        auto const fork = fixture.tips;
-        auto const left = fixture.compose(carol, "org.example.left", "", topic("left"), fork);
-        auto const right = fixture.compose(carol, "org.example.right", "", topic("right"), fork);
-        REQUIRE(fixture.send(honest, left) == "accepted");
-        REQUIRE(fixture.send(honest, right) == "accepted");
+        auto const fork = fixture.tips();
+        auto const left = fixture.compose(carol(), "org.example.left", "", topic("left"), fork);
+        auto const right = fixture.compose(carol(), "org.example.right", "", topic("right"), fork);
+        REQUIRE(fixture.send(honest(), left) == "accepted");
+        REQUIRE(fixture.send(honest(), right) == "accepted");
 
         WHEN("an event on both changes the topic, and a timeline begins with it")
         {
-            auto const change = fixture.compose(carol, "m.room.topic", "", topic("second"), {left.id, right.id});
-            REQUIRE(fixture.send(honest, change) == "accepted");
+            auto const change = fixture.compose(carol(), "m.room.topic", "", topic("second"), {left.id, right.id});
+            REQUIRE(fixture.send(honest(), change) == "accepted");
             REQUIRE(fixture.rests_on_a_list(change.id));
             auto const answer = fixture.client("GET", sync_target(1));
 
             THEN("the state before it has the topic it replaced, which the event does not name")
             {
-                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids == std::vector{change.id});
-                auto const state = synced_part(answer.body, fixture.room, "state").state;
+                REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids == std::vector{change.id});
+                auto const state = synced_part(answer.body, fixture.room(), "state").state;
                 REQUIRE(state.contains("m.room.topic|"));
                 CHECK(state.at("m.room.topic|") == first_topic);
-                CHECK(state_of_client(answer.body, fixture.room) == fixture.current_state());
+                CHECK(state_of_client(answer.body, fixture.room()) == fixture.current_state());
             }
         }
     }
@@ -3100,7 +3199,7 @@ SCENARIO("In a room with a listed state a sync sends what changed, once", "[pdu_
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         fixture.set_state("m.room.topic", topic("new"));
         std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
         fixture.set_state("m.room.topic", topic("newer"));
@@ -3117,9 +3216,9 @@ SCENARIO("In a room with a listed state a sync sends what changed, once", "[pdu_
             {
                 auto const classic = fixture.client("GET", sync_target(10, since));
                 auto const after = fixture.client("GET", sync_target(10, since, state_after));
-                CHECK(synced_part(classic.body, fixture.room, "state").event_ids.empty());
-                CHECK(synced_part(classic.body, fixture.room, "timeline").event_ids.size() == 1U);
-                CHECK(synced_part(after.body, fixture.room, "state_after").event_ids.empty());
+                CHECK(synced_part(classic.body, fixture.room(), "state").event_ids.empty());
+                CHECK(synced_part(classic.body, fixture.room(), "timeline").event_ids.size() == 1U);
+                CHECK(synced_part(after.body, fixture.room(), "state_after").event_ids.empty());
             }
         }
         WHEN("the topic changes and messages follow")
@@ -3127,13 +3226,13 @@ SCENARIO("In a room with a listed state a sync sends what changed, once", "[pdu_
             auto const changed = fixture.set_state("m.room.topic", topic("changed"));
             fixture.say_locally("one");
             fixture.say_locally("two");
-            REQUIRE(fixture.rests_on_a_list(fixture.tips.front()));
+            REQUIRE(fixture.rests_on_a_list(fixture.tips().front()));
 
             THEN("a timeline that begins before the change has the last topic before it")
             {
                 auto const whole = fixture.client("GET", sync_target(4));
-                CHECK(synced_part(whole.body, fixture.room, "timeline").state.at("m.room.topic|") == changed);
-                CHECK(synced_part(whole.body, fixture.room, "state").state.at("m.room.topic|") ==
+                CHECK(synced_part(whole.body, fixture.room(), "timeline").state.at("m.room.topic|") == changed);
+                CHECK(synced_part(whole.body, fixture.room(), "state").state.at("m.room.topic|") ==
                       held.at("m.room.topic|"));
             }
             THEN("the topic comes, and no other key where only changes are asked for")
@@ -3142,9 +3241,9 @@ SCENARIO("In a room with a listed state a sync sends what changed, once", "[pdu_
                 CAPTURE(limit);
                 auto const classic = fixture.client("GET", sync_target(limit, since));
                 auto const after = fixture.client("GET", sync_target(limit, since, state_after));
-                CHECK(state_of_client(classic.body, fixture.room, held) == fixture.current_state());
-                CHECK(synced_part(classic.body, fixture.room, "state").event_ids.empty() == (limit >= 3));
-                CHECK(synced_part(after.body, fixture.room, "state_after").event_ids == std::vector{changed});
+                CHECK(state_of_client(classic.body, fixture.room(), held) == fixture.current_state());
+                CHECK(synced_part(classic.body, fixture.room(), "state").event_ids.empty() == (limit >= 3));
+                CHECK(synced_part(after.body, fixture.room(), "state_after").event_ids == std::vector{changed});
             }
         }
     }
@@ -3161,30 +3260,30 @@ SCENARIO("The state before an event that was placed on the held state is one sta
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         auto const levels = fixture.set_state("m.room.power_levels", fixture.levels({
-                                                                         {carol, 100}
+                                                                         {carol(), 100}
         }));
-        auto const new_topic = fixture.compose(carol, "m.room.topic", "", topic("new"), fixture.tips);
-        REQUIRE(fixture.send(honest, new_topic) == "accepted");
+        auto const new_topic = fixture.compose(carol(), "m.room.topic", "", topic("new"), fixture.tips());
+        REQUIRE(fixture.send(honest(), new_topic) == "accepted");
         REQUIRE(fixture.strike(old_state) == "accepted");
 
         WHEN("carol changes the topic after a message on each of two branches")
         {
             auto const left =
-                fixture.compose(dave, "m.room.message", std::nullopt, message("left"), {fixture.tips.front()});
-            auto const right = fixture.compose(dave, "m.room.message", std::nullopt, message("right"), old_tips);
-            REQUIRE(fixture.send(honest, left) == "accepted");
-            REQUIRE(fixture.send(honest, right) == "accepted");
-            auto const change = fixture.compose(carol, "m.room.topic", "", topic("last"), {left.id, right.id});
-            REQUIRE(fixture.send(honest, change) == "accepted");
+                fixture.compose(dave(), "m.room.message", std::nullopt, message("left"), {fixture.tips().front()});
+            auto const right = fixture.compose(dave(), "m.room.message", std::nullopt, message("right"), old_tips);
+            REQUIRE(fixture.send(honest(), left) == "accepted");
+            REQUIRE(fixture.send(honest(), right) == "accepted");
+            auto const change = fixture.compose(carol(), "m.room.topic", "", topic("last"), {left.id, right.id});
+            REQUIRE(fixture.send(honest(), change) == "accepted");
             REQUIRE(fixture.rests_on_a_list(change.id));
 
             THEN("the state before it has the power levels and the topic that belong together")
             {
                 auto const& event = *fixture.store().events.find(change.id);
                 auto const resolved = homeserver::compute_state_before(
-                    fixture.store(), fixture.room, *rooms::find_room_version_policy(version), event.prev_event_ids);
+                    fixture.store(), fixture.room(), *rooms::find_room_version_policy(version), event.prev_event_ids);
                 REQUIRE(resolved.ok);
                 auto expected = std::set<std::string>{};
                 for (auto const& entry : resolved.state)
@@ -3211,31 +3310,33 @@ SCENARIO("A change that a user cannot see in the timeline is in the state of a r
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 50}
+                                                     {carol(), 50}
         }));
         fixture.set_state("m.room.topic", topic("old"));
-        auto const change = is_ban ? fixture.compose(carol, "m.room.member", dave, membership("ban"), fixture.tips)
-                                   : fixture.compose(carol, "m.room.topic", "", topic("new"), fixture.tips);
+        auto const change = is_ban
+                                ? fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips())
+                                : fixture.compose(carol(), "m.room.topic", "", topic("new"), fixture.tips());
         auto const token = fixture.join_locally("eve");
         auto const list = fixture.current_state();
-        auto const joined = std::vector{list.at("m.room.member|@eve:" + local)};
-        auto const unserved = fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), fixture.tips);
-        fixture.withheld.insert(unserved.id);
-        auto const hidden = fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id});
+        auto const joined = std::vector{list.at("m.room.member|@eve:" + local())};
+        auto const unserved =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), fixture.tips());
+        fixture.withheld().insert(unserved.id);
+        auto const hidden = fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), {unserved.id});
         fixture.lie_about(hidden, list);
-        auto const shown = fixture.compose(bob, "m.room.message", std::nullopt, message("shown"), {hidden.id});
-        REQUIRE(fixture.send(hostile, shown) == "accepted");
+        auto const shown = fixture.compose(bob(), "m.room.message", std::nullopt, message("shown"), {hidden.id});
+        REQUIRE(fixture.send(hostile(), shown) == "accepted");
         fixture.stop_lying();
         if (has_merge)
         {
-            auto const side = fixture.compose(carol, "org.example.side", "", topic("side"), joined);
+            auto const side = fixture.compose(carol(), "org.example.side", "", topic("side"), joined);
             auto const merge =
-                fixture.compose(carol, "m.room.message", std::nullopt, message("merge"), {shown.id, side.id});
-            REQUIRE(fixture.send(honest, side) == "accepted");
-            REQUIRE(fixture.send(honest, merge) == "accepted");
+                fixture.compose(carol(), "m.room.message", std::nullopt, message("merge"), {shown.id, side.id});
+            REQUIRE(fixture.send(honest(), side) == "accepted");
+            REQUIRE(fixture.send(honest(), merge) == "accepted");
             REQUIRE(fixture.rests_on_a_list(merge.id));
         }
-        REQUIRE(fixture.send(hostile, unserved) == "accepted");
+        REQUIRE(fixture.send(hostile(), unserved) == "accepted");
         fixture.say_locally("last");
         REQUIRE(fixture.is_current(change));
         auto const room_state = fixture.current_state();
@@ -3249,15 +3350,15 @@ SCENARIO("A change that a user cannot see in the timeline is in the state of a r
                 THEN("she has the change where the timeline begins after the missed part")
                 {
                     REQUIRE(answer.status == 200U);
-                    auto const timeline = synced_part(answer.body, fixture.room, "timeline").event_ids;
-                    REQUIRE_FALSE(std::ranges::contains(timeline, change.id));
+                    auto const timeline = synced_part(answer.body, fixture.room(), "timeline").event_ids;
+                    REQUIRE(!std::ranges::contains(timeline, change.id));
                     check_state_repeats_nothing(fixture, answer.body);
                     // Any other timeline begins with an old event, or a late one, and has the state before that.
                     auto const begins_on_list = fixture.rests_on_a_list(timeline.front());
                     REQUIRE((begins_on_list || (limit != 1 && limit != 3)));
                     if (begins_on_list || (!has_merge && limit <= 4))
                     {
-                        CHECK(state_of_client(answer.body, fixture.room) == room_state);
+                        CHECK(state_of_client(answer.body, fixture.room()) == room_state);
                     }
                 }
             }
@@ -3275,14 +3376,14 @@ SCENARIO("What a filter keeps out of the timeline is in the state of a room with
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         fixture.set_state("m.room.topic", topic("new"));
         std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
         fixture.set_state("m.room.topic", topic("newest"));
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.member", carol, named_member("Carol"),
-                                                     fixture.tips)) == "accepted");
-        REQUIRE(fixture.send(honest, fixture.compose(carol, "m.room.message", std::nullopt, message("hello"),
-                                                     fixture.tips)) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.member", carol(), named_member("Carol"),
+                                                       fixture.tips())) == "accepted");
+        REQUIRE(fixture.send(honest(), fixture.compose(carol(), "m.room.message", std::nullopt, message("hello"),
+                                                       fixture.tips())) == "accepted");
         auto const room_state = fixture.current_state();
         auto const timeline_filter =
             GENERATE(std::string{}, std::string{R"(,"not_types":["m.room.topic"])"},
@@ -3294,12 +3395,12 @@ SCENARIO("What a filter keeps out of the timeline is in the state of a room with
         {
             auto const answer = fixture.client("GET", sync_target(limit, {}, {}, {}, timeline_filter));
             REQUIRE(answer.status == 200U);
-            auto const front = synced_part(answer.body, fixture.room, "timeline").event_ids.front();
+            auto const front = synced_part(answer.body, fixture.room(), "timeline").event_ids.front();
 
             THEN("the client has the room's state after it")
             {
                 REQUIRE(fixture.rests_on_a_list(front));
-                CHECK(state_of_client(answer.body, fixture.room) == room_state);
+                CHECK(state_of_client(answer.body, fixture.room()) == room_state);
                 check_state_repeats_nothing(fixture, answer.body);
             }
         }
@@ -3308,11 +3409,11 @@ SCENARIO("What a filter keeps out of the timeline is in the state of a room with
             auto const answer =
                 fixture.client("GET", sync_target(limit, {}, {}, R"("lazy_load_members":true)", timeline_filter));
             REQUIRE(answer.status == 200U);
-            auto const held = state_of_client(answer.body, fixture.room);
+            auto const held = state_of_client(answer.body, fixture.room());
 
             THEN("every key the client has is the room's, with the sender of the timeline's messages")
             {
-                CHECK(held.contains("m.room.member|" + carol));
+                CHECK(held.contains("m.room.member|" + carol()));
                 for (auto const& [key, id] : room_state)
                 {
                     INFO(key);
@@ -3335,30 +3436,31 @@ SCENARIO("A sync that begins at an event placed on a list of later events does n
         fixture.set_state("m.room.topic", topic("first"));
         auto const known = fixture.state();
         auto const unserved =
-            fixture.compose(bob, "m.room.message", std::nullopt, message("unserved"), fixture.tips, known, true);
-        fixture.withheld.insert(unserved.id);
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unserved"), fixture.tips(), known, true);
+        fixture.withheld().insert(unserved.id);
         auto const parent =
-            fixture.compose(bob, "m.room.message", std::nullopt, message("parent"), {unserved.id}, known, true);
-        auto const renamed = fixture.compose(bob, "m.room.member", bob, named_member("Bob"), {parent.id}, known, true);
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("parent"), {unserved.id}, known, true);
+        auto const renamed =
+            fixture.compose(bob(), "m.room.member", bob(), named_member("Bob"), {parent.id}, known, true);
         // Mallory is no member, so nothing takes effect of the list that names the event.
         auto list = known;
-        list["m.room.member|" + bob] = renamed.id;
+        list["m.room.member|" + bob()] = renamed.id;
         auto const hidden =
-            fixture.compose(bob, "m.room.message", std::nullopt, message("hidden"), {unserved.id}, known, true);
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("hidden"), {unserved.id}, known, true);
         fixture.lie_about(hidden, list);
         auto forged = known;
-        forged["m.room.member|" + mallory] = known.at("m.room.member|" + bob);
+        forged["m.room.member|" + mallory()] = known.at("m.room.member|" + bob());
         auto const citing =
-            fixture.compose(mallory, "m.room.message", std::nullopt, message("cites"), {hidden.id}, forged, true);
-        REQUIRE(fixture.send(hostile, citing) == "rejected");
+            fixture.compose(mallory(), "m.room.message", std::nullopt, message("cites"), {hidden.id}, forged, true);
+        REQUIRE(fixture.send(hostile(), citing) == "rejected");
         REQUIRE(fixture.status(renamed.id) == "outlier");
-        REQUIRE_FALSE(fixture.is_current(renamed));
+        REQUIRE(!fixture.is_current(renamed));
 
         auto const later_topic = fixture.set_state("m.room.topic", topic("later"));
         fixture.lie_about(parent, fixture.current_state());
-        REQUIRE(fixture.send(hostile, renamed) == "accepted");
+        REQUIRE(fixture.send(hostile(), renamed) == "accepted");
         fixture.stop_lying();
-        REQUIRE(fixture.send(hostile, unserved) == "accepted");
+        REQUIRE(fixture.send(hostile(), unserved) == "accepted");
         REQUIRE(fixture.rests_on_a_list(renamed.id));
         fixture.say_locally("last");
         auto const room_state = fixture.current_state();
@@ -3370,11 +3472,11 @@ SCENARIO("A sync that begins at an event placed on a list of later events does n
 
             THEN("the later topic is in the timeline only")
             {
-                auto const timeline = synced_part(answer.body, fixture.room, "timeline").event_ids;
+                auto const timeline = synced_part(answer.body, fixture.room(), "timeline").event_ids;
                 REQUIRE(timeline.front() == renamed.id);
                 REQUIRE(std::ranges::contains(timeline, later_topic));
                 check_state_repeats_nothing(fixture, answer.body);
-                CHECK(state_of_client(answer.body, fixture.room) == room_state);
+                CHECK(state_of_client(answer.body, fixture.room()) == room_state);
             }
         }
     }
@@ -3390,7 +3492,7 @@ SCENARIO("A sync that ends before a pending event has no later one in the state 
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.topic", topic("old"));
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         fixture.set_state("m.room.topic", topic("new"));
         std::ignore = strike_beside_the_tip(fixture, old_state, old_tips);
         fixture.say_locally("last");
@@ -3418,10 +3520,10 @@ SCENARIO("A sync that ends before a pending event has no later one in the state 
 
             THEN("the first answer has the state at its token, and the second one has the changes")
             {
-                auto const held = state_of_client(before.body, fixture.room);
+                auto const held = state_of_client(before.body, fixture.room());
                 CHECK(held == at_token);
                 check_state_repeats_nothing(fixture, before.body);
-                CHECK(state_of_client(after.body, fixture.room, held) == fixture.current_state());
+                CHECK(state_of_client(after.body, fixture.room(), held) == fixture.current_state());
             }
         }
     }
@@ -3440,12 +3542,12 @@ SCENARIO("A sync without a timeline has every key of the state before a pending 
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 50}
+                                                     {carol(), 50}
         }));
-        auto const eve = "@eve:" + local;
+        auto const eve = "@eve:" + local();
         auto const token = fixture.join_locally("eve");
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         fixture.set_state("m.room.name", topic("name"));
         if (is_listed)
         {
@@ -3494,11 +3596,11 @@ SCENARIO("A sync without a timeline has every key of the state before a pending 
             THEN("the first answer has every key as it was at its token, and the second one has the changes")
             {
                 REQUIRE(before.status == 200U);
-                REQUIRE(synced_part(before.body, fixture.room, "timeline").event_ids.empty());
-                auto const held = synced_part(before.body, fixture.room, "state").state;
+                REQUIRE(synced_part(before.body, fixture.room(), "timeline").event_ids.empty());
+                auto const held = synced_part(before.body, fixture.room(), "state").state;
                 CHECK(held == at_token);
                 check_state_repeats_nothing(fixture, before.body);
-                CHECK(state_of_client(after.body, fixture.room, held) == fixture.current_state());
+                CHECK(state_of_client(after.body, fixture.room(), held) == fixture.current_state());
             }
         }
     }
@@ -3515,18 +3617,18 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
     {
         auto fixture = PeerStateFixture{version};
         fixture.set_state("m.room.power_levels", fixture.levels({
-                                                     {carol, 50}
+                                                     {carol(), 50}
         }));
         fixture.set_state("m.room.topic", topic("old"));
         auto const token = fixture.join_locally("eve");
         auto const old_state = fixture.state();
-        auto const old_tips = fixture.tips;
+        auto const old_tips = fixture.tips();
         auto const lazily = std::string{R"("lazy_load_members":true)"};
         auto const since =
             text_member(parsed(fixture.client("GET", sync_target(10, {}, {}, lazily), {}, token).body), "next_batch");
         auto const rename = [&fixture](std::string const& name) {
-            auto const renamed = fixture.compose(carol, "m.room.member", carol, named_member(name), fixture.tips);
-            REQUIRE(fixture.send(honest, renamed) == "accepted");
+            auto const renamed = fixture.compose(carol(), "m.room.member", carol(), named_member(name), fixture.tips());
+            REQUIRE(fixture.send(honest(), renamed) == "accepted");
             return renamed.id;
         };
         auto const in_gap = rename("in the gap");
@@ -3537,7 +3639,7 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
         // Of two branches, so that the state before it cannot be told without its own.
         fork_topic(fixture);
         fixture.say_locally("first of the timeline");
-        auto const first = fixture.tips.front();
+        auto const first = fixture.tips().front();
         REQUIRE(fixture.client("POST", fixture.room_path() + "/leave", "{}", token).status == 200U);
         fixture.learn_local_events();
         auto const at_leave = fixture.current_state();
@@ -3557,10 +3659,10 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
             THEN("she gets the name of the member when she left")
             {
                 REQUIRE(answer.status == 200U);
-                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids.front() == first);
-                auto const state = synced_part(answer.body, fixture.room, "state").state;
-                REQUIRE(state.contains("m.room.member|" + carol));
-                CHECK(state.at("m.room.member|" + carol) == in_gap);
+                REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids.front() == first);
+                auto const state = synced_part(answer.body, fixture.room(), "state").state;
+                REQUIRE(state.contains("m.room.member|" + carol()));
+                CHECK(state.at("m.room.member|" + carol()) == in_gap);
             }
         }
         WHEN("eve syncs for the first time")
@@ -3570,8 +3672,8 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
             THEN("she gets the whole state when she left")
             {
                 REQUIRE(answer.status == 200U);
-                REQUIRE(synced_part(answer.body, fixture.room, "timeline").event_ids.front() == first);
-                CHECK(state_of_client(answer.body, fixture.room) == at_leave);
+                REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids.front() == first);
+                CHECK(state_of_client(answer.body, fixture.room()) == at_leave);
             }
         }
     }
