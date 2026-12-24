@@ -53,6 +53,11 @@ epoch>`, `ToDevicePosition.hpp`), and one from another epoch acknowledges nothin
 server delete or skip something carries the epoch and is compared with the store's before it is trusted; a
 pagination token (`/messages`, `/relations`, `prev_batch`), which only names where to read from, does not.
 
+The next sync acknowledges the to-device messages of this answer, and the server deletes them. So never answer with a
+message as `{}`, or without one, because a parse was refused for want of memory (`ParseError::memory_unavailable`,
+ADR-0910): throw, as `to_device_content`, `parse_content` and `sliding_sync_ext_to_value` do. The dispatcher answers 429
+and the client asks again with the position it has.
+
 A sliding sync `pos` is a `SlidingSyncPos` (`SlidingSyncPos.hpp`, ADR-0862): the stream token, then `.<page>` when the
 page is not 0. A response that delivers sticky events while no stream advanced carries the request's page plus one, so
 the next request acknowledges it rather than reading as a retry; every other response has page 0. The page names a

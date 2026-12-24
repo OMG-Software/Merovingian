@@ -5431,15 +5431,18 @@ namespace
         return colon == std::string_view::npos ? std::string{key_id} : std::string{key_id.substr(0U, colon)};
     }
 
-    [[nodiscard]] auto parse_event_json_object(std::string_view encoded) -> canonicaljson::Value
+    // The content of a stored to-device message; `{}` when it is no JSON object. Throws when there is no memory to tell
+    // now: the client's next sync acknowledges a message that was sent as `{}`, and it is then deleted.
+    [[nodiscard]] auto to_device_content(std::string_view encoded) -> canonicaljson::Value
     {
         if (encoded.empty() || encoded.front() != '{')
         {
             return canonicaljson::Value{canonicaljson::Object{}};
         }
-        // Room account data (e.g. m.tag) may contain non-canonical JSON doubles,
-        // so use the general JSON parser rather than the strict canonical parser.
+        // The general JSON parser rather than the strict canonical one: a message is never signed, and one from a
+        // remote server may hold a number that canonical JSON has not.
         auto parsed = canonicaljson::parse_json(encoded);
+        require_parse_memory(parsed.error);
         if (parsed.error != canonicaljson::ParseError::none ||
             std::get_if<canonicaljson::Object>(&parsed.value.storage()) == nullptr)
         {
@@ -6853,7 +6856,7 @@ namespace
             auto event = canonicaljson::Object{};
             event.push_back(json_member("type", json_str(message.message_type)));
             event.push_back(json_member("sender", json_str(message.sender_user_id)));
-            event.push_back(json_member("content", parse_event_json_object(message.content_json)));
+            event.push_back(json_member("content", to_device_content(message.content_json)));
             write_event(events, json_obj(std::move(event)), omitted);
             max_observed_stream_id = std::max(max_observed_stream_id, message.stream_id);
         }
@@ -8340,8 +8343,11 @@ namespace
         return cost;
     }
 
+    // Throws when there is no memory to check a part of it now. The client then asks again with the positions it has,
+    // so it acknowledges no message that it did not get.
     [[nodiscard]] auto sliding_sync_ext_to_value(sync::SlidingSyncExtensionResponses ext) -> canonicaljson::Object
     {
+        auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
         // Each part is text already. It goes into the answer as text, so no tree of it is kept (ADR-0936). Text that
         // the general parser refuses becomes {}.
         auto const as_section = [](std::string json) -> canonicaljson::Value {
@@ -8444,6 +8450,7 @@ namespace
             obj.push_back(json_member("typing", json_obj(std::move(typ_obj))));
         }
 
+        require_no_parse_refusal_since(refusals_before);
         return obj;
     }
 

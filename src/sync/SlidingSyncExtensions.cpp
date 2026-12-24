@@ -24,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -60,10 +61,17 @@ namespace
     }
 
     // Parse a JSON body into a Value; returns an empty Object on failure so
-    // callers always get a well-formed (if empty) content field.
+    // callers always get a well-formed (if empty) content field. Throws when
+    // there is no memory for the parse now: an answer with `{}` in the place of
+    // a message would acknowledge the message, and it would be deleted. The
+    // dispatcher answers 429 (ADR-0910).
     [[nodiscard]] auto parse_content(std::string_view json) -> canonicaljson::Value
     {
         auto const result = canonicaljson::parse_lossless(json);
+        if (result.error == canonicaljson::ParseError::memory_unavailable)
+        {
+            throw std::runtime_error{"no memory to read a stored message now"};
+        }
         if (result.error != canonicaljson::ParseError::none)
         {
             return canonicaljson::Value{canonicaljson::Object{}};
