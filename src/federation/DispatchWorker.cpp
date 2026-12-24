@@ -1049,6 +1049,7 @@ auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const
     // comes after a `/send` is newer: it waits, and never the other way round.
     auto sends_seen = std::unordered_set<std::string_view>{};
     auto invites_seen = std::unordered_set<std::string_view>{};
+    auto const unknown = DispatchDestinationRecord{};
     for (auto position = std::size_t{0U}; position < queue_.size(); ++position)
     {
         auto const& candidate = queue_[position];
@@ -1060,7 +1061,11 @@ auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const
         {
             continue;
         }
-        auto const& record = destinations_.find(candidate.transaction.destination)->second;
+        // Both are there for anything queued. If one were not, the transaction would still get its turn.
+        auto const known = destinations_.find(candidate.transaction.destination);
+        auto const& record = known != destinations_.end() ? known->second : unknown;
+        auto const domain = domains_.find(record.domain);
+        auto const domain_turn_ms = domain != domains_.end() ? domain->second.last_turn_ms : std::uint64_t{0U};
         auto const admitted = candidate.admitted_at;
         if (invite && record.oldest_parked_send.has_value() && *record.oldest_parked_send < admitted)
         {
@@ -1074,8 +1079,7 @@ auto DispatchWorker::next_ready_locked(std::uint64_t due_by) const
         auto& turns = classes[std::to_underlying(turn)];
         auto const ready_since = std::max(admitted.value_or(0U), candidate.transaction.next_retry_ts);
         turns.waiting_since = std::min(turns.waiting_since, ready_since);
-        auto const wait =
-            std::pair{std::max(ready_since, domains_.find(record.domain)->second.last_turn_ms), ready_since};
+        auto const wait = std::pair{std::max(ready_since, domain_turn_ms), ready_since};
         if (!turns.longest_wait.has_value() || wait < turns.longest_wait_since)
         {
             turns.longest_wait = position;
@@ -1185,7 +1189,11 @@ auto DispatchWorker::take_next(DispatchQueueEntry& out, std::uint64_t due_by) ->
         auto& turn = turns_[std::to_underlying(ready->first)];
         turn.last_ms = now;
         turn.longest_wait_next = !turn.longest_wait_next;
-        domains_.find(destinations_.find(out.transaction.destination)->second.domain)->second.last_turn_ms = now;
+        if (auto const domain = domains_.find(record_locked(out.transaction.destination).domain);
+            domain != domains_.end())
+        {
+            domain->second.last_turn_ms = now;
+        }
         in_flight_destinations_.emplace(out.transaction.destination, ready->first != DispatchTurn::proven);
         if (summary_.pending > 0U)
         {

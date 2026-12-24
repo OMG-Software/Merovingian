@@ -43,6 +43,10 @@ namespace
         {
             auto const lock = std::lock_guard{m_mutex};
             auto const held = m_counts.find(user_id);
+            if (held == m_counts.end())
+            {
+                return;
+            }
             held->second.large -= large ? 1U : 0U;
             if (--held->second.all == 0U)
             {

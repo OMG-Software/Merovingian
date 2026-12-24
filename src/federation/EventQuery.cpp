@@ -541,7 +541,10 @@ namespace
         for (auto const& id :
              collect_auth_chain(store, {held.begin(), held.end()}, held.size() + max_state_read_auth_walk_events))
         {
-            bytes += find_event(store, id)->json.size();
+            if (auto const* const event = find_event(store, id); event != nullptr)
+            {
+                bytes += event->json.size();
+            }
         }
         auto memory = core::ParseMemoryGate::process_wide().try_acquire(bytes * tree_bytes_per_text_byte *
                                                                         (groups.size() + trees_besides_states));

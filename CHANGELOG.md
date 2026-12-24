@@ -410,6 +410,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   come back; the room was dropped as never sent (ADR-0867).
 * The Fedora 44 and 45 RPMs build again: GCC 16 refused `std::ranges::find` with a bare string literal under C++26,
   and `reject-unsafe.sh` now rejects that form in code and tests (ADR-0870).
+* The server compiles with the Fedora RPM's flags again: GCC 16 refused lookups used without a check in the outbound
+  queue, the memory estimate for a state read and the count of a user's large answers.
 * The AlmaLinux and openSUSE CI suites install diffutils, which the integration shard check needs for `cmp` and `diff`.
 * Two clients of one account, one syncing online and one `unavailable`, no longer flip its presence on every sync: an
   online device holds the account online for 5 minutes (ADR-0875).
