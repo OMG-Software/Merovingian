@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <span>
+#include <string>
 
 namespace merovingian::core
 {
@@ -22,6 +23,11 @@ namespace merovingian::core
 // Prefer SecretBuffer wherever the type can be move-only: this erases, but
 // unlike SecretBuffer it does not pin the pages against swap.
 auto secure_zero(std::span<std::byte> bytes) noexcept -> void;
+
+// Erase a string's characters in place with secure_zero; its size and capacity are kept. The one helper for a
+// std::string that held a secret (ADR-0513): it does not shrink or reallocate, which would copy the bytes into a
+// new buffer and free the old one unwiped.
+auto secure_zero(std::string& text) noexcept -> void;
 
 class SecretBuffer final
 {

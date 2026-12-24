@@ -43,11 +43,6 @@ namespace
         });
     }
 
-    auto wipe_string(std::string& text) noexcept -> void
-    {
-        secure_zero(std::as_writable_bytes(std::span{text.data(), text.size()}));
-    }
-
 } // namespace
 
 RequestCookies::~RequestCookies() noexcept
@@ -70,8 +65,8 @@ auto RequestCookies::wipe() noexcept -> void
 {
     for (auto& entry : m_entries)
     {
-        wipe_string(entry.name);
-        wipe_string(entry.value);
+        secure_zero(entry.name);
+        secure_zero(entry.value);
     }
     m_entries.clear();
 }

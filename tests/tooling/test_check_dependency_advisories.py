@@ -487,6 +487,65 @@ class RefusalTests(unittest.TestCase):
         self.assertEqual(status, 2)
         self.assertIn("cannot reach the OSV API", err)
 
+    def test_osv_post_refuses_every_failure_of_the_transport_or_the_answer(self) -> None:
+        # GIVEN urlopen replaced by fakes that fail the way a network or a server can.
+        import http.client
+        import urllib.error
+
+        class Answer:
+            def __init__(self, payload: bytes) -> None:
+                self.payload = payload
+
+            def __enter__(self) -> "Answer":
+                return self
+
+            def __exit__(self, *_args: object) -> None:
+                return None
+
+            def read(self, _limit: int) -> bytes:
+                if isinstance(self.payload, BaseException):
+                    raise self.payload
+                return self.payload
+
+        def answering(payload: object):
+            return lambda _request, timeout: Answer(payload)  # type: ignore[arg-type]
+
+        def raising(error: BaseException):
+            def fail(_request, timeout):
+                raise error
+            return fail
+
+        cases = {
+            "an unreachable host": (raising(urllib.error.URLError("no route")), "cannot reach the OSV API"),
+            "a timeout": (raising(TimeoutError("timed out")), "cannot reach the OSV API"),
+            "an answer cut short": (answering(http.client.IncompleteRead(b"{")), "cannot reach the OSV API"),
+            "a bad status line": (raising(http.client.BadStatusLine("x")), "cannot reach the OSV API"),
+            "an HTTP 400": (raising(urllib.error.HTTPError(advisories.OSV_QUERY_URL, 400, "bad", {}, None)),
+                            "HTTP 400"),
+            "a persistent HTTP 503": (raising(urllib.error.HTTPError(advisories.OSV_QUERY_URL, 503, "busy", {}, None)),
+                                      "cannot reach the OSV API"),
+            "an oversized answer": (answering(b" " * (advisories.MAX_RESPONSE_BYTES + 1)), "more than"),
+            "an answer that is not JSON": (answering(b"<html>"), "invalid JSON"),
+            "an answer that is not UTF-8": (answering(b'{"a":"\x80"}'), "invalid JSON"),
+            "a JSON answer that is not an object": (answering(b"[]"), "something other than a JSON object"),
+        }
+        original_urlopen = advisories.urllib.request.urlopen
+        original_sleep = advisories.time.sleep
+        advisories.time.sleep = lambda _seconds: None
+        try:
+            for name, (fake, message) in cases.items():
+                with self.subTest(case=name):
+                    advisories.urllib.request.urlopen = fake
+
+                    # WHEN one query is posted.
+                    # THEN it raises Refused, which the check turns into exit 2, and never another exception.
+                    with self.assertRaises(advisories.Refused) as raised:
+                        advisories.osv_post({"version": "1"})
+                    self.assertIn(message, str(raised.exception))
+        finally:
+            advisories.urllib.request.urlopen = original_urlopen
+            advisories.time.sleep = original_sleep
+
     def test_a_malformed_answer_is_refused(self) -> None:
         # GIVEN OSV answering with a vulns entry that has no id.
         workspace = Workspace(self)

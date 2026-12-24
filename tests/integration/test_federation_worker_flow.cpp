@@ -88,9 +88,12 @@
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sodium.h>
+#include <spawn.h>
 #include <sqlite3.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -116,6 +119,7 @@
 #include <system_error>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -196,6 +200,9 @@ auto write_file(std::filesystem::path const& path, std::string_view content) -> 
     auto stream = std::ofstream{path, std::ios::binary};
     REQUIRE(stream.is_open());
     stream << content;
+    // A short or failed write would leave a partial file for the worker to read (docs/testing-standards.md).
+    stream.close();
+    REQUIRE(stream.good());
 }
 
 [[nodiscard]] auto make_federation_worker_config(std::filesystem::path const& tmp) -> Config
@@ -800,6 +807,194 @@ SCENARIO("The federation worker pool starts real worker processes and routes non
                     REQUIRE(response.status != 503U);
                     REQUIRE_FALSE(response.body.find("M_UNAVAILABLE") != std::string::npos);
                 }
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// What a worker run wrote, and whether its output was still open when the time limit ran out.
+struct WorkerOutput final
+{
+    std::string text;
+    bool timed_out = false;
+};
+
+// Runs the real worker binary against `config_path` with stdout and stderr on one pipe, and returns all it writes.
+// The key pipe's write end is closed at once, so the worker logs its start-up, fails to read its IPC auth key, and
+// exits. A worker that still holds its output open after `limit` is reported as timed out, and killed. Every
+// descriptor, the spawn actions and the child have an owner from the moment they exist, so a failed REQUIRE leaks
+// none of them.
+[[nodiscard]] auto run_worker_and_collect_output(std::filesystem::path const& config_path,
+                                                 std::chrono::seconds limit) -> WorkerOutput
+{
+    using merovingian::core::FileDescriptor;
+    auto const make_pair = [](bool socket) -> std::pair<FileDescriptor, FileDescriptor> {
+        auto fds = std::array<int, 2>{-1, -1};
+        REQUIRE((socket ? ::socketpair(AF_UNIX, SOCK_STREAM, 0, fds.data()) : ::pipe(fds.data())) == 0);
+        return {FileDescriptor{fds[0]}, FileDescriptor{fds[1]}};
+    };
+    auto [ipc_main, ipc_worker] = make_pair(true);
+    auto [key_read, key_write] = make_pair(false);
+    auto [out_read, out_write] = make_pair(false);
+
+    // Destroys the spawn actions however this scope is left.
+    class SpawnActions final
+    {
+    public:
+        SpawnActions()
+            : initialised_{::posix_spawn_file_actions_init(&actions_) == 0}
+        {
+        }
+        SpawnActions(SpawnActions const&) = delete;
+        auto operator=(SpawnActions const&) -> SpawnActions& = delete;
+        ~SpawnActions()
+        {
+            if (initialised_)
+            {
+                ::posix_spawn_file_actions_destroy(&actions_);
+            }
+        }
+        [[nodiscard]] auto initialised() const noexcept -> bool
+        {
+            return initialised_;
+        }
+        [[nodiscard]] auto get() noexcept -> posix_spawn_file_actions_t*
+        {
+            return &actions_;
+        }
+
+    private:
+        posix_spawn_file_actions_t actions_{};
+        bool initialised_ = false;
+    };
+    // Kills and reaps the child however this scope is left.
+    class Child final
+    {
+    public:
+        explicit Child(pid_t pid) noexcept
+            : pid_{pid}
+        {
+        }
+        Child(Child const&) = delete;
+        auto operator=(Child const&) -> Child& = delete;
+        ~Child()
+        {
+            if (pid_ > 0 && ::waitpid(pid_, nullptr, WNOHANG) == 0)
+            {
+                ::kill(pid_, SIGKILL);
+                // A signal handler installed without SA_RESTART can interrupt the wait: retry, or the child is
+                // left a zombie.
+                while (::waitpid(pid_, nullptr, 0) == -1 && errno == EINTR)
+                {
+                }
+            }
+        }
+
+    private:
+        pid_t pid_ = -1;
+    };
+
+    auto pid = pid_t{-1};
+    {
+        auto spawn = SpawnActions{};
+        REQUIRE(spawn.initialised());
+        ::posix_spawn_file_actions_adddup2(spawn.get(), out_write.get(), STDOUT_FILENO);
+        ::posix_spawn_file_actions_adddup2(spawn.get(), out_write.get(), STDERR_FILENO);
+        for (auto const fd : {out_read.get(), out_write.get(), key_write.get(), ipc_main.get()})
+        {
+            ::posix_spawn_file_actions_addclose(spawn.get(), fd);
+        }
+        // posix_spawn takes char* const*: the strings are mutable copies, so no cast is needed.
+        auto arguments = std::vector<std::string>{
+            std::string{worker_binary_path()}, "--config",     config_path.string(),          "--ipc-fd",
+            std::to_string(ipc_worker.get()),  "--ipc-key-fd", std::to_string(key_read.get())};
+        auto argv = std::vector<char*>{};
+        for (auto& argument : arguments)
+        {
+            argv.push_back(argument.data());
+        }
+        argv.push_back(nullptr);
+        auto envp = std::array<char*, 1>{nullptr};
+        auto const spawned = ::posix_spawn(&pid, argv.front(), spawn.get(), nullptr, argv.data(), envp.data());
+        REQUIRE(spawned == 0);
+    }
+    auto const child = Child{pid};
+    // The child holds its own copies; the parent keeps only the read end of its output and its end of the IPC pair.
+    out_write.reset();
+    key_write.reset();
+    key_read.reset();
+    ipc_worker.reset();
+
+    auto output = WorkerOutput{};
+    auto const deadline = std::chrono::steady_clock::now() + limit;
+    auto buffer = std::array<char, 4096>{};
+    auto closed = false;
+    while (!closed && std::chrono::steady_clock::now() < deadline)
+    {
+        auto ready = pollfd{out_read.get(), POLLIN, 0};
+        if (::poll(&ready, 1, 200) <= 0)
+        {
+            continue;
+        }
+        auto const count = ::read(out_read.get(), buffer.data(), buffer.size());
+        if (count < 0)
+        {
+            // Only an interrupted read is retried: any other error must fail the test, not pass for the end.
+            REQUIRE(errno == EINTR);
+            continue;
+        }
+        closed = count == 0;
+        output.text.append(buffer.data(), static_cast<std::size_t>(count));
+    }
+    output.timed_out = !closed;
+    return output;
+}
+
+} // namespace
+
+SCENARIO("A federation worker started with its hardening off logs that at CRITICAL itself",
+         "[integration][federation-worker][hardening][casa]")
+{
+    GIVEN("a worker configuration with federation.worker.apply_hardening=false")
+    {
+        if (worker_binary_path().empty())
+        {
+            SKIP("MEROVINGIAN_TEST_FEDERATION_WORKER is not defined");
+        }
+
+        // A unique name, never a fixed one, in the shared temporary directory (docs/testing-standards.md).
+        auto const tmp_dir = merovingian::tests::unique_temporary_path("merovingian-fed-worker-critical", "");
+        std::filesystem::create_directories(tmp_dir);
+        auto const cleanup = Fed10TempDirectory{tmp_dir};
+        auto config = make_federation_worker_config(tmp_dir);
+        REQUIRE_FALSE(config.federation_worker().apply_hardening);
+        auto const config_path = tmp_dir / "merovingian.conf";
+        write_worker_config(config_path, config);
+
+        WHEN("the real worker binary starts")
+        {
+            auto const output = run_worker_and_collect_output(config_path, std::chrono::seconds{30});
+
+            THEN("it writes one CRITICAL line naming the key, the worker's half of exception E3 (ADR-0894)")
+            {
+                INFO(output.text);
+                // A worker that logs the line and then hangs must fail, not pass on what it wrote before the limit.
+                REQUIRE_FALSE(output.timed_out);
+                auto lines = std::istringstream{output.text};
+                auto matching = 0U;
+                for (auto line = std::string{}; std::getline(lines, line);)
+                {
+                    if (line.find("<CRITICAL>") != std::string::npos &&
+                        line.find("runtime hardening disabled by config") != std::string::npos &&
+                        line.find("federation.worker.apply_hardening=false") != std::string::npos)
+                    {
+                        ++matching;
+                    }
+                }
+                REQUIRE(matching == 1U);
             }
         }
     }

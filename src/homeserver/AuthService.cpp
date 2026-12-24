@@ -2104,8 +2104,8 @@ auto authenticated_admin_user(HomeserverRuntime const& runtime, std::string_view
     auto const user_id = authenticated_user(const_cast<HomeserverRuntime&>(runtime), access_token);
     auto const* user = user_id.has_value() ? find_user(runtime.database, *user_id) : nullptr;
     // ADR-0611: an application service asserting a user never holds that user's administrator authority. A locked or
-    // suspended administrator holds none either, as `require_admin_identity` judges (G3, ADR-0887): a step-up taken
-    // before the account was locked does not outlive the lock.
+    // suspended administrator holds none either, as `require_admin_identity` judges (G3, ADR-0887). The lock also ends
+    // the account's step-ups (`set_local_user_moderation`), so a step-up taken before it does not outlive it.
     if (user == nullptr || !user->admin || user->locked || user->suspended ||
         appservice::decode_masquerade_token(access_token).has_value())
     {
@@ -2569,6 +2569,12 @@ auto set_local_user_moderation(HomeserverRuntime& runtime, std::string_view admi
     }
     user->suspended = suspended;
     user->locked = locked;
+    // A lock or a suspension ends every administrator step-up of the account, so lifting it again needs a fresh
+    // second factor: an unlock within 15 minutes does not bring back authority taken before the lock (ADR-0887).
+    if (locked || suspended)
+    {
+        runtime.admin_step_ups.revoke_user(user_id);
+    }
     remember_local_audit(runtime.database, observability::AuditCategory::admin, audit_event, admin_id, user_id,
                          reason_code);
     return make_operation_result(true, std::string{user_id});

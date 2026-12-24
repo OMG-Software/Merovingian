@@ -45,11 +45,6 @@ namespace
         return Error{ErrorCode::invalid_argument, std::string{"form body exceeds the limit on "} + std::string{what}};
     }
 
-    auto wipe_string(std::string& text) noexcept -> void
-    {
-        secure_zero(std::as_writable_bytes(std::span{text.data(), text.size()}));
-    }
-
     // Decodes one name or value into `out`, which the caller reserved to `encoded.size()` so no reallocation leaves an
     // unwiped copy. False for a malformed escape or a raw byte a conforming encoder escapes.
     [[nodiscard]] auto decode_component(std::string_view encoded, std::string& out) -> bool
@@ -110,7 +105,7 @@ namespace
         decoded.reserve(encoded.size());
         auto const acceptable = decode_component(encoded, decoded) && decoded.size() <= FormFields::max_name_bytes &&
                                 decoded_text_is_acceptable(decoded);
-        wipe_string(decoded);
+        secure_zero(decoded);
         return acceptable;
     }
 
@@ -136,8 +131,8 @@ auto FormFields::wipe() noexcept -> void
 {
     for (auto& [name, value] : m_fields)
     {
-        wipe_string(name);
-        wipe_string(value);
+        secure_zero(name);
+        secure_zero(value);
     }
     m_fields.clear();
 }

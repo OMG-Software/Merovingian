@@ -64,6 +64,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   smoke test checks each public port refuses TLS 1.2, fails a port silent for 10 seconds and exits non-zero on failure.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* A CASA requirement met but for one case the owner agreed to has the status Exception and an entry in the new
+  exception list; 4.1.1 and 7.1.1 are Exceptions E1 and E2, and adding or widening one needs the owner (ADR-0892).
+* `casa-requirements-tooling` holds the exception list to the Exception rows, needs an ADR in each entry, and
+  reports any entry it cannot read, such as a list item or a row that starts with the header's word (ADR-0892).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
@@ -75,14 +79,26 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
 * The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
   `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
+* The administrator TOTP uses HMAC-SHA512, and the enrolment URI says `algorithm=SHA512`; the authenticator app
+  must support SHA-512 (ADR-0890).
+* Locking or suspending an administrator ends that account's TOTP step-ups, so lifting the lock within 15 minutes
+  needs a fresh code (ADR-0887).
+* The otpauth URI, a new registration token's random bytes and a token the store refuses are wiped with
+  `core::secure_zero`, and the URI is built in one buffer. The copies sent to the administrator are not wiped.
+* The federation worker's Landlock check also guards `listeners.admin.tls_private_key_file` and
+  `listeners.admin.metrics_token_file`, and the sealed TOTP secret is bound to its SQL insert as a sensitive value.
+* The store refuses a registration token row whose expiry is more than 48 hours after its creation, at a mint and
+  when the row is read back from the database (CASA 1.1.2).
+* `federation.worker.apply_hardening=false` is logged at CRITICAL on every start, by the main process and the worker.
+  CASA gap G9 closes as owner-agreed exception E3, and 6.2.1 becomes Exception (ADR-0894).
 * No answer of the admin listener carries a CORS header, for any origin: with `server.cors.allowed_origins` at its `*`
   default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
 * A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
   written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
   48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
-* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
-  refused at startup (ADR-0886).
+* The packages no longer write a registration token that never expires; `security.registration.token_file` is
+  ignored, its file never read, and logged at CRITICAL on every start (ADR-0886, ADR-0891).
 * A registration token revoked or expired during the password hash creates no account: it is judged again just before
   the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
@@ -141,6 +157,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
   when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
+* The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
+  and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
 
 ## Bug fixes
 
@@ -259,11 +277,39 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0885).
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
+* A mint deletes only expired registration tokens, so a registration holding a token's last use during its password
+  hash is no longer refused when another token is minted; the cap of 1024 counts unexpired tokens (ADR-0893).
+* `scripts/check_dependency_advisories.py` exits 2 with a reason, not a traceback, when OSV's answer is cut short,
+  has a bad status line or is not UTF-8; a test drives each transport failure through the real `osv_post`.
+* The workflow test reads the advisory step as a step, so a chained `|| true`, a step-level `if:` or
+  `continue-on-error` fails it, and the start-up hardening test binds the admin listener on a free port.
+* TOTP tests check a code with a leading zero and that the step after the last one used is accepted, and new tests
+  show a minted registration token is stored only as its keyed hash.
+* The database docs give the schema as seven steps at version 7, and the capability tracker lists the CASA security
+  minimum as `production-gated`: every CI run and release checks its document (ADR-0879).
+* The CASA document lists a weakness: the in-process capability drop ignores each capability it cannot drop, and only
+  the main process refuses to start on the read-back. The packaged systemd unit empties the bounding set itself.
+* The CASA document records `http` URL previews as owner-agreed exception E4 under 4.1.1: with previews on, an
+  `http` page or image is fetched in cleartext, as before, and the switch table lists the setting (ADR-0895).
+* The six local string-wipe helpers are now one `core::secure_zero(std::string&)` overload, with its own test, and
+  a new test checks that a worker started with its hardening off logs that at CRITICAL itself (ADR-0894).
+* The CASA shape check now refuses an exception whose owner's-agreement cell names no ADR file in `docs/adr/`, so a
+  green check means each owner agreement is on file. The worker-log test now fails if the worker hangs.
+* The federation worker tests now check that each config file write succeeded, and the worker-log test removes its
+  scratch directory.
+* The CASA shape check now accepts an exception's ADR link only as `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own
+  file, and refuses any other link form, so an entry cannot name one decision and link to another.
+* The CASA shape check now refuses an ADR file that is a symlink, and a gap or exception row without its leading
+  pipe, which it used to skip as prose.
+* The CASA shape check now refuses a table row with an escaped pipe (`\|`), which it used to split as a cell boundary,
+  so a row with an empty cell could pass.
+* The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
+  and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
 * The binary start-up hardening scenario fails unless the server logs its hardening plan as applied in full, and
-  skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0890).
+  skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0951).
 * `integration-tests-serial` passes `--allow-running-no-tests`, so its one scenario's recorded skip does not fail
-  the suite: Catch2 exits 4 when every test it selects skips (ADR-0890).
+  the suite: Catch2 exits 4 when every test it selects skips (ADR-0951).
 * The admin second-factor enrolment test opens the stored secret and proves it holds the secret in no encoding and
   that another master key cannot open it; its scrape-token and SQLite files are removed after each scenario.
 * The admin TOTP secret and registration-token restart scenarios also run on PostgreSQL, so a non-empty
@@ -305,8 +351,10 @@ migration 006 is added (see the user manual, "Admin API"). Application-service r
 the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
 or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
 now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
-`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
-which is no longer read.
+`security.registration.token_file` and delete the old token file, which is no longer read; until then the server logs
+`registration.token_file_ignored` at CRITICAL on every start (ADR-0891). At most 1024 unexpired registration tokens
+exist at once, used-up ones included: past that, a mint gets `409` until one expires or an administrator revokes one
+(ADR-0893). A server with `federation.worker.apply_hardening=false` now logs it at CRITICAL on every start (ADR-0894).
 
 # Version 1.1.2
 

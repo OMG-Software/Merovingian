@@ -31,7 +31,8 @@ All work on this project meets or exceeds the App Defense Alliance's CASA specif
    why the change touches none. A reviewer's check is a second line of defence, not a substitute. A pull request that
    names no requirements is sent back.
 3. **No erosion.** A change must not:
-   - lower a requirement's status (for example from Met or By design to Gap);
+   - lower a requirement's status (for example from Met or By design to Exception or Gap), or add or widen an
+     owner-agreed exception;
    - remove or weaken the code or test named as a requirement's evidence;
    - widen a "Not applicable" reason, or add a surface that makes it untrue;
    - add a switch, build option or environment variable that turns a control off or loosens it;

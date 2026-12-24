@@ -141,9 +141,9 @@ Work through:
   `OutboundClient`. A helper used by a second file moves to its own file. It is never copied.
 - **Tests**: see [tests.md](references/tests.md) and Step 5.
 - **CASA minimum**: for each requirement from Step 2 item 6, does it still hold after the change? Check each
-  erosion the CASA document forbids: a lowered status, removed or weakened evidence, a widened or falsified "Not
-  applicable" reason, a new switch, build option or environment variable that turns a control off or loosens it,
-  and a loosened project security rule. Check that the affected rows of `docs/casa-requirements.md` were updated,
+  erosion the CASA document forbids: a lowered status, a new or widened owner-agreed exception, removed or weakened
+  evidence, a widened or falsified "Not applicable" reason, a new switch, build option or environment variable that
+  turns a control off or loosens it, and a loosened project security rule. Check that the affected rows of `docs/casa-requirements.md` were updated,
   and that a gap the change exposes is in its gap list.
 - **Obligations**: see [obligations.md](references/obligations.md).
 - **Recurring defects**: go through [recurring-defects.md](references/recurring-defects.md) and ask each

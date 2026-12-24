@@ -222,7 +222,7 @@ SCENARIO("A registration token is stored, and a row outside its rules or already
     }
 }
 
-SCENARIO("A new registration token drops the dead ones in the same transaction",
+SCENARIO("A new registration token drops the expired ones in the same transaction, and keeps a used-up one",
          "[database][registration-tokens][token-store]")
 {
     GIVEN("a store holding a live token, an expired token and a used-up token")
@@ -243,21 +243,20 @@ SCENARIO("A new registration token drops the dead ones in the same transaction",
             auto const before = db::committed_transaction_count(store);
             auto const outcome = db::store_registration_token(store, token_row(4U), 5'000U);
 
-            THEN("one transaction deletes the two dead rows and inserts the new one, and memory agrees")
+            THEN("one transaction deletes the expired row and inserts the new one, the used-up row stays until it "
+                 "expires, and memory agrees")
             {
                 REQUIRE(outcome == RegistrationTokenStoreOutcome::stored);
                 REQUIRE(db::committed_transaction_count(store) == before + 1U);
                 auto const& captured = store.captured_statements;
-                REQUIRE(captured.size() == 3U);
+                REQUIRE(captured.size() == 2U);
                 REQUIRE(captured[0].name == "delete_registration_token");
                 REQUIRE(captured[0].parameters[0].value == id_of(2U));
-                REQUIRE(captured[1].name == "delete_registration_token");
-                REQUIRE(captured[1].parameters[0].value == id_of(3U));
-                REQUIRE(captured[2].name == "insert_registration_token");
-                REQUIRE(store.registration_tokens.size() == 2U);
+                REQUIRE(captured[1].name == "insert_registration_token");
+                REQUIRE(store.registration_tokens.size() == 3U);
                 REQUIRE(store.registration_tokens.find(id_of(1U)) != nullptr);
                 REQUIRE(store.registration_tokens.find(id_of(2U)) == nullptr);
-                REQUIRE(store.registration_tokens.find(id_of(3U)) == nullptr);
+                REQUIRE(store.registration_tokens.find(id_of(3U)) != nullptr);
                 REQUIRE(store.registration_tokens.find(id_of(4U)) != nullptr);
             }
         }
@@ -306,6 +305,24 @@ SCENARIO("The registration token store refuses a token past its cap of live toke
                 REQUIRE(store.registration_tokens.size() == db::max_registration_tokens);
                 REQUIRE(store.registration_tokens.find(id_of(0U)) == nullptr);
                 REQUIRE(store.registration_tokens.find(id_of(extra)) != nullptr);
+            }
+        }
+
+        WHEN("one live token is revoked, a one-use token takes its place and is used, and one more is stored")
+        {
+            REQUIRE(db::delete_registration_token(store, id_of(1U)));
+            REQUIRE(db::store_registration_token(store, token_row(extra, 10'000U, 1U), 2'500U) ==
+                    RegistrationTokenStoreOutcome::stored);
+            REQUIRE(db::set_registration_token_uses(store, id_of(extra), 1U));
+            auto const outcome = db::store_registration_token(store, token_row(extra + 1U), 2'600U);
+
+            THEN("it is refused as full: a used-up token counts against the cap until it expires, so the table stays "
+                 "bounded")
+            {
+                REQUIRE(outcome == RegistrationTokenStoreOutcome::full);
+                REQUIRE(store.registration_tokens.size() == db::max_registration_tokens);
+                REQUIRE(store.registration_tokens.find(id_of(extra)) != nullptr);
+                REQUIRE(store.registration_tokens.find(id_of(extra + 1U)) == nullptr);
             }
         }
 
@@ -490,6 +507,8 @@ SCENARIO("Hydration reads a registration token row strictly and counts the rows 
                      RawRowCase{"an empty expires_ms", 4U, ""}, RawRowCase{"a negative uses_allowed", 5U, "-1"},
                      RawRowCase{"a uses_completed of 21 digits", 6U, "123456789012345678901"},
                      RawRowCase{"an expiry before the creation time", 4U, "500"},
+                     // Created at 1000 ms, so this expiry is 48 hours and one millisecond later (CASA 1.1.2).
+                     RawRowCase{"a lifetime past 48 hours", 4U, "172801001"},
                      RawRowCase{"more uses completed than allowed", 6U, "2"},
                      RawRowCase{"a hash without the prefix", 1U, "0123456789abcdef"},
                      RawRowCase{"an empty creator", 2U, ""}, RawRowCase{"a token ID that is not hex", 0U, "zz"});

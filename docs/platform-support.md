@@ -134,7 +134,7 @@ carry a job-level `continue-on-error`; a failure there fails the run
 it runs the real binary-startup hardening scenario with the file capability the self-check needs.
 A green job proves the listener ran: this job runs the scenario alone and without
 `--allow-running-no-tests`, so a skip fails it, as does a refusal over any control the scenario does not
-allow ([ADR-0890](adr/0890-the-binary-start-up-scenario-skips-only-for-a-control-the-runner-may-lack-and-reads-the-plan-decision.md)).
+allow ([ADR-0951](adr/0951-the-binary-start-up-scenario-skips-only-for-a-control-the-runner-may-lack-and-reads-the-plan-decision.md)).
 
 All Tier 1 jobs build through the shared wrappers (`scripts/build-linux.sh`,
 `scripts/build-bsd.sh`) with `--wrap-mode=forcefallback`, so the core

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/RegistrationTokenTable.hpp"
 #include "merovingian/homeserver/MintedRegistrationToken.hpp"
 #include "merovingian/homeserver/RegistrationTokenRevocation.hpp"
 
@@ -20,8 +21,8 @@ struct HomeserverRuntime;
 // requires an activation code to expire within 48 hours. Every function here reads or writes runtime state: call it
 // with `runtime.mutex` held. None makes a network call or runs Argon2id.
 
-// The longest lifetime a token may have: 48 hours (CASA 1.1.2).
-inline constexpr auto max_registration_token_lifetime_ms = std::uint64_t{48ULL * 60ULL * 60ULL * 1000ULL};
+// The longest lifetime a token may have: 48 hours (CASA 1.1.2). The store holds every row to the same cap.
+inline constexpr auto max_registration_token_lifetime_ms = database::max_registration_token_lifetime_ms;
 // The lifetime of a token minted without one: 24 hours, CASA's recommendation.
 inline constexpr auto default_registration_token_lifetime_ms = std::uint64_t{24ULL * 60ULL * 60ULL * 1000ULL};
 // The shortest lifetime a token may have: one minute.

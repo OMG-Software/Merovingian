@@ -726,8 +726,10 @@ rows: they go to the console and the log file, never to `audit_log`.
 ## Registration token diagnostics and audit (ADR-0886)
 
 Registration tokens are minted by an administrator and kept in the database. The token file and its diagnostic
-`registration.token_file_unusable` were removed in 1.1.3. A token that is unknown, expired, used up or revoked makes
-`POST /register` answer `403 M_FORBIDDEN` ("registration token rejected"), the same for each reason.
+`registration.token_file_unusable` were removed in 1.1.3. A configuration that still names the file logs
+`registration.token_file_ignored` at CRITICAL, with the path, on every start; the file is never read (ADR-0891). A
+token that is unknown, expired, used up or revoked makes `POST /register` answer `403 M_FORBIDDEN` ("registration
+token rejected"), the same for each reason.
 
 | Event | Kind | Fields | When |
 |---|---|---|---|

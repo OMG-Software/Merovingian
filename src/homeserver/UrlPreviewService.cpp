@@ -176,9 +176,10 @@ namespace
             request.pinned_addresses = std::move(pinned);
             request.trusted_ca_pem = std::move(trusted_ca_pem);
             // ADR-0213: a preview is the one client-named destination allowed
-            // over cleartext. The request carries no credential, the response
-            // is treated as hostile either way, and the address pin and peer
-            // check apply to http exactly as to https.
+            // over cleartext. The server adds no credential, though the user's
+            // URL may carry one in its path or query (CASA exception E4,
+            // ADR-0895); the response is treated as hostile either way, and
+            // the address pin and peer check apply to http exactly as to https.
             request.allow_cleartext_http = parsed->scheme == "http";
             request.connect_timeout_seconds = std::min(budget, 5U);
             request.total_timeout_seconds = budget;

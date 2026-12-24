@@ -126,7 +126,7 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   connection refused is accepted: it would need a listener on that exact port to fail.
   The test passes `--allow-running-no-tests`: Catch2 exits 4 when every test it selects skips, and the one serial
   scenario skips wherever the server cannot start under full hardening. The skip still reaches the skip gate, and
-  `integration-shard-coverage` fails a `[serial]` filter that selects nothing (ADR-0890).
+  `integration-shard-coverage` fails a `[serial]` filter that selects nothing (ADR-0951).
 - `integration-shard-coverage`: `scripts/check-integration-shards.sh` lists what the tests above select and fails unless
   every scenario of the binary is selected exactly once. Changing the shard count, seed or filters means changing them
   in the one place `tests/meson.build` defines them; `tests/tooling/test_integration_shards.py` checks the registration.

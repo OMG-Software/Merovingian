@@ -71,7 +71,7 @@ integration suite catches backend behavior drift across supported platforms.
 The portable static (musl) build is the one exception. Alpine's `libcurl.a`
 pulls in libpsl, libidn2 and libunistring, whose static archives Alpine does
 not ship, so `scripts/build-static-linux.sh` passes `-Dstatic_curl_wrap=true`
-and builds curl from `subprojects/curl.wrap` (curl 8.23.0) instead.
+and builds curl from `subprojects/curl.wrap` (curl 8.24.0) instead.
 `subprojects/packagefiles/curl/meson.build` runs curl's own `configure` as a
 Meson external project, static only, against the host OpenSSL, with every
 optional backend it does not need turned off (`--without-libpsl`,

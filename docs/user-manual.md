@@ -469,8 +469,6 @@ Rejected cases include:
 - a TLS listener without certificate/private-key paths, or a missing/unsafe
   configured certificate or private-key file
 - open registration without a token requirement
-- the retired key `security.registration.token_file` (1.1.3, ADR-0886): remove
-  it, delete the token file and mint tokens through the admin route
 - disabled default encryption for new rooms, or disabled direct-message
   encryption requirement
 - invalid federation default policy, or deny-by-default federation without
@@ -1483,10 +1481,12 @@ registration always creates a normal user; admin accounts can only be created
 through `--bootstrap-admin`.
 
 **Upgrade from 1.1.2 or earlier.** The key `security.registration.token_file`
-is retired. While the config names it, the server refuses to start with a
-message that names the admin route. Remove the line, delete the old token file
-(for example `/etc/merovingian/registration-token`), start the server, and mint
-a new token on the admin listener. Migration 007 adds the `registration_tokens` table. The packages
+is retired. The server still starts while the config names it, but never reads
+the file, so its token registers no one, and it logs
+`registration.token_file_ignored` at `CRITICAL`, with the path, on every start
+(ADR-0891). Remove the line, delete the old token file (for example
+`/etc/merovingian/registration-token`), and mint a new token on the admin
+listener. Migration 007 adds the `registration_tokens` table. The packages
 no longer write a token file; on upgrade they print a notice if an old one is
 still there.
 
@@ -1588,7 +1588,6 @@ This is the access policy for every secret the server reads from a file (CASA
 | Master key | `security.secrets.master_key_file` | 32 to 4096 bytes | At start; when the federation worker starts; when a derived key is needed and the file changed; at each OAuth client registration |
 | TLS private key | `listeners.client.tls_private_key_file`, `listeners.federation.tls_private_key_file`, `listeners.admin.tls_private_key_file` | 64 KiB | When the listener's TLS context is built |
 | Database URI | `database.uri_file` (may be missing) | 4096 bytes, first line | At start |
-| Registration token | `security.registration.token_file` (may be missing unless registration requires a token) | 4096 bytes | At each registration that checks a token |
 | SMTP password | `server.email.password_file` | 4096 bytes | At each email sent |
 | TURN shared secret | `server.turn.shared_secret_file` | 4096 bytes, first line | At each `GET /voip/turnServer` |
 | LiveKit API secret | `server.rtc.livekit.api_secret_file` | 4096 bytes, first line | At each token, room-service call and webhook |
@@ -1903,7 +1902,7 @@ in-process fallback — requests return `503` while a crashed worker restarts.
 | `federation.worker.ipc_max_in_flight_requests` | `256` | Per-channel cap on concurrent IPC requests from each worker process to main. Requests that arrive while the channel is at the cap receive an explicit `main_overloaded` error and the worker answers the remote with a retryable `503 M_UNKNOWN`, so nothing is silently dropped. Larger values increase memory use on main; smaller values raise the chance of transient retries from legitimate traffic. **Requires restart.** |
 | `federation.worker.ipc_max_dispatch_queue_count` | `1024` | Cap on request frames from one worker waiting for main's dispatch thread. A worker that exceeds it, or the byte cap below, has its channel closed and is restarted. `0` disables the cap (not recommended). **Requires restart.** |
 | `federation.worker.ipc_max_dispatch_queue_bytes` | `134217728` (128 MiB) | Cap on the bytes of those queued frames. `0` disables the cap (not recommended). **Requires restart.** |
-| `federation.worker.apply_hardening` | `true` | Apply seccomp/capability sandboxing to workers. Keep `true` in production. |
+| `federation.worker.apply_hardening` | `true` | Apply seccomp/capability sandboxing to workers. Keep `true` in production. `false` is for a worker you have confined yourself where the platform has no worker sandbox; the server and the worker log it at CRITICAL on every start (ADR-0894). |
 | `federation.worker.binary` | (empty) | Absolute path to `merovingian-fed-worker`; empty uses the compile-time libexec path (`$libexecdir/merovingian/merovingian-fed-worker`). |
 | `federation.worker.database_uri_file` | — | **Retired in 1.0.1 (ADR-0736).** The federation worker opens no database (ADR-0733), so a configuration that still sets this key is refused at start-up with an error naming it. Remove the line; the worker's PostgreSQL role and its login can be dropped (`DROP ROLE`). |
 | `federation.worker.allow_shared_database_credentials` | — | **Retired in 1.0.1 (ADR-0736).** Refused at start-up with an error naming it, like `database_uri_file` above. Remove the line. |
@@ -2025,7 +2024,7 @@ Service API".
 | `security.media.max_pending_uploads_per_user` | `10` | Live reservations one user may hold, 1..1000. Past it `create` answers `429 M_LIMIT_EXCEEDED`. Requires a restart. |
 | `security.media.max_pending_uploads` | `10000` | Live reservations the whole server may hold, 1..1000000. Requires a restart. |
 | `security.media.pending_upload_max_wait_ms` | `20000` | The longest a download of a reserved but not yet uploaded media ID waits (never longer than the request's `timeout_ms`) before `504 M_NOT_YET_UPLOADED`, 0..60000. The wait runs on the media fetch pool, never on a main request thread, and at most `server.http.media_fetch_threads` - 1 waits run at once; past that a download answers `504` at once. Requires a restart. |
-| `security.media.url_preview_enabled` | `false` | Serve `GET /_matrix/client/v1/media/preview_url` (and the deprecated `/_matrix/media/v3/preview_url`). The server then fetches URLs your users name; every fetch and redirect is refused if it resolves to a private, loopback, link-local or reserved address or one in `security.federation.deny_ip_ranges`; `security.federation.allow_private_ip_ranges` never applies here. While `false` the endpoint answers `404 M_UNRECOGNIZED`. Requires a restart. |
+| `security.media.url_preview_enabled` | `false` | Serve `GET /_matrix/client/v1/media/preview_url` (and the deprecated `/_matrix/media/v3/preview_url`). The server then fetches URLs your users name; every fetch and redirect is refused if it resolves to a private, loopback, link-local or reserved address or one in `security.federation.deny_ip_ranges`; `security.federation.allow_private_ip_ranges` never applies here. A page or image named by an `http` URL, or reached by a redirect to one, is fetched in cleartext, so the network path can read and change it, and can read any token in the URL itself (CASA exception E4, ADR-0895). While `false` the endpoint answers `404 M_UNRECOGNIZED`. Requires a restart. |
 | `security.media.url_preview_max_page_size` | `1MiB` | Largest page a preview fetches; a larger one is not previewed. At most `64MiB`. Requires a restart. |
 | `security.media.url_preview_max_image_size` | `5MiB` | Largest `og:image` a preview fetches and stores (also capped by `max_upload_size`). The image is stored as the requesting user's media and counts against their quota. At most `64MiB`. Requires a restart. |
 | `security.media.url_preview_timeout_seconds` | `10` | Total time for one preview (page, redirects and image), 1..30. Requires a restart. |
@@ -3527,8 +3526,10 @@ client listener, as the Matrix specification places them.
 
 #### The second factor (TOTP)
 
-Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA256, six digits,
-30-second steps). It is enrolled offline with `--enrol-admin-totp`, stored sealed
+Each administrator has a TOTP secret (RFC 6238 with HMAC-SHA512, six digits,
+30-second steps). The authenticator app must support SHA-512: the enrolment URI
+says `algorithm=SHA512`, and an app that ignores it shows codes the server
+refuses. The secret is enrolled offline with `--enrol-admin-totp`, stored sealed
 under a key derived from the master key, and replaced by enrolling again with a
 new `--admin-totp-uri-file` path (delete the old file: it holds the old secret).
 Deactivating the account deletes it. An administrator who has never enrolled
@@ -3551,7 +3552,9 @@ every step-up. A code is accepted from the step before, the current step or the
 step after, and each step only once: a code already used, or an earlier one, is
 refused. Five wrong codes in 15 minutes for one account answer `429` with a
 `Retry-After` header until the window passes, even for a correct code.
-Re-enrolling ends every step-up of that administrator. Every step-up and every
+Re-enrolling ends every step-up of that administrator, and so does locking or
+suspending the account: after the lock is lifted, the administrator posts a
+fresh code. Every step-up and every
 wrong code is in the audit log (`admin.mfa_verified`, `admin.mfa_failed`), and so
 is every enrolment (`admin.totp_enrolled`).
 
@@ -3613,9 +3616,10 @@ object is refused with `400`, and a body over 1 KiB with `413`. The answer is
 the token's record (below) plus `token`: 43 characters of URL-safe base64
 from 256 random bits. The server stores only a keyed hash of it, so the token
 cannot be shown again; every answer of these routes carries
-`Cache-Control: no-store`. At most 1024 usable tokens exist at once; a mint past
-that is refused with `409` until you revoke one. Expired and used-up tokens
-are deleted when the next token is minted.
+`Cache-Control: no-store`. At most 1024 unexpired tokens exist at once, used
+up or not; a mint past that is refused with `409` until one expires or you
+revoke one. Expired tokens are deleted when the next token is minted; a
+used-up token stays, shown as not valid, until it expires (ADR-0893).
 
 `GET /_merovingian/admin/registration_tokens` answers
 `{"registration_tokens": [...]}`. Each record has `token_id` (16 hex digits,

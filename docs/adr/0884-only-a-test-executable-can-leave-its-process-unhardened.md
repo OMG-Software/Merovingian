@@ -1,6 +1,6 @@
 # Only a test executable can leave its process unhardened
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0894](0894-the-federation-worker-hardening-switch-stays-as-an-owner-agreed-exception.md) (2026-12-22)
 * Date: 2026-12-21
 
 Technical Story: gap G6 in [CASA requirements](../casa-requirements.md), against CASA v2.1.1 requirement 6.2.1

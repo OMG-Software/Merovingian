@@ -594,6 +594,22 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                         merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
                 }
+
+                AND_WHEN("the account is unlocked well inside the fifteen minutes")
+                {
+                    REQUIRE(merovingian::homeserver::set_local_user_moderation(
+                                world.started.runtime.homeserver, "@ops:example.org", "@admin:example.org", false,
+                                false, "account.unlocked", "unlocked")
+                                .ok);
+
+                    THEN("the lock ended the step-up: the same token needs a fresh code")
+                    {
+                        REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                        auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
+                        REQUIRE_FALSE(merovingian::homeserver::admin_session_is_stepped_up(
+                            world.started.runtime.homeserver, world.admin, "@admin:example.org"));
+                    }
+                }
             }
 
             AND_WHEN("the administrator's account is suspended")
@@ -611,6 +627,22 @@ SCENARIO("A correct TOTP code steps the administrator's session up", "[g3][admin
                     REQUIRE_FALSE(
                         merovingian::homeserver::authenticated_admin_user(world.started.runtime.homeserver, world.admin)
                             .has_value());
+                }
+
+                AND_WHEN("the suspension is lifted well inside the fifteen minutes")
+                {
+                    REQUIRE(merovingian::homeserver::set_local_user_moderation(
+                                world.started.runtime.homeserver, "@ops:example.org", "@admin:example.org", false,
+                                false, "account.unsuspended", "unsuspended")
+                                .ok);
+
+                    THEN("the suspension ended the step-up: the same token needs a fresh code")
+                    {
+                        REQUIRE(admin_send(world.started.runtime, "GET", audit_path, world.admin).status == 403U);
+                        auto const guard = std::lock_guard{world.started.runtime.homeserver.mutex};
+                        REQUIRE_FALSE(merovingian::homeserver::admin_session_is_stepped_up(
+                            world.started.runtime.homeserver, world.admin, "@admin:example.org"));
+                    }
                 }
             }
         }
@@ -711,7 +743,7 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
         auto world = make_world(make_config());
 
         // ADR-0887 rule 3: enrolment makes a 32-byte random secret and hands it out once, as an otpauth URI for
-        // RFC 6238 with HMAC-SHA256. The secret is stored only encrypted under the master key, so the checks
+        // RFC 6238 with HMAC-SHA512 (ADR-0890). The secret is stored only encrypted under the master key, so the checks
         // below look for it in the store's plain columns and must not find it. A failed hand-off commits nothing.
         WHEN("the operator enrols the administrator")
         {
@@ -722,7 +754,7 @@ SCENARIO("Enrolment gives an administrator a TOTP secret as an otpauth URI", "[g
                 REQUIRE(enrolled.result.ok);
                 auto const& uri = enrolled.uri;
                 REQUIRE(uri.starts_with("otpauth://totp/Merovingian%20example.org:%40admin%3Aexample.org?"));
-                REQUIRE(uri.find("algorithm=SHA256") != std::string::npos);
+                REQUIRE(uri.find("algorithm=SHA512") != std::string::npos);
                 REQUIRE(uri.find("digits=6") != std::string::npos);
                 REQUIRE(uri.find("period=30") != std::string::npos);
                 REQUIRE(uri.find("issuer=Merovingian%20example.org") != std::string::npos);

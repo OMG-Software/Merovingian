@@ -1,9 +1,9 @@
 [wrap-file]
-directory = curl-8.23.0
-source_url = https://github.com/curl/curl/releases/download/curl-8_23_0/curl-8.23.0.tar.xz
-source_fallback_url = https://curl.se/download/curl-8.23.0.tar.xz
-source_filename = curl-8.23.0.tar.xz
-source_hash = 8dadd7d2536a314f982ad05a651b713f426bf7d02cc2c76cffb9796f2218e6c5
+directory = curl-8.24.0
+source_url = https://github.com/curl/curl/releases/download/curl-8_24_0/curl-8.24.0.tar.xz
+source_fallback_url = https://curl.se/download/curl-8.24.0.tar.xz
+source_filename = curl-8.24.0.tar.xz
+source_hash = fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 patch_directory = curl
 
 [provide]

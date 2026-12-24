@@ -56,6 +56,7 @@ from __future__ import annotations
 
 import argparse
 import configparser
+import http.client
 import importlib.util
 import json
 import math
@@ -350,9 +351,11 @@ def osv_post(body: dict) -> dict:
             last_error = f"HTTP {error.code}"
             if error.code != 429 and error.code < 500:
                 raise Refused(f"OSV refused the query {json.dumps(body)}: HTTP {error.code}") from error
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as error:
-            last_error = str(error)
-        except json.JSONDecodeError as error:
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException) as error:
+            # An answer cut short (IncompleteRead) or a malformed status line is transient, like a lost connection.
+            last_error = str(error) or type(error).__name__
+        except ValueError as error:
+            # Invalid JSON, and bytes that are not UTF-8 (UnicodeDecodeError), are refused: never a traceback.
             raise Refused(f"OSV answered with invalid JSON: {error}") from error
         if attempt < ATTEMPTS:
             time.sleep(2 * attempt)

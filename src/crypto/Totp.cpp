@@ -53,11 +53,12 @@ try
         counter[index - 1U] = static_cast<unsigned char>(step & 0xFFU);
         step >>= 8U;
     }
-    auto mac = std::array<unsigned char, crypto_auth_hmacsha256_BYTES>{};
-    auto state = crypto_auth_hmacsha256_state{};
-    if (crypto_auth_hmacsha256_init(&state, secret.data(), secret.size()) != 0 ||
-        crypto_auth_hmacsha256_update(&state, counter.data(), counter.size()) != 0 ||
-        crypto_auth_hmacsha256_final(&state, mac.data()) != 0)
+    // RFC 6238 section 1.2 allows HMAC-SHA512; ADR-0890 chose it over HMAC-SHA256.
+    auto mac = std::array<unsigned char, crypto_auth_hmacsha512_BYTES>{};
+    auto state = crypto_auth_hmacsha512_state{};
+    if (crypto_auth_hmacsha512_init(&state, secret.data(), secret.size()) != 0 ||
+        crypto_auth_hmacsha512_update(&state, counter.data(), counter.size()) != 0 ||
+        crypto_auth_hmacsha512_final(&state, mac.data()) != 0)
     {
         sodium_memzero(&state, sizeof(state));
         return std::nullopt;

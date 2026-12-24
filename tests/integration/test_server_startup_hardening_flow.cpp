@@ -20,7 +20,7 @@
 // a runner or build may lack. A refusal over a control the server applies to
 // itself fails, and so does a hardening plan decision that is not accepted with
 // no reason, such as one left off for a test executable (CASA 6.2.1, ADR-0884,
-// ADR-0890).
+// ADR-0951).
 //
 // It also proves the listener actually serves: once "Listeners active" is
 // logged, it issues a real HTTP GET over a real TCP socket against the
@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -154,12 +155,38 @@ struct TempDir final
     return ntohs(addr.sin_port);
 }
 
+// Three probed ports that all differ, or a zero where a probe failed or no distinct port came in a bounded number of
+// draws.
+[[nodiscard]] auto probe_distinct_free_ports() -> std::array<std::uint16_t, 3>
+{
+    constexpr auto max_draws = 32;
+    auto ports = std::array<std::uint16_t, 3>{};
+    for (auto index = std::size_t{0U}; index < ports.size(); ++index)
+    {
+        for (auto draw = 0; draw < max_draws && ports[index] == 0; ++draw)
+        {
+            auto const port = probe_free_port();
+            if (port == 0)
+            {
+                break;
+            }
+            auto const taken = std::next(ports.begin(), static_cast<std::ptrdiff_t>(index));
+            if (std::find(ports.begin(), taken, port) == taken)
+            {
+                ports[index] = port;
+            }
+        }
+    }
+    return ports;
+}
+
 // Write a minimal no-TLS SQLite config that the server can start with.
 // SQLite auto-migrates on first open so no separate db-migrate step is needed.
 // A master key file is generated so the federation worker IPC channel can be
 // mutually authenticated (issue #318); the worker fails closed without it.
 auto write_minimal_config(std::filesystem::path const& config_path, std::filesystem::path const& db_path,
-                          std::string_view worker_binary, std::uint16_t client_port, std::uint16_t fed_port) -> void
+                          std::string_view worker_binary, std::uint16_t client_port, std::uint16_t fed_port,
+                          std::uint16_t admin_port) -> void
 {
     auto const master_key_path = merovingian::tests::master_key_file();
     {
@@ -170,6 +197,9 @@ auto write_minimal_config(std::filesystem::path const& config_path, std::filesys
           << "listeners.client.tls=false\n"
           << "listeners.federation.bind=127.0.0.1:" << fed_port << "\n"
           << "listeners.federation.tls=false\n"
+          // The admin listener is on by default at 127.0.0.1:8010; a free port keeps this test from failing when
+          // anything else on the machine holds 8010 (ADR-0887).
+          << "listeners.admin.bind=127.0.0.1:" << admin_port << "\n"
           << "database.backend=sqlite\n"
           << "database.sqlite_path=" << db_path.string() << "\n"
           << "security.secrets.master_key_file=" << master_key_path << "\n"
@@ -709,12 +739,17 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
         auto const db_path = tmp.path / "test.db";
         auto const config_path = tmp.path / "test.conf";
 
-        auto const client_port = probe_free_port();
-        auto const fed_port = probe_free_port();
+        // Each probe closes its socket, so a later probe can return a port an earlier one gave: draw until all
+        // three differ, as the config refuses two listeners on one address.
+        auto const [client_port, fed_port, admin_port] = probe_distinct_free_ports();
         REQUIRE(client_port != 0);
         REQUIRE(fed_port != 0);
+        REQUIRE(admin_port != 0);
+        REQUIRE(client_port != fed_port);
+        REQUIRE(client_port != admin_port);
+        REQUIRE(fed_port != admin_port);
 
-        write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port);
+        write_minimal_config(config_path, db_path, federation_worker_binary(), client_port, fed_port, admin_port);
 
         // Set the old opt-out in the child environment: the server must still
         // apply full seccomp + capability drop + no-new-privs (ADR-0884).

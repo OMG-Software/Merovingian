@@ -4,7 +4,7 @@ shell = find_program('sh')
   wrapped_runtime_env = environment()
   wrapped_runtime_env.prepend(
     'LD_LIBRARY_PATH',
-    meson.project_build_root() / 'subprojects' / 'curl-8.23.0' / 'dist' / 'usr' / 'local' / get_option('libdir'),
+    meson.project_build_root() / 'subprojects' / 'curl-8.24.0' / 'dist' / 'usr' / 'local' / get_option('libdir'),
     separator: ':',
   )
   add_test_setup('wrappedruntime', env: wrapped_runtime_env, is_default: true)
@@ -1190,7 +1190,7 @@ shell = find_program('sh')
   # Its one scenario skips wherever the server cannot start under full hardening (root, a debug or sanitizer build,
   # no CAP_SETPCAP), and Catch2 exits 4 when every test it selects skips. --allow-running-no-tests keeps that from
   # failing the suite; the skip still reaches the skip gate's report (ADR-0546), and integration-shard-coverage
-  # still fails a [serial] filter that selects nothing (ADR-0890).
+  # still fails a [serial] filter that selects nothing (ADR-0951).
   test(
     'integration-tests-serial',
     integration_tests,

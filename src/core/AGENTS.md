@@ -7,7 +7,7 @@ Low-level utilities used across all other modules. No module-specific logic live
 | File | Responsibility |
 |---|---|
 | `FileDescriptor.cpp` | RAII wrapper for OS file descriptors; closes on destruction, not moveable after close |
-| `SecretBuffer.cpp` | Zeroing buffer for sensitive data (tokens, keys); calls `sodium_memzero` on destruction |
+| `SecretBuffer.cpp` | Zeroing buffer for sensitive data (tokens, keys); calls `sodium_memzero` on destruction. Also `secure_zero`, for a byte span or a `std::string`: the one wipe for secrets outside `SecretBuffer` (ADR-0513) |
 | `QueryParams.cpp` | Percent-decode and parse `?key=value&...` query strings from request URIs |
 | `PortableSemaphore.cpp` | `PortableSemaphore` (counting semaphore; NetBSD's libc++ has no `std::counting_semaphore`) and `SemaphorePermit`, the RAII owner of one acquired slot |
 | `FoldedSubstringMatcher.cpp` | `FoldedSubstringMatcher`: ASCII-case-insensitive substring search in time linear in the text (KMP over folded bytes) with a `steps()` count, and `max_search_term_bytes`, the one cap on a client search term (ADR-0330). Use it for any search of a client's term in text a client chose; never `std::search` or `find` there |
