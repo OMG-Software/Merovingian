@@ -82,9 +82,11 @@ Chosen option: the first.
 
   1. what the join depends on: the events the join event names in `auth_events`, the state's create event, power levels, join
      rules and the user's own membership, and everything these name through `auth_events`. That is what
-     `authorize_send_join_answer` refuses the join for, and the rules the room would otherwise be stored without;
-  2. the room's settings: other state with an empty state key, such as encryption and the server ACL. They are not in the first
-     turn, because the join is not refused for want of one;
+     `authorize_send_join_answer` refuses the join for, and the rules the room would otherwise be stored without. Also the
+     encryption, the server ACL and the history visibility, for want of which the join is refused as well
+     ([ADR-0942](0942-a-join-is-refused-when-a-setting-that-protects-the-room-cannot-be-verified.md)), and what these name;
+  2. the room's settings: other state with an empty state key, such as the name and the topic. They are not in the first turn,
+     because the join is not refused for want of one;
   3. what the settings name through `auth_events`. A setting counts only if these do: its sender's join, or the invite behind that;
   4. other state that is not a member event. Any member may be allowed to set it, such as a call membership, so it may not
      delay the settings;
@@ -113,8 +115,8 @@ client, half of the request threads for all of them), which a shorter deadline w
 * A room with more slow key servers than the time allows is joined without the state events of the servers not reached. A member
   left out is not joined to the room as far as this server knows: the member's later events fail the auth rules here
   ("sender is not joined") until the membership is received again, and the member is missing from the member list, the
-  device-list tracking and the servers this server sends its events to. A setting left out, such as the encryption or the server
-  ACL, is missing without a sign to the user (CASA gap G11).
+  device-list tracking and the servers this server sends its events to. A setting left out, such as the topic, is missing without
+  a sign to the user; for want of one that protects the room the join is refused (ADR-0942).
 * Slow servers in the part the join depends on can still make a room impossible to join. A resident can put them there, and it
   could refuse the join as well. An ordinary member can too, for the users that member invites: an invite brings the member's
   own join, the invite behind that, and so on. A chain whose keys take longer than the deadline makes the join fail with 502,

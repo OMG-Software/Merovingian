@@ -13,7 +13,7 @@ enum class JoinKeyTurn : std::uint8_t
 {
     // Without these the join is refused, or the room is stored with rules it does not have.
     needed_by_the_join,
-    // State with an empty state key: encryption, server ACL, history visibility and the like.
+    // Other state with an empty state key: name, topic, aliases and the like.
     room_settings,
     // What a setting names through `auth_events`. It counts only if these do.
     behind_room_settings,

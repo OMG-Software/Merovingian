@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <map>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace
@@ -116,6 +118,59 @@ SCENARIO("A join depends on what its event names, on the room's rules and on all
     }
 }
 
+// ADR-0942. A join is refused for want of these, so their keys may not wait behind those of any other setting.
+SCENARIO("A join depends on the settings that protect the room", "[join][send_join][adr-0942][security]")
+{
+    GIVEN("a room with each of them and a name, set by a moderator of another server")
+    {
+        auto const moderator = std::string{"@mod:b.example"};
+        auto const create = state_event("m.room.create", "", creator, {});
+        auto const joined = state_event("m.room.member", moderator, moderator, {id_of(create)}, 2);
+        auto const set = [&](std::string const& type, std::string const& state_key = "") {
+            return state_event(type, state_key, moderator, {id_of(create), id_of(joined)}, 3);
+        };
+        auto const join = state_event("m.room.member", joiner, joiner, {id_of(create)}, 9);
+        auto const state = Array{set("m.room.name"),
+                                 joined,
+                                 set("m.room.server_acl"),
+                                 set("m.room.encryption", "other"),
+                                 set("m.room.encryption"),
+                                 set("m.room.history_visibility"),
+                                 create};
+
+        THEN("they and the moderator's membership are needed, and the name is not")
+        {
+            CHECK(needed_by_join(state, {}, join) == std::vector<bool>{false, true, true, false, true, true, true});
+        }
+
+        THEN("they are listed with the moderator's server, and one under another state key is none of them")
+        {
+            CHECK(merovingian::homeserver::protecting_settings(state) == std::map<std::string, std::string>{
+                                                                             {"m.room.encryption",         "b.example"},
+                                                                             {"m.room.history_visibility", "b.example"},
+                                                                             {"m.room.server_acl",         "b.example"}
+            });
+        }
+    }
+
+    GIVEN("settings whose sender cannot be read, and values that are no events")
+    {
+        auto const parsed = merovingian::canonicaljson::parse_lossless(
+            R"([1,{},{"type":"m.room.encryption"},{"type":"m.room.server_acl","state_key":""},)"
+            R"({"type":"m.room.encryption","state_key":"","sender":"nobody"}])");
+        REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
+
+        THEN("a setting is listed without a server, and the rest is ignored")
+        {
+            CHECK(merovingian::homeserver::protecting_settings(std::get<Array>(parsed.value.storage())) ==
+                  std::map<std::string, std::string>{
+                      {"m.room.encryption", ""},
+                      {"m.room.server_acl", ""}
+            });
+        }
+    }
+}
+
 SCENARIO("The dependencies of a join are found in any answer", "[join][send_join][m12][adr-0927][security]")
 {
     GIVEN("a join event, and values that are no events")
@@ -191,8 +246,8 @@ SCENARIO("Keys are asked for in the order join, room settings, other state, memb
         auto const invite = state_event("m.room.member", "@s:b.example", "@i:c.example", {id_of(inviter)}, 3);
         auto const setter = state_event("m.room.member", "@s:b.example", "@s:b.example", {id_of(invite)}, 4);
         auto const name = state_event("m.room.name", "", creator, {id_of(create)}, 5);
-        auto const encryption = state_event("m.room.encryption", "", "@s:b.example",
-                                            {id_of(create), id_of(setter), id_of(name), "$not-here"}, 5);
+        auto const avatar = state_event("m.room.avatar", "", "@s:b.example",
+                                        {id_of(create), id_of(setter), id_of(name), "$not-here"}, 5);
         auto const call = state_event("org.matrix.msc3401.call.member", "@m:d.example", "@m:d.example", {}, 6);
         auto const member = state_event("m.room.member", "@m:d.example", "@m:d.example", {id_of(create)}, 7);
         // A member event with an empty state key is no setting.
@@ -203,9 +258,8 @@ SCENARIO("Keys are asked for in the order join, room settings, other state, memb
         THEN("a setting comes before what it names, and that before the rest, wherever the copies are")
         {
             using enum JoinKeyTurn;
-            CHECK(send_join_key_turns({member, odd_member, call, setter, encryption, create, name},
-                                      {old_setting, invite, inviter, setter, encryption, create, name}, join,
-                                      policy()) ==
+            CHECK(send_join_key_turns({member, odd_member, call, setter, avatar, create, name},
+                                      {old_setting, invite, inviter, setter, avatar, create, name}, join, policy()) ==
                   std::vector{members_and_history, members_and_history, other_state, behind_room_settings,
                               room_settings, needed_by_the_join, room_settings, members_and_history,
                               behind_room_settings, behind_room_settings, behind_room_settings, members_and_history,
@@ -216,7 +270,7 @@ SCENARIO("Keys are asked for in the order join, room settings, other state, memb
         {
             auto const by_setter = state_event("m.room.member", joiner, joiner, {id_of(setter)}, 10);
             using enum JoinKeyTurn;
-            CHECK(send_join_key_turns({encryption, setter, create}, {inviter, invite}, by_setter, policy()) ==
+            CHECK(send_join_key_turns({avatar, setter, create}, {inviter, invite}, by_setter, policy()) ==
                   std::vector{room_settings, needed_by_the_join, needed_by_the_join, needed_by_the_join,
                               needed_by_the_join});
         }

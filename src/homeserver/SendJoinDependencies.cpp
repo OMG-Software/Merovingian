@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <functional>
+#include <map>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -58,6 +59,14 @@ namespace
         }
     }
 
+    [[nodiscard]] auto is_protecting_setting(canonicaljson::Value const& event) noexcept -> bool
+    {
+        auto const* type = string_of(event, "type");
+        auto const* state_key = string_of(event, "state_key");
+        return type != nullptr && state_key != nullptr && state_key->empty() &&
+               (*type == "m.room.encryption" || *type == "m.room.server_acl" || *type == "m.room.history_visibility");
+    }
+
     // The state that decides who may do what in the room, and the joining user's own membership.
     [[nodiscard]] auto is_room_rule_or_own_membership(canonicaljson::Value const& event,
                                                       std::string_view user_id) noexcept -> bool
@@ -95,6 +104,23 @@ namespace
     };
 
 } // namespace
+
+auto protecting_settings(canonicaljson::Array const& state) -> std::map<std::string, std::string>
+{
+    auto settings = std::map<std::string, std::string>{};
+    for (auto const& event : state)
+    {
+        if (!is_protecting_setting(event))
+        {
+            continue;
+        }
+        auto const* sender = string_of(event, "sender");
+        auto const colon = sender != nullptr ? sender->find(':') : std::string::npos;
+        settings.try_emplace(*string_of(event, "type"),
+                             colon != std::string::npos ? sender->substr(colon + 1U) : std::string{});
+    }
+    return settings;
+}
 
 auto send_join_key_turns(canonicaljson::Array const& state, canonicaljson::Array const& auth_chain,
                          canonicaljson::Value const& join_event, rooms::RoomVersionPolicy const& policy)
@@ -151,8 +177,9 @@ auto send_join_key_turns(canonicaljson::Array const& state, canonicaljson::Array
     for (auto const& entry : index)
     {
         if (entry.position < state.size() &&
-            is_room_rule_or_own_membership(event_at(entry.position),
-                                           user_id != nullptr ? std::string_view{*user_id} : std::string_view{}))
+            (is_protecting_setting(event_at(entry.position)) ||
+             is_room_rule_or_own_membership(event_at(entry.position),
+                                            user_id != nullptr ? std::string_view{*user_id} : std::string_view{})))
         {
             needed.push_back(entry.id);
         }

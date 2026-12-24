@@ -4860,14 +4860,14 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
                     merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
             }
 
-            THEN("the keys come in the order join, settings, what these name, other state, members")
+            THEN("the keys of the join and of the settings that protect the room come before other state and members")
             {
                 CAPTURE(result.reason);
                 CHECK(result.ok);
                 REQUIRE(asked.size() > 4U);
                 CHECK(asked.size() < 4U + slow_servers);
                 CHECK(std::vector(asked.begin(), asked.begin() + 5) ==
-                      std::vector<std::string>{std::string{resident_server}, settings_server, authorising_server,
+                      std::vector<std::string>{settings_server, std::string{resident_server}, authorising_server,
                                                call_server, "slow0.example.org"});
                 CHECK(std::ranges::count(asked, std::string{"malformed.example.org"}) == 0);
             }
@@ -4881,6 +4881,134 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
                 CHECK(
                     merovingian::database::find_current_state_event_id(store, resident.room_id, "m.room.server_acl", "")
                         .has_value());
+            }
+        }
+    }
+}
+
+// ADR-0942. The join was answered 200 and the room stored without the setting: apps took it for an unencrypted one and
+// sent plain text, and a server that the ACL denies was accepted.
+SCENARIO("A join is refused while a setting that protects the room cannot be verified",
+         "[homeserver][federation][join][adr-0942][integration][security]")
+{
+    GIVEN("a room with a setting by an admin of another server")
+    {
+        auto const [type, content] = GENERATE(table<std::string, std::string>({
+            {"m.room.encryption",         R"({"algorithm":"m.megolm.v1.aes-sha2"})"       },
+            {"m.room.server_acl",         R"({"allow":["*"],"deny":["evil.example.org"]})"},
+            {"m.room.history_visibility", R"({"history_visibility":"joined"})"            },
+            {"m.room.topic",              R"({"topic":"x"})"                              },
+        }));
+        auto const protects = type != "m.room.topic";
+        auto const settings_server = std::string{"second.example.org"};
+        auto const admin = "@admin:" + settings_server;
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        auto const policy = *merovingian::rooms::find_room_version_policy("10");
+        auto resident = BoundedJoinResident{fixture, resident_server, "protected"};
+        resident.chain =
+            resident_room_chain(resident.room_id, std::string{"@creator:"} + resident_server, policy, admin);
+        auto const event = [&](std::string const& event_type, std::string const& state_key, std::string const& auth,
+                               std::string const& event_content) {
+            return sign_test_event(R"({"type":")" + event_type + R"(","state_key":")" + state_key + R"(","room_id":")" +
+                                       resident.room_id + R"(","sender":")" + admin +
+                                       R"(","depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[)" + auth +
+                                       R"(],"content":)" + event_content + "}",
+                                   policy, settings_server, resident_key_id, resident_key_seed);
+        };
+        auto const admin_join = event("m.room.member", admin, resident.chain.member_auth(), R"({"membership":"join"})");
+        // Without the admin's join among its auth_events the setting is signed but not allowed.
+        auto const setting = [&](bool allowed) {
+            return event(type, "",
+                         "\"" + resident.chain.create_id + "\",\"" + resident.chain.power_levels_id + "\"" +
+                             (allowed ? ",\"" + reference_event_id(admin_join, policy) + "\"" : std::string{}),
+                         content);
+        };
+        auto const answer_with = [&](merovingian::canonicaljson::Value const& set) {
+            auto state = resident.chain.events();
+            state.push_back(admin_join);
+            state.push_back(set);
+            resident.send_join_response = json_http_response(
+                "200 OK", R"({"state":)" + canonicaljson_array_to_string(state) + R"(,"auth_chain":[]})");
+        };
+        resident.make_join_response = json_http_response(
+            "200 OK",
+            R"({"room_version":"10","event":)" +
+                naming_auth_events(R"({"type":"m.room.member","state_key":")" + fixture.alice + R"(","room_id":")" +
+                                       resident.room_id + R"(","sender":")" + fixture.alice +
+                                       R"(","depth":6,"origin_server_ts":1000,"prev_events":[],)"
+                                       R"("auth_events":[],"content":{"membership":"join"}})",
+                                   resident.chain.member_auth()) +
+                "}");
+        auto settings_key_known = false;
+        runtime.federation.remote_key_resolver =
+            [&](std::string_view server_name,
+                std::string_view) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            if (server_name == settings_server && !settings_key_known)
+            {
+                return std::nullopt;
+            }
+            auto remote = resident_remote_runtime();
+            remote.server_name = std::string{server_name};
+            remote.signing_key.server_name = remote.server_name;
+            remote.discovery.server_name = remote.server_name;
+            return remote;
+        };
+        auto const join = [&] {
+            auto server = merovingian::tests::JoiningThreads{};
+            server.emplace_back([&] {
+                resident.serve();
+            });
+            return merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+        };
+        auto const& store = runtime.database.persistent_store;
+        auto const stored = [&](std::string_view event_type, std::string_view state_key) {
+            return merovingian::database::find_current_state_event_id(store, resident.room_id, event_type, state_key)
+                .has_value();
+        };
+
+        WHEN("the admin's server gives no key")
+        {
+            answer_with(setting(true));
+            auto const result = join();
+
+            THEN("the join is refused exactly if the setting protects the room, and then nothing is stored")
+            {
+                CAPTURE(type, result.reason);
+                CHECK(result.ok != protects);
+                CHECK(result.status == (protects ? 502U : 200U));
+                CHECK((result.reason.find(type) != std::string::npos) == protects);
+                CHECK(stored("m.room.create", "") != protects);
+                CHECK_FALSE(stored(type, ""));
+            }
+
+            AND_WHEN("the client tries again when it does")
+            {
+                settings_key_known = true;
+                runtime.federation.key_resolution_failures.clear();
+                auto const second = protects ? join() : result;
+
+                THEN("the join succeeds, and a setting that protects the room is there")
+                {
+                    CAPTURE(type, second.reason);
+                    CHECK(second.ok);
+                    CHECK(stored(type, "") == protects);
+                    CHECK(stored("m.room.member", fixture.alice));
+                }
+            }
+        }
+
+        WHEN("the setting is signed, but the room's rules do not allow it")
+        {
+            settings_key_known = true;
+            answer_with(setting(false));
+            auto const result = join();
+
+            THEN("the join is refused exactly if the setting protects the room")
+            {
+                CAPTURE(type, result.reason);
+                CHECK(result.ok != protects);
+                CHECK_FALSE(stored(type, ""));
             }
         }
     }

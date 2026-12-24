@@ -2205,14 +2205,17 @@ until the refresh).
   10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
   new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
   another check, and is not decided.
-- **A join can lose a setting of the room (CASA gap G11):** an event of a `send_join` answer is dropped when its sender's
-  server gives no signing key, and the join goes on unless it depends on that event (ADR-0927). The server ACL, the
-  encryption and the history visibility of a room are lost in this way when the server of the member who set them is
-  down or gone; no attack is needed. The join is answered `200`. This server then accepts servers that the ACL denies,
-  and clients take the room for an unencrypted one and send plain text. The log has one warning for each lost event and
-  does not name the room or the setting. **Residual risk (open):** leaving and joining again repairs it once that server
-  is back, and so does setting the state again from another server. If the state comes back in another way, an
-  incremental `/sync` may not deliver it; a full one does. How to close the gap is not decided.
+- **A join keeps the room's protection or is refused (ADR-0942):** an event of a `send_join` answer is dropped when its
+  signature cannot be checked, for example because its sender's server is down, and with it what rests on that event. When
+  the room's encryption, its server ACL or its history visibility is among these, the join is refused with 502 and nothing
+  of the answer is stored. Earlier releases
+  answered 200 and stored the room without the setting: clients sent plain text, and servers that the ACL denies were
+  accepted. The keys of these settings are asked for with those the join depends on, so other settings cannot use up
+  their time. **Residual risk:** a resident that lies can leave such a setting out of its answer; a room joined by an
+  earlier release stays without it until its user leaves and joins again; while a server that the setting rests on is
+  down, the room cannot be joined from here. That can be the server of a member of power 0 who once invited the member who
+  made the setting, so such a member can keep this server's users from joining by taking it down; and other servers show the refused user as joined until the user
+  joins or is removed.
 - **First mention (ADR-0919):** an event fetched because another event names it is an outlier, and is judged when the
   server of its sender delivers it. No other server can have it judged.
 - **Residual risk, unchanged by phase C:** the membership-acceptor path
@@ -2478,12 +2481,13 @@ membership. No whole-finding or release acceptance is claimed. See proposed
     of the request threads, at least one, and one for each account. The caps of the three budgets a slow peer can fill
     (client outbound, leave reserve, policy server) add up to seven eighths of the request threads; with fewer than
     seven threads they add up to all of them.
-  - ADR-0927, ADR-0929: the keys a join depends on are asked for first, then those of the room's settings, and the
-    whole exchange ends at one deadline. PDUs that arrive during the join share one `backfill.timeout`; what is left is
+  - ADR-0927, ADR-0929: the keys a join depends on are asked for first, then those of the room's other settings, and
+    the whole exchange ends at one deadline. PDUs that arrive during the join share one `backfill.timeout`; what is left is
     retained for the retry job. Slow servers in the part a join depends on can use up its time, and the join is then
     refused. The resident chooses that part, and could as well refuse; a member can do the same to the users that member
     invites, while the room stays open to everyone else. A user who may set state with an empty state key can delay
-    other settings.
+    other settings, but not the encryption, the server ACL and the history visibility (ADR-0942). A user who may make
+    one of these three, or who invited such a user, can stop joins from here with a server that gives no key.
 - **Residual risk:** an attacker holding every slot of the global cap (half the pool) costs the
   pool that half for up to 10 s for a directory lookup, 30 s for media and about 7 minutes for a remote join at a time.
   With the default numbers that needs several accounts and several addresses; while it lasts, other clients' remote
