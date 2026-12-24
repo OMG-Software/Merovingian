@@ -58,4 +58,4 @@ Chosen option: "search the text, and remember what an email is about".
 ## Links
 
 * Refines [ADR-0904](0904-the-unread-reads-of-one-request-share-one-byte-budget.md) and
-  [ADR-0219](0219-email-pushers-send-a-delayed-throttled-digest-without-message-content.md)
+  [ADR-0219](0219-email-pushers-mail-only-the-accounts-own-addresses-an-unread-count-in-a-delayed-digest.md)
