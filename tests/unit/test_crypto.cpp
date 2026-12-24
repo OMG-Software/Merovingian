@@ -1910,6 +1910,46 @@ SCENARIO("secure_zero erases a buffer in place", "[core][secret_buffer][security
     }
 }
 
+SCENARIO("secure_zero erases a string's characters in place and keeps its size", "[core][secret_buffer][security]")
+{
+    GIVEN("a string holding a recognisable secret")
+    {
+        auto secret = std::string{"otpauth-secret-material"};
+        auto const size = secret.size();
+        auto const* const data = secret.data();
+
+        WHEN("it is erased through the std::string overload")
+        {
+            merovingian::core::secure_zero(secret);
+
+            THEN("every character is zero, in the same buffer, and the size is unchanged")
+            {
+                REQUIRE(secret.size() == size);
+                REQUIRE(secret.data() == data);
+                REQUIRE(std::ranges::all_of(secret, [](char c) {
+                    return c == '\0';
+                }));
+                REQUIRE(secret.find("otpauth") == std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("an empty string")
+    {
+        auto empty = std::string{};
+
+        WHEN("it is erased")
+        {
+            merovingian::core::secure_zero(empty);
+
+            THEN("the call is a no-op")
+            {
+                REQUIRE(empty.empty());
+            }
+        }
+    }
+}
+
 SCENARIO("The signing-secret box key is unavailable when no master key path is configured",
          "[crypto][master_key][security]")
 {

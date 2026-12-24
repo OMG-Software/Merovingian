@@ -3,37 +3,18 @@
 
 #include "merovingian/database/AdminTotpRowText.hpp"
 
+#include "merovingian/database/StrictDecimal.hpp"
+
 #include <cstdint>
-#include <limits>
+#include <optional>
+#include <span>
+#include <string>
 #include <string_view>
 
 namespace merovingian::database
 {
 namespace
 {
-
-    [[nodiscard]] auto strict_u64(std::string_view text) noexcept -> std::optional<std::uint64_t>
-    {
-        if (text.empty())
-        {
-            return std::nullopt;
-        }
-        auto value = std::uint64_t{0U};
-        for (auto const character : text)
-        {
-            if (character < '0' || character > '9')
-            {
-                return std::nullopt;
-            }
-            auto const digit = static_cast<std::uint64_t>(character - '0');
-            if (value > (std::numeric_limits<std::uint64_t>::max() - digit) / 10U)
-            {
-                return std::nullopt;
-            }
-            value = (value * 10U) + digit;
-        }
-        return value;
-    }
 
     [[nodiscard]] auto field_is_storable(std::string_view text) noexcept -> bool
     {
@@ -48,8 +29,8 @@ auto parse_admin_totp_row(std::span<std::string const> columns) -> std::optional
     {
         return std::nullopt;
     }
-    auto const last_used_step = strict_u64(columns[2]);
-    auto const enrolled_at_ms = strict_u64(columns[3]);
+    auto const last_used_step = parse_strict_u64(columns[2]);
+    auto const enrolled_at_ms = parse_strict_u64(columns[3]);
     if (!last_used_step.has_value() || !enrolled_at_ms.has_value())
     {
         return std::nullopt;

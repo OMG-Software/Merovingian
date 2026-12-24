@@ -476,7 +476,7 @@ auto operator_registration_token_mint(HomeserverRuntime& runtime, std::string_vi
     case database::RegistrationTokenStoreOutcome::stored:
         break;
     case database::RegistrationTokenStoreOutcome::full:
-        return text_reply(409U, "too many usable registration tokens: revoke one first");
+        return text_reply(409U, "too many unexpired registration tokens, used-up ones included: revoke one first");
     case database::RegistrationTokenStoreOutcome::refused:
     case database::RegistrationTokenStoreOutcome::failed:
         return text_reply(500U, "the registration token could not be stored");

@@ -2571,8 +2571,9 @@ not a check (ADR-0881).
   is counted in the database before the account is created, so concurrent registrations cannot overspend a token, and
   the token is judged again under the lock just before the account commits, so a revoke or the expiry during the
   password hash wins. The
-  database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is a
-  startup error and the packages write no token.
+  database keeps only a keyed hash; minting and revoking are audited in the same transaction. The token file key is
+  ignored and its file never read, so the old token registers no one; the key is logged at CRITICAL on every start
+  (ADR-0891), and the packages write no token.
 - **Residual risk:** an administrator who holds a live second-factor step-up on the admin listener can mint tokens
   (ADR-0887). A token is a bearer secret for its lifetime: send it over a private channel and use a use limit.
 

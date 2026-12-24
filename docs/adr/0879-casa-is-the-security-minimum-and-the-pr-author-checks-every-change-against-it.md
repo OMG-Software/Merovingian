@@ -1,6 +1,6 @@
 # CASA is the security minimum, and the PR author checks every change against it
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0892](0892-a-requirement-met-but-for-one-owner-agreed-case-has-the-status-exception.md) (2026-12-22)
 * Date: 2026-12-21
 
 Technical Story: the owner asked that all work on the project meet or exceed the App Defense Alliance's CASA
