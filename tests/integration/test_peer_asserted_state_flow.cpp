@@ -36,6 +36,7 @@
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/PduRecoveryLedger.hpp"
 #include "merovingian/homeserver/PublishedStreamOrdering.hpp"
 #include "merovingian/homeserver/StateBeforeResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
@@ -385,6 +386,12 @@ public:
         return m_acceptor.bound_port();
     }
 
+    // Connections that ended without a whole request, since the start.
+    [[nodiscard]] auto broken_connections() const -> int
+    {
+        return m_broken;
+    }
+
 private:
     auto serve(homeserver::TlsServerContext& tls, int descriptor) -> void
     {
@@ -392,6 +399,7 @@ private:
         auto accepted = homeserver::accept_tls_connection(tls, descriptor, 3000);
         if (!accepted.connection.has_value())
         {
+            ++m_broken;
             return;
         }
         auto buffer = std::array<char, 16384>{};
@@ -402,6 +410,7 @@ private:
             auto const count = accepted.connection->read(buffer.data(), buffer.size());
             if (count <= 0)
             {
+                ++m_broken;
                 return;
             }
             request.append(buffer.data(), static_cast<std::size_t>(count));
@@ -418,6 +427,7 @@ private:
     net::TcpAcceptor m_acceptor{};
     std::function<std::string(std::string const&)> m_answer;
     std::atomic<bool> m_stopped{false};
+    std::atomic<int> m_broken{0};
     std::thread m_thread{};
 };
 
@@ -694,11 +704,22 @@ public:
         }
     }
 
-    // `origin` sends the event in a transaction. The status it then has here, or "not stored".
+    // `origin` sends the event in a transaction. The status it then has here, or "not stored"; then the next failed
+    // assertion tells what this server did to place it.
     auto send(std::string const& origin, RoomEvent const& event) -> std::string
     {
+        auto const started = std::chrono::steady_clock::now();
+        {
+            auto const lock = std::scoped_lock{m_history_mutex};
+            m_asked.clear();
+        }
         send_json(origin, event.json);
-        return status(event.id);
+        auto result = status(event.id);
+        if (result == "not stored")
+        {
+            UNSCOPED_INFO(recovery_report(origin, started));
+        }
+        return result;
     }
 
     // `origin` sends PDUs, comma-separated, in one transaction.
@@ -930,6 +951,30 @@ public:
     }
 
 private:
+    // What the peers were asked since `started`, and what this server thinks of `origin` as a source of history.
+    [[nodiscard]] auto recovery_report(std::string const& origin,
+                                       std::chrono::steady_clock::time_point started) -> std::string
+    {
+        auto const since = [started](std::chrono::steady_clock::time_point when) {
+            return std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(when - started).count());
+        };
+        auto const now = std::chrono::steady_clock::now();
+        auto const known = homeserver::PduRecoveryLedger::process().view(origin, now);
+        auto report = "not stored after " + since(now) + " ms; the last recovery of " + origin + " " +
+                      (!known.last_ended.has_value() ? std::string{"never ended"}
+                                                     : "ended at " + since(*known.last_ended) + " ms, " +
+                                                           (known.answered ? "in time" : "out of time")) +
+                      (known.busy ? ", and one runs" : "") +
+                      "; connections without a request: " + std::to_string(m_honest_peer->broken_connections()) +
+                      " honest, " + std::to_string(m_hostile_peer->broken_connections()) + " hostile; asked:";
+        auto const lock = std::scoped_lock{m_history_mutex};
+        for (auto const& [when, line] : m_asked)
+        {
+            report.append("\n  ").append(since(when)).append(" ms ").append(line);
+        }
+        return report;
+    }
+
     struct FalseList final
     {
         std::vector<std::string> event_ids{};
@@ -1072,6 +1117,7 @@ private:
             return tests::tls_mock::json_http_response("404 Not Found", R"({"errcode":"M_NOT_FOUND"})");
         };
         auto const line = request.substr(0U, request.find(" HTTP/"));
+        m_asked.emplace_back(std::chrono::steady_clock::now(), (from_hostile ? "hostile: " : "honest: ") + line);
         if (line.starts_with("POST /_matrix/federation/v1/get_missing_events/"))
         {
             return ok(from_hostile && !m_lies.empty()
@@ -1125,6 +1171,8 @@ private:
     std::recursive_mutex m_history_mutex{};
     RoomHistory m_history{};
     std::map<std::string, FalseList> m_lies{};
+    // The requests the peers read since the last send(), for its report.
+    std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>> m_asked{};
     std::unique_ptr<PeerEndpoint> m_honest_peer{};
     std::unique_ptr<PeerEndpoint> m_hostile_peer{};
     std::unique_ptr<homeserver::ClientServerStartResult> m_server{};
@@ -2805,7 +2853,7 @@ SCENARIO("A server that was away for a day gets the room's news by a list", "[pd
         WHEN("the first event it gets is a message of the member who joined meanwhile")
         {
             auto const news = fixture.compose(zoe(), "m.room.message", std::nullopt, message("news"), fixture.tips());
-            auto const result = fixture.send(honest(), news);
+            REQUIRE(fixture.send(honest(), news) == "accepted");
             if (GENERATE(false, true))
             {
                 fixture.restart();
@@ -2813,7 +2861,6 @@ SCENARIO("A server that was away for a day gets the room's news by a list", "[pd
 
             THEN("it has every change, and what follows is judged on them")
             {
-                CHECK(result == "accepted");
                 CHECK(fixture.rests_on_a_list(news.id));
                 CHECK(fixture.is_shown(news));
                 for (auto const& change : changes)
