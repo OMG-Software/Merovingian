@@ -2212,7 +2212,7 @@ until the refresh).
   answered 200 and stored the room without the setting: clients sent plain text, and servers that the ACL denies were
   accepted. The keys of these settings are asked for with those the join depends on, so other settings cannot use up
   their time. **Residual risk:** a resident that lies can leave such a setting out of its answer; a room joined by an
-  earlier release stays without it until its user leaves and joins again; while a server that the setting rests on is
+  earlier release stays without it until all users of this server leave and one joins again; while a server that the setting rests on is
   down, the room cannot be joined from here. That can be the server of a member of power 0 who once invited the member who
   made the setting, so such a member can keep this server's users from joining by taking it down; and other servers show the refused user as joined until the user
   joins or is removed.
@@ -2797,13 +2797,13 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   between them (ADR-0621, ADR-0946), and their transactions leave after 24 hours. Destinations that answer slowly but
   inside the limit hold at most half of it between them and go after the others (ADR-0720). Places and turns are shared
   by registered domain, and by network for IP addresses, so invented names count as one owner; a server without a place
-  gets one from whoever holds the most, and what was accepted for a server that answers is not removed for another
-  (ADR-0946, ADR-0948). The queue counts places of 32 KiB, about 128 MiB of bodies by default, refuses invalid server
+  gets one from whoever holds the most, and what was accepted for a server that answers is not removed for another. Nor
+  is what waits for a failing server removed for names under its domain that never answered (ADR-0946, ADR-0948). The queue counts places of 32 KiB, about 128 MiB of bodies by default, refuses invalid server
   names and remembers at most 16,384 idle servers (ADR-0947). One `PUT /sendToDevice` names at most 256 servers that
   share no room with its sender (ADR-0924). **Residual risk:** while others use up the shared half, a transaction to a
   server never contacted before, or whose last attempt failed, can be refused or wait. An owner of many registered
   domains can still delay others, by tens of minutes with some hundreds of domains, as can one who fills the domain or
-  network of another server with names (ADR-0946).
+  network of another server with names (ADR-0946). A to-device message that was accepted and then removed is lost.
 - **Push delivery slots held by gateways the pushers' owners chose.** Gateways answering just inside the prompt
   threshold held the reserved quarter of the delivery budget. **Mitigation:** only an answer within an eighth of the
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share

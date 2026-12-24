@@ -27,7 +27,8 @@ Chosen option: "One check of the whole target in the dispatcher", and sync is ma
 
 * `undecodable_target_reason` refuses, with `400 M_INVALID_PARAM` and before any handler runs, a path that does not decode to
   UTF-8. Every client, media and admin request goes through it, and `FederationProxy::handle` makes the same check of a
-  federation path before it shards, answers or forwards the request. `/`, `&` and `=` are ASCII, so judging the whole path or
+  federation path before it shards, answers or forwards the request. So do the local router's own entry points
+  (`handle_local_http_request`, `handle_federation_http_request`), which serve federation when no worker process does. `/`, `&` and `=` are ASCII, so judging the whole path or
   query judges each component.
 * The query is held to the same rule for paths under `/_matrix/`. The server's own pages under `/_merovingian/` are not: they
   read their parameters strictly and answer with a page, not a JSON error. A NUL in a query is still allowed, as before.
@@ -58,8 +59,3 @@ The bad row would still be stored, and sent to other servers.
 
 * A client that sends Latin-1 in a path or query is refused. The specification requires UTF-8.
 * The healing pass copies the answer. It runs only for a device with such a row, and once, since the row is then acknowledged.
-
-## Links
-
-* The local router's own entry points (`handle_local_http_request`, `handle_federation_http_request`), which serve federation
-  when no worker process does, need the same check.

@@ -43,6 +43,9 @@ Chosen option: "search the text, and remember what an email is about".
 
 * A user who has read everything can still get an email when the budget ends before the first notification, for example
   after more than 10,000 newer events on the server.
+* The events of such a room still cost their rows, up to 1,000 for each of the two walks, because an older one can be an
+  unread message of a thread. From about 38 rooms with that many events on, a later room of the same request counts only
+  its newest 160 events (ADR-0904). The rows keep their limit, because all of it is time under `runtime.mutex`.
 * A thousand read events of 64 KiB still cost 4 MiB of the pool, so their room can use its whole share.
 
 ## Pros and Cons of the Options

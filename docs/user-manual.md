@@ -2507,7 +2507,7 @@ data of such a database:
        sudo -u postgres pg_dump --encoding=UTF8 --format=custom merovingian > merovingian-utf8.dump
 
 3. If the dump stops with "invalid byte sequence", some stored text is not UTF-8. Save this as `find-invalid-text.sql`
-   and run it with `sudo -u postgres psql -d merovingian -f find-invalid-text.sql`. It prints each column with such
+   and run it with `sudo -u postgres psql -d merovingian < find-invalid-text.sql`. It prints each column with such
    text and the number of its rows:
 
        CREATE FUNCTION pg_temp.is_utf8(value text) RETURNS boolean LANGUAGE plpgsql AS $$
@@ -2523,9 +2523,10 @@ data of such a database:
        FROM information_schema.columns WHERE table_schema = 'public' AND data_type = 'text' \gexec
 
    Rows of `to_device_messages.message_type` are safe to delete: they came from a client that sent a broken event type,
-   and no client can read them. The function lives as long as its session, so do it in one `psql` session:
+   and no client can read them. The function lives as long as its session, so do it in one `psql` session. First put the
+   file where the user `postgres` can read it, with `install -m 0644 find-invalid-text.sql /tmp/`, and then:
 
-       \i find-invalid-text.sql
+       \i /tmp/find-invalid-text.sql
        DELETE FROM to_device_messages WHERE NOT pg_temp.is_utf8(message_type);
 
    Do the same for `account_data.event_type`, `room_account_data.event_type` and `client_txn_ids.txn_id`. For any other
@@ -3790,7 +3791,9 @@ setting. `room.join.state_event_rejected` just before it shows which server's si
 Other servers can show the user as joined until the user joins, or until an administrator of the room removes the user.
 
 Earlier releases joined such a room without the setting, and apps then showed an encrypted room as not encrypted. If a
-room that must be encrypted does not show it, do not write in it: leave the room and join it again.
+room that must be encrypted does not show it, do not write in it. **All users of this server** must leave the room before
+the first one joins it again: while one of them is still in it, a join uses what is stored here and repairs nothing. If
+the room needs an invite, each user needs a new one.
 
 ### Metrics and alerting
 

@@ -78,7 +78,10 @@ Counts, highlights included, are lower bounds and not exact from these sizes on:
 
 * a room with more than 512 KiB or 1,000 rows of unread events (about 430 events of 1.2 KB);
 * a request with more than 12 MiB of unread events in all its rooms (about 10,500 events of 1.2 KB). The rooms walked
-  first are exact, and the later ones count what fits in 4 KiB.
+  first are exact, and the later ones count what fits in 4 KiB;
+* a request that walks more rows than its limit: for example 38 rooms of 1,000 events each that have no unthreaded read
+  receipt, whether they are read or not. The later rooms count their newest 160 events. A room with an unthreaded
+  receipt costs only the rows after it.
 
 Measured with the production classifier on the development sandbox. All of it is time under `runtime.mutex`:
 

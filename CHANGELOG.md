@@ -126,7 +126,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * An invite that another server refuses no longer holds back messages, bans and receipts for that server. It is never
   sent after the event that withdraws it (ADR-0945).
 * A server without a place in the outbound queue gets one from whoever holds the most. What was accepted for a server
-  that answers is never removed for another (ADR-0948).
+  that answers is never removed for another, nor for invented names under its domain when it fails (ADR-0948).
 * The outbound queue is bounded in bytes, about 128 MiB by default, refuses invalid server names and remembers at most
   16,384 idle servers (ADR-0947).
 * A JSON document with more than 2^23 values is refused before memory is taken for it: a 64 MiB `send_join` answer of
@@ -294,7 +294,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * An unread-notification email is no longer dropped when the count stopped early at 0; a lower bound is given as
   "At least N unread notifications", or without a number (ADR-0904).
 * That email is not sent when nothing since its first notification is unread, and rooms read with receipts for the
-  thread `main` no longer use up the budget of the unread counts of other rooms (ADR-0943).
+  thread `main` no longer use up the bytes that the unread counts of other rooms may read (ADR-0943).
 * A key claim that cannot be stored is an error. It was answered with the fallback key, as if no one-time key were left.
 * A space hierarchy or room summary answers `429` when there is no memory to parse the answer of another server. It took
   the room for one that does not exist.
@@ -458,7 +458,7 @@ rejected wrongly is repaired when another server lists it again.
 Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still quarantine or
 remove it. A room of another server can no longer be joined while a server needed to verify its encryption, server ACL
 or history visibility cannot be reached (user manual, "A join refused because a setting cannot be verified"); if a room
-joined before the update should be encrypted and does not show it, leave it and join it again.
+joined before the update should be encrypted and does not show it, all your users must leave it before one joins again.
 
 # Version 1.1.2
 

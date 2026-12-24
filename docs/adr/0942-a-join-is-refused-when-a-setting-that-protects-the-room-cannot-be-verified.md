@@ -58,7 +58,8 @@ who set it. The event that failed first can be another server's; `room.join.stat
   the user as joined. This is so for every refusal of an answer (ADR-0369).
 * A resident that lies can leave a setting out of its answer, or give it redacted, and this server cannot tell. A user must trust
   the server they join through for that.
-* Rooms joined by an earlier version keep what they have. Leaving and joining again repairs one.
+* Rooms joined by an earlier version keep what they have. One is repaired when all users of this server leave it and then join
+  again: while one of them is in the room, a join is made from the state stored here and reads no answer.
 
 ## Pros and Cons of the Options
 
