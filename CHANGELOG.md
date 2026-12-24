@@ -439,6 +439,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A join gives its share of the parse memory back before it applies the events that arrived meanwhile, so other large
   joins are not refused for up to 45 seconds more (ADR-0910).
 * An event that arrives during a join is retained when this server has no room to take it in. It was lost (ADR-0929).
+* The limits on key backups, key signatures and key requests hold also while memory for JSON is short. A check that
+  could not read the body counted it as within its limit (ADR-0910).
+* A to-device message that there is no memory to read is no longer sent as `{}` and then deleted: `/sync` answers `429`,
+  and the message stays queued (ADR-0910).
+* A search with context holds one event's parsed form at a time, not those of every context event (ADR-0936).
+* A federation request whose frame the worker or the main process can no longer read for want of memory is answered with
+  a failure at once. The other side waited for its whole timeout (ADR-0910).
 * A mint deletes only expired registration tokens, so a registration holding a token's last use during its password
   hash is no longer refused when another token is minted; the cap of 1024 counts unexpired tokens (ADR-0893).
 * `scripts/check_dependency_advisories.py` exits 2 with a reason, not a traceback, when OSV's answer is cut short,

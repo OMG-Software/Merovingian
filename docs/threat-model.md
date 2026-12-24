@@ -2483,7 +2483,7 @@ membership. No whole-finding or release acceptance is claimed. See proposed
     seven threads they add up to all of them.
   - ADR-0927, ADR-0929: the keys a join depends on are asked for first, then those of the room's other settings, and
     the whole exchange ends at one deadline. PDUs that arrive during the join share one `backfill.timeout`; what is left is
-    retained for the retry job. Slow servers in the part a join depends on can use up its time, and the join is then
+    retained for the retry job, and so is what this server had no room to take in. Slow servers in the part a join depends on can use up its time, and the join is then
     refused. The resident chooses that part, and could as well refuse; a member can do the same to the users that member
     invites, while the room stays open to everyone else. A user who may set state with an empty state key can delay
     other settings, but not the encryption, the server ACL and the history visibility (ADR-0942). A user who may make
