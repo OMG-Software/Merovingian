@@ -61,7 +61,7 @@ directory alone is not enough), that the gap list names exactly the requirements
 its rows gives requirement numbers, that the exception list names exactly the requirements whose status is Exception
 and that each of its rows gives requirement numbers and, in its owner's-agreement cell, an ADR that is a regular file
 (not a symlink) in `docs/adr/` (a link there must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file; any other
-link form is refused), that neither list holds an entry it cannot read or a table row without its leading pipe, and that every path named here under one of the project's top-level directories, or
+link form is refused), that neither list holds an entry it cannot read, a table row without its leading pipe or a row with an escaped pipe (`\|`), that no requirement row has an escaped pipe, and that every path named here under one of the project's top-level directories, or
 as a file at the root, exists inside the repository (a `..` or symlink that leads out of it is refused). A root-level
 file is recognised by its extension in any case, and its name must match the file's name exactly. A root-level file name
 whose extension is one edit away from a recognised one, such as mkdocs.ymll, is reported as misspelt. A root-level file

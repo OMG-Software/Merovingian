@@ -96,8 +96,11 @@ def in_repository(root: Path, path: str) -> Path | None:
     return resolved
 
 
+ESCAPED_PIPE = "\\|"
+
+
 def cells(row: str) -> list[str]:
-    """Split a Markdown pipe-table row into its trimmed cells."""
+    """Split a Markdown pipe-table row into its trimmed cells. Rows with an escaped pipe are refused before this."""
     return [cell.strip() for cell in row.strip().strip("|").split("|")]
 
 
@@ -129,7 +132,8 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
     an ADR cited only in another cell does not count. A link in that cell must be [ADR-NNNN](adr/NNNN-name.md) with
     the same number and a regular file, and any other link syntax there is refused rather than parsed, so an entry
     cannot show one decision and link to another. A list item, and a table row without its leading pipe, are
-    refused, because the check would otherwise skip them and a stale entry would pass unseen.
+    refused, because the check would otherwise skip them and a stale entry would pass unseen. An escaped pipe is
+    refused in a table row, because the cell split would read it as a cell boundary and move the cells.
     """
     letter, _, needs_adr = LISTS[heading]
     stripped = line.strip()
@@ -145,6 +149,8 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
         return None
     if TABLE_SEPARATOR.match(stripped):
         return None
+    if ESCAPED_PIPE in stripped:
+        return f"the {LIST_NAMES[heading]} has a table row with an escaped pipe: {stripped[:60]!r}"
     first = cells(stripped)[0]
     if is_list_header(cells(stripped), heading):
         return None
@@ -180,6 +186,7 @@ def document_problems(text: str, root: Path) -> list[str]:
     """Return every way text breaks the CASA document's shape; empty when it holds."""
     problems: list[str] = []
     rows: dict[str, list[str]] = {}
+    refused: set[str] = set()
     listed: dict[str, set[str]] = {heading: set() for heading in LISTS}
     in_list: str | None = None
     for line in text.split("\n"):
@@ -194,11 +201,18 @@ def document_problems(text: str, root: Path) -> list[str]:
         if not match:
             continue
         requirement = match.group(1)
+        if ESCAPED_PIPE in line:
+            # cells() would split there and move every later cell, so the status could be read from the wrong one.
+            problems.append(f"CASA {requirement} row has an escaped pipe")
+            refused.add(requirement)
+            continue
         if requirement in rows:
             problems.append(f"CASA {requirement} has more than one row")
         rows[requirement] = cells(line)
 
     for requirement in CASA_REQUIREMENTS:
+        if requirement in refused:
+            continue
         row = rows.get(requirement)
         if row is None:
             problems.append(f"CASA {requirement} has no row")
@@ -637,6 +651,28 @@ class CasaShapeCheckTests(unittest.TestCase):
                 problems = document_problems(text, REPO_ROOT)
 
                 # THEN the row is reported rather than read as prose, so a stale entry cannot pass unseen.
+                self.assertIn(expected, problems)
+
+    def test_a_row_with_an_escaped_pipe_is_reported(self) -> None:
+        # GIVEN rows whose escaped pipe would make cells() read the cells out of place: an exception whose empty
+        # owner's-agreement cell would be filled by the ADR after the escape, a gap entry, and a requirement row
+        # whose escape joins its summary and status into one cell, which the split would read as two.
+        rows = full_rows({"4.1.1": "Exception"})
+        joined = [row.replace("| summary | Met |", "| summary \\| Met |", 1) if row.startswith("| 1.1.1 |") else row
+                  for row in full_rows()]
+        exception = "| E1 | 4.1.1 | case with \\| ADR-0887 | | risk |"
+        gap = "| G1 | 1.1.1 | what is \\| missing | the plan |"
+        cases = (
+            (sample(rows, [], [exception]), f"the exception list has a table row with an escaped pipe: {exception!r}"),
+            (sample(full_rows(), [gap]), f"the gap list has a table row with an escaped pipe: {gap!r}"),
+            (sample(joined, []), "CASA 1.1.1 row has an escaped pipe"),
+        )
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                # WHEN its shape is checked.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the row is reported rather than split at the escape.
                 self.assertIn(expected, problems)
 
     def test_prose_with_a_pipe_in_inline_code_in_a_list_passes(self) -> None:

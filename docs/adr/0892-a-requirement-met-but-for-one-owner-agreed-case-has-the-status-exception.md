@@ -45,7 +45,9 @@ Chosen option: "add a status, Exception, with its own list", decided by the owne
   each entry gives requirement numbers and, in its owner's-agreement cell, an ADR that is a regular file in
   `docs/adr/`, not a symlink. A link in that cell must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file, and
   any other link form is refused rather than parsed. It also refuses any entry it cannot read, in either list, so
-  that a stale entry written as a list item, or as a table row without its leading pipe, cannot pass unseen.
+  that a stale entry written as a list item, or as a table row without its leading pipe, cannot pass unseen. A table
+  row with an escaped pipe (`\|`) is refused in both lists and in the requirement table, because the cell split would
+  read the escape as a cell boundary and move the cells.
 * 4.1.1 and 7.1.1 are now Exception: E1 is the loopback admin listener, and E2 is the listed application-service
   hosts.
 

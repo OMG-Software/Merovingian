@@ -301,6 +301,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   file, and refuses any other link form, so an entry cannot name one decision and link to another.
 * The CASA shape check now refuses an ADR file that is a symlink, and a gap or exception row without its leading
   pipe, which it used to skip as prose.
+* The CASA shape check now refuses a table row with an escaped pipe (`\|`), which it used to split as a cell boundary,
+  so a row with an empty cell could pass.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
