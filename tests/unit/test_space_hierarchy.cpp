@@ -591,7 +591,7 @@ struct FollowedPages final
     std::size_t pages{0U};
     std::size_t most_state_bytes{0U};
     std::size_t largest_body{0U};
-    std::size_t most_rows_examined{0U};
+    std::uint64_t most_rows_examined{0U};
     // The longest `next_batch`, with its padding percent-encoded.
     std::size_t longest_token{0U};
     // Every `next_batch`, decoded.
