@@ -111,6 +111,8 @@ Chosen option: the first.
 * An operator who sets `server.http.max_start_line_bytes` below its default of 8,192 can make a long token too long to send.
 * An answer larger than what is left of the budget is asked for twice: once by the page that cannot read it, and once by the
   next, which can.
+* A space with more links than one page reads is on several pages, each time with a part of its `children_state`. A
+  client that keeps only the last chunk for a `room_id` misses links. The specification does not say how to join them.
 
 ## Pros and Cons of the Options
 

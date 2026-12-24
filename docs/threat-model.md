@@ -3346,9 +3346,9 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   parents that place it in a thread and of the state that decides who sees it. **Mitigation:** the unread reads of one
   request share a budget of bytes and rows (512 KiB for a room, up to 12 MiB for all, and 4 KiB kept back for each
   room), and the push badges of one event or profile change share 2 MiB; each parse is charged before it is made, and a
-  count that stopped early never suppresses an email (ADR-0904). **Residual risk:** past the budget counts are lower
-  than the true ones, so a sender of many large events can lower a victim's badge or counts. Each request has a budget
-  of its own, so only the rate limits bound the total.
+  count that stopped above the first notification of an email never suppresses it (ADR-0904, ADR-0943). **Residual
+  risk:** past the budget counts are lower than the true ones, so a sender of many large events can lower a victim's
+  badge or counts. Each request has a budget of its own, so only the rate limits bound the total.
 - **One user's to-device rows cost every user's send and sync, and one user's queues had no joint bound.**
   **Mitigation:** standing indexes by recipient and user, and per-user limits that evict the oldest row first.
 - **A remote server could store unbounded invites for a local user.** **Mitigation:** limits per user and per origin,
@@ -3388,9 +3388,10 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before
   its signature is checked, so this covers senders nobody has authenticated. The server and the federation worker give
-  freed memory back (ADR-0911). **Residual risk:** whoever sends dense bodies without a pause makes other costly
-  documents, such as joins of large rooms, fail and be tried again; ordinary traffic is not affected. Dense events can
-  still make a room too large to join before it reaches `join_response_max_size`.
+  freed memory back (ADR-0911), and never with `runtime.mutex` held, because that can take long (ADR-0944). **Residual
+  risk:** whoever sends dense bodies without a pause makes other costly documents, such as joins of large rooms, fail
+  and be tried again; ordinary traffic is not affected. Dense events can still make a room too large to join before it
+  reaches `join_response_max_size`.
 - **Spliced text in responses.** A response may carry finished JSON as text. It is made only from the server's own
   serialiser or from text a parse has accepted, and every canonical and signing path refuses it (ADR-0909).
 - **What one user stores.** Account data and key backups were limited in rows and in the size of a row, not in their

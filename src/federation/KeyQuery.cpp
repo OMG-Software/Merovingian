@@ -788,6 +788,14 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
     // A claimed one-time key is consumed: it is deleted here and never handed out again. One transaction for the
     // request, not one for each key (ADR-0901).
     auto const claimed_keys = database::claim_one_time_keys(store, claims);
+    if (!claimed_keys.has_value())
+    {
+        // The one-time keys are all still there. The fallback keys are for a device that has none left.
+        log_diagnostic("otk_claim.rejected", {
+                                                 {"reason", "the claim could not be stored", false}
+        });
+        return {};
+    }
 
     // The claims stand in the order of the request, so one user's devices are neighbours. JSON member names are unique.
     auto one_time_keys = canonicaljson::Object{};
@@ -800,7 +808,7 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
             auto const& claim = claims[position];
             auto key_id = std::string{};
             auto value = std::optional<canonicaljson::Value>{};
-            if (auto const& claimed = claimed_keys[position]; claimed.has_value())
+            if (auto const& claimed = (*claimed_keys)[position]; claimed.has_value())
             {
                 key_id = claimed->key_id;
                 value = parsed_value(claimed->json);

@@ -263,9 +263,10 @@ SCENARIO("PostgreSQL keeps one request's keys in one transaction", "[database][p
             THEN("there were two transactions, and a reload has what they left")
             {
                 REQUIRE(db::committed_transaction_count(store) - before == 2U);
-                REQUIRE(claimed.front().has_value());
-                REQUIRE(claimed.back().has_value());
-                REQUIRE(claimed.front()->key_id != claimed.back()->key_id);
+                REQUIRE(claimed.has_value());
+                REQUIRE(claimed->front().has_value());
+                REQUIRE(claimed->back().has_value());
+                REQUIRE(claimed->front()->key_id != claimed->back()->key_id);
                 auto const position = store.next_sync_stream_id;
                 auto const reloaded = db::open_postgresql_persistent_store(scratch.conninfo());
                 REQUIRE(reloaded.ok);

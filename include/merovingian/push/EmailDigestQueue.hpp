@@ -49,16 +49,22 @@ public:
     auto operator=(EmailDigestQueue const&) -> EmailDigestQueue& = delete;
     auto operator=(EmailDigestQueue&&) -> EmailDigestQueue& = delete;
 
-    // A notification for `key` at `now`. Schedules an email at the later of now + policy.delay and
-    // the last email + policy.throttle, unless one is already due or being sent. Calls the wake
-    // hook when it schedules.
-    [[nodiscard]] auto note_notification(EmailDigestKey const& key, std::chrono::steady_clock::time_point now,
+    // A notification for `key` at `now`, of the event at `stream_ordering`. Schedules an email at the later of now +
+    // policy.delay and the last email + policy.throttle, unless one is already due or being sent. Calls the wake hook
+    // when it schedules.
+    [[nodiscard]] auto note_notification(EmailDigestKey const& key, std::uint64_t stream_ordering,
+                                         std::chrono::steady_clock::time_point now,
                                          EmailDigestPolicy const& policy) -> EmailDigestAdmission;
 
     // Removes up to `max` emails due at `now`, earliest first, and marks each as being sent until
     // complete() is called for it.
-    [[nodiscard]] auto take_due(std::chrono::steady_clock::time_point now, std::size_t max)
-        -> std::vector<EmailDigestKey>;
+    [[nodiscard]] auto take_due(std::chrono::steady_clock::time_point now,
+                                std::size_t max) -> std::vector<EmailDigestKey>;
+
+    // The lowest stream ordering of the notifications that the email now due or being sent for `key` is about; nullopt
+    // when none is. One noted while it is being sent belongs to the next email. Only what is unread from here on can be
+    // news to the user (ADR-0943).
+    [[nodiscard]] auto first_notified(EmailDigestKey const& key) const -> std::optional<std::uint64_t>;
 
     // Records how the attempt at `key`'s email ended at `now`. A notification noted while it was
     // being sent schedules the next email under `policy`. Returns true when `failed` scheduled
@@ -84,15 +90,18 @@ private:
     {
         std::optional<std::chrono::steady_clock::time_point> due{};
         bool sending{false};
-        // A notification arrived while sending.
-        bool renotified{false};
+        // The lowest stream ordering of the notifications that this email is about.
+        std::uint64_t first_notified{0U};
+        // The same of those that arrived while sending: they are for the next email.
+        std::optional<std::uint64_t> renotified{};
         std::uint32_t failed_attempts{0U};
         std::optional<std::chrono::steady_clock::time_point> last_sent{};
         // The throttle in force when last_sent was recorded, for releasing the entry.
         std::chrono::seconds throttle{0};
     };
 
-    auto schedule(Entry& entry, std::chrono::steady_clock::time_point now, EmailDigestPolicy const& policy) -> void;
+    auto schedule(Entry& entry, std::uint64_t stream_ordering, std::chrono::steady_clock::time_point now,
+                  EmailDigestPolicy const& policy) -> void;
     auto release_idle(std::chrono::steady_clock::time_point now) -> void;
 
     mutable std::mutex mutex_{};

@@ -18,7 +18,7 @@ namespace merovingian::homeserver
 class StateEventRefs;
 
 // The memory of an answer that carries stored JSON, and the leave to take it (ADR-0932, ADR-0936). An answer asks once,
-// for everything it carries: a second permit could be refused because of the first.
+// for all the stored JSON it carries: a second permit could be refused because of the first.
 
 using AnswerPermit = std::shared_ptr<core::ParseMemoryPermit>; // SHARED_PTR: reviewed — LocalHttpResponse
 

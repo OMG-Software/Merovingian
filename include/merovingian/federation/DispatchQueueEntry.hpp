@@ -33,8 +33,11 @@ struct DispatchQueueEntry final
     std::vector<DispatchMembership> memberships{};
 };
 
-// Reads the transaction's body, which can be large: call without a lock.
-[[nodiscard]] auto make_dispatch_queue_entry(OutboundTransaction transaction) -> DispatchQueueEntry;
+// Reads the transaction's body, which can be large: call without the worker's mutex. A batch carries one event to many
+// servers, and its sender may hold `runtime.mutex`, so `previous`, the entry made before this one, saves the reading of
+// a `/send` body that is equal to its own (ADR-0890).
+[[nodiscard]] auto make_dispatch_queue_entry(OutboundTransaction transaction,
+                                             DispatchQueueEntry const* previous = nullptr) -> DispatchQueueEntry;
 
 // The admission stamp written in `origin_server_ts`.
 [[nodiscard]] auto admission_stamp(OutboundTransaction const& transaction) noexcept -> std::optional<std::uint64_t>;

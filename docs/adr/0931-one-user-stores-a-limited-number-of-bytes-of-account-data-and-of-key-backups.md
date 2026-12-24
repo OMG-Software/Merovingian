@@ -73,7 +73,8 @@ chain of keys, takes about 62 bytes more for each link.
   deletes an old backup version. The specification has no field that tells the client why, only the error.
 * A request with new sessions and better copies of held ones is refused whole at the limit. A client that sends the same
   mixed batch again and again does not get its better copies stored either.
-* A row of `m.fully_read` is never refused. It is about 100 bytes for each room.
+* A row of `m.fully_read` is never refused. It is about 100 bytes for each room. Nor is the row of `m.direct` that
+  `createRoom` writes for a direct chat: it grows by the invited users and one room ID.
 
 ## Pros and Cons of the Options
 

@@ -109,7 +109,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * Federation `/state` and `/event_auth` answer `502 M_TOO_LARGE` over 64 MiB of events, and `503` while there is no
   memory for them (ADR-0935).
 * A client that reads a large answer slowly keeps only the body in memory, for 60 s and 1 s more for each 128 KiB, and
-  a user has at most two large answers at a time (ADR-0937).
+  a user has at most two large answers at a time, one of them over 64 MiB (ADR-0937).
+* The to-device messages of a sync are part of the memory it asks for and are written one at a time. A full queue was
+  built as a tree outside that budget (ADR-0936).
+* The memory of a costly JSON body goes back to the system after the runtime lock is released, not under it (ADR-0944).
+* An event for many remote servers is parsed once when it is queued, not once for each server (ADR-0890).
+* A re-sent event that another server than its own delivers no longer makes the server read the room's whole state
+  (ADR-0919).
 * Sliding sync parses only the events it uses of the state of a room the user left, not the whole state.
 * A list of room state from one server can no longer make this server reject another server's ban or power-level
   change for good. Some forged lists can still delay a ban (ADR-0917, ADR-0918).
@@ -283,6 +289,11 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   stops there and stays a lower bound (ADR-0904).
 * An unread-notification email is no longer dropped when the count stopped early at 0; a lower bound is given as
   "At least N unread notifications", or without a number (ADR-0904).
+* That email is not sent when nothing since its first notification is unread, and rooms read with receipts for the
+  thread `main` no longer use up the budget of the unread counts of other rooms (ADR-0943).
+* A key claim that cannot be stored is an error. It was answered with the fallback key, as if no one-time key were left.
+* A space hierarchy or room summary answers `429` when there is no memory to parse the answer of another server. It took
+  the room for one that does not exist.
 * The openSUSE package now runs `%systemd_pre`, so the host's systemd preset policy applies to `merovingian.service` on
   install as it does on Fedora and RHEL; without it openSUSE never applied the policy.
 * `use_state_after`: a room forked at `since` now gets exactly what changed since what the client was told, read from an

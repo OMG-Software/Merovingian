@@ -191,6 +191,16 @@ auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id
         {
             continue;
         }
+        auto const read = sync::read_in_main_timeline(room.markers, row, reads);
+        if (reads.refused())
+        {
+            result.capped = true;
+            break;
+        }
+        if (read)
+        {
+            continue;
+        }
         auto const visible = classifier.visible(row, reads);
         if (reads.refused())
         {
@@ -238,6 +248,7 @@ auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id
         }
         thread->second.push_back(row.stream_ordering);
     }
+    result.counted_above = result.capped ? lowest_visited : 0U;
     result.rows_visited = row_budget - rows_left;
     result.table_walks += classifier.table_walks();
 

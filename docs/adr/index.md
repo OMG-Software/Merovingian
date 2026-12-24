@@ -803,3 +803,5 @@
 * [0937 - A response has one deadline and a user two costly answers](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md)
 * [0940 - A media ID is at most 255 bytes](0940-a-media-id-is-at-most-255-bytes.md)
 * [0941 - A full key lookup outside a recovery has the remote timeout for .well-known and again for the key](0941-a-full-key-lookup-outside-a-recovery-has-the-remote-timeout-for-well-known-and-again-for-the-key.md)
+* [0943 - An event read in the main timeline costs no parse, and an email is about what came since its first notification](0943-an-event-read-in-the-main-timeline-costs-no-parse-and-an-email-is-about-what-came-since.md)
+* [0944 - Memory freed under the runtime mutex goes back to the system after the unlock](0944-memory-freed-under-the-runtime-mutex-goes-back-to-the-system-after-the-unlock.md)

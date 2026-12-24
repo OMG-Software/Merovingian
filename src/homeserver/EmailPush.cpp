@@ -135,10 +135,12 @@ namespace
             // Not reachable with a fresh budget; if it ever is, the digest is tried again later.
             return PreparedEmail{push::EmailDigestOutcome::failed, std::nullopt, 0U, false};
         }
-        // Only a count that reached its end can say that nothing is unread. One that stopped early may have met only
-        // large events the user's rules ignore, so any sender could otherwise suppress the email about a direct
-        // message (ADR-0904). A notification asked for this email, so it is sent without a number.
-        if (counted->unread == 0U && !counted->capped)
+        // A count of 0 says that nothing is unread when it reached every event since the first notification that this
+        // email is about (ADR-0943). One that stopped before that may have met only large events the user's rules
+        // ignore, so any sender could otherwise suppress the email about a direct message (ADR-0904). It is sent
+        // without a number.
+        auto const first_notified = runtime.email_digest_queue_->first_notified(key).value_or(0U);
+        if (counted->unread == 0U && (!counted->capped || counted->counted_above < first_notified))
         {
             return PreparedEmail{push::EmailDigestOutcome::nothing_unread, std::nullopt, 0U, false};
         }

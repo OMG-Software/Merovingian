@@ -34,11 +34,12 @@ Chosen option: 1.
   position in the event table and its `replaces_state`. Type, state key and sender are tested on the rows. A reader that
   needs a few events never parses the others.
 * **The state before an event is read, not resolved.** See below.
-* **Ask.** An answer asks once, for everything it carries, with `acquire_answer_memory`, the budget of ADR-0932: twice
-  the text and 384 bytes for each event. It asks before it changes anything (a delivered to-device message, a lazily
-  loaded member, the position of a sliding sync connection). A refusal is 429 `M_LIMIT_EXCEEDED` with `Retry-After`, and
-  the same request can be sent again. An answer that costs 2 MiB or less needs no permit, and any answer is admitted
-  when no other of its size holds one, so no room is too large to read.
+* **Ask.** An answer asks once, for all the stored events it carries, the to-device messages of a sync among them, with
+  `acquire_answer_memory`, the budget of ADR-0932: twice the text and 384 bytes for each event. It asks before it
+  changes anything (a delivered to-device message, a lazily loaded member, the position of a sliding sync connection). A
+  refusal is 429 `M_LIMIT_EXCEEDED` with `Retry-After`, and the same request can be sent again. An answer that costs 2
+  MiB or less needs no permit, and any answer is admitted when no other of its size holds one, so no room is too large
+  to read.
 * **Write.** `append_state_events` runs without the mutex. It takes the lock for each batch of at most 256 KiB or 512
   events, copies their text, lets it go, and then parses, writes and frees one event after the other.
 * The answer holds the state of one moment, that of the choice, which is also that of `next_batch`. An event redacted
@@ -46,6 +47,9 @@ Chosen option: 1.
 * **Rows of the event table are never removed while an answer can name them.** A position is only good for that long.
   The main process removes none. `EventTable::removals()` counts them all the same, and an answer whose count differs is
   a 500 and not another event.
+* A sync writes each to-device message as text before it reads the next one, so a full queue is one tree and its text.
+  Receipts and typing of a sliding sync are text and are counted. What a sync says of presence, device lists and
+  receipts beside that is made of rows this server writes, and is not counted.
 * An event that cannot be read or written is left out and counted in the log, as ADR-0913 has it for `/sync`. Before,
   `/state` answered 500 for the whole room, and others sent `{}`.
 * The events of timelines and pages (`/messages`, `/context`, `/search`, sticky events) need the viewer's own `unsigned`

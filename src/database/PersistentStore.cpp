@@ -5914,7 +5914,7 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
 }
 
 [[nodiscard]] auto claim_one_time_keys(PersistentStore& store, std::vector<OneTimeKeyClaim> const& claims)
-    -> std::vector<std::optional<PersistentOneTimeKey>>
+    -> std::optional<std::vector<std::optional<PersistentOneTimeKey>>>
 {
     sync_one_time_key_index(store);
     auto claimed = std::vector<std::optional<PersistentOneTimeKey>>(claims.size());
@@ -5946,10 +5946,14 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
                              {public_value(key.user_id), public_value(key.device_id), public_value(key.key_id)}));
         claimed[index] = key;
     }
+    if (statements.empty())
+    {
+        return claimed;
+    }
     if (!commit_persistent_transaction(store, statements))
     {
         // A key handed out while its row stays stored could be handed out again, so none is.
-        return std::vector<std::optional<PersistentOneTimeKey>>(claims.size());
+        return std::nullopt;
     }
     // The last row moves into the gap, so a claim costs the device's own keys however many the server holds. Highest
     // position first, so the row that moves is never one still to be erased.
@@ -5966,7 +5970,7 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
     auto claims = std::vector<OneTimeKeyClaim>{};
     claims.push_back({std::string{user_id}, std::string{device_id}, std::string{algorithm}});
     auto claimed = claim_one_time_keys(store, claims);
-    return std::move(claimed.front());
+    return claimed.has_value() ? std::move(claimed->front()) : std::nullopt;
 }
 
 [[nodiscard]] auto fallback_key_algorithm(std::string_view key_id) noexcept -> std::string_view

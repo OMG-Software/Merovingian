@@ -30,8 +30,8 @@ Chosen option: "judge an outlier when the server of its sender delivers it". The
 * **Which events.** Status `outlier`, in a room whose state is current here (ADR-0301), and not the current state of their
   key: the state a `/send_join` answers with is stored as outliers and is in effect.
 * **Who delivers.** The server of the event's sender. From any other server the answer is `already_stored`, as before.
-  `pdu_event_already_stored` does not know who delivers, so it only says that the event still has to be judged;
-  `answer_for_stored_pdu` decides.
+  Both checks, `pdu_event_already_stored` before the signature is verified and `answer_for_stored_pdu`, compare the
+  origin with the sender of the stored event before they read the state of the room.
 * **What changes.** The event stays the same row with the same stream ordering. Its state group is recorded, it becomes a
   forward extremity unless one descends from it already, and current state is recomputed. The change is logged for
   `/sync` at a new stream ordering.
@@ -56,13 +56,18 @@ Chosen option: "judge an outlier when the server of its sender delivers it". The
 * A message that was an outlier without a state is not shown in the timeline of `/sync` to a client that is already past
   its stream ordering. `/messages` shows it.
 * An old auth event that its own server sends again costs a recovery, within the limits of ADR-0894.
+* In a room whose current state cannot be resolved (ADR-0374), a delivered outlier is accepted but its state does not
+  take effect until a resolution succeeds. A new state event is written to the current state at once. An outlier is not:
+  without a resolution nothing would keep an old ban from replacing the later event that lifted it.
+* A join, leave or knock reaches this server from the resident server that handled it, not from the user's own. As an
+  outlier it stays one until the user's server delivers it.
 
 ## Pros and Cons of the Options
 
 ### Any server
 
-* Bad, because it adds nothing for an honest room, where the event's own server delivers it, and lets a third server
-  choose when history is judged.
+* Good, because it would also judge a join, leave or knock that a resident server forwards.
+* Bad, because it lets a third server choose when history is judged. The event's own server delivers all others.
 
 ### Every fetched event at once
 

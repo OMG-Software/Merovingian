@@ -6465,29 +6465,6 @@ namespace
         return membership != nullptr && *membership == "join";
     }
 
-    [[nodiscard]] auto build_to_device_events_array(database::PersistentStore& store, std::string_view user,
-                                                    std::string_view device_id, std::uint64_t since_sync_stream_id,
-                                                    std::uint64_t sync_stream_upper_bound,
-                                                    std::uint64_t& max_observed_stream_id) -> canonicaljson::Array
-    {
-        auto events = canonicaljson::Array{};
-        auto const drained =
-            database::drain_to_device_messages(store, user, device_id, since_sync_stream_id, sync_stream_upper_bound);
-        for (auto const& message : drained)
-        {
-            auto event = canonicaljson::Object{};
-            event.push_back(json_member("type", json_str(message.message_type)));
-            event.push_back(json_member("sender", json_str(message.sender_user_id)));
-            event.push_back(json_member("content", parse_event_json_object(message.content_json)));
-            events.push_back(canonicaljson::Value{std::move(event)});
-            if (message.stream_id > max_observed_stream_id)
-            {
-                max_observed_stream_id = message.stream_id;
-            }
-        }
-        return events;
-    }
-
     // Spec (client-server-api.md, "Extensions to /sync"): `changed` and `left`
     // name the users whose devices changed since the previous sync response —
     // each user at most once, however many change rows the store holds. An
@@ -6832,6 +6809,36 @@ namespace
         auto text = events.finish();
         cost.add_text(text.text().size());
         return events_section(std::move(text));
+    }
+
+    // The to-device messages of a /sync answer. The queue of a device is megabytes at its limit, so each message
+    // becomes text before the next one is read, and the text is part of what the answer asks for.
+    struct ToDeviceSection final
+    {
+        canonicaljson::SerializedJson events;
+        std::size_t count{0U};
+    };
+
+    [[nodiscard]] auto to_device_section(database::PersistentStore& store, std::string_view user,
+                                         std::string_view device_id, std::uint64_t since_sync_stream_id,
+                                         std::uint64_t sync_stream_upper_bound, std::uint64_t& max_observed_stream_id,
+                                         AnswerCost& cost, std::size_t& omitted) -> ToDeviceSection
+    {
+        auto events = canonicaljson::SerializedArrayWriter{};
+        for (auto const& message :
+             database::drain_to_device_messages(store, user, device_id, since_sync_stream_id, sync_stream_upper_bound))
+        {
+            auto event = canonicaljson::Object{};
+            event.push_back(json_member("type", json_str(message.message_type)));
+            event.push_back(json_member("sender", json_str(message.sender_user_id)));
+            event.push_back(json_member("content", parse_event_json_object(message.content_json)));
+            write_event(events, json_obj(std::move(event)), omitted);
+            max_observed_stream_id = std::max(max_observed_stream_id, message.stream_id);
+        }
+        auto const count = events.size();
+        auto text = events.finish();
+        cost.add_text(text.text().size());
+        return {std::move(text), count};
     }
 
     // The `timeline` of a room, joined or left.
@@ -7876,8 +7883,8 @@ namespace
             }
         }
 
-        auto to_device_events = build_to_device_events_array(store, user, device_id, since_sync_stream_id,
-                                                             sync_stream_upper_bound, max_observed_sync_stream_id);
+        auto to_device = to_device_section(store, user, device_id, since_sync_stream_id, sync_stream_upper_bound,
+                                           max_observed_sync_stream_id, cost, omitted);
         auto [device_changed, device_left] =
             build_device_list_arrays(store, user, since_sync_stream_id, max_observed_sync_stream_id);
         auto presence_events = presence_enabled(rt.homeserver)
@@ -7904,7 +7911,7 @@ namespace
                            {"invite_count",         std::to_string(invite_count),                false},
                            {"leave_count",          std::to_string(leave_count),                 false},
                            {"knock_count",          std::to_string(knock_count),                 false},
-                           {"to_device_count",      std::to_string(to_device_events.size()),     false},
+                           {"to_device_count",      std::to_string(to_device.count),             false},
                            {"device_changed_count", std::to_string(device_changed.size()),       false},
                            {"device_left_count",    std::to_string(device_left.size()),          false},
                            {"presence_count",       std::to_string(presence_events.size()),      false},
@@ -7976,8 +7983,7 @@ namespace
         sections.push_back(
             json_member("presence", json_obj({json_member("events", json_arr(std::move(presence_events)))})));
         sections.push_back(json_member("account_data", json_obj(std::move(global_section))));
-        sections.push_back(
-            json_member("to_device", json_obj({json_member("events", json_arr(std::move(to_device_events)))})));
+        sections.push_back(json_member("to_device", events_section(std::move(to_device.events))));
         sections.push_back(json_member("device_lists", json_obj({
                                                            json_member("changed", json_arr(std::move(device_changed))),
                                                            json_member("left", json_arr(std::move(device_left))),
@@ -8263,17 +8269,21 @@ namespace
         ext_obj = std::move(renamed);
     }
 
-    // As sync_account_data_cost, for the account data a sliding sync has copied.
-    [[nodiscard]] auto sliding_account_data_cost(sync::SlidingSyncExtensionResponses const& ext) -> AnswerCost
+    // The parts of the extensions that carry stored data. A part asked for under both of its names is sent twice.
+    [[nodiscard]] auto sliding_extension_cost(sync::SlidingSyncExtensionResponses const& ext,
+                                              sync::SlidingSyncExtensionRequests const& requests) -> AnswerCost
     {
         auto cost = AnswerCost{};
+        auto const times_sent = [](auto const& request) {
+            return request.has_value() && request->names.bare && request->names.prefixed ? 2U : 1U;
+        };
         auto const count = [&cost](std::vector<sync::AccountDataEvent> const& events) {
             for (auto const& event : events)
             {
                 cost.add_copied(event.content_json, {event.event_type});
             }
         };
-        if (ext.account_data.has_value())
+        for (auto sent = 0U; ext.account_data.has_value() && sent < times_sent(requests.account_data); ++sent)
         {
             count(ext.account_data->global_events);
             for (auto const& [room_id, events] : ext.account_data->room_events)
@@ -8281,18 +8291,38 @@ namespace
                 count(events);
             }
         }
+        if (ext.to_device.has_value())
+        {
+            for (auto const& json : ext.to_device->events_json)
+            {
+                cost.add_text(times_sent(requests.to_device) * json.size());
+            }
+        }
+        auto const count_rooms = [&cost](auto const& rooms_json, std::size_t times) {
+            for (auto const& [room_id, json] : rooms_json)
+            {
+                cost.add_text(times * (room_id.size() + json.size()));
+            }
+        };
+        if (ext.receipts.has_value())
+        {
+            count_rooms(ext.receipts->rooms_json, times_sent(requests.receipts));
+        }
+        if (ext.typing.has_value())
+        {
+            count_rooms(ext.typing->rooms_json, times_sent(requests.typing));
+        }
         return cost;
     }
 
     [[nodiscard]] auto sliding_sync_ext_to_value(sync::SlidingSyncExtensionResponses ext) -> canonicaljson::Object
     {
-        // The extensions carry receipts, which are never signed and may hold
-        // fractional numbers (m.tag's `order` is "A number in a range [0,1]"), so the general
-        // parser reads them back; the canonical one would turn such an event into {}.
-        auto parse_json = [](std::string const& json) -> canonicaljson::Value {
-            auto result = canonicaljson::parse_json(json);
-            return result.error == canonicaljson::ParseError::none ? std::move(result.value)
-                                                                   : canonicaljson::Value{canonicaljson::Object{}};
+        // Each part is text already. It goes into the answer as text, so no tree of it is kept (ADR-0936). Text that
+        // the general parser refuses becomes {}.
+        auto const as_section = [](std::string json) -> canonicaljson::Value {
+            auto text = canonicaljson::SerializedJson::from_text(std::move(json));
+            return text.has_value() ? canonicaljson::Value{*std::move(text)}
+                                    : canonicaljson::Value{canonicaljson::Object{}};
         };
 
         auto obj = canonicaljson::Object{};
@@ -8300,12 +8330,12 @@ namespace
         if (ext.to_device.has_value())
         {
             auto events = canonicaljson::Array{};
-            for (auto const& json : ext.to_device->events_json)
+            for (auto& json : ext.to_device->events_json)
             {
                 // A stored message that is not JSON is left out, as GET /sync does: `{}` is no event (ADR-0913).
-                if (auto parsed = canonicaljson::parse_json(json); parsed.error == canonicaljson::ParseError::none)
+                if (auto text = canonicaljson::SerializedJson::from_text(std::move(json)); text.has_value())
                 {
-                    events.push_back(std::move(parsed.value));
+                    events.push_back(canonicaljson::Value{*std::move(text)});
                 }
             }
             auto td = canonicaljson::Object{};
@@ -8370,7 +8400,7 @@ namespace
             auto rooms_obj = canonicaljson::Object{};
             for (auto& [rid, json] : ext.receipts->rooms_json)
             {
-                rooms_obj.push_back(json_member(rid, parse_json(json)));
+                rooms_obj.push_back(json_member(rid, as_section(std::move(json))));
             }
             auto rec_obj = canonicaljson::Object{};
             rec_obj.push_back(json_member("rooms", json_obj(std::move(rooms_obj))));
@@ -8382,7 +8412,7 @@ namespace
             auto rooms_obj = canonicaljson::Object{};
             for (auto& [rid, json] : ext.typing->rooms_json)
             {
-                rooms_obj.push_back(json_member(rid, parse_json(json)));
+                rooms_obj.push_back(json_member(rid, as_section(std::move(json))));
             }
             auto typ_obj = canonicaljson::Object{};
             typ_obj.push_back(json_member("rooms", json_obj(std::move(rooms_obj))));
@@ -9290,7 +9320,6 @@ namespace
         if (can_wait && timeout_ms > 0U && expansions_to_answer.empty())
         {
             auto const cur_event = visible_stream_position(rt.homeserver.database);
-            auto const cur_sync = store.next_sync_stream_id;
 
             // Only wake for a surface this specific connection actually requested.
             // Element X runs a dedicated background connection with no lists or
@@ -9834,7 +9863,7 @@ namespace
                 extension_responses->e2ee->changed.clear();
                 extension_responses->e2ee->left.clear();
             }
-            cost = sliding_account_data_cost(*extension_responses);
+            cost = sliding_extension_cost(*extension_responses, *ssreq.extensions);
         }
         auto sticky_outcome = SlidingStickyOutcome{};
         auto sticky_sections = canonicaljson::Object{};
@@ -10189,7 +10218,8 @@ namespace
         // ── Assemble response body ───────────────────────────────────────────
 
         // Everything the answer holds is copied or chosen, and `conn` is not used any more. The JSON is made without
-        // runtime.mutex (ADR-0932, ADR-0936). An answer that fails below is asked for again with the same pos.
+        // runtime.mutex (ADR-0932, ADR-0936). An answer that fails below is asked for again with the same pos. Without
+        // a pos it counts as delivered, as one that is lost on its way does.
         auto const released = merovingian::homeserver::RuntimeLockRelease{};
         auto rooms_obj = canonicaljson::Object{};
         rooms_obj.reserve(answered_rooms.size());
@@ -11655,6 +11685,11 @@ namespace
 
         // One transaction for the request, not one for each key (ADR-0901).
         auto const claimed_keys = database::claim_one_time_keys(store, claims);
+        if (!claimed_keys.has_value())
+        {
+            // The one-time keys are all still there. The fallback keys are for a device that has none left.
+            return err(500U, "M_UNKNOWN", "the key claim could not be stored");
+        }
 
         // The claims stand in the order of the request, so one user's devices are neighbours.
         auto users = canonicaljson::Object{};
@@ -11666,7 +11701,7 @@ namespace
             {
                 auto const& claim = claims[position];
                 auto keys = canonicaljson::Object{};
-                if (auto const& claimed = claimed_keys[position]; claimed.has_value())
+                if (auto const& claimed = (*claimed_keys)[position]; claimed.has_value())
                 {
                     keys.push_back(json_member(claimed->key_id, json_embed_raw(claimed->json)));
                 }

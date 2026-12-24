@@ -1,5 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/FreeParseMemory.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
 // The space hierarchy across federation, end to end.
@@ -36,6 +37,7 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
@@ -53,12 +55,14 @@
 #include "merovingian/net/TcpAcceptor.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <sodium.h>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -918,6 +922,57 @@ SCENARIO("A remote hierarchy answer over the cap is not used", "[integration][sp
             THEN("her own space is answered without that room")
             {
                 REQUIRE(room_ids(response) == std::vector<std::string>{space});
+            }
+        }
+    }
+}
+
+// ADR-0910: a shortage of this server's memory says nothing of the room.
+SCENARIO("A remote answer that cannot be parsed for want of memory is not taken for an absent room",
+         "[integration][space-hierarchy][room-summary][federation][parse-memory]")
+{
+    GIVEN("a space with a room on another server, whose answer needs leave to be parsed while others hold the memory")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        auto const room = std::string{"!remoteroom:remote.example.org"};
+        link_child(runtime, alice, space, room);
+        auto numbers = std::string{"[0"};
+        for (auto index = 0; index < 250000; ++index)
+        {
+            numbers += ",0";
+        }
+        auto const answer = hierarchy_response(summary_json(room, "public", false, R"("x":)" + numbers + "]"));
+        auto const ask = [&](bool summary) {
+            auto remote = RemoteServer{runtime, {{"remoteroom", answer}}};
+            return summary
+                       ? request(runtime, "GET",
+                                 "/_matrix/client/v1/room_summary/" +
+                                     merovingian::core::percent_encode_path_component(room) + "?via=remote.example.org",
+                                 alice)
+                       : hierarchy(runtime, alice, space);
+        };
+        auto const summary = GENERATE(false, true);
+        CAPTURE(summary);
+
+        WHEN("alice asks, and asks again once there is memory")
+        {
+            auto others = std::optional<merovingian::core::ParseMemoryPermit>{};
+            REQUIRE(merovingian::tests::take_free_parse_memory(others));
+            auto const refused = ask(summary);
+            others.reset();
+            auto const answered = ask(summary);
+
+            THEN("she is told to come back, and then the room is there")
+            {
+                REQUIRE(refused.status == 429U);
+                REQUIRE(refused.body.find("M_LIMIT_EXCEEDED") != std::string::npos);
+                REQUIRE(answered.status == 200U);
+                REQUIRE(answered.body.find(room) != std::string::npos);
             }
         }
     }

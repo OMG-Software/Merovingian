@@ -185,18 +185,19 @@ SCENARIO("one key claim request is one transaction and gives no key twice", "[da
 
             THEN("the answers are in order, two different keys are gone from memory and file, in one transaction")
             {
-                REQUIRE(claimed.size() == 4U);
-                REQUIRE(claimed[0].has_value());
-                REQUIRE_FALSE(claimed[1].has_value());
-                REQUIRE_FALSE(claimed[2].has_value());
-                REQUIRE(claimed[3].has_value());
-                REQUIRE(claimed[0]->key_id != claimed[3]->key_id);
+                REQUIRE(claimed.has_value());
+                REQUIRE(claimed->size() == 4U);
+                REQUIRE((*claimed)[0].has_value());
+                REQUIRE_FALSE((*claimed)[1].has_value());
+                REQUIRE_FALSE((*claimed)[2].has_value());
+                REQUIRE((*claimed)[3].has_value());
+                REQUIRE((*claimed)[0]->key_id != (*claimed)[3]->key_id);
                 REQUIRE(db::committed_transaction_count(store) - before == 1U);
                 REQUIRE(store.one_time_keys.size() == 1U);
                 REQUIRE(store.one_time_key_device_index.in_step(store.one_time_keys.size()));
                 auto const left = store.one_time_keys.front().key_id;
-                REQUIRE(left != claimed[0]->key_id);
-                REQUIRE(left != claimed[3]->key_id);
+                REQUIRE(left != (*claimed)[0]->key_id);
+                REQUIRE(left != (*claimed)[3]->key_id);
 
                 opened = {};
                 auto const reloaded = db::open_sqlite_persistent_store(path.string());
@@ -208,7 +209,7 @@ SCENARIO("one key claim request is one transaction and gives no key twice", "[da
 
         WHEN("the commit of a claim fails")
         {
-            auto claimed = std::vector<std::optional<db::PersistentOneTimeKey>>{};
+            auto claimed = std::optional<std::vector<std::optional<db::PersistentOneTimeKey>>>{};
             {
                 auto const fault =
                     merovingian::tests::SqliteInsertFault{path, "one_time_keys", "refuse_claim", {}, "DELETE"};
@@ -219,12 +220,9 @@ SCENARIO("one key claim request is one transaction and gives no key twice", "[da
                 });
             }
 
-            THEN("no key is handed out and every key is still held")
+            THEN("it says so, and every key is still held")
             {
-                REQUIRE(claimed.size() == 2U);
-                REQUIRE(std::ranges::none_of(claimed, [](auto const& key) {
-                    return key.has_value();
-                }));
+                REQUIRE_FALSE(claimed.has_value());
                 REQUIRE(store.one_time_keys.size() == 3U);
             }
         }

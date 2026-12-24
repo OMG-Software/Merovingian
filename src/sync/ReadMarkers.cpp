@@ -261,6 +261,13 @@ auto event_thread_id(database::PersistentStore const& store, canonicaljson::Obje
     }
 }
 
+auto read_in_main_timeline(ReadMarkers const& markers, database::PersistentEvent const& event,
+                           EventReadBudget& budget) -> bool
+{
+    return markers.covers(event.stream_ordering, main_thread_id) && budget.spend_search(event.json.size()) &&
+           event.json.find("\"m.relates_to\"") == std::string::npos;
+}
+
 auto event_relates_to(database::PersistentStore const& store, std::string_view room_id,
                       canonicaljson::Object const& event, std::string_view target_event_id) -> bool
 {

@@ -38,6 +38,8 @@ Spec authority: ../../docs/matrix-v1.19-spec/appendices.md#canonical-json
 - The parser refuses a document past `max_values_for(size)` values, before it allocates for it (ADR-0908). Do not add a
   parse path that skips the limit or lets a caller raise it, and do not lower it: a valid 64 KiB event holds up to
   32,000 values.
+- Never call `malloc_trim` where `runtime.mutex` may be held. `ParseMemory` defers it to the unlock (ADR-0944); a new
+  mutex of that kind calls `defer_memory_return` and `resume_memory_return` as `RuntimeMutex` does.
 - A document that takes much memory needs leave of `core::ParseMemoryGate` and fails with `memory_unavailable` while
   others hold it (ADR-0910). That is a temporary error of this server: answer 503 or 429, never 400 or 403, and charge
   nobody for it. Code that sees only the outcome of many parses compares `ParseMemoryGate::refusals_on_this_thread()`

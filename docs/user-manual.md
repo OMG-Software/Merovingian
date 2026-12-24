@@ -696,9 +696,9 @@ upgrade.
 
 Large answers with this data share a limited amount of memory (ADR-0932). While many are being written, the server
 answers a `/sync` or a restore of a backup with 429 and `retry_after_ms`. Clients wait and ask again. Answers with a
-room's state or messages share it too (`/sync`, `/state`, `/members`, `/messages`, `/context`, `/search`, ADR-0936).
-A user has at most two large answers in progress, and a client that reads one very slowly is cut off after 60 s and
-1 s more for each 128 KiB (ADR-0937).
+room's state or messages share it too (`/sync`, `/state`, `/members`, `/messages`, `/context`, `/search`, ADR-0936). A
+user has at most two large answers in progress, at most one of them over 64 MiB of memory, and a client that reads one
+very slowly is cut off after 60 s and 1 s more for each 128 KiB (ADR-0937).
 
 `server.http.*`:
 

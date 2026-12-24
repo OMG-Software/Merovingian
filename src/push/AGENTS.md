@@ -16,7 +16,7 @@ Spec authority:
 | `GatewayCircuitBreaker.cpp` | `GatewayCircuitBreaker`: per-host consecutive-failure circuit with a cooldown and one probe per window (OUT-3) |
 | `GatewayInFlightLimiter.cpp` | `GatewayInFlightLimiter`: requests in flight per gateway host and per resolved address, capped; `PushGatewayClient::notify` holds a slot for the length of a request (F-79, ADR-0409) |
 | `PushRetryQueue.cpp` | `PushRetryQueue`, `push_retry_backoff`, `push_delivery_should_retry`: the bounded queue of notifications to send again, and when (R14, ADR-0206) |
-| `EmailDigestQueue.cpp` | `EmailDigestQueue`, `email_digest_backoff`: which kind `"email"` pushers have a digest email due, and when; the delay, throttle, fold and retry policy (ADR-0219) |
+| `EmailDigestQueue.cpp` | `EmailDigestQueue`, `email_digest_backoff`: which kind `"email"` pushers have a digest email due, and when; the delay, throttle, fold and retry policy (ADR-0219), and the first notification each one is about (ADR-0943) |
 
 The server-default ruleset is in `homeserver/DefaultPushRuleset.cpp`; delivery scheduling and the
 concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retry job are in

@@ -27,6 +27,7 @@
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -942,6 +943,77 @@ SCENARIO("a refused sync loses no to-device message and no sliding sync connecti
                 // A connection that had been lost would start again, with every room.
                 REQUIRE(slid.body.find("\"initial\":true") == std::string::npos);
                 REQUIRE(holds_all(synced));
+            }
+        }
+    }
+}
+
+// ADR-0936: a device that was offline has a queue of megabytes, and it is part of what the answer asks for.
+SCENARIO("a queue of to-device messages is part of the memory a sync asks for",
+         "[integration][sync][sliding-sync][to-device][security][adr-0936]")
+{
+    GIVEN("alice, with nothing stored but forty to-device messages of 40 KB, and another answer that holds the budget")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const sync = [&](std::string const& since) {
+            return call(runtime, token, "GET", "/_matrix/client/v3/sync?timeout=0&since=" + since);
+        };
+        // Both names of the extension, or one: the answer carries the messages once for each.
+        auto const both_names = GENERATE(false, true);
+        CAPTURE(both_names);
+        auto const sliding = [&] {
+            auto const extension = std::string{R"("to_device":{"enabled":true,"limit":100})"};
+            return call(runtime, token, "POST", "/_matrix/client/unstable/org.matrix.msc4186/sync?timeout=0",
+                        R"({"conn_id":"c","extensions":{)" + extension +
+                            (both_names ? ",\"org.matrix.msc4538." + extension.substr(1U) : std::string{}) + "}}");
+        };
+        auto const since = merovingian::tests::string_field(
+            call(runtime, token, "GET", "/_matrix/client/v3/sync?timeout=0").body, "next_batch");
+        constexpr auto messages = std::size_t{40U};
+        for (auto index = std::size_t{0U}; index < messages; ++index)
+        {
+            REQUIRE(call(runtime, token, "PUT",
+                         "/_matrix/client/v3/sendToDevice/org.example.note/t" + std::to_string(index),
+                         R"({"messages":{"@alice:example.org":{"*":)" + object_of(40000U) + "}}}")
+                        .status == 200U);
+        }
+        auto& gate = ParseMemoryGate::for_answers();
+        auto const count_messages = [](std::string const& body) {
+            auto count = std::size_t{0U};
+            for (auto at = body.find("org.example.note"); at != std::string::npos;
+                 at = body.find("org.example.note", at + 1U))
+            {
+                ++count;
+            }
+            return count;
+        };
+
+        WHEN("each sync is refused, and asked for again once there is memory")
+        {
+            auto holder = gate.try_acquire(merovingian::core::answer_memory_budget);
+            REQUIRE(holder.has_value());
+            auto const refused = std::vector{sync(since).status, sliding().status};
+            holder.reset();
+            auto slid = sliding();
+            auto const held_by_sliding = slid.memory == nullptr ? 0U : slid.memory->held_bytes();
+            slid.memory.reset();
+            auto synced = sync(since);
+            auto const held_by_sync = synced.memory == nullptr ? 0U : synced.memory->held_bytes();
+            synced.memory.reset();
+
+            THEN("the refusals lost no message, and each answer holds its body while it is sent")
+            {
+                REQUIRE(refused == std::vector<std::uint16_t>{429U, 429U});
+                REQUIRE(slid.status == 200U);
+                REQUIRE(count_messages(slid.body) == (both_names ? 2U : 1U) * messages);
+                REQUIRE(held_by_sliding == slid.body.size());
+                REQUIRE(synced.status == 200U);
+                REQUIRE(count_messages(synced.body) == messages);
+                REQUIRE(held_by_sync == synced.body.size());
+                REQUIRE(gate.held_bytes() == 0U);
             }
         }
     }

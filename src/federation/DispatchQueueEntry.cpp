@@ -105,14 +105,19 @@ auto admission_stamp(OutboundTransaction const& transaction) noexcept -> std::op
     return value;
 }
 
-auto make_dispatch_queue_entry(OutboundTransaction transaction) -> DispatchQueueEntry
+auto make_dispatch_queue_entry(OutboundTransaction transaction,
+                               DispatchQueueEntry const* previous) -> DispatchQueueEntry
 {
     auto entry = DispatchQueueEntry{};
     entry.admitted_at = admission_stamp(transaction);
     entry.send = transaction.target.starts_with("/_matrix/federation/v1/send/");
     entry.slots = std::max<std::size_t>(1U, transaction.body.size() / dispatch_slot_body_bytes +
                                                 (transaction.body.size() % dispatch_slot_body_bytes != 0U ? 1U : 0U));
-    if (entry.send)
+    if (entry.send && previous != nullptr && previous->send && previous->transaction.body == transaction.body)
+    {
+        entry.memberships = previous->memberships;
+    }
+    else if (entry.send)
     {
         entry.memberships = subjects_no_longer_invited(transaction);
     }

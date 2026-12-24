@@ -146,6 +146,27 @@ auto reset_peak_resident_bytes() -> void
 {
     std::ofstream{"/proc/self/clear_refs"} << "5";
 }
+
+// `meson test` sets MALLOC_PERTURB_, with which glibc writes to every byte it hands out. The room that yyjson reserves
+// and never uses then counts as resident, as it does not in the server. Off while this lives, and only for the
+// measurement: the fill finds reads of uninitialised memory in the other tests.
+class WithoutAllocationFill final
+{
+public:
+    WithoutAllocationFill()
+    {
+        std::ignore = mallopt(M_PERTURB, 0);
+    }
+
+    WithoutAllocationFill(WithoutAllocationFill const&) = delete;
+    auto operator=(WithoutAllocationFill const&) -> WithoutAllocationFill& = delete;
+
+    ~WithoutAllocationFill() noexcept
+    {
+        auto const* const configured = std::getenv("MALLOC_PERTURB_");
+        std::ignore = mallopt(M_PERTURB, configured == nullptr ? 0 : std::atoi(configured));
+    }
+};
 #endif
 } // namespace
 
@@ -628,6 +649,7 @@ SCENARIO("No document takes more memory at its peak than it is charged", "[canon
             auto error = merovingian::canonicaljson::ParseError::too_many_values;
             auto before = std::size_t{0U};
             auto peak = std::size_t{0U};
+            auto const without_fill = WithoutAllocationFill{};
             auto worker = std::thread{[&] {
                 give_back_free_memory_of_earlier_tests();
                 reset_peak_resident_bytes();

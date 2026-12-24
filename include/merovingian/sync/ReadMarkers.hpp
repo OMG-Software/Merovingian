@@ -97,6 +97,12 @@ struct ReadMarkers final
 [[nodiscard]] auto event_thread_id(database::PersistentStore const& store, canonicaljson::Object const& event,
                                    EventReadBudget& budget) -> std::optional<std::string_view>;
 
+// Whether `event` is one of the main timeline that `markers` cover, told from its text without a parse. A room read
+// with receipts for the thread `main` has no unthreaded marker, so its events would otherwise each cost a parse of the
+// budget that all rooms share (ADR-0943). False when only a parse can tell, and when `budget` refused the search.
+[[nodiscard]] auto read_in_main_timeline(ReadMarkers const& markers, database::PersistentEvent const& event,
+                                         EventReadBudget& budget) -> bool;
+
 // Whether `event` relates to `target_event_id` through its `m.relates_to` chain, of any `rel_type`, within the same
 // 3 hops as `event_thread_id`: its own relation, its parent's and its grandparent's. Parents are looked up in
 // `room_id` only; one this store does not hold ends the chain. An event has one relation, so the chain is a single

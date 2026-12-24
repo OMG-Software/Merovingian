@@ -441,7 +441,13 @@ auto retry_deferred_pdus(HomeserverRuntime& runtime, StopFlag const& stop) -> st
         std::string_view why{};
     };
     auto dropped = std::vector<Dropped>{};
-    auto stored = std::vector<std::string>{};
+    struct Stored final
+    {
+        std::string event_id{};
+        std::string room_id{};
+        std::string origin{};
+    };
+    auto stored = std::vector<Stored>{};
     {
         auto const guard = RuntimeLock{runtime.mutex};
         auto const now_ms = wall_clock_ms();
@@ -454,11 +460,12 @@ auto retry_deferred_pdus(HomeserverRuntime& runtime, StopFlag const& stop) -> st
                                                      : "retained for too long"});
                 continue;
             }
-            if (pdu_event_already_stored(runtime, row.room_id, row.event_id))
+            // One lookup for each row. Whether it is an outlier that still waits to be judged is asked below, one row
+            // for each hold of the lock, because that reads the state of the room.
+            auto const& events = runtime.database.persistent_store.events;
+            if (auto const event = events.find(row.event_id); event != events.end() && event->room_id == row.room_id)
             {
-                // Stored by some other path (backfill) since it was retained. Not an outlier that still waits to be
-                // judged on this delivery (ADR-0919).
-                stored.push_back(row.event_id);
+                stored.push_back({row.event_id, row.room_id, row.origin});
             }
         }
     }
@@ -481,7 +488,7 @@ auto retry_deferred_pdus(HomeserverRuntime& runtime, StopFlag const& stop) -> st
         }
         let_others_lock();
     }
-    for (auto const& event_id : stored)
+    for (auto const& item : stored)
     {
         if (stop.stop_requested())
         {
@@ -489,8 +496,13 @@ auto retry_deferred_pdus(HomeserverRuntime& runtime, StopFlag const& stop) -> st
         }
         {
             auto const guard = RuntimeLock{runtime.mutex};
-            runtime.deferred_pdu_next_attempt.erase(event_id);
-            std::ignore = database::remove_deferred_pdu(runtime.database.persistent_store, event_id);
+            // Stored by some other path (backfill) since it was retained. Not an outlier that still waits to be judged
+            // on this delivery (ADR-0919).
+            if (pdu_event_already_stored(runtime, item.room_id, item.event_id, item.origin))
+            {
+                runtime.deferred_pdu_next_attempt.erase(item.event_id);
+                std::ignore = database::remove_deferred_pdu(runtime.database.persistent_store, item.event_id);
+            }
         }
         let_others_lock();
     }

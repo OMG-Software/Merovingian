@@ -75,6 +75,8 @@ ADR-0621 rejected eviction because of its cost under `runtime.mutex`. With one w
   silently.
 * An attacker with as many domains as the share has slots, 2048 by default, still keeps a new server out until his names
   have failed.
+* The deletion and the new rows are two commits. If the second fails, what made room is lost and the newcomer is
+  refused.
 * A new transaction of more than 32 KiB asks for more than one slot, so it finds a domain that gives less often.
 
 ## Pros and Cons of the Options

@@ -841,6 +841,39 @@ SCENARIO("Large events the user is not notified of do not suppress the email abo
             }
         }
 
+        // ADR-0943: the walk ends at its limit of rows, below the message that asked for the email.
+        WHEN("Alice reads that message with a receipt for the main timeline, and older events exceed the limit of rows")
+        {
+            add_noise_to("!elsewhere:example.org", "$old", 11000, 10U);
+            auto const event_id = bob_says(runtime, fixture, "txn1", "hello");
+            auto const receipt = merovingian::homeserver::handle_client_server_request(
+                runtime, {"POST", "/_matrix/client/v3/rooms/" + fixture.room_id + "/receipt/m.read/" + event_id,
+                          fixture.alice, R"({"thread_id":"main"})"});
+            REQUIRE(receipt.response.status == 200U);
+            run_email_job(runtime);
+
+            THEN("nothing since the message is unread, and no email is sent")
+            {
+                REQUIRE(relay.connections() == 0U);
+                REQUIRE_FALSE(runtime.homeserver.email_digest_queue_->next_due().has_value());
+            }
+        }
+
+        WHEN("Bob sends a message, and more events than the limit of rows follow in a room she is not in")
+        {
+            std::ignore = bob_says(runtime, fixture, "txn1", "hello");
+            add_noise_to("!elsewhere:example.org", "$new", 11000, 10U);
+            run_email_job(runtime);
+
+            THEN("the count does not reach the message, and the email is sent without a number")
+            {
+                auto const delivered = relay.delivered();
+                REQUIRE(delivered.size() == 1U);
+                REQUIRE(delivered.front().data.find("Subject: Unread notifications on example.org") !=
+                        std::string::npos);
+            }
+        }
+
         WHEN("Alice reads the room up to the last of those events before the email job runs")
         {
             std::ignore = bob_says(runtime, fixture, "txn1", "hello");

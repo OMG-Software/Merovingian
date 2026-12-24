@@ -278,7 +278,9 @@ auto DispatchWorker::enqueue_batch(std::vector<OutboundTransaction> batch) -> st
             }
         }
         // Reads the body, so before mutex_ is taken.
-        admissible.emplace_back(position, make_dispatch_queue_entry(std::move(transaction)));
+        auto entry =
+            make_dispatch_queue_entry(std::move(transaction), admissible.empty() ? nullptr : &admissible.back().second);
+        admissible.emplace_back(position, std::move(entry));
     }
     if (admissible.empty())
     {

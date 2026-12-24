@@ -1963,7 +1963,8 @@ namespace
         auto body = runtime.one_time_keys_claim_provider(request.body);
         if (body.empty())
         {
-            return {400U, "user/keys/claim body is malformed"};
+            // The provider judged the body or, over the worker's channel, could not say why it has no answer.
+            return {400U, "user/keys/claim body is malformed or the claim failed"};
         }
         return {200U, std::move(body)};
     }
@@ -4142,7 +4143,7 @@ namespace
                 // ADR-0285: a PDU already stored and judged is answered as handled without being
                 // verified, so its sender's key is not fetched ahead either.
                 if (runtime.pdu_already_stored && !pdu.event_id.empty() && !pdu.room_id.empty() &&
-                    runtime.pdu_already_stored(pdu.room_id, pdu.event_id))
+                    runtime.pdu_already_stored(pdu.room_id, pdu.event_id, request.origin))
                 {
                     continue;
                 }
@@ -4259,7 +4260,7 @@ namespace
             }
 
             // A PDU this server already stored was handled when it first arrived, so a re-send in
-            // another transaction is answered as handled. An outlier that still has to be judged
+            // another transaction is answered as handled. An outlier that its own server delivers
             // is not such a PDU: the probe says no, and it goes on to the sink (ADR-0919). Spec:
             // server-server-api.md "PDU Processing Result" -- no `error` means the PDU "can
             // be considered successfully handled". It is not verified, authorised or stored
@@ -4268,7 +4269,7 @@ namespace
             // would otherwise cost a key lookup for an event whose verdict is already in.
             // A forged copy of a stored event ID gains nothing: nothing happens for it.
             if (runtime.pdu_already_stored && !pdu.event_id.empty() && !pdu.room_id.empty() &&
-                runtime.pdu_already_stored(pdu.room_id, pdu.event_id))
+                runtime.pdu_already_stored(pdu.room_id, pdu.event_id, request.origin))
             {
                 log_diagnostic("pdu.already_stored", {
                                                          {"origin",         request.origin,             false},

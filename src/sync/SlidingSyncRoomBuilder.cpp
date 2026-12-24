@@ -627,6 +627,15 @@ auto count_unread_by_thread(database::PersistentStore const& store, std::string_
         {
             continue;
         }
+        auto const read = read_in_main_timeline(markers, ev, budget);
+        if (budget.refused())
+        {
+            break;
+        }
+        if (read)
+        {
+            continue;
+        }
         // Counted only if the timeline would show it: a backfilled event stored after the join is
         // judged by the state at the event, as /sync's timeline judges it.
         auto const visible = unread.visible(ev, budget);

@@ -47,6 +47,8 @@ Chosen option: the first. It meets all four drivers with one queue.
 * An invite also leaves the queue when its withdrawal does without being delivered: refused at `enqueue_batch`, not
   stored, cut to a share, pushed out, or too old. An invite whose retry state or deletion the database refuses stays
   queued, so that its withdrawal still finds it.
+* The transactions of one batch carry one event, and its sender can hold `runtime.mutex`. So an entry takes over what
+  was read of the one before it when both are a `/send` with an equal body (2026-12-24).
 * A body is read once in its life in the queue and not under the worker's mutex: `make_dispatch_queue_entry` keeps with
   the transaction the memberships that an invite asks for and that a `/send` ends. Each destination's record lists its
   waiting invites by room and user, so a withdrawal looks them up. One call that drops transactions walks the queue once

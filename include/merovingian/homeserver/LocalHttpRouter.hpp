@@ -66,12 +66,13 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void;
 [[nodiscard]] auto ingest_pdu_event(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope)
     -> federation::PduIngestionResult;
 
-// True when this server already stores `event_id` in `room_id` and a delivery of it changes nothing (ADR-0285). False
-// for an outlier it still has to judge when its own server delivers it (ADR-0919); ingest_pdu_event then decides,
-// which knows who delivers it. Takes runtime.mutex itself. Used before a re-sent PDU is verified: the main-process
-// /send handler (runtime.federation.pdu_already_stored) and main's side of a worker's pdu_ingest relay.
+// True when this server already stores `event_id` in `room_id` and its delivery by `origin` changes nothing (ADR-0285).
+// False for an outlier that its own server delivers, which still has to be judged (ADR-0919). `origin` is compared with
+// the sender before the state of the room is read, so no other server can cause that read. Takes runtime.mutex itself.
+// Used before a re-sent PDU is verified: the main-process /send handler (runtime.federation.pdu_already_stored), main's
+// side of a worker's pdu_ingest relay, and the retry job.
 [[nodiscard]] auto pdu_event_already_stored(HomeserverRuntime& runtime, std::string_view room_id,
-                                            std::string_view event_id) -> bool;
+                                            std::string_view event_id, std::string_view origin) -> bool;
 
 // Fetches `event_id` of `room_id` from `origin` with GET /_matrix/federation/v1/event/{eventId}
 // and stores it through the verified backfill path (signature, hash and auth checked; stored as

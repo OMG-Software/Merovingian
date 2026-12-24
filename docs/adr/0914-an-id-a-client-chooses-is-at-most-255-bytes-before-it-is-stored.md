@@ -58,5 +58,6 @@ is what costs memory.
 
 ### Negative Consequences
 
-* A longer ID that is stored already stays, can be read and deleted, and cannot be written again. The release notes give the
-  statement that removes such rows.
+* A row with a longer ID that an earlier version stored is deleted at the next start of the server
+  ([ADR-0899](0899-harmful-stored-rows-are-deleted-by-sql-at-every-start-before-the-tables-are-loaded.md)).
+  For a key backup, only a copy of the database made before the update brings it back.

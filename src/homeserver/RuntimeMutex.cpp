@@ -3,6 +3,8 @@
 
 #include "merovingian/homeserver/RuntimeMutex.hpp"
 
+#include "merovingian/canonicaljson/ParseMemory.hpp"
+
 #include <thread>
 
 namespace merovingian::homeserver
@@ -17,6 +19,7 @@ void RuntimeMutex::lock() const
         return;
     }
     mutex_.lock();
+    canonicaljson::defer_memory_return();
     depth_.store(1U);
     // Publishing the owner after the acquisition means a concurrent
     // held_by_current_thread() on another thread never sees this thread as the
@@ -35,6 +38,7 @@ auto RuntimeMutex::try_lock() const -> bool
     {
         return false;
     }
+    canonicaljson::defer_memory_return();
     depth_.store(1U);
     owner_.store(std::this_thread::get_id(), std::memory_order_release);
     return true;
@@ -53,6 +57,8 @@ void RuntimeMutex::unlock() const
     owner_.store(std::thread::id{}, std::memory_order_release);
     mutex_.unlock(); // LOCK_RELEASE: reviewed — this IS the runtime mutex’s unlock; the RAII scope
                      // callers are pointed at (RuntimeLockRelease) is built on top of it.
+    // ADR-0944: the memory of large documents freed under the mutex goes back now that nobody waits for this thread.
+    canonicaljson::resume_memory_return();
 }
 
 auto RuntimeMutex::held_by_current_thread() const noexcept -> bool

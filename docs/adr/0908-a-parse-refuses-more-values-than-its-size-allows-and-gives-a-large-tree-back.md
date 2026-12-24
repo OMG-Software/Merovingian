@@ -54,6 +54,8 @@ Chosen option: 1, because a limit low enough to bound the memory of many documen
   `malloc_trim` alone gives back only a part of the tree for any thread but the first;
   [ADR-0911](0911-the-allocator-s-thresholds-are-fixed-so-that-threads-do-not-keep-the-memory-of-large-documents.md) does
   the rest.
+* A thread that holds `runtime.mutex` does this after the unlock
+  ([ADR-0944](0944-memory-freed-under-the-runtime-mutex-goes-back-to-the-system-after-the-unlock.md)).
 * Whoever moves the tree out of a `ParseResult` keeps the `ParseMemory` alive for as long.
 
 ### Positive Consequences

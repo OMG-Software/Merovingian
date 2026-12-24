@@ -38,6 +38,9 @@ struct PushBadgeCount final
     // The walk ran out of rows, glob steps or bytes before every room was settled. `unread` is then a lower bound: an
     // unsettled room counts only events above the lowest row visited.
     bool capped{false};
+    // Every event above this stream ordering has been counted, or is known not to count; one at it may not have been.
+    // 0 when the walk was not capped. So with a capped `unread` of 0 only an event at or below it can be unread.
+    std::uint64_t counted_above{0U};
 };
 
 // The badge for `user_id` by `ruleset` (the rules delivery already loaded for them), over at most

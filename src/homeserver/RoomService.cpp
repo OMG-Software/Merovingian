@@ -9162,10 +9162,10 @@ namespace
     // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as push
     // delivery past its caps does (ADR-0028): the notification is still in GET /notifications.
     auto note_email_notification(push::EmailDigestQueue& queue, std::string const& user_id, std::string const& pushkey,
-                                 push::EmailDigestPolicy const& policy) -> void
+                                 std::uint64_t stream_ordering, push::EmailDigestPolicy const& policy) -> void
     {
-        if (queue.note_notification(push::EmailDigestKey{user_id, pushkey}, std::chrono::steady_clock::now(), policy) ==
-            push::EmailDigestAdmission::queue_full)
+        if (queue.note_notification(push::EmailDigestKey{user_id, pushkey}, stream_ordering,
+                                    std::chrono::steady_clock::now(), policy) == push::EmailDigestAdmission::queue_full)
         {
             log_diagnostic("push.email.dropped",
                            {
@@ -9440,7 +9440,8 @@ namespace
                 {
                     if (email_delivery_enabled)
                     {
-                        note_email_notification(*runtime.email_digest_queue_, member, pusher.pushkey, email_policy);
+                        note_email_notification(*runtime.email_digest_queue_, member, pusher.pushkey,
+                                                persisted_stream_ordering, email_policy);
                     }
                     continue;
                 }

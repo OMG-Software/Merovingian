@@ -10,15 +10,21 @@
 
 #include "../support/E2eeCapsSupport.hpp"
 #include "../support/JsonTestSupport.hpp"
+#include "../support/SqliteInsertFault.hpp"
+#include "../support/TempDirectory.hpp"
+#include "merovingian/config/DatabaseBackend.hpp"
+#include "merovingian/config/DatabaseConfig.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/DispatchWorker.hpp"
 #include "merovingian/federation/DispatchWorkerConfig.hpp"
+#include "merovingian/federation/KeyQuery.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
+#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -261,6 +267,51 @@ SCENARIO("a key upload and a key claim make as many commits for many keys as for
                 REQUIRE(for_many == for_one);
             }
         }
+    }
+}
+
+// ADR-0901: the keys are still there, so an answer without them would be false.
+SCENARIO("a key claim that cannot be stored is an error and not a device without one-time keys",
+         "[integration][keys][security][adr-0901]")
+{
+    GIVEN("a device of alice with a one-time key and a fallback key, in a file")
+    {
+        auto const path = merovingian::tests::unique_temporary_path("merovingian-claim-fault", ".sqlite3");
+        auto config = merovingian::tests::caps_config(100U, 100U, 100U);
+        config.database().backend = merovingian::config::DatabaseBackend::sqlite;
+        config.database().sqlite_path = path.string();
+        auto started = merovingian::homeserver::start_client_server(std::move(config));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        REQUIRE(db::store_one_time_key(store, {std::string{alice}, "D", "curve25519:K", R"("one-time")"}));
+        REQUIRE(db::store_fallback_key(store, {std::string{alice}, "D", "curve25519:F", R"("fallback")"}));
+        auto const body = std::string{R"({"one_time_keys":{"@alice:example.org":{"D":"curve25519"}}})"};
+        auto const claim = [&] {
+            return call(runtime, token, "POST", "/_matrix/client/v3/keys/claim", body);
+        };
+
+        WHEN("a client and a server claim while the key cannot be deleted, and the client again after that")
+        {
+            auto fault = std::optional<merovingian::tests::SqliteInsertFault>{};
+            fault.emplace(path, "one_time_keys", "refuse_claim", std::string_view{}, "DELETE");
+            auto const refused = claim();
+            auto const for_server =
+                merovingian::federation::build_one_time_keys_claim_response(store, body, "example.org");
+            fault.reset();
+            auto const answered = claim();
+
+            THEN("neither gets the fallback key, and the client then gets the one-time key")
+            {
+                REQUIRE(refused.status == 500U);
+                REQUIRE(refused.body.find("M_UNKNOWN") != std::string::npos);
+                REQUIRE(for_server.empty());
+                REQUIRE(answered.status == 200U);
+                REQUIRE(answered.body.find("one-time\"") != std::string::npos);
+            }
+        }
+        std::filesystem::remove(path);
     }
 }
 

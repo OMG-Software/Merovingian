@@ -26,7 +26,9 @@ Chosen option: "One store function for each request".
 * `store_uploaded_keys` takes the one-time and the fallback keys of an upload. Of two fallback keys of one algorithm the
   later is kept, as when they were stored one after the other. `store_one_time_key` and `store_fallback_key` call it.
 * `claim_one_time_keys` takes every claim of a request and never gives two of them the same key. When the commit fails
-  it gives none: a key handed out while its row stays could be handed out again. `claim_one_time_key` calls it.
+  it gives none: a key handed out while its row stays could be handed out again. It says so with an empty optional, and
+  the request is answered with an error: an answer with the fallback keys would say that no one-time key is left.
+  `claim_one_time_key` calls it.
 * Every batch that needs sync positions takes them from a `SyncPositions` object and commits through it: both
   `enqueue_to_device_messages` functions, `store_receipts` and `record_device_list_changes`. It writes the counter in the
   batch. When the batch is refused, or an exception ends it, its destructor writes the counter in a commit of its own. The

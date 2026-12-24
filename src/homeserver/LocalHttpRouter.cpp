@@ -3616,8 +3616,9 @@ namespace
         // MSC4436 rules (deny list, allow list, allow_ip_literals) to the remote
         // server name. Ports are stripped and matching is case-insensitive.
         // ADR-0285: lets the transaction handler answer a re-sent PDU before verifying it.
-        runtime.federation.pdu_already_stored = [rt](std::string_view room_id, std::string_view event_id) -> bool {
-            return pdu_event_already_stored(*rt, room_id, event_id);
+        runtime.federation.pdu_already_stored = [rt](std::string_view room_id, std::string_view event_id,
+                                                     std::string_view origin) -> bool {
+            return pdu_event_already_stored(*rt, room_id, event_id, origin);
         };
 
         runtime.federation.room_server_acl_provider = [rt](std::string_view room_id,
@@ -5582,11 +5583,13 @@ namespace
     // is the room's current state (the state a join was answered with is stored as outliers), and not in a room whose
     // state is not kept up to date here, where it could not be judged. `runtime.mutex` must be held.
     [[nodiscard]] auto awaits_its_own_delivery(HomeserverRuntime const& runtime, std::string_view room_id,
-                                               std::string_view event_id) -> bool
+                                               std::string_view event_id, std::string_view origin) -> bool
     {
         auto const& store = runtime.database.persistent_store;
         auto const event = store.events.find(event_id);
-        if (event == store.events.end() || event->room_id != room_id || event->status != "outlier" ||
+        // Who delivers is asked first: the other questions read the members and the state of the room.
+        if (event == store.events.end() || event->room_id != room_id || event->status != "outlier" || origin.empty() ||
+            origin != sender_domain_from_user_id(event->sender_user_id) ||
             !room_state_is_current(store, room_id, runtime.config.server().server_name))
         {
             return false;
@@ -5617,8 +5620,7 @@ namespace
         case StoredCopy::none:
             return std::nullopt;
         case StoredCopy::in_room:
-            if (awaits_its_own_delivery(runtime, envelope.room_id, envelope.event_id) && !envelope.origin.empty() &&
-                envelope.origin == sender_domain_from_user_id(envelope.sender))
+            if (awaits_its_own_delivery(runtime, envelope.room_id, envelope.event_id, envelope.origin))
             {
                 return std::nullopt;
             }
@@ -6446,11 +6448,12 @@ auto room_operation_response(OperationResult const& result) -> LocalHttpResponse
     return response_from_room_operation(result);
 }
 
-auto pdu_event_already_stored(HomeserverRuntime& runtime, std::string_view room_id, std::string_view event_id) -> bool
+auto pdu_event_already_stored(HomeserverRuntime& runtime, std::string_view room_id, std::string_view event_id,
+                              std::string_view origin) -> bool
 {
     auto const guard = RuntimeLock{runtime.mutex};
     return stored_copy_of(runtime.database.persistent_store, room_id, event_id) == StoredCopy::in_room &&
-           !awaits_its_own_delivery(runtime, room_id, event_id);
+           !awaits_its_own_delivery(runtime, room_id, event_id, origin);
 }
 
 auto ingest_pdu_event(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope)

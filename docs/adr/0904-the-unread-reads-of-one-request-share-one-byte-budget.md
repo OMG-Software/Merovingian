@@ -126,8 +126,8 @@ The count for an email uses the rule for a request, with at least 2 MiB: 512 KiB
 pusher is sent at most one email per throttle (one hour by default), so the cost does not follow the number of events.
 `EmailPush` drops a digest only when the count is 0 and is exact. A capped count is a lower bound: the email says "at
 least N", or gives no number when N is 0. Before, about 35 large events that notify nobody hid an unread message. The
-price is an email that may be unnecessary: when the user has read the message, but muted rooms hold more unread events
-than the limit. Rooms that are read and the messages of ignored senders do not cause that.
+price is an email that may be unnecessary: when the user has read the message, but the budget ends before the walk gets
+to it. ADR-0943 keeps that to a walk that ends above the first notification of the email.
 
 ### Positive Consequences
 
@@ -177,3 +177,6 @@ than the limit. Rooms that are read and the messages of ignored senders do not c
   [ADR-0608](0608-the-badges-of-one-event-share-one-row-and-call-budget.md),
   [ADR-0722](0722-the-badges-of-one-event-share-one-glob-step-budget.md) and
   [ADR-0665](0665-a-sliding-sync-request-learns-the-callers-rooms-once-and-every-list-reads-that.md)
+* Refined by [ADR-0943](0943-an-event-read-in-the-main-timeline-costs-no-parse-and-an-email-is-about-what-came-since.md)
+  (2026-12-24): an event read in the main timeline costs a search, and an email is not sent when nothing since its first
+  notification is unread

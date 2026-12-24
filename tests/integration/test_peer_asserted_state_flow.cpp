@@ -1691,6 +1691,7 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
         fixture.set_state("m.room.power_levels", fixture.levels({
                                                      {carol, 100}
         }));
+        auto const before_topic = fixture.tips;
         auto const topic = fixture.compose(carol, "m.room.topic", "",
                                            object({
                                                {"topic", text("new")}
@@ -1707,13 +1708,25 @@ SCENARIO("An event held as an outlier is judged when its own server delivers it"
             auto const citing = cites(mallory, known);
             REQUIRE(fixture.send(hostile, citing) == "rejected");
             REQUIRE(fixture.status(topic.id) == "outlier");
-            auto const from_another = fixture.send(hostile, topic);
+            auto const accepted =
+                fixture.compose(carol, "m.room.message", std::nullopt, message("known"), before_topic);
+            REQUIRE(fixture.send(honest, accepted) == "accepted");
+            // A server that may not have an event judged must not make this one read the state of the room for it.
+            auto const rows_read_for = [&fixture](RoomEvent const& event) {
+                auto const before = fixture.store().state_rows_examined.value();
+                std::ignore = fixture.send(hostile, event);
+                return fixture.store().state_rows_examined.value() - before;
+            };
+            auto const for_accepted = rows_read_for(accepted);
+            auto const for_outlier = rows_read_for(topic);
+            auto const from_another = fixture.status(topic.id);
             auto const current_after_another = fixture.is_current(topic);
             auto const from_its_own = fixture.send(honest, topic);
 
             THEN("only the delivery by its own server puts it into effect")
             {
                 CHECK(from_another == "outlier");
+                CHECK(for_outlier == for_accepted);
                 CHECK_FALSE(current_after_another);
                 CHECK(from_its_own == "accepted");
                 CHECK(fixture.is_current(topic));

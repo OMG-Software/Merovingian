@@ -1318,9 +1318,10 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
                                       std::string_view algorithm = {}) -> std::optional<PersistentOneTimeKey>;
 // Claims one one-time key for each entry of one `POST /keys/claim`, in ONE backend transaction (ADR-0901). The result
 // has one element for each claim, in order: the key, or nullopt when the device has no key of that algorithm left. Two
-// claims never get the same key. When the commit fails every element is nullopt and every key is still stored.
+// claims never get the same key. nullopt when the commit failed: every key is still stored, and nothing is known to be
+// used up, so the caller must not answer as if it were.
 [[nodiscard]] auto claim_one_time_keys(PersistentStore& store, std::vector<OneTimeKeyClaim> const& claims)
-    -> std::vector<std::optional<PersistentOneTimeKey>>;
+    -> std::optional<std::vector<std::optional<PersistentOneTimeKey>>>;
 // The algorithm part of a fallback key ID: up to and including its first ':', or the whole ID when it has none. A
 // device holds one fallback key per value of this; store_fallback_key replaces by it and the upload cap counts it
 // (GHSA-3p9g-gpvx-2cx9, ADR-0594), so both must use this one function.

@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <vector>
 
 namespace
@@ -49,6 +50,59 @@ auto const policy = EmailDigestPolicy{seconds{600}, seconds{3600}};
 
 } // namespace
 
+// ADR-0943: what an email is about starts at the first notification since the last one was taken.
+SCENARIO("A due email knows its first notification", "[push][email-digest][adr-0943]")
+{
+    GIVEN("three notifications, the middle one of the oldest event")
+    {
+        auto queue = EmailDigestQueue{};
+        REQUIRE_FALSE(queue.first_notified(alice()).has_value());
+        std::ignore = queue.note_notification(alice(), 20U, t0, policy);
+        std::ignore = queue.note_notification(alice(), 10U, t0, policy);
+        std::ignore = queue.note_notification(alice(), 30U, t0, policy);
+
+        WHEN("two more come while the email is sent, and it is sent")
+        {
+            auto const while_due = queue.first_notified(alice());
+            REQUIRE(queue.take_due(t0 + seconds{600}, 16U).size() == 1U);
+            std::ignore = queue.note_notification(alice(), 50U, t0 + seconds{601}, policy);
+            std::ignore = queue.note_notification(alice(), 40U, t0 + seconds{601}, policy);
+            auto const while_sending = queue.first_notified(alice());
+            std::ignore = queue.complete(alice(), EmailDigestOutcome::sent, t0 + seconds{602}, policy);
+
+            THEN("they belong to the next email")
+            {
+                REQUIRE(while_due == 10U);
+                REQUIRE(while_sending == 10U);
+                REQUIRE(queue.first_notified(alice()) == 40U);
+            }
+        }
+
+        WHEN("the sending fails after another notification")
+        {
+            REQUIRE(queue.take_due(t0 + seconds{600}, 16U).size() == 1U);
+            std::ignore = queue.note_notification(alice(), 50U, t0 + seconds{601}, policy);
+            REQUIRE(queue.complete(alice(), EmailDigestOutcome::failed, t0 + seconds{602}, policy));
+
+            THEN("the next attempt is still about the first one")
+            {
+                REQUIRE(queue.first_notified(alice()) == 10U);
+            }
+        }
+
+        WHEN("the email is sent and nothing came meanwhile")
+        {
+            REQUIRE(queue.take_due(t0 + seconds{600}, 16U).size() == 1U);
+            std::ignore = queue.complete(alice(), EmailDigestOutcome::sent, t0 + seconds{602}, policy);
+
+            THEN("no email is due and there is no first notification")
+            {
+                REQUIRE_FALSE(queue.first_notified(alice()).has_value());
+            }
+        }
+    }
+}
+
 SCENARIO("A notification email waits for the delay before it is due", "[push][email-digest]")
 {
     GIVEN("an empty queue")
@@ -57,7 +111,7 @@ SCENARIO("A notification email waits for the delay before it is due", "[push][em
 
         WHEN("a notification is noted")
         {
-            auto const admission = queue.note_notification(alice(), t0, policy);
+            auto const admission = queue.note_notification(alice(), 1U, t0, policy);
 
             THEN("an email is scheduled for the end of the delay, not before")
             {
@@ -72,8 +126,8 @@ SCENARIO("A notification email waits for the delay before it is due", "[push][em
 
         WHEN("more notifications arrive before the email is due")
         {
-            std::ignore = queue.note_notification(alice(), t0, policy);
-            auto const second = queue.note_notification(alice(), t0 + seconds{300}, policy);
+            std::ignore = queue.note_notification(alice(), 1U, t0, policy);
+            auto const second = queue.note_notification(alice(), 1U, t0 + seconds{300}, policy);
 
             THEN("they fold into the same email, which stays due when the first said")
             {
@@ -86,7 +140,7 @@ SCENARIO("A notification email waits for the delay before it is due", "[push][em
 
         WHEN("the delay is zero")
         {
-            std::ignore = queue.note_notification(alice(), t0, EmailDigestPolicy{seconds{0}, seconds{3600}});
+            std::ignore = queue.note_notification(alice(), 1U, t0, EmailDigestPolicy{seconds{0}, seconds{3600}});
 
             THEN("the email is due at once")
             {
@@ -101,14 +155,14 @@ SCENARIO("Emails to one pusher are at least the throttle apart", "[push][email-d
     GIVEN("an email that was sent")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
         std::ignore = queue.take_due(t0 + seconds{600}, 16U);
         auto const sent_at = t0 + seconds{601};
         std::ignore = queue.complete(alice(), EmailDigestOutcome::sent, sent_at, policy);
 
         WHEN("a notification arrives soon after")
         {
-            auto const admission = queue.note_notification(alice(), sent_at + seconds{60}, policy);
+            auto const admission = queue.note_notification(alice(), 1U, sent_at + seconds{60}, policy);
 
             THEN("the next email is due a throttle after the last one, not a delay after the notification")
             {
@@ -120,7 +174,7 @@ SCENARIO("Emails to one pusher are at least the throttle apart", "[push][email-d
         WHEN("a notification arrives after the throttle has passed")
         {
             auto const later = sent_at + seconds{7200};
-            std::ignore = queue.note_notification(alice(), later, policy);
+            std::ignore = queue.note_notification(alice(), 1U, later, policy);
 
             THEN("the next email waits only for the delay")
             {
@@ -141,13 +195,13 @@ SCENARIO("Emails to one pusher are at least the throttle apart", "[push][email-d
     GIVEN("two different pushers")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
         std::ignore = queue.take_due(t0 + seconds{600}, 16U);
         std::ignore = queue.complete(alice(), EmailDigestOutcome::sent, t0 + seconds{600}, policy);
 
         WHEN("the other pusher is notified")
         {
-            std::ignore = queue.note_notification(bob(), t0 + seconds{700}, policy);
+            std::ignore = queue.note_notification(bob(), 1U, t0 + seconds{700}, policy);
 
             THEN("its email is not held back by the first pusher's throttle")
             {
@@ -162,13 +216,13 @@ SCENARIO("An email that finds nothing unread is not sent and does not start a th
     GIVEN("an email taken for sending")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
         std::ignore = queue.take_due(t0 + seconds{600}, 16U);
 
         WHEN("it completes with nothing unread and a new notification arrives")
         {
             std::ignore = queue.complete(alice(), EmailDigestOutcome::nothing_unread, t0 + seconds{600}, policy);
-            std::ignore = queue.note_notification(alice(), t0 + seconds{700}, policy);
+            std::ignore = queue.note_notification(alice(), 1U, t0 + seconds{700}, policy);
 
             THEN("the next email waits only for the delay")
             {
@@ -194,12 +248,12 @@ SCENARIO("A notification noted while an email is being sent gets the next email"
     GIVEN("an email taken for sending")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
         std::ignore = queue.take_due(t0 + seconds{600}, 16U);
 
         WHEN("a notification arrives before the send completes")
         {
-            auto const admission = queue.note_notification(alice(), t0 + seconds{601}, policy);
+            auto const admission = queue.note_notification(alice(), 1U, t0 + seconds{601}, policy);
 
             THEN("it is folded and is not due while the send is in progress")
             {
@@ -242,7 +296,7 @@ SCENARIO("A failed email is retried with backoff and then given up", "[push][ema
     GIVEN("an email taken for sending")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
         auto now = t0 + seconds{600};
         std::ignore = queue.take_due(now, 16U);
 
@@ -284,7 +338,7 @@ SCENARIO("A failed email is retried with backoff and then given up", "[push][ema
             std::ignore = queue.complete(alice(), EmailDigestOutcome::failed, now, policy);
             std::ignore = queue.take_due(now + minutes{1}, 16U);
             std::ignore = queue.complete(alice(), EmailDigestOutcome::sent, now + minutes{1}, policy);
-            std::ignore = queue.note_notification(alice(), now + std::chrono::hours{3}, policy);
+            std::ignore = queue.note_notification(alice(), 1U, now + std::chrono::hours{3}, policy);
             std::ignore = queue.take_due(now + std::chrono::hours{4}, 16U);
             auto const retried =
                 queue.complete(alice(), EmailDigestOutcome::failed, now + std::chrono::hours{4}, policy);
@@ -303,7 +357,7 @@ SCENARIO("An email to a pusher that has gone is never sent", "[push][email-diges
     GIVEN("a scheduled email")
     {
         auto queue = EmailDigestQueue{};
-        std::ignore = queue.note_notification(alice(), t0, policy);
+        std::ignore = queue.note_notification(alice(), 1U, t0, policy);
 
         WHEN("the pusher is forgotten before it is due")
         {
@@ -340,12 +394,12 @@ SCENARIO("The email queue is bounded", "[push][email-digest][security]")
         {
             REQUIRE(
                 queue.note_notification(EmailDigestKey{"@u" + std::to_string(index) + ":example.org", "a@b.example"},
-                                        t0, policy) == EmailDigestAdmission::scheduled);
+                                        1U, t0, policy) == EmailDigestAdmission::scheduled);
         }
 
         WHEN("another pusher is notified")
         {
-            auto const admission = queue.note_notification(alice(), t0, policy);
+            auto const admission = queue.note_notification(alice(), 1U, t0, policy);
 
             THEN("it is refused and the queue does not grow")
             {
@@ -357,7 +411,7 @@ SCENARIO("The email queue is bounded", "[push][email-digest][security]")
         WHEN("a pusher already queued is notified again")
         {
             auto const admission =
-                queue.note_notification(EmailDigestKey{"@u0:example.org", "a@b.example"}, t0, policy);
+                queue.note_notification(EmailDigestKey{"@u0:example.org", "a@b.example"}, 1U, t0, policy);
 
             THEN("it folds as usual")
             {
@@ -372,7 +426,7 @@ SCENARIO("The email queue is bounded", "[push][email-digest][security]")
         for (auto index = std::size_t{0U}; index < merovingian::push::email_digest_queue_capacity; ++index)
         {
             auto const key = EmailDigestKey{"@u" + std::to_string(index) + ":example.org", "a@b.example"};
-            std::ignore = queue.note_notification(key, t0, policy);
+            std::ignore = queue.note_notification(key, 1U, t0, policy);
         }
         auto const taken = queue.take_due(t0 + seconds{600}, merovingian::push::email_digest_queue_capacity);
         for (auto const& key : taken)
@@ -382,7 +436,7 @@ SCENARIO("The email queue is bounded", "[push][email-digest][security]")
 
         WHEN("a new pusher is notified after the throttle has passed")
         {
-            auto const admission = queue.note_notification(alice(), t0 + std::chrono::hours{3}, policy);
+            auto const admission = queue.note_notification(alice(), 1U, t0 + std::chrono::hours{3}, policy);
 
             THEN("the idle pushers are released and it is scheduled")
             {
@@ -424,7 +478,7 @@ SCENARIO("The email queue may be used from several threads at once", "[push][ema
                             auto const key = EmailDigestKey{"@t" + std::to_string(thread) + "u" +
                                                                 std::to_string(index) + ":example.org",
                                                             "a@b.example"};
-                            if (queue.note_notification(key, t0, EmailDigestPolicy{seconds{0}, seconds{0}}) ==
+                            if (queue.note_notification(key, 1U, t0, EmailDigestPolicy{seconds{0}, seconds{0}}) ==
                                 EmailDigestAdmission::scheduled)
                             {
                                 ++admitted;

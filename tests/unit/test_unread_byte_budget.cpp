@@ -448,6 +448,60 @@ SCENARIO("the unread reads of one request share one byte budget", "[sync][unread
         }
     }
 
+    // ADR-0943: a client may mark a room as read for the thread `main` only.
+    GIVEN("thirty rooms of a megabyte each, read with receipts for the main timeline, and then a room with a message")
+    {
+        auto store = db::PersistentStore{};
+        auto ordering = std::uint64_t{0U};
+        auto const add_in = [&](std::string const& room_id, std::size_t size) {
+            ++ordering;
+            store.events.push_back({"$e" + std::to_string(ordering),
+                                    room_id,
+                                    std::string{bob},
+                                    message_of_size(size),
+                                    1U,
+                                    ordering,
+                                    {},
+                                    {},
+                                    {}});
+        };
+        auto const read_room = [](int number) {
+            return "!read" + std::to_string(number) + ":example.org";
+        };
+        for (auto number = 0; number < 30; ++number)
+        {
+            for (auto message = 0; message < 17; ++message)
+            {
+                add_in(read_room(number), 60000U);
+            }
+        }
+        auto markers = sync::ReadMarkers{};
+        markers.threads.emplace(std::string{sync::main_thread_id}, ordering);
+        add_in("!last:example.org", 60000U);
+
+        WHEN("one request counts every room")
+        {
+            auto budget = sync::EventReadBudget{};
+            auto classifier = EveryMessageNotifies{};
+            auto const count_in = [&](std::string const& room_id) {
+                return sync::count_unread_by_thread(store, room_id, alice, markers, classifier, budget)
+                    .total()
+                    .notification_count;
+            };
+            auto in_read_rooms = std::uint64_t{0U};
+            for (auto number = 0; number < 30; ++number)
+            {
+                in_read_rooms += count_in(read_room(number));
+            }
+
+            THEN("the read rooms count nothing and leave enough for the unread message in the last one")
+            {
+                REQUIRE(in_read_rooms == 0U);
+                REQUIRE(count_in("!last:example.org") == 1U);
+            }
+        }
+    }
+
     GIVEN("a room where the reader answered in the main timeline and in a thread, with unread messages in both")
     {
         auto store = db::PersistentStore{};
@@ -535,9 +589,9 @@ SCENARIO("a budget tells a walk the request cut short from one that reached its 
         {
             auto const full_rooms =
                 merovingian::sync::request_unread_pool_bytes / merovingian::sync::max_unread_bytes_parsed;
-            for (auto room = std::size_t{0U}; room < full_rooms; ++room)
+            for (auto number = std::size_t{0U}; number < full_rooms; ++number)
             {
-                budget.begin_room_walk("!room" + std::to_string(room) + ":example.org");
+                budget.begin_room_walk("!room" + std::to_string(number) + ":example.org");
                 REQUIRE(budget.spend_parse(merovingian::sync::max_unread_bytes_parsed));
             }
             budget.begin_room_walk("!last:example.org");

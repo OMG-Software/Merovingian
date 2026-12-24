@@ -10,6 +10,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Encoding.hpp"
@@ -1079,6 +1080,7 @@ namespace
     {
         found,
         absent,
+        // This server has no slot or no memory for it now: the request can be sent again.
         refused,
         // This request may not ask, or may not read the answer: the next page can.
         postponed,
@@ -1141,6 +1143,10 @@ namespace
                 }
                 ++m_requests;
                 auto asked = ask(server, room_id);
+                if (asked.no_memory)
+                {
+                    return {RemoteStatus::refused, {}};
+                }
                 if (asked.over_budget)
                 {
                     return {RemoteStatus::postponed, {}};
@@ -1159,6 +1165,8 @@ namespace
             std::optional<RemoteAnswer> answer{};
             // An answer came that the budget cannot pay for. It was not parsed.
             bool over_budget{false};
+            // An answer came that this server has no memory to parse now (ADR-0910). It says nothing of the room.
+            bool no_memory{false};
         };
 
         [[nodiscard]] auto ask(std::string const& server, std::string const& room_id) -> Asked
@@ -1191,9 +1199,13 @@ namespace
                 }
                 if (!m_budget.charge_answer(call.body.size()))
                 {
-                    return {std::nullopt, true};
+                    return {std::nullopt, true, false};
                 }
-                return {parse_remote_answer(our_server, call.body, room_id, m_suggested_only), false};
+                auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
+                auto answer = parse_remote_answer(our_server, call.body, room_id, m_suggested_only);
+                auto const no_memory =
+                    !answer.has_value() && core::ParseMemoryGate::refusals_on_this_thread() != refusals_before;
+                return {std::move(answer), false, no_memory};
             });
         }
 
