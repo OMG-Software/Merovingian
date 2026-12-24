@@ -651,7 +651,9 @@ separate process on the same host:
   `federation.worker.apply_hardening=false` and
   `federation.worker.allow_without_landlock=true`: the worker applies Landlock
   first, whatever `apply_hardening` says, and refuses to start without it
-  unless the second key is set. Or run a
+  unless the second key is set. The key works on Linux too; keeping it is
+  the owner-agreed CASA exception E3, and both processes log it at CRITICAL
+  on every start (ADR-0894). Or run a
   non-federating server, which starts no worker, with
   `security.federation.enabled=false` (ADR-0377).
 * **ASan exit-time leak check disabled in the worker (#319):** the worker

@@ -14,6 +14,7 @@
 #include "merovingian/core/ErrorCode.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/LibraryVersion.hpp"
+#include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/database/RuntimeDatabaseConfig.hpp"
 #include "merovingian/email/SmtpClient.hpp"
 #include "merovingian/email/SmtpEndpoint.hpp"
@@ -80,6 +81,7 @@
 #include <iostream>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1439,9 +1441,13 @@ struct ListenerBinding final
         auto const enrolled = merovingian::homeserver::enrol_admin_totp(
             runtime_result.runtime.homeserver, *args.enrol_admin_totp_localpart,
             [&uri_file, &args, &delivered](std::string_view uri) {
-                auto line = std::string{uri} + "\n";
+                // One buffer reserved to its full size, wiped with secure_zero: no copy of the secret is freed
+                // unwiped, and the compiler cannot drop the wipe as a dead store.
+                auto line = std::string{};
+                line.reserve(uri.size() + 1U);
+                line.append(uri).push_back('\n');
                 delivered = write_and_close_new_file(std::move(uri_file), *args.admin_totp_uri_file, line);
-                std::fill(line.begin(), line.end(), '\0');
+                merovingian::core::secure_zero(line);
                 return delivered;
             });
         if (!enrolled.ok)

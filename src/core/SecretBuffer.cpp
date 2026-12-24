@@ -20,6 +20,11 @@ auto secure_zero(std::span<std::byte> bytes) noexcept -> void
     }
 }
 
+auto secure_zero(std::string& text) noexcept -> void
+{
+    secure_zero(std::as_writable_bytes(std::span{text.data(), text.size()}));
+}
+
 auto SecretBuffer::SodiumDeleter::operator()(std::uint8_t* buffer) const noexcept -> void
 {
     sodium_free(buffer); // Wipes and unlocks this allocation's isolated pages.

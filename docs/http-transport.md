@@ -392,8 +392,9 @@ in `include/merovingian/http/OutboundRequest.hpp`:
    reserved or in `security.federation.deny_ip_ranges`, and the connection
    is pinned to exactly the checked addresses (`CURLOPT_RESOLVE` plus the
    per-socket peer check), so a second DNS answer cannot redirect it. The
-   request carries no credential, and its response is treated as hostile
-   whether it came over TLS or not. `http` is allowed only so that
+   server adds no credential to the request, though the user's URL may
+   carry one in its path or query (CASA exception E4, ADR-0895), and its
+   response is treated as hostile whether it came over TLS or not. `http` is allowed only so that
    cleartext sites can be previewed; it adds no destination the gate would
    otherwise refuse.
 

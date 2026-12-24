@@ -1196,6 +1196,35 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
         },
             observability::LogEventSeverity::critical);
     }
+    if (auto const& retired = runtime.config.security().registration.retired_token_file; retired.has_value())
+    {
+        // ADR-0891: the retired token-file key is accepted so an upgrade does not stop the server, but the file is
+        // never read and its token registers no one. The key is announced on every start until it is removed.
+        log_diagnostic(
+            "registration.token_file_ignored",
+            {
+                {"path",   *retired,                                                                         false},
+                {"reason",
+                 "security.registration.token_file is retired and ignored: remove it, delete the file and mint tokens "
+                 "with POST /_merovingian/admin/registration_tokens",
+                 false}
+        },
+            observability::LogEventSeverity::critical);
+    }
+    if (!opts.signing_disabled && config.security().federation.enabled && !config.federation_worker().apply_hardening)
+    {
+        // ADR-0894, CASA exception E3: the key stays for platforms with no worker sandbox (ADR-0041), and on Linux
+        // too, so the main process announces it on every start. The worker logs its own line as well.
+        log_diagnostic(
+            "federation.worker_hardening_disabled",
+            {
+                {"reason",
+                 "federation.worker.apply_hardening=false: the federation worker skips its own sandbox step and "
+                 "runs without its own seccomp filter",
+                 false}
+        },
+            observability::LogEventSeverity::critical);
+    }
     if (auto const& password_policy = runtime.config.security().password_policy;
         password_policy.min_length < config::PasswordPolicyConfig{}.min_length ||
         !password_policy.require_character_classes)

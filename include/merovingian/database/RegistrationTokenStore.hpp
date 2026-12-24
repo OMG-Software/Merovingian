@@ -19,10 +19,11 @@ struct PersistentStore;
 // `PersistentStore::registration_tokens` and, for a write, the database in one transaction with bound parameters only.
 // Memory changes only after the commit returns true. None takes a lock; in main the caller holds `runtime.mutex`.
 
-// Stores `row` as a new token. In one transaction every row that can no longer register at `now_ms` (expired or used
-// up) is deleted and `row` is inserted, so the table never grows with dead tokens. `full`, writing nothing, when
-// `max_registration_tokens` usable tokens remain after that; `refused` when `row` is not storable or its token ID or
-// hash is held. With `audit`, its row is inserted in the same transaction and remembered after the commit (ADR-0629).
+// Stores `row` as a new token. In one transaction every row that has expired at `now_ms` is deleted and `row` is
+// inserted, so the table never grows with expired tokens. A used-up row stays until it expires (ADR-0893). `full`,
+// writing nothing, when `max_registration_tokens` unexpired tokens remain after that; `refused` when `row` is not
+// storable or its token ID or hash is held. With `audit`, its row is inserted in the same transaction and remembered
+// after the commit (ADR-0629).
 [[nodiscard]] auto store_registration_token(PersistentStore& store, PersistentRegistrationToken row,
                                             std::uint64_t now_ms,
                                             std::optional<PersistentAuditEvent> audit = std::nullopt)

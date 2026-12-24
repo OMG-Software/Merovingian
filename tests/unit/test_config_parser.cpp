@@ -318,9 +318,11 @@ SCENARIO("Key-value config parser rejects unknown keys and malformed lines", "[c
     }
 }
 
-// G1 (CASA 1.1.2, ADR-0886): the token file held one registration token that never expired. Its key is refused, not
-// ignored, so a server upgraded with the key set does not start until the operator removes it and its file.
-SCENARIO("Key-value config parser refuses the retired registration token file key", "[config][parser][casa]")
+// G1 (CASA 1.1.2, ADR-0886): the token file held one registration token that never expired. ADR-0891: its key is
+// accepted, so a package upgrade with the key still set does not stop the server, but only the path is kept, for the
+// CRITICAL announcement at start; nothing reads the file.
+SCENARIO("Key-value config parser accepts the retired registration token file key and keeps only its path",
+         "[config][parser][casa]")
 {
     GIVEN("a configuration that still names a registration token file")
     {
@@ -331,12 +333,27 @@ SCENARIO("Key-value config parser refuses the retired registration token file ke
         {
             auto const result = merovingian::config::parse_key_value_config(input);
 
-            THEN("one finding names the key and tells the operator to mint tokens through the admin route")
+            THEN("it raises no finding and records the path as retired")
             {
-                REQUIRE(result.findings.size() == 1U);
-                REQUIRE(result.findings.front().field == "security.registration.token_file");
-                REQUIRE(result.findings.front().message.find("/_merovingian/admin/registration_tokens") !=
-                        std::string::npos);
+                REQUIRE(result.findings.empty());
+                auto const& retired = result.config.security().registration.retired_token_file;
+                REQUIRE(retired.has_value());
+                REQUIRE(retired.value_or(std::string{}) == "/etc/merovingian/registration-token");
+            }
+        }
+    }
+
+    GIVEN("a configuration that does not name one")
+    {
+        auto const input = std::string{"security.registration.enabled=true\n"};
+
+        WHEN("the config is parsed")
+        {
+            auto const result = merovingian::config::parse_key_value_config(input);
+
+            THEN("no retired path is recorded")
+            {
+                REQUIRE_FALSE(result.config.security().registration.retired_token_file.has_value());
             }
         }
     }

@@ -7,7 +7,7 @@ Low-level utilities used across all other modules. No module-specific logic live
 | File | Responsibility |
 |---|---|
 | `FileDescriptor.cpp` | RAII wrapper for OS file descriptors; closes on destruction, not moveable after close |
-| `SecretBuffer.cpp` | Zeroing buffer for sensitive data (tokens, keys); calls `sodium_memzero` on destruction |
+| `SecretBuffer.cpp` | Zeroing buffer for sensitive data (tokens, keys); calls `sodium_memzero` on destruction. Also `secure_zero`, for a byte span or a `std::string`: the one wipe for secrets outside `SecretBuffer` (ADR-0513) |
 | `QueryParams.cpp` | Percent-decode and parse `?key=value&...` query strings from request URIs |
 | `PortableSemaphore.cpp` | `PortableSemaphore` (counting semaphore; NetBSD's libc++ has no `std::counting_semaphore`) and `SemaphorePermit`, the RAII owner of one acquired slot |
 | `ParseMemoryGate.cpp`, `ParseMemoryPermit.cpp` | `ParseMemoryGate`: the process-wide budget for the memory of costly JSON documents, and its move-only permit. Never waits; a small cost needs nothing. `process_wide()` is asked by the JSON parser (ADR-0910) and by the federation answers of whole state events (ADR-0935), `for_answers()` by answers with a user's stored data or a room's events, `for_large_answers()` by those over 256 MiB of cost (ADR-0932, ADR-0936). `refusals_on_this_thread` tells a caller of many parses that one was refused |

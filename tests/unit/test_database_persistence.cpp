@@ -12,6 +12,8 @@
 #include "merovingian/database/MigrationPlan.hpp"
 #include "merovingian/database/MigrationStep.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
+#include "merovingian/database/PersistentAdminTotpSecret.hpp"
+#include "merovingian/database/PersistentAuditEvent.hpp"
 #include "merovingian/database/PersistentClientTxnRecord.hpp"
 #include "merovingian/database/PersistentDeferredPdu.hpp"
 #include "merovingian/database/PersistentDeviceListChange.hpp"
@@ -4315,6 +4317,35 @@ SCENARIO("A store with no capture hook retains no committed statements",
                 REQUIRE(all_committed);
                 REQUIRE(store.captured_statements.empty());
                 REQUIRE(store.captured_statements.size() == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("An administrator TOTP enrolment binds the sealed secret as a sensitive value",
+         "[database][persistence][statement-capture][security][g3]")
+{
+    GIVEN("a persistent store with statement capture enabled")
+    {
+        auto store = merovingian::database::PersistentStore{};
+        merovingian::database::enable_statement_capture(store, 16U);
+
+        WHEN("an enrolment commits a sealed secret")
+        {
+            auto const committed = merovingian::database::commit_admin_totp_enrolment_with_audit(
+                store, {"@admin:example.org", "totp-secretbox:v1:c2VhbGVk", 0U, 1'000U},
+                {"admin", "admin.mfa_enrolled", "@admin:example.org", "@admin:example.org", "", 0U});
+
+            THEN("the insert binds the sealed secret as sensitive, so no log of the statement holds it")
+            {
+                REQUIRE(committed);
+                auto const insert =
+                    std::ranges::find(store.captured_statements, std::string{"insert_admin_totp_secret"},
+                                      &merovingian::database::PreparedStatement::name);
+                REQUIRE(insert != store.captured_statements.end());
+                REQUIRE(insert->parameters[1].value == "totp-secretbox:v1:c2VhbGVk");
+                REQUIRE(insert->parameters[1].sensitive);
+                REQUIRE(merovingian::database::sensitive_values_are_redacted(store));
             }
         }
     }

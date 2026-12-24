@@ -243,11 +243,13 @@ production-gated.
   registration that then fails gives the use back (`release_registration_token_use`). Once the
   password is hashed and the lock is held again, `make_user` asks
   `registration_token_use_still_holds` before the account commits: a token revoked or expired while
-  the password was hashed creates no account, and the use is given back. An unknown,
+  the password was hashed creates no account, and the use is given back. A mint in that window deletes only expired
+  tokens, so it never takes away the row a registration holds (ADR-0893). An unknown,
   expired, used-up or revoked token is the same `403 M_FORBIDDEN`. The
   `GET /_matrix/client/v1/register/m.login.registration_token/validity` endpoint
   (`registration_token_is_valid`) answers whether a token would register an account now and spends
-  no use. The retired `security.registration.token_file` key is a startup error.
+  no use. The retired `security.registration.token_file` key is accepted but ignored: its file is never read, and
+  `start_runtime` logs `registration.token_file_ignored` at CRITICAL on every start (ADR-0891).
 - `POST /register` without `username` gets a generated localpart, as the spec requires: 16
   lowercase hex characters from the CSPRNG, redrawn if reserved, already registered or inside an
   application service's namespace, then checked like a chosen name (0.12.38, conformance audit R12,
@@ -738,7 +740,8 @@ only while its access token holds a live step-up. `require_admin` and `authentic
 (`src/homeserver/AuthService.cpp`) are the only two gates and both refuse a token with no step-up (403 `admin second
 factor required`, `AdminAuthResult::Denial::second_factor_required`). `require_admin_identity` is the identity-only
 check, used by the step-up route alone. All three refuse a locked or suspended account, even while its step-up is
-live. The Matrix routes that need it are lock, suspend, whois and the safety
+live, and locking or suspending the account ends its step-ups (`set_local_user_moderation`), so lifting the lock needs
+a fresh code. The Matrix routes that need it are lock, suspend, whois and the safety
 routes, and the powers inside ordinary routes (aliases, directory visibility, redacting another local user's event).
 An asserted identity (an application service) never holds it, and a delayed event never carries it.
 
@@ -748,9 +751,9 @@ An asserted identity (an application service) never holds it, and a delayed even
   entries and is lost at restart.
 - **Throttle.** Five refused codes for one account in 15 minutes answer 429 with `Retry-After` before any code is
   judged, so the right code is refused too until the window ends.
-- **Code.** RFC 6238 TOTP, HMAC-SHA256, 6 digits, 30-second step, one step either side accepted. The step is committed
-  to the database before authority is granted, so a code is used once, also across a restart. The step-up reads the
-  session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
+- **Code.** RFC 6238 TOTP, HMAC-SHA512 (ADR-0890), 6 digits, 30-second step, one step either side accepted. The step
+  is committed to the database before authority is granted, so a code is used once, also across a restart. The step-up
+  reads the session once, before it judges the code, so a code is never spent on a session that cannot then be granted.
 - **Enrolment.** `merovingian-server --enrol-admin-totp <localpart> --admin-totp-uri-file <path>` with the server
   stopped. It creates a new `0400` file first (a path that exists or is a symbolic link is refused and changes nothing),
   writes and syncs the `otpauth://` URI to it, and only then commits the new secret, so a failed write changes

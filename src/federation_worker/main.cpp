@@ -231,7 +231,8 @@ auto main(int argc, char const* const* argv) -> int
     // clone() etc, so neither startup nor the key-fd read below is blocked.
     // Fail-closed: a failed control aborts the worker. The apply_hardening
     // config flag lets tests run the worker unfiltered while the allowlist
-    // itself is validated in unit tests.
+    // itself is validated in unit tests, and lets an operator run it where no
+    // worker sandbox exists (ADR-0041); keeping it is CASA exception E3 (ADR-0894).
     if (parse_result.config.federation_worker().apply_hardening)
     {
         auto const hardening = merovingian::platform::apply_worker_hardening();
@@ -244,8 +245,10 @@ auto main(int argc, char const* const* argv) -> int
     }
     else
     {
-        LOG_WARNING("Federation worker: runtime hardening disabled by config "
-                    "(federation.worker.apply_hardening=false)");
+        // ADR-0894, CASA exception E3: an owner-agreed loosening, so it is announced at CRITICAL.
+        LOG_CRITICAL("Federation worker: runtime hardening disabled by config "
+                     "(federation.worker.apply_hardening=false): no worker seccomp filter; start_runtime only "
+                     "attempts the platform controls");
     }
 
     // ISO-1 / ADR-0082: no thread may exist before Landlock and the seccomp

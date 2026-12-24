@@ -64,6 +64,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   smoke test checks each public port refuses TLS 1.2, fails a port silent for 10 seconds and exits non-zero on failure.
 * A pull request's author checks it against CASA first and names the requirements it touches; a change may not erode
   one, a failure blocks it, and `CONTRIBUTING.md` and a pull request template set this out (ADR-0879).
+* A CASA requirement met but for one case the owner agreed to has the status Exception and an entry in the new
+  exception list; 4.1.1 and 7.1.1 are Exceptions E1 and E2, and adding or widening one needs the owner (ADR-0892).
+* `casa-requirements-tooling` holds the exception list to the Exception rows, needs an ADR in each entry, and
+  reports any entry it cannot read, such as a list item or a row that starts with the header's word (ADR-0892).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
@@ -199,14 +203,26 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   secrets are enrolled offline with `--enrol-admin-totp` and sealed under the master key (CASA 3.3.1, ADR-0887).
 * The operator routes are served only on a new loopback or private admin listener, `listeners.admin.bind` (default
   `127.0.0.1:8010`); a scrape token (`listeners.admin.metrics_token_file`) reads only health and metrics (ADR-0887).
+* The administrator TOTP uses HMAC-SHA512, and the enrolment URI says `algorithm=SHA512`; the authenticator app
+  must support SHA-512 (ADR-0890).
+* Locking or suspending an administrator ends that account's TOTP step-ups, so lifting the lock within 15 minutes
+  needs a fresh code (ADR-0887).
+* The otpauth URI, a new registration token's random bytes and a token the store refuses are wiped with
+  `core::secure_zero`, and the URI is built in one buffer. The copies sent to the administrator are not wiped.
+* The federation worker's Landlock check also guards `listeners.admin.tls_private_key_file` and
+  `listeners.admin.metrics_token_file`, and the sealed TOTP secret is bound to its SQL insert as a sensitive value.
+* The store refuses a registration token row whose expiry is more than 48 hours after its creation, at a mint and
+  when the row is read back from the database (CASA 1.1.2).
+* `federation.worker.apply_hardening=false` is logged at CRITICAL on every start, by the main process and the worker.
+  CASA gap G9 closes as owner-agreed exception E3, and 6.2.1 becomes Exception (ADR-0894).
 * No answer of the admin listener carries a CORS header, for any origin: with `server.cors.allowed_origins` at its `*`
   default, a web page could read every answer of `127.0.0.1:8010`, the 500s included (ADR-0887).
 * A locked or suspended administrator holds no authority during a step-up; a secret is stored only once its URI is
   written, and deactivation deletes it in the same transaction; listener binds are compared as addresses (ADR-0887).
 * Registration tokens expire (CASA 1.1.2, gap G1): an administrator mints each one for 24 hours by default and
   48 hours at most; the database keeps only a keyed hash, and a use is counted before the account exists (ADR-0886).
-* The packages no longer write a registration token that never expires, and `security.registration.token_file` is
-  refused at startup (ADR-0886).
+* The packages no longer write a registration token that never expires; `security.registration.token_file` is
+  ignored, its file never read, and logged at CRITICAL on every start (ADR-0886, ADR-0891).
 * A registration token revoked or expired during the password hash creates no account: it is judged again just before
   the account commits; a stored hash is `registration-token-digest:v1:` and exactly 64 hex digits (ADR-0886).
 * LiveKit tokens are HS256, signed only by typed functions that cannot grant room creation, administration or hidden
@@ -423,6 +439,34 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A join gives its share of the parse memory back before it applies the events that arrived meanwhile, so other large
   joins are not refused for up to 45 seconds more (ADR-0910).
 * An event that arrives during a join is retained when this server has no room to take it in. It was lost (ADR-0929).
+* A mint deletes only expired registration tokens, so a registration holding a token's last use during its password
+  hash is no longer refused when another token is minted; the cap of 1024 counts unexpired tokens (ADR-0893).
+* `scripts/check_dependency_advisories.py` exits 2 with a reason, not a traceback, when OSV's answer is cut short,
+  has a bad status line or is not UTF-8; a test drives each transport failure through the real `osv_post`.
+* The workflow test reads the advisory step as a step, so a chained `|| true`, a step-level `if:` or
+  `continue-on-error` fails it, and the start-up hardening test binds the admin listener on a free port.
+* TOTP tests check a code with a leading zero and that the step after the last one used is accepted, and new tests
+  show a minted registration token is stored only as its keyed hash.
+* The database docs give the schema as seven steps at version 7, and the capability tracker lists the CASA security
+  minimum as `production-gated`: every CI run and release checks its document (ADR-0879).
+* The CASA document lists a weakness: the in-process capability drop ignores each capability it cannot drop, and only
+  the main process refuses to start on the read-back. The packaged systemd unit empties the bounding set itself.
+* The CASA document records `http` URL previews as owner-agreed exception E4 under 4.1.1: with previews on, an
+  `http` page or image is fetched in cleartext, as before, and the switch table lists the setting (ADR-0895).
+* The six local string-wipe helpers are now one `core::secure_zero(std::string&)` overload, with its own test, and
+  a new test checks that a worker started with its hardening off logs that at CRITICAL itself (ADR-0894).
+* The CASA shape check now refuses an exception whose owner's-agreement cell names no ADR file in `docs/adr/`, so a
+  green check means each owner agreement is on file. The worker-log test now fails if the worker hangs.
+* The federation worker tests now check that each config file write succeeded, and the worker-log test removes its
+  scratch directory.
+* The CASA shape check now accepts an exception's ADR link only as `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own
+  file, and refuses any other link form, so an entry cannot name one decision and link to another.
+* The CASA shape check now refuses an ADR file that is a symlink, and a gap or exception row without its leading
+  pipe, which it used to skip as prose.
+* The CASA shape check now refuses a table row with an escaped pipe (`\|`), which it used to split as a cell boundary,
+  so a row with an empty cell could pass.
+* The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
+  and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 
 ## Release notes
 
@@ -430,42 +474,46 @@ Version 1.1.3 is in progress: a LiveKit token service built into the server for 
 an exact `state_after` on `/sync`, and sticky events (MSC4354) for Element Call. It adds migrations 004
 (`livekit_delegations`) and 005 (`sticky_events`). After a restart, the first `state_after` sync of each room with news
 carries its whole state once. A SQLite server no longer refuses writes under sustained write load, and
-`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the upgrade
-is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear in lists
-with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue: turn the
-merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A configuration with
-`server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN server: set it to
-86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a test binary run by
-hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways, identity servers,
-application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be reached, so check each
-before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be listed in
-`server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act before
-upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator needs a
-TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape token;
-migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be owned by
-the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or world-readable, writable
-or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit 79. Registration tokens
-now expire and are minted by an administrator on the admin listener (migration 007, `registration_tokens`): remove
-`security.registration.token_file` before the upgrade, or the server refuses to start; then delete the old token file,
-which is no longer read. The server no longer starts on a PostgreSQL database whose encoding is not UTF8: check yours
-with `SHOW server_encoding` before the update, and move the data first if it is anything else (user manual, "PostgreSQL
-database encoding"). The first start deletes stored rows of earlier versions that can stop the server or a user's sync,
-so make a backup of the database before the update; on SQLite, stop every other program that uses the database first
-(user manual, "Rows the first start deletes"). A sync or search filter with more than 16 patterns that hold a `*` before
-their last character is no longer accepted, a stored one included: the client gets `400 M_INVALID_PARAM` and must upload
-a new filter. `security.federation.outbound_queue_capacity` now counts places of 32 KiB instead of transactions: a
-transaction with a larger body takes several places, so a server that raised or lowered the default of 4096 should check
-its value. A user who already stores more account data (8 MiB) or key backups (256 MiB) than the new limits keeps it all
-and is refused only growth: raise `server.client_api.max_key_backup_bytes_per_user` before the update if a user has a
-backup of more than about 297,000 sessions. Large answers can now get `429` with a time to wait while others fill the
-memory set aside for them; on a host with 4 GiB of memory, set `federation.worker.shards=1`. A `/sync` or room state
-request that needs too much memory meanwhile gets `429` with `Retry-After`. Sliding sync `required_state` no longer
-carries `membership`, `prev_content` or `transaction_id` in `unsigned`. A ban or other event that an earlier version
-rejected wrongly is repaired when another server lists it again.
-Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still quarantine or
-remove it. A room of another server can no longer be joined while a server needed to verify its encryption, server ACL
-or history visibility cannot be reached (user manual, "A join refused because a setting cannot be verified"); if a room
-joined before the update should be encrypted and does not show it, all your users must leave it before one joins again.
+`database.pool_size` now applies to PostgreSQL only. Sliding sync follows MSC4186: every `pos` issued before the
+upgrade is refused once (`M_UNKNOWN_POS`, clients start a new connection), and kicked, banned and left rooms now appear
+in lists with their `membership`. CI now runs a core gate on a pull request and the full matrix in the merge queue:
+turn the merge queue on in the "Protect main" ruleset, or pull requests merge after the core gate alone. A
+configuration with `server.turn.ttl_seconds` above 86400 (24 hours) is now refused at start-up, with or without a TURN
+server: set it to 86400 or less before upgrading. The server now ignores `MEROVINGIAN_TEST_DISABLE_HARDENING`, and a
+test binary run by hand no longer needs it. Every TLS connection now needs TLS 1.3: federation peers, push gateways,
+identity servers, application services, SMTP relays and PostgreSQL servers that offer only TLS 1.2 can no longer be
+reached, so check each before upgrading (`docs/user-manual.md`). Push gateways other than `matrix.org` must now be
+listed in `server.push.allowed_gateway_hosts`, or their pushers are refused and not sent to. Administrators must act
+before upgrading: the operator routes move from `:8008` to the admin listener (`127.0.0.1:8010`), every administrator
+needs a TOTP secret enrolled with `--enrol-admin-totp` (server stopped, master key set), and Prometheus needs a scrape
+token; migration 006 is added (see the user manual, "Admin API"). Application-service registration files must now be
+owned by the service user with mode `0400` (`chown merovingian` and `chmod 0400` each file): a group- or
+world-readable, writable or symlinked one, an empty one or one over 256 KiB stops `--check-config` and start with exit
+79. Registration tokens now expire and are minted by an administrator on the admin listener (migration 007,
+`registration_tokens`): remove `security.registration.token_file` and delete the old token file, which is no longer
+read; until then the server logs `registration.token_file_ignored` at CRITICAL on every start (ADR-0891). At most 1024
+unexpired registration tokens exist at once, used-up ones included: past that, a mint gets `409` until one expires or
+an administrator revokes one (ADR-0893). A server with `federation.worker.apply_hardening=false` now logs it at
+CRITICAL on every start (ADR-0894). The server no longer starts on a PostgreSQL database whose encoding is not UTF8:
+check yours with `SHOW server_encoding` before the update, and move the data first if it is anything else (user manual,
+"PostgreSQL database encoding"). The first start deletes stored rows of earlier versions that can stop the server or a
+user's sync, so make a backup of the database before the update; on SQLite, stop every other program that uses the
+database first (user manual, "Rows the first start deletes"). A sync or search filter with more than 16 patterns that
+hold a `*` before their last character is no longer accepted, a stored one included: the client gets `400
+M_INVALID_PARAM` and must upload a new filter. `security.federation.outbound_queue_capacity` now counts places of 32
+KiB instead of transactions: a transaction with a larger body takes several places, so a server that raised or lowered
+the default of 4096 should check its value. A user who already stores more account data (8 MiB) or key backups (256
+MiB) than the new limits keeps it all and is refused only growth: raise
+`server.client_api.max_key_backup_bytes_per_user` before the update if a user has a backup of more than about 297,000
+sessions. Large answers can now get `429` with a time to wait while others fill the memory set aside for them; on a
+host with 4 GiB of memory, set `federation.worker.shards=1`. A `/sync` or room state request that needs too much memory
+meanwhile gets `429` with `Retry-After`. Sliding sync `required_state` no longer carries `membership`, `prev_content`
+or `transaction_id` in `unsigned`. A ban or other event that an earlier version rejected wrongly is repaired when
+another server lists it again. Media stored under an ID longer than 255 bytes can no longer be downloaded; an
+administrator can still quarantine or remove it. A room of another server can no longer be joined while a server needed
+to verify its encryption, server ACL or history visibility cannot be reached (user manual, "A join refused because a
+setting cannot be verified"); if a room joined before the update should be encrypted and does not show it, all your
+users must leave it before one joins again.
 
 # Version 1.1.2
 

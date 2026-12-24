@@ -41,7 +41,8 @@ section is the binding text; this is the short form. See
    reviewer's check is a second line of defence, not a substitute. A PR that
    does not name its requirements is sent back.
 3. **No erosion.** A change may not:
-   - lower any requirement's status (for example Met or By design to Gap);
+   - lower any requirement's status (for example Met or By design to
+     Exception or Gap), or add or widen an owner-agreed exception;
    - remove or weaken the code or test named as a requirement's evidence;
    - widen a "Not applicable" reason, or add a surface that makes it untrue;
    - add a switch, build option or environment variable that turns a control

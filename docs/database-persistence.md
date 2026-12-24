@@ -25,7 +25,7 @@ value. Test fixtures that do not exercise persistence select it through
   migration statements (`INSERT`/`UPDATE`/`DELETE`) are accepted as no-op
   schema-state transitions, enabling backfill and corrective migrations
   should a later migration need one.
-- The schema has six steps. `schema::current_schema_version()` is `6`, and
+- The schema has seven steps. `schema::current_schema_version()` is `7`, and
   `migrations/` holds `001_initial_schema.sql`, `002_oauth_tables.sql`, `003_delayed_events.sql`,
   `004_livekit_delegations.sql`, `005_sticky_events.sql`, `006_admin_totp_secrets.sql` and
   `007_registration_tokens.sql`.
@@ -197,12 +197,14 @@ value. Test fixtures that do not exercise persistence select it through
     start-up. `token_hash` is `registration-token-digest:v1:` and a keyed BLAKE2b hash; the token itself is never stored.
   - Caps, enforced by `store_registration_token` and again when hydrating (`RegistrationTokenTable.hpp`): `token_id`
     1 to 64 bytes, `token_hash` the prefix and exactly 64 lowercase hex digits, `created_by` 1 to 255 bytes, no NUL byte, `expires_ms`
-    after `created_ms`, and `uses_completed` not over a non-zero `uses_allowed`. A row outside them is refused, never
+    after `created_ms` and at most 48 hours after it (`max_registration_token_lifetime_ms`, CASA 1.1.2), and
+    `uses_completed` not over a non-zero `uses_allowed`. A row outside them is refused, never
     repaired. A row is live while `now < expires_ms` and it has a use left (`registration_token_is_live`).
   - Writes (`RegistrationTokenStore.hpp`, bound parameters only, the hash bound as sensitive, memory changed only after
-    the commit returns true): `store_registration_token(store, row, now_ms, audit)` deletes every dead row (expired or
-    used up) and inserts the new one in one transaction, with the optional audit row; it answers `full` at
-    `max_registration_tokens` (1024) live rows and never evicts a live one. `set_registration_token_uses` counts a use
+    the commit returns true): `store_registration_token(store, row, now_ms, audit)` deletes every expired row and inserts
+    the new one in one transaction, with the optional audit row; it answers `full` at `max_registration_tokens` (1024)
+    unexpired rows, used up or not, and never evicts one. A used-up row stays until it expires, because a registration
+    may hold its last use while the password is hashed (ADR-0893). `set_registration_token_uses` counts a use
     or gives it back; `delete_registration_token(store, token_id, audit)` revokes one, with its audit row.
   - In memory: `PersistentStore::registration_tokens` (`RegistrationTokenTable`), hydrated on both backends (not for
     the federation worker profile), with no lock of its own (`runtime.mutex` serialises it). Lookup by hash goes

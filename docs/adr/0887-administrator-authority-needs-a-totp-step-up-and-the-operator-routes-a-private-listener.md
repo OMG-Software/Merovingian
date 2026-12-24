@@ -1,6 +1,6 @@
 # Administrator authority needs a TOTP step-up, and the operator routes a private listener
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0890](0890-the-administrator-totp-uses-hmac-sha512.md) (2026-12-22)
 * Deciders: project owner
 * Date: 2026-12-21
 
@@ -67,7 +67,8 @@ Chosen option: "(c) both", with a session step-up and a separate scrape token, c
    after the current one are accepted. A code is accepted only for a step later than the last accepted one, and that
    step is committed to the database before the step-up is granted, so a code cannot be replayed, not even after a
    restart. HMAC-SHA1 is the RFC's default, but ADR-0480 forbids a new use of SHA-1; most authenticator applications
-   read `algorithm=SHA256` from the enrolment URI.
+   read `algorithm=SHA256` from the enrolment URI. Amended by
+   [ADR-0890](0890-the-administrator-totp-uses-hmac-sha512.md): HMAC-SHA512 replaces HMAC-SHA256.
 4. **The secret is stored encrypted** in `admin_totp_secrets` (migration 006), with a secret-box key derived from the
    master key under its own label and never cached. Without a master key there is no enrolment and no step-up: the
    administrator routes then fail closed.

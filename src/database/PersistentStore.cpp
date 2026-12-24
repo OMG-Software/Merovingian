@@ -2042,7 +2042,7 @@ auto audit_row_insert_statement(std::string name, PersistentAuditEvent const& au
         record_statement("insert_admin_totp_secret",
                          "INSERT INTO admin_totp_secrets (user_id, sealed_secret, last_used_step, enrolled_at_ms) "
                          "VALUES ($1, $2, $3, $4)",
-                         {public_value(row.user_id), public_value(row.sealed_secret),
+                         {public_value(row.user_id), sensitive_value(row.sealed_secret),
                           public_value(std::to_string(row.last_used_step)),
                           public_value(std::to_string(row.enrolled_at_ms))}),
         audit_insert_statement("admin_totp_enrolment_audit", audit)};
