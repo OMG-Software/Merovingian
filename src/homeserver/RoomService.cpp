@@ -6244,12 +6244,42 @@ namespace
         return envelope;
     }
 
+    // True for the outcomes after which a PDU is neither stored nor retained although nothing is wrong with it: this
+    // server had no room for the work, or a fault. /send reports them, and the sender sends the PDU again.
+    [[nodiscard]] auto refused_for_our_own_reason(federation::PduIngestionStatus status) noexcept -> bool
+    {
+        switch (status)
+        {
+        case federation::PduIngestionStatus::main_overloaded:
+        case federation::PduIngestionStatus::internal_error:
+            return true;
+        // Stored, or refused for good.
+        case federation::PduIngestionStatus::accepted:
+        case federation::PduIngestionStatus::soft_failed:
+        case federation::PduIngestionStatus::already_stored:
+        case federation::PduIngestionStatus::rejected_auth:
+        case federation::PduIngestionStatus::rejected_state_conflict:
+        case federation::PduIngestionStatus::rejected_invalid:
+        case federation::PduIngestionStatus::rejected_acl:
+        // Retained, or it found no place among the retained PDUs, which defer_unresolved_pdu has logged.
+        case federation::PduIngestionStatus::deferred:
+        case federation::PduIngestionStatus::missing_prev_state:
+            return false;
+        }
+        return false;
+    }
+
     // Keeps a checked PDU for the job that retries PDUs with missing history (ADR-0165), which applies it at once when
-    // nothing is missing, and wakes the job. False when it could not be kept. Takes runtime.mutex.
+    // nothing is missing, and wakes the job. False when it could not be kept. One that is stored by now, by another
+    // transaction or before the fault that ended its ingestion, needs no retry and is not kept. Takes runtime.mutex.
     [[nodiscard]] auto leave_to_deferred_retry(HomeserverRuntime& runtime,
                                                federation::InboundPduEnvelope const& pdu) -> bool
     {
         auto const lock = RuntimeLock{runtime.mutex};
+        if (pdu_event_already_stored(runtime, pdu.room_id, pdu.event_id, pdu.origin))
+        {
+            return true;
+        }
         if (!defer_unresolved_pdu(runtime, pdu, pdu.json))
         {
             return false;
@@ -7016,14 +7046,17 @@ namespace
                                     std::string{room_id} + " received_as=" + pdu.event_id);
                         continue;
                     }
-                    if (std::chrono::steady_clock::now() < drain_deadline)
+                    // Its sender has had its 200 and does not send it again, so one that this server has no time or no
+                    // room for now is left to the retry job (ADR-0929).
+                    auto const has_time = std::chrono::steady_clock::now() < drain_deadline;
+                    if (has_time && !refused_for_our_own_reason(runtime.federation.pdu_sink(*replayed).status))
                     {
-                        std::ignore = runtime.federation.pdu_sink(*replayed);
+                        continue;
                     }
-                    else if (!leave_to_deferred_retry(runtime, *replayed))
+                    if (!leave_to_deferred_retry(runtime, *replayed))
                     {
-                        LOG_WARNING("Dropped a PDU parked during a join: no time left to apply it and no room to "
-                                    "retain it; room_id=" +
+                        LOG_WARNING("Dropped a PDU parked during a join: it could not be applied now and there is no "
+                                    "room to retain it; room_id=" +
                                     std::string{room_id} + " event_id=" + replayed->event_id);
                     }
                 }

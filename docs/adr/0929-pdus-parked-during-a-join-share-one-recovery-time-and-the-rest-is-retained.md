@@ -24,8 +24,10 @@ servers, so a hostile one could hold the joining client's request, and its outbo
 Chosen option: one deadline. While it lasts the PDUs are applied as before. A recovery that runs when it passes ends
 with it ([ADR-0949](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)). After it, a
 PDU whose signatures were checked under the room's version is retained with `defer_unresolved_pdu`, and the retry job,
-which runs outside any request, is woken for it. The limits of the retained set hold for it; one that does not fit is
-dropped with a warning, and the room's next event leads back to it.
+which runs outside any request, is woken for it. The same holds, at any time, for a PDU that this server could not take
+in for a reason of its own (`main_overloaded`, `internal_error`), such as no room for one more key lookup: `/send` would
+report that, and the sender would send the PDU again. The limits of the retained set hold for it; one that does not fit
+is dropped with a warning, and the room's next event leads back to it.
 
 Retaining all of them was rejected because an ordinary join would then return before the messages sent during it are there.
 Dropping them was rejected because their sender has had its `200` and does not send them again.

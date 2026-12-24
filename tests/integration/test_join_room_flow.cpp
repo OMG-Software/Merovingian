@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/ConsoleLogCapture.hpp"
 #include "../support/FreeParseMemory.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 //
@@ -5382,6 +5383,15 @@ namespace
     return *envelope;
 }
 
+// Whether `event_id` waits in the retained PDUs to be asked of the resident.
+[[nodiscard]] auto retained_for_resident(merovingian::homeserver::HomeserverRuntime const& runtime,
+                                         std::string const& event_id) -> bool
+{
+    return std::ranges::any_of(runtime.database.persistent_store.deferred_pdus, [&](auto const& row) {
+        return row.event_id == event_id && row.origin == resident_server;
+    });
+}
+
 } // namespace
 
 SCENARIO("A join whose send_join answer finds no memory can be tried again, and one that finds it holds it",
@@ -5531,7 +5541,7 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
                 }
                 released_early = released_early || slot_came_back(runtime);
                 std::this_thread::sleep_for(std::chrono::milliseconds{1'100});
-                return {};
+                return {merovingian::federation::PduIngestionStatus::accepted, {}};
             };
         };
 
@@ -5553,14 +5563,9 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
                 REQUIRE(result.ok);
                 REQUIRE(parked.size() == 3U);
                 CHECK(applied == std::vector{parked.front()});
-                auto const retained = [&](std::string const& event_id) {
-                    return std::ranges::any_of(runtime.database.persistent_store.deferred_pdus, [&](auto const& row) {
-                        return row.event_id == event_id && row.origin == resident_server;
-                    });
-                };
-                CHECK_FALSE(retained(parked[0]));
-                CHECK(retained(parked[1]));
-                CHECK(retained(parked[2]));
+                CHECK_FALSE(retained_for_resident(runtime, parked[0]));
+                CHECK(retained_for_resident(runtime, parked[1]));
+                CHECK(retained_for_resident(runtime, parked[2]));
                 CHECK(wakes == 2U);
             }
 
@@ -5573,6 +5578,123 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
             AND_THEN("the join still held its outbound slot while it applied them")
             {
                 CHECK_FALSE(released_early);
+            }
+        }
+    }
+}
+
+// ADR-0929. The sender of a parked PDU had its `200` when the PDU was parked, so nobody sends it again.
+SCENARIO("A PDU parked during a join is retained when this server could not apply it for a reason of its own",
+         "[homeserver][federation][join][adr-0929][integration][security]")
+{
+    using merovingian::federation::PduIngestionStatus;
+    GIVEN("a join that waits for send_join while the room's other events arrive")
+    {
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        auto resident = BoundedJoinResident{fixture, resident_server, "refused"};
+        auto wakes = std::atomic<std::size_t>{0U};
+        runtime.deferred_pdu_retry_wake = [&] {
+            ++wakes;
+        };
+        auto const join_while = [&](std::function<void(std::string const&)> const& parking) {
+            auto server = merovingian::tests::JoiningThreads{};
+            server.emplace_back([&] {
+                resident.serve(parking);
+            });
+            return merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+        };
+        auto parked = std::vector<std::string>{};
+        auto const park = [&](std::string const& request, std::string const& body) {
+            auto const pdu = message_after_join(resident, request, body);
+            REQUIRE(runtime.federation.pdu_sink(pdu).status == PduIngestionStatus::deferred);
+            parked.push_back(pdu.event_id);
+        };
+
+        WHEN("the join commits and each of them gets another answer from the ingestion")
+        {
+            auto const answers =
+                std::vector{PduIngestionStatus::main_overloaded,   PduIngestionStatus::internal_error,
+                            PduIngestionStatus::accepted,          PduIngestionStatus::soft_failed,
+                            PduIngestionStatus::rejected_auth,     PduIngestionStatus::rejected_state_conflict,
+                            PduIngestionStatus::rejected_invalid,  PduIngestionStatus::rejected_acl,
+                            PduIngestionStatus::already_stored,    PduIngestionStatus::deferred,
+                            PduIngestionStatus::missing_prev_state};
+            auto applied = std::vector<std::string>{};
+            auto const result = join_while([&](std::string const& request) {
+                for (auto index = std::size_t{0U}; index < answers.size(); ++index)
+                {
+                    park(request, std::to_string(index));
+                }
+                runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
+                    -> merovingian::federation::PduIngestionResult {
+                    applied.push_back(pdu.event_id);
+                    return {answers.at(applied.size() - 1U), {}};
+                };
+            });
+
+            THEN("those refused for a shortage or a fault of this server are retained, and the retry job is woken")
+            {
+                CAPTURE(result.reason);
+                REQUIRE(result.ok);
+                REQUIRE(applied == parked);
+                CHECK(retained_for_resident(runtime, parked[0]));
+                CHECK(retained_for_resident(runtime, parked[1]));
+                CHECK(runtime.database.persistent_store.deferred_pdus.size() == 2U);
+                CHECK(wakes == 2U);
+            }
+        }
+
+        WHEN("one is refused for a shortage while no other PDU of the room can be retained")
+        {
+            auto const log = merovingian::tests::ConsoleLogCapture{};
+            auto const result = join_while([&](std::string const& request) {
+                park(request, "lost");
+                auto const lock = merovingian::homeserver::RuntimeLock{runtime.mutex};
+                for (auto count = std::size_t{0U}; count < merovingian::database::max_deferred_pdus_per_room; ++count)
+                {
+                    auto const number = std::to_string(count);
+                    runtime.database.persistent_store.deferred_pdus.push_back(
+                        {"$held" + number, resident.room_id, "held" + number + ".example", "{}", 0, 0U});
+                }
+                runtime.federation.pdu_sink = [](merovingian::federation::InboundPduEnvelope const&)
+                    -> merovingian::federation::PduIngestionResult {
+                    return {PduIngestionStatus::main_overloaded, {}};
+                };
+            });
+            finish_background_workers(runtime);
+
+            THEN("the join succeeds and the log names the PDU that is dropped")
+            {
+                CAPTURE(result.reason, log.text());
+                REQUIRE(result.ok);
+                REQUIRE(parked.size() == 1U);
+                CHECK_FALSE(retained_for_resident(runtime, parked.front()));
+                CHECK(log.has_line("WARNING", "Dropped a PDU parked during a join"));
+                CHECK(log.has_line("WARNING", "event_id=" + parked.front()));
+            }
+        }
+
+        WHEN("one is stored before the ingestion reports a fault")
+        {
+            auto stored_as = std::optional<PduIngestionStatus>{};
+            auto const real_sink = runtime.federation.pdu_sink;
+            auto const result = join_while([&](std::string const& request) {
+                park(request, "stored");
+                runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)
+                    -> merovingian::federation::PduIngestionResult {
+                    stored_as = real_sink(pdu).status;
+                    return {PduIngestionStatus::internal_error, {}};
+                };
+            });
+
+            THEN("it is not retained as well")
+            {
+                CAPTURE(result.reason);
+                REQUIRE(result.ok);
+                REQUIRE(stored_as == PduIngestionStatus::accepted);
+                CHECK(runtime.database.persistent_store.deferred_pdus.empty());
+                CHECK(wakes == 0U);
             }
         }
     }
