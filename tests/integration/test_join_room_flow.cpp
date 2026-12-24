@@ -5335,6 +5335,55 @@ SCENARIO("A join holds a large send_join answer once while it verifies it",
     }
 }
 
+namespace
+{
+
+// State events of the resident's room `room_id` with so many values that a send_join answer with them needs a permit
+// of the parse memory (ADR-0910).
+[[nodiscard]] auto dense_state(std::string const& room_id) -> merovingian::canonicaljson::Array
+{
+    auto const policy = *merovingian::rooms::find_room_version_policy("10");
+    auto const chain = resident_room_chain(room_id, "@creator:resident.example.org", policy);
+    auto zeros = std::string{"0"};
+    for (auto index = 1U; index < 30'000U; ++index)
+    {
+        zeros += ",0";
+    }
+    auto dense = merovingian::canonicaljson::Array{};
+    for (auto index = 0; index < 10; ++index)
+    {
+        dense.push_back(sign_test_event(
+            std::string{R"({"type":"org.example.dense","state_key":")"} + std::to_string(index) + R"(","room_id":")" +
+                room_id + R"(","sender":"@creator:resident.example.org",)" +
+                R"("depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[")" + chain.create_id + R"(",")" +
+                chain.power_levels_id + R"(",")" + chain.creator_join_id + R"("],"content":{"x":[)" + zeros + "]}}",
+            policy, resident_server, resident_key_id, resident_key_seed));
+    }
+    return dense;
+}
+
+// A message of the resident's room as the resident delivers it. It follows the join that `send_join_request` carries.
+[[nodiscard]] auto message_after_join(BoundedJoinResident const& resident, std::string const& send_join_request,
+                                      std::string const& body) -> merovingian::federation::InboundPduEnvelope
+{
+    auto const policy = *merovingian::rooms::find_room_version_policy("10");
+    auto const join_id = reference_event_id(event_from_send_request(send_join_request), policy);
+    auto const event = sign_test_event(
+        std::string{R"({"type":"m.room.message","room_id":")"} + resident.room_id +
+            R"(","sender":"@creator:resident.example.org","depth":7,"origin_server_ts":1100,"prev_events":[")" +
+            join_id + R"("],"auth_events":[")" + resident.chain.create_id + R"(",")" + resident.chain.power_levels_id +
+            R"(",")" + resident.chain.creator_join_id + R"("],"content":{"msgtype":"m.text","body":")" + body +
+            R"("}})",
+        policy, resident_server, resident_key_id, resident_key_seed);
+    auto envelope = merovingian::federation::parse_inbound_pdu_envelope(
+        merovingian::canonicaljson::serialize_canonical(event).output, "10");
+    REQUIRE(envelope.has_value());
+    envelope->origin = resident_server;
+    return *envelope;
+}
+
+} // namespace
+
 SCENARIO("A join whose send_join answer finds no memory can be tried again, and one that finds it holds it",
          "[homeserver][federation][join][m09][adr-0910][memory-gate][integration][security]")
 {
@@ -5343,25 +5392,8 @@ SCENARIO("A join whose send_join answer finds no memory can be tried again, and 
     {
         auto fixture = BoundedJoinFixture{};
         auto& runtime = fixture.started.runtime;
-        auto const policy = *merovingian::rooms::find_room_version_policy("10");
-        auto const chain = resident_room_chain("!dense:resident.example.org", "@creator:resident.example.org", policy);
-        auto zeros = std::string{"0"};
-        for (auto index = 1U; index < 30'000U; ++index)
-        {
-            zeros += ",0";
-        }
-        auto dense = merovingian::canonicaljson::Array{};
-        for (auto index = 0; index < 10; ++index)
-        {
-            dense.push_back(sign_test_event(
-                std::string{R"({"type":"org.example.dense","state_key":")"} + std::to_string(index) +
-                    R"(","room_id":"!dense:resident.example.org","sender":"@creator:resident.example.org",)"
-                    R"("depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[")" +
-                    chain.create_id + R"(",")" + chain.power_levels_id + R"(",")" + chain.creator_join_id +
-                    R"("],"content":{"x":[)" + zeros + "]}}",
-                policy, resident_server, resident_key_id, resident_key_seed));
-        }
-        auto resident = BoundedJoinResident{fixture, resident_server, "dense", dense};
+        auto resident =
+            BoundedJoinResident{fixture, resident_server, "dense", dense_state("!dense:resident.example.org")};
         auto held_while_verifying = std::atomic<std::uint64_t>{0U};
         runtime.federation.remote_key_resolver =
             [&](std::string_view, std::string_view) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
@@ -5385,7 +5417,7 @@ SCENARIO("A join whose send_join answer finds no memory can be tried again, and 
             others.reset();
             auto const retried = join();
 
-            THEN("the first join is told to try again and stores nothing, and the second holds its share to the end")
+            THEN("the first is told to try again and stores nothing, and the second holds its share while it verifies")
             {
                 CAPTURE(refused.reason, retried.reason);
                 CHECK_FALSE(refused.ok);
@@ -5396,6 +5428,61 @@ SCENARIO("A join whose send_join answer finds no memory can be tried again, and 
                 CHECK(retried.ok);
                 CHECK(held_while_verifying > merovingian::core::unmetered_parse_cost);
                 CHECK(ParseMemoryGate::process_wide().held_bytes() == 0U);
+            }
+        }
+    }
+}
+
+// ADR-0910. The parked PDUs are applied for up to `backfill.timeout`, and any server in the room can use that time up.
+// The arrays of the answer are gone by then, so other large joins and transactions must not be refused for them.
+SCENARIO("A join gives its share of the parse memory back before it applies the PDUs parked meanwhile",
+         "[homeserver][federation][join][m09][adr-0910][adr-0929][memory-gate][integration][security]")
+{
+    using merovingian::core::ParseMemoryGate;
+    GIVEN("a room whose send_join answer needs a permit, and a PDU that arrives before that answer")
+    {
+        auto fixture = BoundedJoinFixture{};
+        auto& runtime = fixture.started.runtime;
+        auto resident =
+            BoundedJoinResident{fixture, resident_server, "dense", dense_state("!dense:resident.example.org")};
+        auto held_while_verifying = std::atomic<std::uint64_t>{0U};
+        runtime.federation.remote_key_resolver =
+            [&](std::string_view, std::string_view) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            // Asked again for the parked PDU, when the share is gone: the most counts.
+            held_while_verifying = std::max(held_while_verifying.load(), ParseMemoryGate::process_wide().held_bytes());
+            return resident_remote_runtime();
+        };
+        auto held_while_applying = std::optional<std::uint64_t>{};
+        auto const park = [&](std::string const& request) {
+            REQUIRE(runtime.federation.pdu_sink(message_after_join(resident, request, "parked")).status ==
+                    merovingian::federation::PduIngestionStatus::deferred);
+            // The joining thread is waiting for this answer, so nothing reads the sink meanwhile.
+            runtime.federation.pdu_sink =
+                [&](merovingian::federation::InboundPduEnvelope const&) -> merovingian::federation::PduIngestionResult {
+                held_while_applying = ParseMemoryGate::process_wide().held_bytes();
+                return {merovingian::federation::PduIngestionStatus::accepted, {}};
+            };
+        };
+
+        WHEN("the join commits and applies that PDU")
+        {
+            auto result = merovingian::homeserver::OperationResult{};
+            {
+                auto server = merovingian::tests::JoiningThreads{};
+                server.emplace_back([&] {
+                    resident.serve(park);
+                });
+                result =
+                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+            }
+
+            THEN("the join held its share while it verified the answer, and holds none any more")
+            {
+                CAPTURE(result.reason);
+                REQUIRE(result.ok);
+                CHECK(held_while_verifying > merovingian::core::unmetered_parse_cost);
+                REQUIRE(held_while_applying.has_value());
+                CHECK(*held_while_applying == 0U);
             }
         }
     }
@@ -5426,25 +5513,12 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
         auto released_early = false;
         auto recovery_time_left = std::optional<std::chrono::steady_clock::duration>{};
         auto const park = [&](std::string const& request) {
-            auto const policy = *merovingian::rooms::find_room_version_policy("10");
-            auto const join_id = reference_event_id(event_from_send_request(request), policy);
             for (auto index = 0; index < 3; ++index)
             {
-                auto const event = sign_test_event(
-                    std::string{R"({"type":"m.room.message","room_id":")"} + resident.room_id +
-                        R"(","sender":"@creator:resident.example.org","depth":7,"origin_server_ts":1100,)"
-                        R"("prev_events":[")" +
-                        join_id + R"("],"auth_events":[")" + resident.chain.create_id + R"(",")" +
-                        resident.chain.power_levels_id + R"(",")" + resident.chain.creator_join_id +
-                        R"("],"content":{"msgtype":"m.text","body":")" + std::to_string(index) + R"("}})",
-                    policy, resident_server, resident_key_id, resident_key_seed);
-                auto envelope = merovingian::federation::parse_inbound_pdu_envelope(
-                    merovingian::canonicaljson::serialize_canonical(event).output, "10");
-                REQUIRE(envelope.has_value());
-                envelope->origin = resident_server;
-                REQUIRE(runtime.federation.pdu_sink(*envelope).status ==
+                auto const pdu = message_after_join(resident, request, std::to_string(index));
+                REQUIRE(runtime.federation.pdu_sink(pdu).status ==
                         merovingian::federation::PduIngestionStatus::deferred);
-                parked.push_back(envelope->event_id);
+                parked.push_back(pdu.event_id);
             }
             // The joining thread is waiting for this answer, so nothing reads the sink meanwhile.
             runtime.federation.pdu_sink = [&](merovingian::federation::InboundPduEnvelope const& pdu)

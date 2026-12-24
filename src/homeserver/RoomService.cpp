@@ -5445,7 +5445,8 @@ namespace
     struct FederatedJoinOutcome final
     {
         // What the answer that the arrays below came from takes of core::ParseMemoryGate (ADR-0910). Declared first, so
-        // given back last, once the arrays are freed.
+        // a join that fails gives it back last, once the arrays are freed. One that succeeds gives it back as soon as
+        // it has stored them, before it applies the parked PDUs.
         canonicaljson::ParseMemory answer_memory{};
         std::optional<OperationResult> failure{};
         // Held by value. The lookup returns a pointer into a static table, but
@@ -6793,6 +6794,11 @@ namespace
         }
         database::apply_prepared_outlier_batch(runtime.database.persistent_store, *auth_chain_batch);
         reserved_orderings.clear();
+        // The last copy of what the answer held. Its share of the parse memory goes back with it, since the parked PDUs
+        // below may take `backfill.timeout`, and other large documents would be refused for as long (ADR-0910). The
+        // gate has it when the runtime mutex is next released (ADR-0944).
+        auth_chain_batch.reset();
+        joined.answer_memory = canonicaljson::ParseMemory{};
         auto const room_known = std::ranges::any_of(runtime.database.persistent_store.rooms,
                                                     [&](database::PersistentRoom const& persistent_room) {
                                                         return persistent_room.room_id == room_id;
