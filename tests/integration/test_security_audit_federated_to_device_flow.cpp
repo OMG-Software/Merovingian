@@ -443,3 +443,58 @@ SCENARIO("Inbound to-device EDUs are stored all-or-nothing and can be resent aft
         }
     }
 }
+
+SCENARIO("A to-device EDU whose type or sender no database row may hold is dropped",
+         "[integration][sqlite][to-device][security][security_audit_federated_to_device_flow]")
+{
+    GIVEN("Bob has a device")
+    {
+        auto const sqlite = TemporarySqliteDirectory{};
+        auto started = merovingian::homeserver::start_client_server(to_device_config(sqlite.database_path()));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const bob = register_bob(runtime);
+        auto const deliver = [&](std::string const& sender, std::string const& type) {
+            auto envelope = merovingian::federation::InboundEduEnvelope{};
+            envelope.type = merovingian::federation::EduType::direct_to_device;
+            envelope.edu_type = "m.direct_to_device";
+            envelope.origin = "remote.example";
+            envelope.content_json = R"({"sender":")" + sender + R"(","type":")" + type +
+                                    R"(","message_id":"1","messages":{"@bob:example.org":{")" + bob.device_id +
+                                    R"(":{}}}})";
+            merovingian::homeserver::wire_federation_callbacks(runtime.homeserver);
+            return runtime.homeserver.federation.edu_sink(envelope);
+        };
+
+        WHEN("the type holds NUL or is over 255 bytes, or the sender is no user ID")
+        {
+            auto const position = runtime.homeserver.database.persistent_store.next_sync_stream_id;
+            auto const nul_type = deliver("@anna:remote.example", R"(m.\u0000)");
+            auto const long_type = deliver("@anna:remote.example", std::string(256U, 't'));
+            auto const nul_sender = deliver(R"(@an\u0000na:remote.example)", "m.test");
+            auto const long_sender = deliver("@" + std::string(250U, 'a') + ":remote.example", "m.test");
+
+            THEN("each EDU is dropped, and nothing is stored or given a position")
+            {
+                for (auto const* result : {&nul_type, &long_type, &nul_sender, &long_sender})
+                {
+                    REQUIRE(result->status == merovingian::federation::EduDispositionStatus::rejected_invalid);
+                }
+                REQUIRE(queued_to_device_count(runtime) == 0U);
+                REQUIRE(runtime.homeserver.database.persistent_store.next_sync_stream_id == position);
+            }
+        }
+
+        WHEN("an EDU with a type of 255 bytes follows a dropped one")
+        {
+            std::ignore = deliver("@anna:remote.example", std::string(256U, 't'));
+            auto const good = deliver("@anna:remote.example", std::string(255U, 't'));
+
+            THEN("it is stored")
+            {
+                REQUIRE(good.status == merovingian::federation::EduDispositionStatus::accepted);
+                REQUIRE(queued_to_device_count(runtime) == 1U);
+            }
+        }
+    }
+}

@@ -122,6 +122,62 @@ SCENARIO("Remote media fetch policy isolates remotes and blocks private addresse
     }
 }
 
+SCENARIO("An administrator can quarantine a stored item with a long media ID", "[media][security][boundary]")
+{
+    GIVEN("an administrator's request for a media ID of 256 bytes")
+    {
+        auto request = merovingian::media::AdminQuarantineRequest{};
+        request.admin_user_id = "@admin:example.org";
+        request.media_id = std::string(256U, 'a');
+        request.action = merovingian::media::AdminQuarantineAction::quarantine;
+        request.reason = "abuse";
+        auto forbidden = request;
+        forbidden.media_id = "../secret";
+
+        WHEN("the quarantine policy is evaluated")
+        {
+            auto const accepted = merovingian::media::admin_quarantine_policy(request);
+            auto const rejected = merovingian::media::admin_quarantine_policy(forbidden);
+
+            THEN("the length is no refusal, and a forbidden character still is one (ADR-0940)")
+            {
+                REQUIRE(accepted.disposition != merovingian::media::MediaDisposition::reject);
+                REQUIRE(rejected.disposition == merovingian::media::MediaDisposition::reject);
+                REQUIRE(rejected.reason == "invalid media id");
+            }
+        }
+    }
+}
+
+SCENARIO("A media ID of another server is at most 255 bytes", "[media][security][boundary]")
+{
+    GIVEN("a remote fetch and an administrator's action with a media ID of 255 and of 256 bytes")
+    {
+        auto fetch = merovingian::media::RemoteMediaFetchRequest{};
+        fetch.origin_server = "remote.example.org";
+        fetch.media_id = std::string(255U, 'a');
+        fetch.resolved_host = "remote.example.org";
+        fetch.resolved_addresses = {"93.184.216.34"};
+        fetch.isolate_remote_media = true;
+        fetch.private_address_fetches_blocked = true;
+        auto too_long = fetch;
+        too_long.media_id = std::string(256U, 'a');
+
+        WHEN("the fetch policy is evaluated")
+        {
+            auto const accepted = merovingian::media::remote_media_fetch_policy(fetch);
+            auto const rejected = merovingian::media::remote_media_fetch_policy(too_long);
+
+            THEN("255 bytes pass, and 256 are refused like an ID with a forbidden character (ADR-0940)")
+            {
+                REQUIRE(accepted.disposition == merovingian::media::MediaDisposition::accept);
+                REQUIRE(rejected.disposition == merovingian::media::MediaDisposition::reject);
+                REQUIRE(rejected.reason == "invalid remote media id");
+            }
+        }
+    }
+}
+
 SCENARIO("Remote media fetch policy blocks 172.16/12 and IPv6 private ranges and allows public 172.1",
          "[media][security][remote][ssrf]")
 {

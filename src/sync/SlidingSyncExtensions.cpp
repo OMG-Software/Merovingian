@@ -156,29 +156,22 @@ namespace
         {
             resp.device_one_time_keys_count.emplace("signed_curve25519", std::uint64_t{0U});
         }
-        for (auto const& key : store.one_time_keys)
-        {
-            if (key.user_id != user || key.device_id != device_id)
-            {
-                continue;
-            }
-            resp.device_one_time_keys_count[otk_algorithm(key.key_id)] += 1U;
-        }
+        // Through the (user, device) indexes, as /sync reads them: every other device's keys stay unread.
+        database::for_each_device_one_time_key(store, user, device_id,
+                                               [&resp](database::PersistentOneTimeKey const& key) {
+                                                   resp.device_one_time_keys_count[otk_algorithm(key.key_id)] += 1U;
+                                               });
 
         // Fallback key algorithms currently uploaded.
-        for (auto const& key : store.fallback_keys)
-        {
-            if (key.user_id != user || key.device_id != device_id)
-            {
-                continue;
-            }
-            auto const algo = otk_algorithm(key.key_id);
-            if (std::ranges::find(resp.device_unused_fallback_key_types, algo) ==
-                resp.device_unused_fallback_key_types.end())
-            {
-                resp.device_unused_fallback_key_types.push_back(algo);
-            }
-        }
+        database::for_each_device_fallback_key(store, user, device_id,
+                                               [&resp](database::PersistentFallbackKey const& key) {
+                                                   auto const algo = otk_algorithm(key.key_id);
+                                                   if (std::ranges::find(resp.device_unused_fallback_key_types, algo) ==
+                                                       resp.device_unused_fallback_key_types.end())
+                                                   {
+                                                       resp.device_unused_fallback_key_types.push_back(algo);
+                                                   }
+                                               });
 
         return resp;
     }

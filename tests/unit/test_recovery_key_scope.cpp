@@ -7,11 +7,14 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
 #include "merovingian/federation/DiscoveryCachePolicy.hpp"
+#include "merovingian/federation/FederationRemoteRuntime.hpp"
+#include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/RecoveryKeyQueue.hpp"
 #include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/RemoteKeyCache.hpp"
 #include "merovingian/federation/RemoteKeyFetchResult.hpp"
+#include "merovingian/federation/RuntimeFederationConfig.hpp"
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/federation/ServerDiscoveryResult.hpp"
 #include "merovingian/http/OutboundClient.hpp"
@@ -20,6 +23,7 @@
 #include <catch2/generators/catch_generators.hpp>
 
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <optional>
@@ -205,10 +209,9 @@ SCENARIO("The .well-known request leaves time for the federation port", "[federa
                 hurried = well_known_wait();
             }
 
-            THEN("the request has a third of the time, or two seconds of three")
+            THEN("the request has half of the time, or two seconds of three")
             {
-                CHECK(ordinary >= 9s); // in whole seconds, and a moment has passed
-                CHECK(ordinary <= 10s);
+                CHECK(ordinary == 15s);
                 CHECK(hurried == 2s);
             }
         }
@@ -289,6 +292,35 @@ SCENARIO("A discovery that waited in vain for .well-known serves those who would
                 CHECK(hurried(30U));
                 CHECK(ordinary(30U));
                 CHECK(network.waited == Waits{10U});
+            }
+        }
+
+        WHEN("a call waited fifteen seconds, and one asks that does not take ten for enough")
+        {
+            REQUIRE(hurried(15U));
+            auto const own_wait = [&](std::uint32_t seconds) {
+                return cache
+                    .discover_until("a.example", seconds, network.now + 1h,
+                                    merovingian::federation::DiscoveryCachePolicy::own_well_known_wait)
+                    .discovery_allowed;
+            };
+
+            THEN("it waits if it would wait longer, and only then")
+            {
+                CHECK(own_wait(15U));
+                CHECK(own_wait(16U));
+                CHECK(network.waited == Waits{15U, 16U});
+            }
+
+            THEN("a remembered failure serves it like any other")
+            {
+                network.has_address = false;
+                CHECK_FALSE(cache.discover("b.example", 5U).discovery_allowed);
+                CHECK_FALSE(cache
+                                .discover_until("b.example", 30U, network.now + 1h,
+                                                merovingian::federation::DiscoveryCachePolicy::own_well_known_wait)
+                                .discovery_allowed);
+                CHECK(network.waited == Waits{15U, 5U});
             }
         }
 
@@ -699,6 +731,146 @@ SCENARIO("A key that any lookup got ends the pause of its server", "[federation]
             {
                 CHECK_FALSE(RecoveryKeyScope::Lookup{"stored.nom.li", "ed25519:new"}.refused());
                 CHECK(RecoveryKeyScope::Lookup{"new.nom.li", "ed25519:new"}.refused());
+            }
+        }
+    }
+}
+
+// ADR-0941. A server that delegates with a slow .well-known file was looked for at its own name, and its events were
+// lost.
+SCENARIO("A lookup from the queue waits for .well-known itself",
+         "[federation][key-resolution][pdu_recovery][discovery-cache][adr-0941][security]")
+{
+    GIVEN("a server that was found without .well-known by a lookup that waited twenty seconds")
+    {
+        auto const forget = ForgetOnExit{};
+        auto config = merovingian::federation::RuntimeFederationConfig{};
+        config.server_name = "local.example.org";
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        auto network = MuteWellKnown{};
+        // The deadline of a lookup is on the real clock.
+        network.now = std::chrono::steady_clock::now();
+        auto cache = CachedServerDiscovery{network, 60000U,
+                                           [] {
+                                               return std::uint64_t{1U};
+                                           },
+                                           1024U,
+                                           [&network] {
+                                               return network.now;
+                                           }};
+        REQUIRE(cache.discover_until("keys.example", 20U, network.now + 1h).discovery_allowed);
+        auto store = merovingian::database::PersistentStore{};
+        auto client = merovingian::http::OutboundClient{};
+        runtime.remote_key_resolver =
+            merovingian::federation::make_persistent_remote_key_resolver(store, client, cache, 60U, {});
+        network.has_address = false;
+        network.now = std::chrono::steady_clock::now();
+        auto const look_up = [&runtime] {
+            std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
+        };
+
+        WHEN("a lookup from the queue has a minute for each step")
+        {
+            auto const instead = RecoveryKeyScope{RecoveryKeyScope::Clock::now() + 120s};
+            look_up();
+
+            THEN("it waits again, for its whole minute")
+            {
+                CHECK(network.waited == std::vector<std::uint32_t>{20U, 60U});
+            }
+        }
+
+        WHEN("a recovery asks for the key")
+        {
+            auto const recovery = RecoveryKeyScope{"origin.example", RecoveryKeyScope::Clock::now() + 1h};
+            look_up();
+
+            THEN("it uses the place that is known")
+            {
+                CHECK(network.waited == std::vector<std::uint32_t>{20U});
+            }
+        }
+    }
+}
+
+// ADR-0941. The place found without .well-known is kept for a while. The next lookup used it, was told at once that
+// there is no such key, and that was remembered as if the server itself had said so.
+SCENARIO("No key at a place that was found without .well-known says little of the server",
+         "[federation][key-resolution][pdu_recovery][discovery-cache][adr-0941][security]")
+{
+    GIVEN("a server that was found after two seconds without .well-known, where nobody has its key")
+    {
+        auto const forget = ForgetOnExit{};
+        auto config = merovingian::federation::RuntimeFederationConfig{};
+        config.server_name = "local.example.org";
+        config.key_resolution_failure_ttl_seconds = 60U;
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        auto network = MuteWellKnown{};
+        auto cache = CachedServerDiscovery{network, 60000U,
+                                           [] {
+                                               return std::uint64_t{1U};
+                                           },
+                                           1024U,
+                                           [&network] {
+                                               return network.now;
+                                           }};
+        auto const discover = [&](std::string_view server_name) {
+            return cache.discover_until(server_name, 2U, network.now + 1h);
+        };
+        auto const place = discover("keys.example");
+        REQUIRE(place.well_known_ran_out);
+        auto store = merovingian::database::PersistentStore{};
+        auto client = merovingian::http::OutboundClient{};
+        runtime.remote_key_resolver = merovingian::federation::make_remote_key_resolver(
+            store, client, 30U,
+            [] {
+                return std::uint64_t{1U};
+            },
+            [&discover](std::string_view server_name, std::uint32_t) {
+                return discover(server_name);
+            },
+            [](merovingian::http::OutboundClient&, std::string_view, std::uint32_t) {
+                return merovingian::federation::RemoteKeyFetchResult{false, {}, "connection refused"};
+            });
+
+        WHEN("a recovery asks there")
+        {
+            auto const recovery = RecoveryKeyScope{"origin.example", RecoveryKeyScope::Clock::now() + 1h};
+            std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
+
+            THEN("the key is looked up with more time, and nothing is remembered")
+            {
+                CHECK(network.waited.size() == 1U);
+                CHECK(runtime.key_resolution_failures.empty());
+                CHECK(RecoveryKeyQueue::process().size() == 1U);
+            }
+        }
+
+        WHEN("a recovery asks there, and then another server that says at once it has no such key")
+        {
+            auto const recovery = RecoveryKeyScope{"origin.example", RecoveryKeyScope::Clock::now() + 1h};
+            std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
+            auto other = RecoveryKeyScope::Lookup{"other.example", "ed25519:a"};
+            REQUIRE_FALSE(other.refused());
+
+            THEN("the first server's missing answer is not held against the other")
+            {
+                CHECK_FALSE(other.ended(false));
+                CHECK(RecoveryKeyQueue::process().size() == 1U);
+            }
+        }
+
+        WHEN("an answer from there has shown that it is the server, and a recovery asks")
+        {
+            cache.confirm("keys.example", place);
+            auto const recovery = RecoveryKeyScope{"origin.example", RecoveryKeyScope::Clock::now() + 1h};
+            std::ignore = merovingian::federation::resolve_verification_key(runtime, {}, "keys.example", "ed25519:a");
+
+            THEN("its word counts")
+            {
+                CHECK(network.waited.size() == 1U);
+                CHECK(runtime.key_resolution_failures.size() == 1U);
+                CHECK(RecoveryKeyQueue::process().size() == 0U);
             }
         }
     }

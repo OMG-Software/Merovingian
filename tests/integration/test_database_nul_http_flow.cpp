@@ -17,14 +17,15 @@
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRequest.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
-#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/RuntimeStartResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -978,6 +979,48 @@ SCENARIO("A path component that is stored as part of a key is at most 255 bytes"
                 CHECK(blocked.status == 200U);
                 CHECK(reviewed.status == 200U);
                 CHECK(store.policy_rules.size() == 2U);
+            }
+        }
+    }
+}
+
+SCENARIO("A path that does not decode to UTF-8 is refused before dispatch by both local dispatchers",
+         "[database][homeserver][db6][db6-http-admission]")
+{
+    GIVEN("a started runtime")
+    {
+        auto security = merovingian::config::SecurityConfig{};
+        security.secrets.master_key_file = merovingian::tests::shared_master_key_file();
+        merovingian::tests::enable_token_registration(security);
+        auto config = merovingian::config::Config{merovingian::config::ServerConfig{},
+                                                  merovingian::config::ListenersConfig{},
+                                                  merovingian::tests::in_memory_database_config(),
+                                                  security,
+                                                  merovingian::config::ClientRateLimitsConfig{},
+                                                  merovingian::config::LogModulesConfig{}};
+        auto started = merovingian::homeserver::start_runtime(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+
+        WHEN("a path component is an escaped or a raw byte that is no UTF-8")
+        {
+            auto const targets = std::array<std::string, 2U>{"/_matrix/media/v3/download/example.org/%FF",
+                                                             std::string{"/_matrix/federation/v1/event/$a"} + '\xff'};
+
+            THEN("each dispatcher answers 400 M_INVALID_PARAM")
+            {
+                for (auto const& target : targets)
+                {
+                    for (auto const federation : {false, true})
+                    {
+                        auto const request = merovingian::homeserver::LocalHttpRequest{"GET", target, {}, {}, {}};
+                        auto const answer =
+                            federation ? merovingian::homeserver::handle_federation_http_request(runtime, request)
+                                       : merovingian::homeserver::handle_local_http_request(runtime, request);
+                        CHECK(answer.status == 400U);
+                        CHECK(answer.errcode == "M_INVALID_PARAM");
+                    }
+                }
             }
         }
     }

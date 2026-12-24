@@ -13,6 +13,7 @@
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/events/EventSigner.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
+#include "merovingian/federation/DiscoveryCachePolicy.hpp"
 #include "merovingian/federation/KeyMirrorRefresh.hpp"
 #include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/federation/RecoveryKeyServers.hpp"
@@ -718,6 +719,10 @@ namespace
                 }
             }
             auto const discovery = discover(server_name, timeout_seconds);
+            if (discovery.well_known_ran_out)
+            {
+                RecoveryKeyScope::note_well_known_ran_out();
+            }
             if (!discovery.discovery_allowed)
             {
                 log_resolver("discovery_failed", {
@@ -845,7 +850,9 @@ auto make_persistent_remote_key_resolver(database::PersistentStore& store, http:
         [&discovery](std::string_view sn, std::uint32_t ts) {
             if (auto const deadline = RecoveryKeyScope::lookup_deadline(); deadline.has_value())
             {
-                return discovery.discover_until(sn, well_known_seconds(ts, *deadline), *deadline);
+                auto const policy = RecoveryKeyScope::made_for_recovery() ? DiscoveryCachePolicy::remember_failures
+                                                                          : DiscoveryCachePolicy::own_well_known_wait;
+                return discovery.discover_until(sn, well_known_seconds(ts, *deadline), *deadline, policy);
             }
             return discovery.discover(sn, ts);
         },

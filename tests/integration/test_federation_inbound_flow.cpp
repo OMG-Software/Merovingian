@@ -923,6 +923,45 @@ SCENARIO("The local router hands a transaction's PDUs to the sink with runtime.m
     }
 }
 
+// Spec: server-server-api.md, GET /_matrix/federation/v1/query/directory: "servers: ... An array of server names that
+// are likely to hold the given room".
+SCENARIO("The directory answer names each server of the room once, this server first", "[integration][federation]")
+{
+    GIVEN("an alias of a room with members of several servers")
+    {
+        auto started = merovingian::homeserver::start_runtime(federation_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        auto& store = runtime.database.persistent_store;
+        REQUIRE(store.room_aliases.insert({"#hall:localhost", "!hall:localhost", "@a:localhost"}));
+        for (auto const* user : {"@b:two.example", "@a:localhost", "@c:one.example", "@d:two.example"})
+        {
+            store.memberships.push_back({"!hall:localhost", user, "join", 1U});
+        }
+        store.memberships.push_back({"!hall:localhost", "@e:left.example", "leave", 1U});
+        store.memberships.push_back({"!other:localhost", "@f:other.example", "join", 1U});
+
+        WHEN("the alias is looked up")
+        {
+            auto const found = runtime.federation.directory_query_provider("#hall:localhost");
+
+            THEN("the servers are in the order of their first member, each once")
+            {
+                auto const this_server = runtime.config.server().server_name;
+                REQUIRE(found.room_id == "!hall:localhost");
+                auto expected = std::vector<std::string>{this_server, "two.example"};
+                if (this_server != "localhost")
+                {
+                    expected.emplace_back("localhost");
+                }
+                expected.emplace_back("one.example");
+                REQUIRE(found.servers == expected);
+            }
+        }
+    }
+}
+
 SCENARIO("The federation query providers that read main's store wait for runtime.mutex",
          "[integration][federation][lock_order]")
 {

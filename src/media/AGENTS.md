@@ -19,6 +19,9 @@ Spec authority: ../../docs/matrix-v1.19-spec/client-server-api.md#content-reposi
 
 ## Upload names and reserved IDs
 
+- Every media ID check is `media_id_is_safe` (`MediaIdSupport.hpp`), at most 255 bytes (ADR-0940).
+  `media_id_has_safe_characters`, without the length, is only for rows already stored and for an administrator's
+  actions on them: never use it on an ID that could create a row or reach another server.
 - An upload's `filename` is checked with `media_filename_is_valid` (an invalid one is refused, not
   cleaned) and stored as `LocalMediaRecord::upload_name`; it reaches a header only through
   `media_content_disposition` (ADR-0211).

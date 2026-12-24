@@ -801,3 +801,5 @@
 * [0935 - A federation answer of whole state events is bounded in bytes and holds one event's tree at a time](0935-a-federation-answer-of-whole-state-events-is-bounded-in-bytes.md)
 * [0936 - An answer chooses its events under the mutex and writes them without it](0936-an-answer-chooses-its-events-under-the-mutex-and-writes-them-without-it.md)
 * [0937 - A response has one deadline and a user two costly answers](0937-a-response-has-one-deadline-and-a-user-two-costly-answers.md)
+* [0940 - A media ID is at most 255 bytes](0940-a-media-id-is-at-most-255-bytes.md)
+* [0941 - A full key lookup outside a recovery has the remote timeout for .well-known and again for the key](0941-a-full-key-lookup-outside-a-recovery-has-the-remote-timeout-for-well-known-and-again-for-the-key.md)

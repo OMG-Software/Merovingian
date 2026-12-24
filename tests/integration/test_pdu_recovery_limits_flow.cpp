@@ -1499,6 +1499,32 @@ SCENARIO("A key that a recovery could not wait for is fetched outside it, and th
             }
         }
 
+        WHEN("a name is looked up from the queue whose .well-known does not answer in time")
+        {
+            fixture.runtime().federation.config.remote_timeout_seconds = 42U;
+            queue.push("new.example", "ed25519:n1", "honest.example", std::chrono::steady_clock::now());
+            auto for_well_known = std::vector<std::chrono::seconds>{};
+            auto in_all = std::vector<std::chrono::seconds>{};
+            fixture.runtime().federation.remote_key_resolver = [&](std::string_view, std::string_view) {
+                using Scope = federation::RecoveryKeyScope;
+                for_well_known.push_back(Scope::well_known_wait());
+                in_all.push_back(std::chrono::round<std::chrono::seconds>(Scope::lookup_deadline().value() -
+                                                                          std::chrono::steady_clock::now()));
+                Scope::note_well_known_ran_out();
+                return std::optional<federation::FederationRemoteRuntime>{};
+            };
+            std::ignore = homeserver::look_up_waiting_keys(fixture.runtime(), homeserver::StopFlag{});
+
+            // ADR-0941. With less for .well-known a server that delegates is looked for in the wrong place, and with
+            // less for the key a slow server whose port 443 drops packets is given up.
+            THEN("its second lookup has the remote timeout for .well-known, and again for the key")
+            {
+                CHECK(for_well_known == std::vector{std::chrono::seconds{5}, std::chrono::seconds{42}});
+                CHECK(in_all == std::vector{std::chrono::seconds{10}, std::chrono::seconds{84}});
+                CHECK(queue.size() == 0U);
+            }
+        }
+
         WHEN("a lookup from the queue throws")
         {
             queue.push("new.example", "ed25519:n1", "honest.example", std::chrono::steady_clock::now());

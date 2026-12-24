@@ -27,9 +27,14 @@ namespace
 
     // Whether .well-known, waited for in vain for `had` seconds, would get no more from a caller that has `offered`.
     // From dispatch_discovery_timeout_seconds on it makes no difference: event delivery (ADR-0354) waits no longer.
-    [[nodiscard]] auto had_as_long(std::uint32_t had, std::uint32_t offered) noexcept -> bool
+    // Only own_well_known_wait does not take that for enough.
+    [[nodiscard]] auto had_as_long(std::uint32_t had, std::uint32_t offered,
+                                   DiscoveryCachePolicy policy = DiscoveryCachePolicy::remember_failures) noexcept
+        -> bool
     {
-        return had >= std::min(offered, dispatch_discovery_timeout_seconds);
+        return had >= (policy == DiscoveryCachePolicy::own_well_known_wait
+                           ? offered
+                           : std::min(offered, dispatch_discovery_timeout_seconds));
     }
 
 } // namespace
@@ -86,6 +91,7 @@ auto CachedServerDiscovery::discover_until(std::string_view server_name, std::ui
     auto network = TimeLimitedDiscoveryNetwork{upstream_, deadline, steady_now_};
     auto result = discover_server(server_name, network, well_known_timeout_seconds);
     auto const ran_out_after = network.well_known_ran_out_after();
+    result.well_known_ran_out = ran_out_after.has_value();
     if (network.complete() || (ran_out_after.has_value() && result.discovery_allowed))
     {
         store(key, result, now, ran_out_after);
@@ -126,10 +132,17 @@ auto CachedServerDiscovery::find_fresh(std::string const& server_name, std::uint
     // A caller that must not be refused on a remembered failure asks the
     // network again; whatever it answers replaces the entry.
     auto const servable = it != cache_.end() && (now - it->second.fetched_at_ms) < ttl_ms_ &&
-                          (policy == DiscoveryCachePolicy::remember_failures || it->second.result.discovery_allowed) &&
+                          (policy != DiscoveryCachePolicy::successes_only || it->second.result.discovery_allowed) &&
                           (!it->second.well_known_ran_out_after.has_value() ||
-                           had_as_long(*it->second.well_known_ran_out_after, well_known_seconds));
-    return servable ? std::optional{it->second.result} : std::nullopt;
+                           had_as_long(*it->second.well_known_ran_out_after, well_known_seconds, policy));
+    if (!servable)
+    {
+        return std::nullopt;
+    }
+    auto found = std::optional{it->second.result};
+    // Not as it was stored: confirm() may have proved the place since.
+    found->well_known_ran_out = it->second.well_known_ran_out_after.has_value();
+    return found;
 }
 
 auto CachedServerDiscovery::store(std::string const& server_name, ServerDiscoveryResult const& result,

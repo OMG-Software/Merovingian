@@ -30,7 +30,8 @@ public:
     enum class Patience : std::uint8_t
     {
         brief,    // brief_time: every name's first
-        thorough, // as much as any other lookup: only for a name that used up the brief one
+        thorough, // as much as any other lookup, which is remote_timeout for .well-known and again for the key
+                  // (ADR-0941): only for a name that used up the brief one
     };
 
     struct Item final
@@ -50,13 +51,13 @@ public:
 
     // Lookups that run at once, each on a thread of its own.
     static constexpr auto max_lookups = std::size_t{4U};
-    // Of these, thorough ones: a silent server holds one for security.federation.remote_timeout.
+    // Of these, thorough ones: a silent server holds one for twice security.federation.remote_timeout.
     static constexpr auto max_thorough_lookups = std::size_t{2U};
     // Enough for a server that needs seconds to answer, and for one whose port 443 drops packets.
     static constexpr auto brief_time = std::chrono::seconds{10};
     // Names that wait or are being looked up, for each kind of lookup. The last of 128 brief ones is reached within
-    // some minutes. Every silent name comes to need a thorough one, which take six times as long, so few of those are
-    // kept.
+    // some minutes. Every silent name comes to need a thorough one, which take twelve times as long, so few of those
+    // are kept.
     static constexpr auto max_brief = std::size_t{128U};
     static constexpr auto max_thorough = std::size_t{16U};
     // How long a lookup that was not made waits.

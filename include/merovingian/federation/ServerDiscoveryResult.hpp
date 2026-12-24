@@ -34,6 +34,9 @@ struct ServerDiscoveryResult final
     std::vector<std::string> pinned_addresses{};
     bool tls_required{true};
     bool discovery_allowed{false};
+    // .well-known used up the seconds it was given, now or when this was found. A server that delegates is then not
+    // where this says, so no answer from there proves little.
+    bool well_known_ran_out{false};
     std::string reason{};
 };
 

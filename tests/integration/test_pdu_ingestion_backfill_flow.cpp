@@ -1025,6 +1025,71 @@ SCENARIO("ingest_pdu_event backfills a missing prev_event from the sending serve
     }
 }
 
+// The target of a request is signed and sent as one string. A room ID is opaque and may hold '?' or '%', which would
+// otherwise name another path or start a query.
+SCENARIO("The get_missing_events request percent-encodes the room ID", "[pdu_ingestion][backfill][security]")
+{
+    GIVEN("a room whose ID holds characters that have a meaning in a URI, with a gap")
+    {
+        auto const path = unique_sqlite_path();
+        std::filesystem::remove(path);
+        auto started = merovingian::homeserver::start_runtime(config_with_sqlite(path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        auto const room_id = std::string{"!gap?limit=1%2F:local.example.org"};
+        seed_room_with_genesis_state_group(runtime, room_id);
+        auto const auth_event_ids =
+            std::vector<std::string>{room_id + ":create", room_id + ":pl", room_id + ":member:bob"};
+        auto const missing_event = make_remote_message_pdu(room_id, {room_id + ":member"}, auth_event_ids, 3, 10);
+        auto const pdu = make_remote_message_pdu(room_id, {missing_event.event_id}, auth_event_ids, 4, 20);
+
+        auto certificate = merovingian::tests::tls_mock::write_test_tls_certificate("localhost");
+        auto tls_context_result = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                                   certificate.private_key_file);
+        REQUIRE(tls_context_result.ok());
+        auto tls_context = std::move(*tls_context_result.context);
+        auto acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        auto const port = acceptor.bound_port();
+        REQUIRE(port > 0U);
+        runtime.test_forced_outbound_resolution[remote_server] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", port, {"127.0.0.1"}, certificate.certificate_pem};
+        runtime.federation.remote_key_resolver =
+            [](std::string_view server_name,
+               std::string_view key_id) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            if (server_name != remote_server || key_id != remote_key_id)
+            {
+                return std::nullopt;
+            }
+            return remote_runtime();
+        };
+        auto captured_request = std::string{};
+        auto const http_response =
+            merovingian::tests::tls_mock::json_http_response("200 OK", get_missing_events_response(missing_event.json));
+        auto server_thread = std::thread{[&]() {
+            run_body_aware_tls_server(acceptor, tls_context, http_response, &captured_request);
+        }};
+        [[maybe_unused]] auto const join_server = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
+
+        WHEN("the PDU is ingested")
+        {
+            std::ignore = merovingian::homeserver::ingest_pdu_event(runtime, pdu);
+            server_thread.join();
+
+            THEN("the request line names the room as one encoded path component")
+            {
+                auto const expected = "POST /_matrix/federation/v1/get_missing_events/" +
+                                      merovingian::core::percent_encode_path_component(room_id) + " HTTP/1.1";
+                REQUIRE(captured_request.substr(0U, captured_request.find('\r')) == expected);
+            }
+        }
+
+        std::filesystem::remove(path);
+    }
+}
+
 // ADR-0612: a join naming another user passes the auth rules while it cites only the create event, so a fetched one is
 // refused at receipt like a /send one. It keeps the disposition of an event failing the auth rules.
 SCENARIO("A backfilled join whose sender is not the user joining is stored as rejected",

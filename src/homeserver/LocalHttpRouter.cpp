@@ -11,6 +11,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/crypto/Ed25519Keypair.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/MembershipProjection.hpp"
@@ -109,6 +110,7 @@
 #include "merovingian/http/ClientAddress.hpp"
 #include "merovingian/media/LocalMediaDownloadResult.hpp"
 #include "merovingian/media/LocalMediaRepository.hpp"
+#include "merovingian/media/MediaIdSupport.hpp"
 #include "merovingian/observability/AdminOperation.hpp"
 #include "merovingian/observability/AuditCategory.hpp"
 #include "merovingian/observability/CorrelationContext.hpp"
@@ -126,6 +128,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -765,19 +768,16 @@ namespace
         return runtime.federation_policy_decided_upstream ? RuntimeLock{} : RuntimeLock{runtime.mutex};
     }
 
-    auto dispatch_device_list_update(HomeserverRuntime& runtime, std::string_view destination, std::string_view user_id,
-                                     std::uint64_t stream_id) -> void
+    // Adds one m.device_list_update transaction to `batch` for each of the user's devices that has keys.
+    auto add_device_list_updates(HomeserverRuntime& runtime, std::string_view destination, std::string_view user_id,
+                                 std::uint64_t stream_id, std::vector<federation::OutboundTransaction>& batch) -> void
     {
-        if (runtime.dispatch_worker == nullptr)
-        {
-            return;
-        }
         auto const& store = runtime.database.persistent_store;
         // Shared with ClientServerRuntime.cpp's broadcast so both carry the
         // device keys with the owner's cross-signing signatures, built with one lookup (F-05, ADR-0582).
-        auto const batch = federation::build_device_list_update_batch(store, user_id, std::nullopt,
-                                                                      static_cast<std::int64_t>(stream_id));
-        for (auto const& entry : batch.entries)
+        auto const updates = federation::build_device_list_update_batch(store, user_id, std::nullopt,
+                                                                        static_cast<std::int64_t>(stream_id));
+        for (auto const& entry : updates.entries)
         {
             if (!entry.has_keys)
             {
@@ -794,8 +794,32 @@ namespace
             auto transaction = federation::make_outbound_transaction(std::string{destination}, "PUT", target,
                                                                      runtime.config.server().server_name, *tx_body);
             transaction.transaction_id = tx_id;
-            std::ignore = runtime.dispatch_worker->enqueue(std::move(transaction));
+            batch.push_back(std::move(transaction));
         }
+    }
+
+    // Queues `batch` in parts of at most `max_device_list_transactions_per_commit`, one commit for each part, and
+    // empties it. Without `all`, only full parts are queued. Returns how many the worker refused.
+    [[nodiscard]] auto enqueue_device_list_updates(HomeserverRuntime& runtime,
+                                                   std::vector<federation::OutboundTransaction>& batch,
+                                                   bool all) -> std::size_t
+    {
+        // As many as one commit of the client API's broadcasts takes.
+        auto constexpr max_device_list_transactions_per_commit = std::size_t{512U};
+        auto refused = std::size_t{0U};
+        auto taken = std::size_t{0U};
+        while (batch.size() - taken >= max_device_list_transactions_per_commit || (all && taken < batch.size()))
+        {
+            auto const count = std::min(max_device_list_transactions_per_commit, batch.size() - taken);
+            auto const first = batch.begin() + static_cast<std::ptrdiff_t>(taken);
+            auto part = std::vector<federation::OutboundTransaction>{
+                std::make_move_iterator(first), std::make_move_iterator(first + static_cast<std::ptrdiff_t>(count))};
+            auto const accepted = runtime.dispatch_worker->enqueue_batch(std::move(part));
+            refused += static_cast<std::size_t>(std::ranges::count(accepted, false));
+            taken += count;
+        }
+        batch.erase(batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(taken));
+        return refused;
     }
 
     // Sends every local member's device lists to the server of a user who just joined, unless that server already had
@@ -815,10 +839,19 @@ namespace
             return;
         }
         auto const stream_id = runtime.database.persistent_store.next_sync_stream_id;
+        auto batch = std::vector<federation::OutboundTransaction>{};
+        auto refused = std::size_t{0U};
         for (auto const& local_member :
              joined_local_members(runtime.database, room_id, runtime.config.server().server_name))
         {
-            dispatch_device_list_update(runtime, destination, local_member, stream_id);
+            add_device_list_updates(runtime, destination, local_member, stream_id, batch);
+            refused += enqueue_device_list_updates(runtime, batch, false);
+        }
+        refused += enqueue_device_list_updates(runtime, batch, true);
+        if (refused != 0U)
+        {
+            LOG_WARNING("Device lists for a joiner's server were refused by the dispatch queue; destination=" +
+                        std::string{destination} + " refused=" + std::to_string(refused));
         }
         // MSC4354 (ADR-0856): the joiner's server also learns of this server's own unexpired sticky events, at once
         // rather than after a sender's next refresh. Same guard, same lock as the device lists above; only enqueues.
@@ -1669,12 +1702,15 @@ namespace
         {
             return result;
         }
-        if (!user_belongs_to_origin(*sender, origin))
+        // The federated grammar refuses NUL and more than 255 bytes. The parser has refused text that is not UTF-8.
+        if (!user_belongs_to_origin(*sender, origin) || !auth::user_id_is_valid_federated(*sender))
         {
             result.sender_not_on_origin = true;
             return result;
         }
-        if (message_type->empty())
+        // The parser accepts \u0000, which no database text can hold: it would refuse the whole batch.
+        if (message_type->empty() || message_type->size() > events::max_event_type_length_bytes ||
+            message_type->find('\0') != std::string::npos)
         {
             result.invalid_message_type = true;
             return result;
@@ -1808,12 +1844,9 @@ namespace
         }
         auto const server_name = path.substr(0U, separator);
         auto const media_id = path.substr(separator + 1U);
-        // #444: reject the same traversal/whitespace shapes the repository
-        // boundary (media_id_is_safe() in LocalMediaRepository.cpp) rejects, so a
-        // crafted URL never parses into a media_id any downstream code could
-        // mistake for a safe value before the repository layer catches it.
-        if (media_id.empty() || media_id.find('/') != std::string_view::npos ||
-            media_id.find("..") != std::string_view::npos || media_id.find(' ') != std::string_view::npos)
+        // #444: what the repository boundary refuses (media::media_id_is_safe) is refused here, so no such ID is ever
+        // sent to another server or parsed further. That includes one over 255 bytes (ADR-0940).
+        if (!media::media_id_is_safe(media_id))
         {
             return std::nullopt;
         }
@@ -1864,8 +1897,8 @@ namespace
     // segment with no server_name prefix, unlike the download/thumbnail
     // routes above. Strips any query string, then rejects anything that
     // isn't a safe single path segment: non-empty, no '/', no "..", no
-    // embedded space (the same constraints media::upload_local_media applies
-    // via media_id_is_safe() in LocalMediaRepository.cpp when it mints a media ID).
+    // embedded space (media::media_id_has_safe_characters). No length limit: an
+    // administrator must be able to act on any stored item (ADR-0940).
     // Without this, a request like
     // ".../admin/media/remove/m1_digest?reason=x" would treat the query
     // string as part of the media ID and silently act on the wrong object
@@ -1874,8 +1907,7 @@ namespace
     {
         auto const query_pos = suffix.find('?');
         auto const media_id = query_pos == std::string_view::npos ? suffix : suffix.substr(0U, query_pos);
-        if (media_id.empty() || media_id.find('/') != std::string_view::npos ||
-            media_id.find("..") != std::string_view::npos || media_id.find(' ') != std::string_view::npos)
+        if (!media::media_id_has_safe_characters(media_id))
         {
             return std::nullopt;
         }
@@ -2199,6 +2231,13 @@ namespace
                                     return {federation::EduDispositionStatus::rejected_invalid,
                                             "receipt thread_id must be a non-empty string of at most 255 bytes"};
                                 }
+                                // `main` or an event ID (NUL, which no database text can hold, is neither). Only
+                                // this receipt is dropped, as for an event ID of the wrong shape.
+                                if (*thread_string != "main" &&
+                                    !events::event_id_is_acceptable_in_receipt(*thread_string))
+                                {
+                                    continue;
+                                }
                                 thread_id = *thread_string;
                             }
                             auto incoming = database::PersistentReceipt{};
@@ -2298,7 +2337,7 @@ namespace
                                 "direct_to_device message_id must be 1 to 32 codepoints"};
                     }
                     return {federation::EduDispositionStatus::rejected_invalid,
-                            "direct_to_device message_type must not be empty"};
+                            "direct_to_device message_type must be 1 to 255 bytes without NUL"};
                 }
                 if (enqueue_result.replay)
                 {
@@ -2373,8 +2412,7 @@ namespace
                     // with the subject has any reason to re-fetch their keys.
                     // Recording a row for every local user let one peer write
                     // (local users) rows per EDU. All rows for this EDU go to
-                    // the store as one batch: one stream position, two commits
-                    // (the watermark, then the rows).
+                    // the store as one batch: one stream position, one commit.
                     // A repeat replaces the pair's earlier row, so the table is
                     // bounded by observers x subjects that share a room.
                     auto observers = local_users_sharing_a_joined_room_with(*rt, *user_id);
@@ -3408,8 +3446,11 @@ namespace
                 return {};
             }
             auto servers = std::vector<std::string>{};
-            auto const add = [&servers](std::string_view server) {
-                if (!server.empty() && std::ranges::find(servers, server) == servers.end())
+            // A room's members can be of very many servers, so each is looked up in a set, not in the list. The views
+            // are into the configuration and the store, which the guard keeps as they are.
+            auto seen = std::unordered_set<std::string_view>{};
+            auto const add = [&servers, &seen](std::string_view server) {
+                if (!server.empty() && seen.insert(server).second)
                 {
                     servers.emplace_back(server);
                 }
@@ -3922,9 +3963,10 @@ namespace
             return std::nullopt;
         }
 
-        auto tx = federation::make_outbound_transaction(
-            std::string{origin}, "POST", "/_matrix/federation/v1/get_missing_events/" + std::string{room_id},
-            runtime.config.server().server_name, serialized.output);
+        auto tx = federation::make_outbound_transaction(std::string{origin}, "POST",
+                                                        "/_matrix/federation/v1/get_missing_events/" +
+                                                            core::percent_encode_path_component(room_id),
+                                                        runtime.config.server().server_name, serialized.output);
         if (!budget.begin_call())
         {
             return std::nullopt;
@@ -6570,6 +6612,13 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
         refused.errcode = "M_INVALID_PARAM";
         return refused;
     }
+    // The client dispatcher's rule (ADR-0913): text no JSON can carry is refused before a handler decodes it.
+    if (!core::utf8_is_valid(core::percent_decode_path_component(encoded_path)))
+    {
+        auto refused = response(400U, "request path must be valid UTF-8");
+        refused.errcode = "M_INVALID_PARAM";
+        return refused;
+    }
     auto const correlation = observability::make_correlation_context(runtime.next_request_sequence++);
     [[maybe_unused]] auto const correlation_scope = observability::CorrelationScope{correlation};
     log_diagnostic("request.received",
@@ -7137,6 +7186,13 @@ auto wire_federation_callbacks(HomeserverRuntime& runtime) -> void
         // Refuse before routing/decoding or verified-worker replay (DB-6).
         // Keep the wire error structured and never reflect the target.
         auto refused = response(400U, matrix_error("M_INVALID_PARAM", "request path must not contain NUL"));
+        refused.errcode = "M_INVALID_PARAM";
+        return refused;
+    }
+    // As the federation proxy does (ADR-0913): text no JSON can carry is refused before it is decoded.
+    if (!core::utf8_is_valid(core::percent_decode_path_component(encoded_path)))
+    {
+        auto refused = response(400U, matrix_error("M_INVALID_PARAM", "request path must be valid UTF-8"));
         refused.errcode = "M_INVALID_PARAM";
         return refused;
     }

@@ -88,7 +88,7 @@ and port. The *account* of the name limits what its names hold together: places,
   30 s, because nothing else announces a PDU whose recovery ran and failed. It slept up to 5 minutes before. A name
   that gives no key is paused as after a time-out, so it is queued at most once in its pause.
     * A name gets 10 s first, which serves a slow server and one whose port 443 drops packets. Only if that is not
-      enough it gets one lookup of `security.federation.remote_timeout`, at most two of these at a time. With the long
+      enough it gets one of twice `security.federation.remote_timeout` (ADR-0941), at most two at a time. With the long
       time at once, a few dozen silent names would keep all others waiting for a quarter of an hour.
     * The domains that delivered the events take turns, one lookup each while others wait, whoever waited longest
       first. Within one its parts take turns, then the domains of the names, then their parts. A part is the name one
@@ -261,5 +261,6 @@ such gaps uses up its trust (10 s) and gets the later ones in its turns.
 
 * Refines [ADR-0165](0165-retain-unresolved-federation-pdus-and-retry-them.md): a PDU is also retained when no recovery
   could start
-* Refined by [ADR-0895](0895-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md) and
-  [ADR-0896](0896-retained-pdus-are-retried-in-turns-of-the-domains-that-sent-them.md)
+* Refined by [ADR-0895](0895-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md),
+  [ADR-0896](0896-retained-pdus-are-retried-in-turns-of-the-domains-that-sent-them.md) and
+  [ADR-0941](0941-a-full-key-lookup-outside-a-recovery-has-the-remote-timeout-for-well-known-and-again-for-the-key.md)

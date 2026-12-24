@@ -14,6 +14,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/RegistrationTokenStoreOutcome.hpp"
 #include "merovingian/database/RegistrationTokenTable.hpp"
+#include "merovingian/events/Limits.hpp"
 #include "merovingian/homeserver/AccountSummary.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/LocalServices.hpp"
@@ -386,6 +387,12 @@ auto apply_admin_review(HomeserverRuntime& runtime, std::string_view admin_user,
     if (!target.has_value() || target_id.empty() || !parsed_body.has_value())
     {
         return {400U, "M_BAD_JSON", "admin review body must be Matrix JSON"};
+    }
+    // ADR-0914: the ID becomes part of stored rows. A media ID is left to the request line: an administrator must be
+    // able to block every item. The client route checks this too; the operator route reaches only this check.
+    if (*target != trust_safety::ReviewTarget::media && target_id.size() > events::max_id_length_bytes)
+    {
+        return {400U, "M_INVALID_PARAM", "a room ID, user ID or server name is at most 255 bytes"};
     }
     auto const reason = trust_safety::enforcement_reason(parsed_body->reason, "target held for review",
                                                          "admin marked target for review");

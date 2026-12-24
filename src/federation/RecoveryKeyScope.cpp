@@ -21,11 +21,12 @@ namespace
     // never outlives what it names.
     thread_local RecoveryKeyScope* innermost_scope{nullptr};
 
-    // The time for the .well-known request of a lookup that has `time` in all.
+    // The time for the .well-known request of a lookup that has `time` in all. Rounded up: a moment has passed since
+    // that time was set.
     [[nodiscard]] auto well_known_part(RecoveryKeyScope::Clock::duration time) noexcept -> std::chrono::seconds
     {
         constexpr auto least = std::chrono::seconds{2};
-        return std::max(least, std::chrono::duration_cast<std::chrono::seconds>(time / 3));
+        return std::max(least, std::chrono::ceil<std::chrono::seconds>(time / 2));
     }
 
 } // namespace
@@ -82,6 +83,14 @@ auto RecoveryKeyScope::well_known_wait() noexcept -> std::chrono::seconds
     return innermost_scope == nullptr ? std::chrono::seconds{0} : innermost_scope->m_well_known_wait;
 }
 
+auto RecoveryKeyScope::note_well_known_ran_out() noexcept -> void
+{
+    if (innermost_scope != nullptr)
+    {
+        innermost_scope->m_well_known_ran_out = true;
+    }
+}
+
 RecoveryKeyScope::Lookup::Lookup(std::string_view server_name, std::string_view key_id)
     : m_scope{innermost_scope}
 {
@@ -109,6 +118,7 @@ RecoveryKeyScope::Lookup::Lookup(std::string_view server_name, std::string_view 
     if (m_open)
     {
         m_scope->m_lookup_deadline = m_deadline;
+        m_scope->m_well_known_ran_out = false;
         m_scope->m_well_known_wait = well_known_part(m_deadline - m_started);
     }
 }
@@ -140,7 +150,8 @@ auto RecoveryKeyScope::Lookup::ended(bool found) -> bool
     m_scope->m_lookup_deadline.reset();
     auto const now = Clock::now();
     auto const time = m_deadline - m_started;
-    auto const ran_out = !found && now >= m_started + std::min<Clock::duration>(m_scope->m_well_known_wait, time);
+    auto const ran_out = !found && (m_scope->m_well_known_ran_out ||
+                                    now >= m_started + std::min<Clock::duration>(m_scope->m_well_known_wait, time));
     m_scope->m_ran_out_of_time = m_scope->m_ran_out_of_time || ran_out;
     if (m_scope->m_origin.empty())
     {

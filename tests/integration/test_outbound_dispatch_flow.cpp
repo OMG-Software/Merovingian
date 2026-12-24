@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../support/AdminSecondFactor.hpp"
+#include "../support/ConsoleLogCapture.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/MembershipFixtureSupport.hpp"
@@ -8,9 +9,9 @@
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentFederationTransaction.hpp"
 #include "merovingian/database/PersistentMembership.hpp"
@@ -23,12 +24,12 @@
 #include "merovingian/federation/InviteRequest.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/ServerDiscoveryResult.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/LocalDatabase.hpp"
-#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/http/OutboundClient.hpp"
 
@@ -63,16 +64,16 @@ namespace
     };
 }
 
-[[nodiscard]] auto make_dispatch_worker(merovingian::http::OutboundClient& client,
-                                        merovingian::database::PersistentStore* persistent_store = nullptr)
-    -> std::unique_ptr<merovingian::federation::DispatchWorker>
+[[nodiscard]] auto make_dispatch_worker(
+    merovingian::http::OutboundClient& client, merovingian::database::PersistentStore* persistent_store = nullptr,
+    std::size_t max_queue_depth = 64U) -> std::unique_ptr<merovingian::federation::DispatchWorker>
 {
     auto config = merovingian::federation::DispatchWorkerConfig{};
     config.origin = "example.org";
     config.key_id = "ed25519:auto";
     config.secret_key = merovingian::federation::test::secret_key_buffer(
         merovingian::federation::test::keypair_from_seed("outbound-dispatch-test"));
-    config.max_queue_depth = 64U;
+    config.max_queue_depth = max_queue_depth;
     config.max_retries = 2U;
     config.idle_poll = std::chrono::milliseconds{5};
     auto resolver = merovingian::federation::DispatchResolver{[](std::string_view server_name) {
@@ -1199,6 +1200,201 @@ SCENARIO("local join to a room with remote members broadcasts m.device_list_upda
 
         homeserver.dispatch_worker->request_shutdown();
         homeserver.dispatch_worker->join();
+    }
+}
+
+namespace
+{
+
+struct JoinerBroadcast final
+{
+    std::uint64_t commits{};
+    std::vector<std::string> subjects{};
+    // "<user> <device>" of each queued transaction, in the order of the store, and what that order should be.
+    std::vector<std::string> queued{};
+    std::vector<std::string> expected{};
+    // What the join wrote to the console.
+    std::string log{};
+};
+
+// A remote user joins a room of local members; what the join committed and queued. alice logs in `devices` times. With
+// `stored_devices`, two more members join and each of the three gets that many devices with keys, written to the store
+// directly, because so many logins would take minutes.
+[[nodiscard]] auto remote_join_with_local_devices(std::size_t devices,
+                                                  std::size_t stored_devices = 0U) -> JoinerBroadcast
+{
+    auto started = merovingian::homeserver::start_client_server(registration_enabled_config());
+    REQUIRE(started.started);
+    auto& runtime = started.runtime;
+    auto& homeserver = runtime.homeserver;
+    REQUIRE(merovingian::homeserver::handle_client_server_request(
+                runtime, {"POST",
+                          "/_matrix/client/v3/register",
+                          {},
+                          merovingian::tests::registration_json("alice", "CorrectHorse7!")})
+                .response.status == 200U);
+    auto token = std::string{};
+    for (auto index = std::size_t{0U}; index < devices; ++index)
+    {
+        auto const device_id = "DEVICE" + std::to_string(index);
+        auto const login = merovingian::homeserver::handle_client_server_request(
+            runtime, {"POST",
+                      "/_matrix/client/v3/login",
+                      {},
+                      R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@alice:example.org"},)"
+                      R"("password":"CorrectHorse7!","device_id":")" +
+                          device_id + R"("})"});
+        REQUIRE(login.response.status == 200U);
+        token = login_token(login.response.body);
+        auto const keys = R"({"device_keys":{"user_id":"@alice:example.org","device_id":")" + device_id +
+                          R"(","algorithms":["m.olm.v1.curve25519-aes-sha2"],"keys":{"curve25519:)" + device_id +
+                          R"(":"YWxpY2VDdXJ2ZQ","ed25519:)" + device_id +
+                          R"(":"YWxpY2VFZDI1NTE5"},"signatures":{"@alice:example.org":{"ed25519:)" + device_id +
+                          R"(":"c2ln"}}}})";
+        REQUIRE(merovingian::homeserver::handle_client_server_request(
+                    runtime, {"POST", "/_matrix/client/v3/keys/upload", token, keys})
+                    .response.status == 200U);
+    }
+    auto const room = merovingian::homeserver::handle_client_server_request(
+        runtime, {"POST", "/_matrix/client/v3/createRoom", token, R"({"preset":"public_chat"})"});
+    REQUIRE(room.response.status == 200U);
+    auto const id = room_id(room.response.body);
+    auto users = std::vector<std::string>{"@alice:example.org"};
+    for (auto const* name : {"carol", "dave"})
+    {
+        if (stored_devices == 0U)
+        {
+            break;
+        }
+        auto const registered = merovingian::homeserver::handle_client_server_request(
+            runtime,
+            {"POST", "/_matrix/client/v3/register", {}, merovingian::tests::registration_json(name, "CorrectHorse7!")});
+        REQUIRE(registered.response.status == 200U);
+        REQUIRE(merovingian::homeserver::handle_client_server_request(
+                    runtime, {"POST", "/_matrix/client/v3/join/" + id, login_token(registered.response.body), "{}"})
+                    .response.status == 200U);
+        users.push_back("@" + std::string{name} + ":example.org");
+    }
+    for (auto const& user : users)
+    {
+        for (auto index = std::size_t{0U}; index < stored_devices; ++index)
+        {
+            auto const device_id = "STORED" + std::to_string(1000U + index);
+            auto& stored = homeserver.database.persistent_store;
+            REQUIRE(merovingian::database::store_device(stored, {user, device_id, ""}));
+            REQUIRE(merovingian::database::store_device_key(
+                stored, {user, device_id,
+                         R"({"user_id":")" + user + R"(","device_id":")" + device_id +
+                             R"(","algorithms":[],"keys":{},"signatures":{}})"}));
+        }
+    }
+    merovingian::homeserver::wire_federation_callbacks(homeserver);
+
+    auto client = merovingian::http::OutboundClient{};
+    // A queue that holds every device of the large case.
+    auto worker = make_dispatch_worker(client, &homeserver.database.persistent_store, 16384U);
+    homeserver.dispatch_worker.reset(worker.get());
+    std::ignore = worker.release();
+
+    auto const remote_user = std::string{"@bob:remote.example.org"};
+    auto const list = [](std::vector<std::string> const& ids) {
+        auto out = std::string{"["};
+        for (auto const& entry : ids)
+        {
+            out += (out.size() == 1U ? "\"" : ",\"") + entry + "\"";
+        }
+        return out + "]";
+    };
+    auto envelope = merovingian::federation::InboundPduEnvelope{};
+    envelope.event_id = "$join_event:remote.example.org";
+    envelope.room_id = id;
+    envelope.sender = remote_user;
+    envelope.event_type = "m.room.member";
+    envelope.state_key = remote_user;
+    envelope.depth = 10U;
+    auto const& store = homeserver.database.persistent_store;
+    envelope.prev_event_ids = merovingian::tests::fixture_prev_event_ids(store, id);
+    envelope.auth_event_ids = merovingian::tests::fixture_auth_event_ids(store, id, remote_user, true);
+    envelope.json = "{\"auth_events\":" + list(envelope.auth_event_ids) +
+                    ",\"content\":{\"membership\":\"join\"},\"depth\":10,\"origin_server_ts\":1,"
+                    "\"prev_events\":" +
+                    list(envelope.prev_event_ids) + ",\"room_id\":\"" + id + "\",\"sender\":\"" + remote_user +
+                    "\",\"state_key\":\"" + remote_user + "\",\"type\":\"m.room.member\"}";
+
+    auto result = JoinerBroadcast{};
+    auto const before = merovingian::database::committed_transaction_count(store);
+    auto capture = std::optional<merovingian::tests::ConsoleLogCapture>{std::in_place};
+    auto const accepted = homeserver.federation.membership_acceptor(
+        merovingian::federation::FederationEndpoint::send_join, id, envelope.event_id, envelope);
+    result.log = capture->text();
+    capture.reset();
+    result.commits = merovingian::database::committed_transaction_count(store) - before;
+    REQUIRE(accepted.accepted);
+    for (auto const* transaction : device_list_update_transactions(store, "remote.example.org"))
+    {
+        result.subjects.push_back(device_list_update_user_id(transaction->body));
+        auto const marker = std::string_view{R"("device_id":")"};
+        auto const from = transaction->body.find(marker) + marker.size();
+        result.queued.push_back(result.subjects.back() + ' ' +
+                                transaction->body.substr(from, transaction->body.find('"', from) - from));
+    }
+    // The members in the order the room lists them, and each one's devices in the order they were stored.
+    auto const room_record = std::ranges::find_if(homeserver.database.rooms, [&id](auto const& entry) {
+        return entry.room_id == id;
+    });
+    REQUIRE(room_record != homeserver.database.rooms.end());
+    for (auto const& member : room_record->members.members_of_server("example.org"))
+    {
+        for (auto const& device : store.devices)
+        {
+            if (device.user_id == member &&
+                (device.device_id.starts_with("STORED") ||
+                 (member == "@alice:example.org" && devices != 0U && device.device_id.starts_with("DEVICE"))))
+            {
+                result.expected.push_back(member + ' ' + device.device_id);
+            }
+        }
+    }
+    homeserver.dispatch_worker->request_shutdown();
+    homeserver.dispatch_worker->join();
+    return result;
+}
+
+} // namespace
+
+SCENARIO("The device lists sent to a joiner's server are queued in one commit, not one for each device",
+         "[homeserver][e2ee][device-list-update][join][performance]")
+{
+    GIVEN("a remote user joining a room whose local member has one device, and then five")
+    {
+        auto const one = remote_join_with_local_devices(1U);
+        auto const five = remote_join_with_local_devices(5U);
+
+        THEN("every device is announced, and both joins commit the same number of times")
+        {
+            REQUIRE(one.subjects.size() == 1U);
+            REQUIRE(five.subjects.size() == 5U);
+            REQUIRE(five.commits == one.commits);
+        }
+    }
+}
+
+SCENARIO("Over 512 device lists for a joiner's server are queued in two commits, each once and in order",
+         "[homeserver][e2ee][device-list-update][join][performance]")
+{
+    GIVEN("a remote user joining a room of three local members with 601 devices with keys between them")
+    {
+        auto const one_part = remote_join_with_local_devices(1U);
+        auto const two_parts = remote_join_with_local_devices(1U, 200U);
+
+        THEN("every device is queued once, member by member, and the join commits once more than with one device")
+        {
+            REQUIRE(two_parts.queued.size() == 601U);
+            REQUIRE(two_parts.queued == two_parts.expected);
+            // A transaction offered a second time (moved out already, so the queue refuses it) would be reported.
+            REQUIRE(two_parts.log.find("refused by the dispatch queue") == std::string::npos);
+            REQUIRE(two_parts.commits == one_part.commits + 1U);
+        }
     }
 }
 

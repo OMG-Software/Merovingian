@@ -113,7 +113,8 @@ client, half of the request threads for all of them), which a shorter deadline w
 * A room with more slow key servers than the time allows is joined without the state events of the servers not reached. A member
   left out is not joined to the room as far as this server knows: the member's later events fail the auth rules here
   ("sender is not joined") until the membership is received again, and the member is missing from the member list, the
-  device-list tracking and the servers this server sends its events to.
+  device-list tracking and the servers this server sends its events to. A setting left out, such as the encryption or the server
+  ACL, is missing without a sign to the user (CASA gap G11).
 * Slow servers in the part the join depends on can still make a room impossible to join. A resident can put them there, and it
   could refuse the join as well. An ordinary member can too, for the users that member invites: an invite brings the member's
   own join, the invite behind that, and so on. A chain whose keys take longer than the deadline makes the join fail with 502,

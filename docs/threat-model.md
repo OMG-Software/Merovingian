@@ -2205,6 +2205,14 @@ until the refresh).
   10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
   new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
   another check, and is not decided.
+- **A join can lose a setting of the room (CASA gap G11):** an event of a `send_join` answer is dropped when its sender's
+  server gives no signing key, and the join goes on unless it depends on that event (ADR-0927). The server ACL, the
+  encryption and the history visibility of a room are lost in this way when the server of the member who set them is
+  down or gone; no attack is needed. The join is answered `200`. This server then accepts servers that the ACL denies,
+  and clients take the room for an unencrypted one and send plain text. The log has one warning for each lost event and
+  does not name the room or the setting. **Residual risk (open):** leaving and joining again repairs it once that server
+  is back, and so does setting the state again from another server. If the state comes back in another way, an
+  incremental `/sync` may not deliver it; a full one does. How to close the gap is not decided.
 - **First mention (ADR-0919):** an event fetched because another event names it is an outlier, and is judged when the
   server of its sender delivers it. No other server can have it judged.
 - **Residual risk, unchanged by phase C:** the membership-acceptor path
@@ -3353,10 +3361,12 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
 
 - **Text that is not UTF-8 in a request target.** A local user could store a value that cannot be serialised, and so
   stop every sync of another user's device. **Mitigation:** the dispatcher refuses such a target before any handler
-  reads it, and `/sync` leaves out a stored row that it cannot serialise (ADR-0913). Federation served without a worker
-  process checks a path for NUL only.
+  reads it, and `/sync` leaves out a stored row that it cannot serialise (ADR-0913). Federation served with or without a
+  worker process refuses such a path too.
 - **Short documents under long IDs.** Size limits counted the documents, not the IDs that each row repeats.
-  **Mitigation:** an ID a client chooses is at most 255 bytes before it is stored (ADR-0914).
+  **Mitigation:** an ID a client chooses is at most 255 bytes before it is stored (ADR-0914), a media ID named in a
+  download included (ADR-0940). A to-device type or sender and a receipt `thread_id` from a peer are checked before
+  they reach a database batch.
 - **Repeated names in a key query** give one document for each distinct device (ADR-0912). **The directory answer of a
   hostile server** for a join by alias is read up to 1 MiB, without the runtime lock, and only as many server names are
   kept as a join may try (ADR-0915).

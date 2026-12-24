@@ -75,6 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0894).
 * A key server holds a recovery at most 3 s and is then asked outside it; while others ask too, one sending domain has
   at most half of the key lookups that all recoveries share (ADR-0894).
+* Such a later lookup waits as long as any other for `.well-known` and again for the key, so the events of slow servers
+  are kept (ADR-0941).
 * The federation worker runs the fetches of a recovery on a pool of their own, so a `/send` that waits for them cannot
   keep them from starting (ADR-0895).
 * Retained PDUs are retried four at a time, in turns of the sending domains; only the server that did not answer is
@@ -257,6 +259,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   symlink, locked memory. An insecure, empty or oversized one fails `--check-config` and start (CASA G7, ADR-0888).
 * Every secret-file load is logged as `secret_file.loaded` under `secret_files`, by key and path, never content: info
   when new or changed for that key, debug when unchanged; a load it cannot log is refused (CASA 6.7.1, ADR-0888).
+* The operator review route refuses a room ID or server name over 255 bytes, as the client route does (ADR-0914).
+* A media ID is at most 255 bytes, checked before another server is asked; an administrator can still act on any
+  stored item (ADR-0940).
+* A federated to-device message type or sender, or a receipt `thread_id`, that is not well formed is dropped alone.
+* Both internal request dispatchers refuse a path that does not decode to UTF-8 with `400 M_INVALID_PARAM`.
+* The `get_missing_events` request percent-encodes the room ID.
 
 ## Bug fixes
 
@@ -390,6 +398,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   opens on GitHub at the build commit; a link to nothing, or out of the tree, fails the build (ADR-0885).
 * Every archive ships its docs from one list in `stage_release_docs.py`; the CI artifacts gain `LICENSE` and
   `release-process.md` and put `README.md` at their root, as the tarballs do (ADR-0885).
+* Sliding sync reads only the device's own one-time and fallback keys on each request, not every user's.
+* The device lists sent to a joiner's server are queued in commits of up to 512, not one for each device.
+* A room directory query over federation costs less for a room with members of many servers.
 
 ## Release notes
 
@@ -429,6 +440,8 @@ memory set aside for them; on a host with 4 GiB of memory, set `federation.worke
 request that needs too much memory meanwhile gets `429` with `Retry-After`. Sliding sync `required_state` no longer
 carries `membership`, `prev_content` or `transaction_id` in `unsigned`. A ban or other event that an earlier version
 rejected wrongly is repaired when another server lists it again.
+Media stored under an ID longer than 255 bytes can no longer be downloaded; an administrator can still
+quarantine or remove it.
 
 # Version 1.1.2
 

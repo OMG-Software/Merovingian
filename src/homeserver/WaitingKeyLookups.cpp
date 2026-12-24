@@ -32,7 +32,8 @@ namespace
     [[nodiscard]] auto time_for(RecoveryKeyQueue::Patience patience,
                                 std::uint32_t remote_timeout_seconds) -> std::chrono::seconds
     {
-        auto const thorough = std::max(std::chrono::seconds{remote_timeout_seconds}, RecoveryKeyQueue::brief_time);
+        // Once for .well-known and once for the key, as any other lookup has (ADR-0941).
+        auto const thorough = std::max(std::chrono::seconds{remote_timeout_seconds} * 2, RecoveryKeyQueue::brief_time);
         return patience == RecoveryKeyQueue::Patience::thorough ? thorough : RecoveryKeyQueue::brief_time;
     }
 

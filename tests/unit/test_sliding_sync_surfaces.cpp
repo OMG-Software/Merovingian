@@ -650,6 +650,78 @@ SCENARIO("Sliding sync extensions build scoped to-device e2ee account-data recei
     }
 }
 
+SCENARIO("Sliding sync e2ee key counts read the device's own keys, whatever other users and devices hold",
+         "[sync][sliding-sync][extensions][keys][security]")
+{
+    GIVEN("two users with two devices each, holding one-time and fallback keys of two algorithms")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto store = merovingian::database::PersistentStore{};
+        auto const add_one_time = [&store](std::string const& user, std::string const& device, std::string const& id) {
+            store.one_time_keys.push_back({user, device, id, "{}"});
+        };
+        for (auto const* device : {"A1", "A2"})
+        {
+            add_one_time("@alice:example.org", device, "signed_curve25519:a");
+        }
+        add_one_time("@alice:example.org", "A1", "signed_curve25519:b");
+        add_one_time("@alice:example.org", "A1", "curve25519:c");
+        add_one_time("@alice:example.org", "A2", "curve25519:d");
+        add_one_time("@alice:example.org", "A2", "curve25519:e");
+        for (auto key = 0; key < 100; ++key)
+        {
+            add_one_time("@bob:example.org", key % 2 == 0 ? "B1" : "A1", "signed_curve25519:" + std::to_string(key));
+        }
+        store.fallback_keys = {
+            {"@bob:example.org",   "A1", "other_algorithm:z",   "{}"},
+            {"@alice:example.org", "A2", "signed_curve25519:f", "{}"},
+            {"@alice:example.org", "A1", "curve25519:g",        "{}"},
+            {"@alice:example.org", "A1", "signed_curve25519:h", "{}"},
+            {"@bob:example.org",   "B1", "signed_curve25519:i", "{}"},
+        };
+        merovingian::database::rebuild_key_indexes(store);
+
+        auto requests = merovingian::sync::SlidingSyncExtensionRequests{};
+        requests.e2ee = merovingian::sync::ExtE2eeRequest{true};
+
+        WHEN("the e2ee extension is built for one of alice's devices")
+        {
+            auto const before = store.key_rows_examined.value();
+            auto const responses =
+                merovingian::sync::build_extensions(runtime, "@alice:example.org", "A1", requests, 1U, 1U, store, {});
+
+            THEN("it counts that device's keys alone and reads no other row")
+            {
+                REQUIRE(responses.e2ee.has_value());
+                auto const& counts = responses.e2ee->device_one_time_keys_count;
+                REQUIRE(counts.size() == 2U);
+                REQUIRE(counts.at("signed_curve25519") == 2U);
+                REQUIRE(counts.at("curve25519") == 1U);
+                REQUIRE(responses.e2ee->device_unused_fallback_key_types ==
+                        std::vector<std::string>{"curve25519", "signed_curve25519"});
+                // Three one-time keys and two fallback keys.
+                REQUIRE(store.key_rows_examined.value() - before == 5U);
+            }
+        }
+
+        WHEN("the e2ee extension is built for alice's other device")
+        {
+            auto const responses =
+                merovingian::sync::build_extensions(runtime, "@alice:example.org", "A2", requests, 1U, 1U, store, {});
+
+            THEN("it counts that device's keys alone")
+            {
+                REQUIRE(responses.e2ee.has_value());
+                auto const& counts = responses.e2ee->device_one_time_keys_count;
+                REQUIRE(counts.at("signed_curve25519") == 1U);
+                REQUIRE(counts.at("curve25519") == 2U);
+                REQUIRE(responses.e2ee->device_unused_fallback_key_types ==
+                        std::vector<std::string>{"signed_curve25519"});
+            }
+        }
+    }
+}
+
 // Spec (C-S API, Room history visibility): a user needs to join a room to view events in it,
 // and (Receipts) "Servers MUST NOT send the m.read.private receipt to any other user than the
 // one which originally sent it". CSAZ-1 / CSAZ-4 at the extension builder.

@@ -51,9 +51,15 @@ public:
     // When the lookup the calling thread is making must have ended; nullopt when it is made outside any scope.
     [[nodiscard]] static auto lookup_deadline() noexcept -> std::optional<Clock::time_point>;
     // The most the first step of that lookup, the .well-known request, may take. A server whose port 443 drops packets
-    // still answers for its keys on the federation port, so that needs time of its own: a second of the three a
-    // recovery has, two thirds of any longer time.
+    // still answers for its keys on the federation port, so that needs time of its own: half of it, or the last of the
+    // three seconds a recovery has. A server that delegates needs the other half: without .well-known it is looked for
+    // in the wrong place (ADR-0941).
     [[nodiscard]] static auto well_known_wait() noexcept -> std::chrono::seconds;
+
+    // The lookup the calling thread is making uses a place that was found without an answer from .well-known, for want
+    // of time. If it finds no key there, it ran out of time, however short it was: the place may come from an earlier
+    // lookup, through the discovery cache.
+    static auto note_well_known_ran_out() noexcept -> void;
 
     // One lookup of the key `key_id` of `server_name`, which may go to the network. Outside any scope it does nothing.
     class Lookup final
@@ -93,6 +99,7 @@ private:
     std::optional<Clock::time_point> m_lookup_deadline{};
     // Of the lookup that is being made.
     std::chrono::seconds m_well_known_wait{0};
+    bool m_well_known_ran_out{false};
     bool m_ran_out_of_time{false};
     RecoveryKeyScope* m_enclosing;
 };

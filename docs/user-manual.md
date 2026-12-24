@@ -608,7 +608,8 @@ Uploaded keys and room tags are bounded by fixed limits rather than configuratio
 A room ID and a session ID of a key backup, a user ID and a key ID of a signature upload, and an account data type may
 each be at most 255 bytes; a longer one is refused with 400 `M_INVALID_PARAM`. So may the event ID of a redaction, the
 room ID or alias of a join or knock, and the room ID, user ID or server name of an administrator's policy rule or review
-(ADR-0914). One `PUT /room_keys/keys` or `PUT /room_keys/keys/{roomId}` holds at most 5,000 sessions, else 413
+(ADR-0914), on the operator review route as on the client one. One `PUT /room_keys/keys` or
+`PUT /room_keys/keys/{roomId}` holds at most 5,000 sessions, else 413
 `M_TOO_LARGE` with nothing stored (ADR-0921).
 
 Per-user caps bound end-to-end key material, filters, account data, push rules and room aliases. A request that would take a user over a cap is refused with HTTP 400 `M_TOO_LARGE` and stores nothing from that request; stored rows are never evicted to make room, so a client at its cap must delete or consume entries first. `max_one_time_keys_per_device` limits the one-time keys held for one device on `/keys/upload` (key IDs the device already holds are not counted twice, and a refused upload stores no device, one-time or fallback keys). `max_fallback_keys_per_device` limits the fallback keys held for one device. A device keeps one fallback key per algorithm, as the Matrix specification requires, and a new fallback key replaces the previous key of its algorithm, so the cap bounds the distinct algorithms (the key ID up to its first `:`); replacing the key of an algorithm the device already holds always succeeds, even on a device left above a lowered cap, which can add no algorithm until it is back under it (GHSA-3p9g-gpvx-2cx9, ADR-0594). `max_key_signatures_per_user` limits the distinct (target user, target key) pairs a user has signed through `/keys/signatures/upload`. `max_key_backup_sessions_per_user` limits the backed-up room-key sessions a user holds across all their backup versions, and `max_key_backup_versions_per_user` the versions themselves. A `PUT /room_keys/keys` (whole, per room or per session) is checked before anything is written and counts only the sessions it would add, so replacing a session already held is always accepted; one that would take the user over the cap is refused with `M_TOO_LARGE`, as is a `POST /room_keys/version` past the version cap. Deleting sessions or a version makes room (ADR-0606). `max_filters_per_user` limits the filters stored through `POST /user/{userId}/filter`, and each list of a filter (`types`, `not_types`, `senders`, `not_senders`, `rooms`, `not_rooms`, `event_fields`) may hold at most 100 entries, refused with `M_INVALID_PARAM` at upload and whenever a filter is used (ADR-0657); and `types` and `not_types` hold at most 16 patterns with a `*` before their last character between them (400 `M_INVALID_PARAM`, also for a filter stored by an earlier version; ADR-0922); a filter identical to one the user already stores (compared in canonical JSON form; new filters are stored in that form) returns the existing `filter_id` instead of storing a duplicate, even at the cap. `max_global_account_data_per_user` limits the global (non-room) account-data types a user stores through `PUT /user/{userId}/account_data/{type}`; updating a type the user already holds always succeeds, and room account data is not counted. `max_room_account_data_per_room` limits the account-data types a user stores for one room through `PUT /user/{userId}/rooms/{roomId}/account_data/{type}`; updating a held type always succeeds, the tags and read-marker APIs are never refused (their `m.tag` and `m.fully_read` rows still count), and the room must be one the user is or was a member of. The Matrix specification has no way to delete account data, so a user at either cap cannot make room: every new type is refused with `M_TOO_LARGE` until an operator raises the cap. `max_push_rules_per_user` limits the user-defined push rules (created through `PUT /pushrules/global/{kind}/{ruleId}`, counted across all five kinds) a user holds; a `PUT` that would create one more is refused with `M_TOO_LARGE`, updating an existing rule always succeeds, server-default rules are not counted, and deleting a rule makes room. `max_room_aliases_per_user` limits the room aliases a user has created through `PUT /directory/room/{roomAlias}` and `POST /createRoom` (`room_alias_name`), and `max_room_aliases_per_room` the aliases one room holds; a new alias past either is refused with `M_TOO_LARGE` and an alias that already exists keeps its old answer. A registered application service is exempt from the per-user cap only. Deleting an alias makes room. Two more per-user limits are fixed in code and have no configuration key (ADR-0582): a user holds at most 200 devices, and a login that would create a 201st is refused with HTTP 403 `M_FORBIDDEN` (logging in with a device the user already has still works; the user can delete a device to make room, nothing is evicted); and a device display name (`initial_device_display_name` on login and registration, `display_name` on a device rename) is at most 256 bytes, refused with HTTP 400 `M_TOO_LARGE` and never truncated.
@@ -3696,6 +3697,10 @@ Implemented routes:
 | `POST` | `/_merovingian/admin/registration_tokens` | Mint a registration token that expires. |
 | `DELETE` | `/_merovingian/admin/registration_tokens/{tokenId}` | Revoke a registration token. |
 
+A media ID is at most 255 bytes: a download or thumbnail of a longer one is answered `404`, and no other server is asked
+for it. An item that an earlier version stored under a longer ID can no longer be downloaded; the three routes above
+still act on it (ADR-0940).
+
 #### Managing an account
 
 `GET /_merovingian/admin/accounts/{userId}` reports on one account of this server. `{userId}` is the full Matrix
@@ -3756,7 +3761,8 @@ request is refused with `500` and nothing changes.
 
 `POST /_merovingian/admin/review/{targetType}/{targetId}` (`media`, `room`, `federation` or `federation_server`; the ID
 percent-encoded; an optional `{"reason": "..."}` body) holds the target for review. It is the same operation as
-`POST /_matrix/client/v3/admin/safety/review/{targetType}/{targetId}`: the two cannot differ.
+`POST /_matrix/client/v3/admin/safety/review/{targetType}/{targetId}`: the two cannot differ. A room ID or server name
+over 255 bytes is refused with `400 M_INVALID_PARAM`; a media ID has no limit here.
 
 There is no route that stops the server. Stop it with the service manager.
 
@@ -3766,6 +3772,17 @@ A kick or ban made by a moderator can stop holding on this server after that mod
 (CASA gap G10, see the [threat model](threat-model.md)). This can let the removed user back into the room. After you
 demote or remove a moderator, check the bans and kicks that moderator made. Have an administrator of the room repeat
 each one that no longer holds.
+
+### A room without its encryption or server ACL after a join
+
+A room of another server can lose settings when a user of this server joins it: its encryption, its server ACL and its
+history visibility. This happens when the server of the member who made the setting cannot be reached at that time
+(CASA gap G11, see the [threat model](threat-model.md)). The join succeeds, and apps then show an encrypted room as not
+encrypted, so messages are sent in plain text. The log shows `room.join.state_event_rejected` with the domain of that
+server in `sender_domain`.
+
+If a room that must be encrypted does not show it after a join, do not write in it. Ask an administrator of the room to
+send the setting again. If the other server is back, leave the room and join it again.
 
 ### Metrics and alerting
 
