@@ -178,7 +178,8 @@ namespace
     {
         auto const now = std::chrono::steady_clock::now();
         auto const left = homeserver::PduRecoveryScope::current_deadline().value_or(now) - now;
-        return std::max(std::int64_t{0}, std::chrono::duration_cast<std::chrono::milliseconds>(timeout - left).count());
+        auto const used = std::chrono::duration_cast<std::chrono::milliseconds>(timeout - left);
+        return std::max(used, std::chrono::milliseconds{0}).count();
     }
 
     // Serialize an InboundPduEnvelope for the pdu_ingest IPC call to main. `recovery_used_ms` is how long the
