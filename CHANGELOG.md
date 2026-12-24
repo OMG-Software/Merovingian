@@ -443,6 +443,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   could not read the body counted it as within its limit (ADR-0910).
 * A to-device message that there is no memory to read is no longer sent as `{}` and then deleted: `/sync` answers `429`,
   and the message stays queued (ADR-0910).
+* A sync filter, a key backup's `auth_data` or a pusher's extra `data` that there is no memory to read is answered with
+  `429`. It was taken for absent (ADR-0910).
+* A `PUT` of key backup sessions with a body of the wrong form is answered with 400 `M_BAD_JSON`, not 500.
 * A search with context holds one event's parsed form at a time, not those of every context event (ADR-0936).
 * A federation request whose frame the worker or the main process can no longer read for want of memory is answered with
   a failure at once. The other side waited for its whole timeout (ADR-0910).

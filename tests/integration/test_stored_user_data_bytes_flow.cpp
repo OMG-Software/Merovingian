@@ -13,14 +13,20 @@
 
 #include "../support/ConsoleLogCapture.hpp"
 #include "../support/E2eeCapsSupport.hpp"
+#include "../support/FreeParseMemory.hpp"
+#include "../support/JoiningThreads.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/SqliteInsertFault.hpp"
 #include "../support/TempDirectory.hpp"
+#include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/config/ClientApiConfig.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
 #include "merovingian/config/DatabaseConfig.hpp"
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
+#include "merovingian/database/PersistentOneTimeKey.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/federation/KeyQuery.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
@@ -31,6 +37,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -133,6 +140,57 @@ auto create_backup(hs::ClientServerRuntime& runtime, std::string const& token) -
     config.database().backend = merovingian::config::DatabaseBackend::sqlite;
     config.database().sqlite_path = path.string();
     return config;
+}
+
+// `[0,0,...]` with `count` zeros. From about 190,000 on, a document with it takes more than unmetered_parse_cost.
+[[nodiscard]] auto zeros(std::size_t count) -> std::string
+{
+    auto text = std::string{"[0"};
+    text.reserve(std::size_t{2U} * count + 1U);
+    for (auto value = std::size_t{1U}; value < count; ++value)
+    {
+        text += ",0";
+    }
+    return text + "]";
+}
+
+[[nodiscard]] auto is_parse_refusal(hs::LocalHttpResponse const& response) -> bool
+{
+    return response.status == 429U &&
+           response.body.find("the server is busy with other large requests") != std::string::npos;
+}
+
+// What the documents of others can do to one request. Once the request holds one document and has given a second one
+// back, this takes all of the parse memory that is left, for `pause` or until `done`.
+auto take_parse_memory_after_second_document(std::atomic<bool> const& done, std::chrono::milliseconds pause) -> void
+{
+    auto const& gate = ParseMemoryGate::process_wide();
+    auto const wait_until = [&](auto const& reached) {
+        while (!done && !reached(gate.held_bytes()))
+        {
+            std::this_thread::yield();
+        }
+    };
+    wait_until([](std::uint64_t held) {
+        return held != 0U;
+    });
+    auto const first = gate.held_bytes();
+    wait_until([&](std::uint64_t held) {
+        return held > first;
+    });
+    wait_until([&](std::uint64_t held) {
+        return held <= first;
+    });
+    auto permit = std::optional<merovingian::core::ParseMemoryPermit>{};
+    if (done || !merovingian::tests::take_free_parse_memory(permit))
+    {
+        return;
+    }
+    auto const end = std::chrono::steady_clock::now() + pause;
+    while (!done && std::chrono::steady_clock::now() < end)
+    {
+        std::this_thread::yield();
+    }
 }
 
 } // namespace
@@ -749,8 +807,7 @@ SCENARIO("large answers from stored data share a budget of memory until they hav
         };
         auto& gate = ParseMemoryGate::for_answers();
         auto holder = gate.try_acquire(merovingian::core::answer_memory_budget);
-        REQUIRE(holder.has_value());
-        REQUIRE(holder->held_bytes() == merovingian::core::answer_memory_budget);
+        REQUIRE(merovingian::tests::require_value(holder).held_bytes() == merovingian::core::answer_memory_budget);
 
         WHEN("she asks for them, for small things besides, and for all again once the other answer is gone")
         {
@@ -1199,6 +1256,243 @@ SCENARIO("a request that needs a costly parse is answered 429 while others hold 
                 REQUIRE(is_refused(refused));
                 REQUIRE(answered.status == 200U);
                 REQUIRE(answered.body.find(R"({"content":)" + dense + R"(,"type":"org.g"})") != std::string::npos);
+            }
+        }
+    }
+}
+
+// ADR-0910: one parse of a body can be refused and the next one succeed. A check that reads the body again must not
+// take that for a body within its limit.
+SCENARIO("a request over a limit is never served because its limit check found no memory",
+         "[integration][key-backup][e2ee][parse-memory][security][adr-0910]")
+{
+    GIVEN("alice, with a key backup and a one-time key, and requests with costly bodies over a limit")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        create_backup(runtime, token);
+        auto& store = runtime.homeserver.database.persistent_store;
+        REQUIRE(merovingian::database::store_one_time_key(store, {"@u0:example.org", "D", "a:1", R"({"key":"OTK"})"}));
+
+        struct Request final
+        {
+            std::string_view name;
+            std::string method;
+            std::string target;
+            std::string body;
+            std::uint16_t status;
+        };
+
+        // `{"<section>":{"@u0:example.org":<value>,...},"x":[0,...]}` with `users` users.
+        auto const naming = [](std::string_view section, std::size_t users, std::string_view value) {
+            auto body = "{\"" + std::string{section} + "\":{";
+            for (auto index = std::size_t{0U}; index < users; ++index)
+            {
+                body +=
+                    (index == 0U ? "\"@u" : ",\"@u") + std::to_string(index) + ":example.org\":" + std::string{value};
+            }
+            return body + "},\"x\":" + zeros(180000U) + "}";
+        };
+        auto const make_request = [&](std::size_t kind) -> Request {
+            constexpr auto entries = merovingian::federation::max_key_request_entries;
+            switch (kind)
+            {
+            case 0U:
+                return {"claim", "POST", "/_matrix/client/v3/keys/claim",
+                        naming("one_time_keys", entries / 2U + 1U, R"({"D":"a"})"), 413U};
+            case 1U:
+                return {"query", "POST", "/_matrix/client/v3/keys/query", naming("device_keys", entries + 1U, "[]"),
+                        413U};
+            case 2U:
+                return {"signatures", "POST", "/_matrix/client/v3/keys/signatures/upload",
+                        R"({"@alice:example.org":{"DEVICE1":{"k":)" + zeros(200000U) + "}}}", 400U};
+            case 3U:
+                return {"sessions of a room", "PUT", std::string{backup_path} + "/!r:x.org?version=1",
+                        R"({"sessions":{"s1":{"k":)" + zeros(200000U) + "}}}", 400U};
+            default: {
+                // One more session than an upload may hold.
+                auto sessions = std::vector<std::pair<std::string, std::string>>{};
+                for (auto index = 0; index < 5001; ++index)
+                {
+                    sessions.emplace_back("s" + std::to_string(index), "{\"k\":" + zeros(40U) + "}");
+                }
+                return {"sessions of a backup", "PUT", std::string{backup_path} + "?version=1", batch(sessions), 413U};
+            }
+            }
+        };
+        auto const request = make_request(GENERATE(0U, 1U, 2U, 3U, 4U));
+        CAPTURE(request.name);
+
+        WHEN("others take the free memory between two readings of the body, for a longer time with each try")
+        {
+            auto refused = call(runtime, token, request.method, request.target, request.body);
+            auto unexpected = std::vector<std::uint16_t>{};
+            for (auto const pause : {1, 2, 3, 4, 6, 8, 12, 60000})
+            {
+                auto done = std::atomic<bool>{false};
+                auto answer = hs::LocalHttpResponse{};
+                {
+                    auto threads = merovingian::tests::JoiningThreads{};
+                    threads.emplace_back([&] {
+                        take_parse_memory_after_second_document(done, std::chrono::milliseconds{pause});
+                    });
+                    answer = call(runtime, token, request.method, request.target, request.body);
+                    done = true;
+                }
+                if (answer.status != request.status && !is_parse_refusal(answer))
+                {
+                    unexpected.push_back(answer.status);
+                }
+            }
+
+            THEN("it is refused each time, and nothing is stored or claimed")
+            {
+                CHECK(refused.status == request.status);
+                CHECK(unexpected == std::vector<std::uint16_t>{});
+                CHECK(sessions_held(runtime) == 0U);
+                CHECK(store.key_signatures.empty());
+                CHECK(store.one_time_keys.size() == 1U);
+            }
+        }
+    }
+}
+
+// The next sync of the client acknowledges what the answer held, and the server then deletes it. So a message that
+// cannot be read now must be in no answer at all.
+SCENARIO("a to-device message is never sent empty or left out because there is no memory to read it",
+         "[integration][sync][sliding-sync][to-device][parse-memory][security][adr-0910]")
+{
+    GIVEN("a server that allows large to-device messages, and a dense one for alice")
+    {
+        auto config = merovingian::tests::caps_config(100U, 100U, 100U);
+        config.server().client_api.max_to_device_message_bytes = 1000000U;
+        config.server().client_api.max_to_device_bytes_per_user_device = 4000000U;
+        config.server().client_api.max_to_device_bytes_per_user = 8000000U;
+        auto started = hs::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const since = merovingian::tests::string_field(
+            call(runtime, token, "GET", "/_matrix/client/v3/sync?timeout=0").body, "next_batch");
+        constexpr auto values = std::size_t{200000U};
+        auto const content = R"({"k":)" + zeros(values) + "}";
+        REQUIRE(call(runtime, token, "PUT", "/_matrix/client/v3/sendToDevice/org.example.note/t1",
+                     R"({"messages":{"@alice:example.org":{"DEVICE1":)" + content + "}}}")
+                    .status == 200U);
+        auto const& queue = runtime.homeserver.database.persistent_store.to_device_messages;
+        REQUIRE(queue.size() == 1U);
+        auto const sync = [&] {
+            return call(runtime, token, "GET", "/_matrix/client/v3/sync?timeout=0&since=" + since);
+        };
+        auto const sliding = [&] {
+            return call(runtime, token, "POST", "/_matrix/client/unstable/org.matrix.msc4186/sync?timeout=0",
+                        R"({"conn_id":"c","extensions":{"to_device":{"enabled":true}}})");
+        };
+        auto const holds_message = [&](hs::LocalHttpResponse const& response) {
+            return response.status == 200U &&
+                   response.body.find(R"({"content":)" + content + R"(,"sender":"@alice:example.org",)") !=
+                       std::string::npos;
+        };
+        auto& gate = ParseMemoryGate::process_wide();
+
+        WHEN("she syncs in both ways while others hold all of the memory, and again once it is free")
+        {
+            auto holder = gate.try_acquire(merovingian::core::parse_memory_budget);
+            REQUIRE(holder.has_value());
+            auto const refused = sync();
+            auto const refused_sliding = sliding();
+            auto const queued = queue.size();
+            holder.reset();
+            auto const answer_sliding = sliding();
+            auto const answer = sync();
+
+            THEN("the first answers are refusals, and the message is still there for the next")
+            {
+                CHECK(is_parse_refusal(refused));
+                CHECK(is_parse_refusal(refused_sliding));
+                CHECK(queued == 1U);
+                CHECK(holds_message(answer_sliding));
+                CHECK(holds_message(answer));
+            }
+        }
+
+        WHEN("there is memory for the content of the message, but not for the event that is made of it")
+        {
+            auto const content_cost = merovingian::canonicaljson::parse_cost_bytes(content.size(), values + 3U);
+            auto holder = gate.try_acquire(merovingian::core::parse_memory_budget - content_cost);
+            REQUIRE(holder.has_value());
+            auto const refused = sliding();
+            holder.reset();
+            auto const answer = sliding();
+
+            THEN("the event is not left out: the sync is refused, and the next one holds it")
+            {
+                CHECK(is_parse_refusal(refused));
+                CHECK(holds_message(answer));
+            }
+        }
+    }
+}
+
+SCENARIO("what cannot be read for want of memory is not taken for absent",
+         "[integration][sync][key-backup][push][filters][parse-memory][security][adr-0910]")
+{
+    GIVEN("alice, with a key backup, a filter and a pusher whose documents are dense")
+    {
+        auto config = merovingian::tests::caps_config(100U, 100U, 100U);
+        config.server().push.allowed_gateway_hosts = {"push.example.org"};
+        auto started = hs::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const dense = R"("x":)" + zeros(200000U);
+        REQUIRE(call(runtime, token, "POST", "/_matrix/client/v3/room_keys/version",
+                     R"({"algorithm":"m.megolm_backup.v1","auth_data":{)" + dense + "}}")
+                    .status == 200U);
+        auto const filter = call(runtime, token, "POST", std::string{user_path} + "/filter",
+                                 R"({"room":{"rooms":["!none:example.org"]},)" + dense + "}");
+        REQUIRE(filter.status == 200U);
+        auto const filter_id = merovingian::tests::string_field(filter.body, "filter_id");
+        REQUIRE(call(runtime, token, "POST", "/_matrix/client/v3/pushers/set",
+                     R"({"app_display_name":"a","app_id":"org.a","device_display_name":"d","kind":"http","lang":"en",)"
+                     R"("pushkey":"k","data":{"url":"https://push.example.org/_matrix/push/v1/notify",)" +
+                         dense + "}}")
+                    .status == 200U);
+        auto& gate = ParseMemoryGate::process_wide();
+
+        WHEN("each is needed while others hold all of the memory")
+        {
+            auto holder = gate.try_acquire(merovingian::core::parse_memory_budget);
+            REQUIRE(holder.has_value());
+            auto const backup = call(runtime, token, "GET", "/_matrix/client/v3/room_keys/version");
+            auto const synced = call(runtime, token, "GET", "/_matrix/client/v3/sync?timeout=0&filter=" + filter_id);
+            auto const pushers = call(runtime, token, "GET", "/_matrix/client/v3/pushers");
+            holder.reset();
+
+            THEN("each request is refused")
+            {
+                CHECK(is_parse_refusal(backup));
+                CHECK(is_parse_refusal(synced));
+                CHECK(is_parse_refusal(pushers));
+            }
+        }
+
+        WHEN("she searches with a body that fits into the memory once and not a second time")
+        {
+            // The dispatcher reads the body first, and its share stays with the request while runtime.mutex is held.
+            auto const body = R"({"search_term":"alice","filter":{"generic_search_term":7},)" + dense + "}";
+            auto const cost = merovingian::canonicaljson::parse_cost_bytes(body.size(), 200000U);
+            auto holder = gate.try_acquire(merovingian::core::parse_memory_budget - cost - cost / 2U);
+            REQUIRE(holder.has_value());
+            auto const users = call(runtime, token, "POST", "/_matrix/client/v3/user_directory/search", body);
+            auto const rooms = call(runtime, token, "POST", "/_matrix/client/v3/publicRooms", body);
+
+            THEN("neither search answers as if she had asked for nothing")
+            {
+                CHECK(is_parse_refusal(users));
+                CHECK(is_parse_refusal(rooms));
             }
         }
     }

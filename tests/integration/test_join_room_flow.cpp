@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+#include "../support/AllocatedBytes.hpp"
 #include "../support/ConsoleLogCapture.hpp"
 #include "../support/FreeParseMemory.hpp"
 #include "../support/InMemoryDatabaseConfig.hpp"
@@ -32,6 +33,7 @@
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
@@ -121,10 +123,6 @@
 #include <tuple>
 #include <utility>
 #include <vector>
-
-#if defined(__GLIBC__)
-#include <malloc.h>
-#endif
 
 namespace
 {
@@ -1140,8 +1138,7 @@ SCENARIO("A federated join or knock takes a client-outbound slot and gives it ba
             {
                 auto slots = merovingian::homeserver::admit_membership_exchange(
                     runtime, "198.51.100." + std::to_string(index), reg.value);
-                REQUIRE(slots.has_value());
-                held.push_back(std::move(*slots));
+                held.push_back(merovingian::tests::require_value(std::move(slots)));
             }
             auto const active = runtime.client_outbound_budget->active();
             auto const response =
@@ -4330,29 +4327,23 @@ namespace
 {
 
 // A runtime with one logged-in local user, and the certificate every resident below serves with.
-struct BoundedJoinFixture final
+class BoundedJoinFixture final
 {
-    merovingian::homeserver::RuntimeStartResult started{
-        merovingian::homeserver::start_runtime(registration_enabled_config())};
-    std::string alice{};
-    std::string token{};
-    merovingian::tests::tls_mock::TlsTestCertificate certificate{
-        merovingian::tests::tls_mock::write_test_tls_certificate()};
-
+public:
     BoundedJoinFixture()
     {
         REQUIRE(sodium_init() >= 0);
-        REQUIRE(started.started);
-        auto const reg = merovingian::homeserver::register_local_user(started.runtime, "alice", "CorrectHorse7!",
+        REQUIRE(m_started.started);
+        auto const reg = merovingian::homeserver::register_local_user(m_started.runtime, "alice", "CorrectHorse7!",
                                                                       merovingian::tests::registration_token);
         REQUIRE(reg.ok);
-        alice = reg.value;
+        m_alice = reg.value;
         auto const login =
-            merovingian::homeserver::login_local_user(started.runtime, alice, "CorrectHorse7!", "DEVICE1");
+            merovingian::homeserver::login_local_user(m_started.runtime, m_alice, "CorrectHorse7!", "DEVICE1");
         REQUIRE(login.ok);
-        token = login.value;
-        merovingian::homeserver::wire_federation_callbacks(started.runtime);
-        started.runtime.federation.remote_key_resolver =
+        m_token = login.value;
+        merovingian::homeserver::wire_federation_callbacks(m_started.runtime);
+        m_started.runtime.federation.remote_key_resolver =
             [](std::string_view server_name,
                std::string_view key_id) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
             if (server_name != resident_server || key_id != resident_key_id)
@@ -4362,51 +4353,121 @@ struct BoundedJoinFixture final
             return resident_remote_runtime();
         };
     }
+
+    [[nodiscard]] auto started() -> merovingian::homeserver::RuntimeStartResult&
+    {
+        return m_started;
+    }
+
+    [[nodiscard]] auto alice() const -> std::string const&
+    {
+        return m_alice;
+    }
+
+    [[nodiscard]] auto token() const -> std::string const&
+    {
+        return m_token;
+    }
+
+    [[nodiscard]] auto certificate() const -> merovingian::tests::tls_mock::TlsTestCertificate const&
+    {
+        return m_certificate;
+    }
+
+private:
+    merovingian::homeserver::RuntimeStartResult m_started{
+        merovingian::homeserver::start_runtime(registration_enabled_config())};
+    std::string m_alice{};
+    std::string m_token{};
+    merovingian::tests::tls_mock::TlsTestCertificate m_certificate{
+        merovingian::tests::tls_mock::write_test_tls_certificate()};
 };
 
 // One resident listening on its own port, reached as `host`, for a room it answers make_join and send_join for.
-struct BoundedJoinResident final
+class BoundedJoinResident final
 {
-    std::string room_id;
-    ResidentRoomChain chain;
-    merovingian::homeserver::TlsServerContextResult tls_context;
-    merovingian::net::TcpAcceptor acceptor{};
-    std::string make_join_response{};
-    std::string send_join_response{};
-    std::vector<std::string> requests{};
-
+public:
     BoundedJoinResident(BoundedJoinFixture& fixture, std::string const& host, std::string const& localpart,
                         merovingian::canonicaljson::Array const& more_state = {})
-        : room_id{"!" + localpart + ":" + resident_server}
-        , chain{resident_room_chain(room_id, std::string{"@creator:"} + resident_server,
-                                    *merovingian::rooms::find_room_version_policy("10"))}
-        , tls_context{merovingian::homeserver::make_tls_server_context(fixture.certificate.certificate_file,
-                                                                       fixture.certificate.private_key_file)}
+        : m_room_id{"!" + localpart + ":" + resident_server}
+        , m_chain{resident_room_chain(m_room_id, std::string{"@creator:"} + resident_server,
+                                      *merovingian::rooms::find_room_version_policy("10"))}
+        , m_tls_context{merovingian::homeserver::make_tls_server_context(fixture.certificate().certificate_file,
+                                                                         fixture.certificate().private_key_file)}
     {
-        REQUIRE(tls_context.ok());
-        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
-        fixture.started.runtime.test_forced_outbound_resolution[host] =
+        REQUIRE(m_tls_context.ok());
+        REQUIRE(m_acceptor.bind("127.0.0.1", 0U).ok);
+        fixture.started().runtime.test_forced_outbound_resolution[host] =
             merovingian::homeserver::TestOnlyForcedOutboundResolution{
-                "localhost", acceptor.bound_port(), {"127.0.0.1"}, fixture.certificate.certificate_pem};
+                "localhost", m_acceptor.bound_port(), {"127.0.0.1"}, fixture.certificate().certificate_pem};
         auto const event =
-            naming_auth_events(std::string{R"({"type":"m.room.member","state_key":")"} + fixture.alice +
-                                   R"(","room_id":")" + room_id + R"(","sender":")" + fixture.alice +
+            naming_auth_events(std::string{R"({"type":"m.room.member","state_key":")"} + fixture.alice() +
+                                   R"(","room_id":")" + m_room_id + R"(","sender":")" + fixture.alice() +
                                    R"(","depth":6,"origin_server_ts":1000,"prev_events":[],"auth_events":[],)"
                                    R"("content":{"membership":"join"}})",
-                               chain.member_auth());
-        make_join_response =
+                               m_chain.member_auth());
+        m_make_join_response =
             json_http_response("200 OK", std::string{R"({"room_version":"10","event":)"} + event + "}");
-        auto state = chain.events();
+        auto state = m_chain.events();
         state.insert(state.end(), more_state.begin(), more_state.end());
-        send_join_response = json_http_response(
+        m_send_join_response = json_http_response(
             "200 OK", std::string{R"({"state":)"} + canonicaljson_array_to_string(state) + R"(,"auth_chain":[]})");
     }
 
     auto serve(std::function<void(std::string const&)> const& before_send = {}) -> void
     {
-        run_resident_server(acceptor, *tls_context.context, make_join_response, send_join_response, requests,
+        run_resident_server(m_acceptor, *m_tls_context.context, m_make_join_response, m_send_join_response, m_requests,
                             before_send);
     }
+
+    [[nodiscard]] auto room_id() const -> std::string const&
+    {
+        return m_room_id;
+    }
+
+    [[nodiscard]] auto chain() const -> ResidentRoomChain const&
+    {
+        return m_chain;
+    }
+
+    [[nodiscard]] auto chain() -> ResidentRoomChain&
+    {
+        return m_chain;
+    }
+
+    [[nodiscard]] auto tls_context() -> merovingian::homeserver::TlsServerContextResult&
+    {
+        return m_tls_context;
+    }
+
+    [[nodiscard]] auto acceptor() -> merovingian::net::TcpAcceptor&
+    {
+        return m_acceptor;
+    }
+
+    [[nodiscard]] auto make_join_response() -> std::string&
+    {
+        return m_make_join_response;
+    }
+
+    [[nodiscard]] auto send_join_response() -> std::string&
+    {
+        return m_send_join_response;
+    }
+
+    [[nodiscard]] auto requests() -> std::vector<std::string>&
+    {
+        return m_requests;
+    }
+
+private:
+    std::string m_room_id;
+    ResidentRoomChain m_chain;
+    merovingian::homeserver::TlsServerContextResult m_tls_context;
+    merovingian::net::TcpAcceptor m_acceptor{};
+    std::string m_make_join_response{};
+    std::string m_send_join_response{};
+    std::vector<std::string> m_requests{};
 };
 
 // Whether every client-outbound slot came back while the caller, a part of a join, was still running. The last
@@ -4438,19 +4499,6 @@ auto finish_background_workers(merovingian::homeserver::HomeserverRuntime& runti
     }
 }
 
-// Bytes the C library has handed out and not had back, where it can say; 0 elsewhere.
-[[nodiscard]] auto allocated_bytes() -> std::int64_t
-{
-    // Two conditions, not one: without glibc, __GLIBC_PREREQ is no macro and cannot stand in the same line.
-#if defined(__GLIBC__)
-#if __GLIBC_PREREQ(2, 33)
-    auto const info = ::mallinfo2();
-    return static_cast<std::int64_t>(info.uordblks + info.hblkhd);
-#endif
-#endif
-    return 0;
-}
-
 } // namespace
 
 // M-12 (ADR-0927). The slot of a federated join used to go back after make_join, so neither the per-client nor the
@@ -4468,7 +4516,7 @@ SCENARIO("Joins that wait for send_join count against their client's and their a
         };
         auto constexpr joins = std::size_t{8U};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto const cap = std::size_t{runtime.client_outbound_proxy_policy.per_client_cap};
         REQUIRE(cap < joins);
         auto const bob = merovingian::homeserver::register_local_user(runtime, "bob", "CorrectHorse7!",
@@ -4490,7 +4538,7 @@ SCENARIO("Joins that wait for send_join count against their client's and their a
         REQUIRE(closed.bind("127.0.0.1", 0U).ok);
         runtime.test_forced_outbound_resolution["unreachable.example.org"] =
             merovingian::homeserver::TestOnlyForcedOutboundResolution{
-                "localhost", closed.bound_port(), {"127.0.0.1"}, fixture.certificate.certificate_pem};
+                "localhost", closed.bound_port(), {"127.0.0.1"}, fixture.certificate().certificate_pem};
         closed.close();
 
         WHEN("one account joins them one after another without waiting for the answers")
@@ -4518,8 +4566,9 @@ SCENARIO("Joins that wait for send_join count against their client's and their a
                         });
                     });
                     threads.emplace_back([&, index] {
-                        auto result = merovingian::homeserver::join_room(
-                            runtime, fixture.token, residents[index]->room_id, {host(index)}, nullptr, address(index));
+                        auto result =
+                            merovingian::homeserver::join_room(runtime, fixture.token(), residents[index]->room_id(),
+                                                               {host(index)}, nullptr, address(index));
                         auto const lock = std::lock_guard{mutex};
                         results[index] = std::move(result);
                         ++returned;
@@ -4567,7 +4616,7 @@ SCENARIO("A federated join holds its outbound slot until it returns, whatever it
     {
         auto const outcome = GENERATE(as<std::string>{}, "joins", "the key fetch throws");
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident = BoundedJoinResident{fixture, resident_server, "held"};
         auto key_fetches = std::atomic<std::size_t>{0U};
         auto released_early = std::atomic<bool>{false};
@@ -4596,7 +4645,8 @@ SCENARIO("A federated join holds its outbound slot until it returns, whatever it
                 });
                 try
                 {
-                    ok = merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server})
+                    ok = merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(),
+                                                            {resident_server})
                              .ok;
                 }
                 catch (std::runtime_error const&)
@@ -4629,7 +4679,7 @@ SCENARIO("A join stops fetching signing keys when the time for the whole exchang
     {
         auto constexpr slow_servers = std::size_t{30U};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
         runtime.federation.config.join_timeout_seconds = 2U;
         runtime.federation.config.join_state_key_parallelism = 1U;
@@ -4670,7 +4720,7 @@ SCENARIO("A join stops fetching signing keys when the time for the whole exchang
                     resident.serve();
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("the join succeeds with what was verified, and no key was asked for after the time was up")
@@ -4694,7 +4744,7 @@ SCENARIO("The keys a join depends on are asked for before any other key of the a
         auto constexpr slow_servers = std::size_t{30U};
         auto const resident_key_known = GENERATE(true, false);
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
         runtime.federation.config.join_timeout_seconds = 1U;
         runtime.federation.config.join_state_key_parallelism = 1U;
@@ -4712,9 +4762,9 @@ SCENARIO("The keys a join depends on are asked for before any other key of the a
                                 policy, server, resident_key_id, resident_key_seed));
         }
         auto resident = BoundedJoinResident{fixture, resident_server, "order"};
-        auto const chain = resident.chain.events();
+        auto const chain = resident.chain().events();
         state.insert(state.end(), chain.begin(), chain.end());
-        resident.send_join_response =
+        resident.send_join_response() =
             json_http_response("200 OK", std::string{R"({"state":)"} + canonicaljson_array_to_string(state) +
                                              R"(,"auth_chain":)" + canonicaljson_array_to_string(chain) + "}");
         // One key at a time, so nothing writes this twice at once.
@@ -4740,7 +4790,7 @@ SCENARIO("The keys a join depends on are asked for before any other key of the a
                     resident.serve();
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("the resident's key is asked for first, and the join succeeds exactly if there is one")
@@ -4770,24 +4820,25 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
         auto const call_server = std::string{"call.example.org"};
         auto const admin = "@admin:" + settings_server;
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
         runtime.federation.config.join_timeout_seconds = 1U;
         runtime.federation.config.join_state_key_parallelism = 1U;
         auto const policy = *merovingian::rooms::find_room_version_policy("10");
         auto resident = BoundedJoinResident{fixture, resident_server, "settings"};
-        resident.chain =
-            resident_room_chain(resident.room_id, std::string{"@creator:"} + resident_server, policy, admin);
+        resident.chain() =
+            resident_room_chain(resident.room_id(), std::string{"@creator:"} + resident_server, policy, admin);
         auto const event = [&](std::string const& server, std::string const& type, std::string const& state_key,
                                std::string const& sender, std::string const& auth, std::string const& content) {
             return sign_test_event(R"({"type":")" + type + R"(","state_key":")" + state_key + R"(","room_id":")" +
-                                       resident.room_id + R"(","sender":")" + sender +
+                                       resident.room_id() + R"(","sender":")" + sender +
                                        R"(","depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[)" + auth +
                                        R"(],"content":)" + content + "}",
                                    policy, server, resident_key_id, resident_key_seed);
         };
         auto const member = [&](std::string const& user, std::string const& server) {
-            return event(server, "m.room.member", user, user, resident.chain.member_auth(), R"({"membership":"join"})");
+            return event(server, "m.room.member", user, user, resident.chain().member_auth(),
+                         R"({"membership":"join"})");
         };
         auto state = merovingian::canonicaljson::Array{};
         for (auto index = std::size_t{0U}; index < slow_servers; ++index)
@@ -4796,18 +4847,18 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
             state.push_back(member("@member:" + server, server));
         }
         state.push_back(event(call_server, "org.matrix.msc3401.call.member", "@member:" + call_server,
-                              "@member:" + call_server, resident.chain.member_auth(), "{}"));
+                              "@member:" + call_server, resident.chain().member_auth(), "{}"));
         // The first event to name the settings' key is a member's, which on its own could wait.
         state.push_back(member("@member:" + settings_server, settings_server));
-        auto const room_chain = resident.chain.events();
+        auto const room_chain = resident.chain().events();
         state.insert(state.end(), room_chain.begin(), room_chain.end());
         auto const admin_join =
-            event(settings_server, "m.room.member", admin, admin, resident.chain.member_auth(),
+            event(settings_server, "m.room.member", admin, admin, resident.chain().member_auth(),
                   R"({"membership":"join","join_authorised_via_users_server":"@m:)" + authorising_server + "\"}");
         auto const co_signed = sign_test_event(merovingian::canonicaljson::serialize_canonical(admin_join).output,
                                                policy, authorising_server, resident_key_id, resident_key_seed);
-        auto const admin_auth = "\"" + resident.chain.create_id + "\",\"" + resident.chain.power_levels_id + "\",\"" +
-                                reference_event_id(co_signed, policy) + "\"";
+        auto const admin_auth = "\"" + resident.chain().create_id + "\",\"" + resident.chain().power_levels_id +
+                                "\",\"" + reference_event_id(co_signed, policy) + "\"";
         state.push_back(co_signed);
         state.push_back(event(settings_server, "m.room.encryption", "", admin, admin_auth,
                               R"({"algorithm":"m.megolm.v1.aes-sha2"})"));
@@ -4817,22 +4868,22 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
         auto const malformed = sign_test_event(
             R"({"type":"m.room.member","state_key":"@m:malformed.example.org","sender":"@m:malformed.example.org",)"
             R"("event_id":"$x","room_id":")" +
-                resident.room_id +
+                resident.room_id() +
                 R"(","depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[],"content":{}})",
             policy, "malformed.example.org", resident_key_id, resident_key_seed);
         // Named by a setting, so its key would be among the first if it were not dropped.
         state.push_back(event(settings_server, "m.room.topic", "", admin,
                               admin_auth + ",\"" + reference_event_id(malformed, policy) + "\"", R"({"topic":"x"})"));
-        resident.send_join_response =
+        resident.send_join_response() =
             json_http_response("200 OK", R"({"state":)" + canonicaljson_array_to_string(state) + R"(,"auth_chain":)" +
                                              canonicaljson_array_to_string({malformed}) + "}");
         auto const join_event =
-            naming_auth_events(R"({"type":"m.room.member","state_key":")" + fixture.alice + R"(","room_id":")" +
-                                   resident.room_id + R"(","sender":")" + fixture.alice +
+            naming_auth_events(R"({"type":"m.room.member","state_key":")" + fixture.alice() + R"(","room_id":")" +
+                                   resident.room_id() + R"(","sender":")" + fixture.alice() +
                                    R"(","depth":6,"origin_server_ts":1000,"prev_events":[],"auth_events":[],)"
                                    R"("content":{"membership":"join"}})",
-                               resident.chain.member_auth());
-        resident.make_join_response =
+                               resident.chain().member_auth());
+        resident.make_join_response() =
             json_http_response("200 OK", R"({"room_version":"10","event":)" + join_event + "}");
         // One key at a time, so nothing writes this twice at once.
         auto asked = std::vector<std::string>{};
@@ -4860,7 +4911,7 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
                     resident.serve();
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("the keys of the join and of the settings that protect the room come before other state and members")
@@ -4878,12 +4929,12 @@ SCENARIO("A room's settings are kept when the servers of its members are slow",
             THEN("the room is stored with its encryption and its ACL")
             {
                 auto const& store = runtime.database.persistent_store;
-                CHECK(
-                    merovingian::database::find_current_state_event_id(store, resident.room_id, "m.room.encryption", "")
-                        .has_value());
-                CHECK(
-                    merovingian::database::find_current_state_event_id(store, resident.room_id, "m.room.server_acl", "")
-                        .has_value());
+                CHECK(merovingian::database::find_current_state_event_id(store, resident.room_id(), "m.room.encryption",
+                                                                         "")
+                          .has_value());
+                CHECK(merovingian::database::find_current_state_event_id(store, resident.room_id(), "m.room.server_acl",
+                                                                         "")
+                          .has_value());
             }
         }
     }
@@ -4906,42 +4957,43 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
         auto const settings_server = std::string{"second.example.org"};
         auto const admin = "@admin:" + settings_server;
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto const policy = *merovingian::rooms::find_room_version_policy("10");
         auto resident = BoundedJoinResident{fixture, resident_server, "protected"};
-        resident.chain =
-            resident_room_chain(resident.room_id, std::string{"@creator:"} + resident_server, policy, admin);
+        resident.chain() =
+            resident_room_chain(resident.room_id(), std::string{"@creator:"} + resident_server, policy, admin);
         auto const event = [&](std::string const& event_type, std::string const& state_key, std::string const& auth,
                                std::string const& event_content) {
             return sign_test_event(R"({"type":")" + event_type + R"(","state_key":")" + state_key + R"(","room_id":")" +
-                                       resident.room_id + R"(","sender":")" + admin +
+                                       resident.room_id() + R"(","sender":")" + admin +
                                        R"(","depth":5,"origin_server_ts":950,"prev_events":[],"auth_events":[)" + auth +
                                        R"(],"content":)" + event_content + "}",
                                    policy, settings_server, resident_key_id, resident_key_seed);
         };
-        auto const admin_join = event("m.room.member", admin, resident.chain.member_auth(), R"({"membership":"join"})");
+        auto const admin_join =
+            event("m.room.member", admin, resident.chain().member_auth(), R"({"membership":"join"})");
         // Without the admin's join among its auth_events the setting is signed but not allowed.
         auto const setting = [&](bool allowed) {
             return event(type, "",
-                         "\"" + resident.chain.create_id + "\",\"" + resident.chain.power_levels_id + "\"" +
+                         "\"" + resident.chain().create_id + "\",\"" + resident.chain().power_levels_id + "\"" +
                              (allowed ? ",\"" + reference_event_id(admin_join, policy) + "\"" : std::string{}),
                          content);
         };
         auto const answer_with = [&](merovingian::canonicaljson::Value const& set) {
-            auto state = resident.chain.events();
+            auto state = resident.chain().events();
             state.push_back(admin_join);
             state.push_back(set);
-            resident.send_join_response = json_http_response(
+            resident.send_join_response() = json_http_response(
                 "200 OK", R"({"state":)" + canonicaljson_array_to_string(state) + R"(,"auth_chain":[]})");
         };
-        resident.make_join_response = json_http_response(
+        resident.make_join_response() = json_http_response(
             "200 OK",
             R"({"room_version":"10","event":)" +
-                naming_auth_events(R"({"type":"m.room.member","state_key":")" + fixture.alice + R"(","room_id":")" +
-                                       resident.room_id + R"(","sender":")" + fixture.alice +
+                naming_auth_events(R"({"type":"m.room.member","state_key":")" + fixture.alice() + R"(","room_id":")" +
+                                       resident.room_id() + R"(","sender":")" + fixture.alice() +
                                        R"(","depth":6,"origin_server_ts":1000,"prev_events":[],)"
                                        R"("auth_events":[],"content":{"membership":"join"}})",
-                                   resident.chain.member_auth()) +
+                                   resident.chain().member_auth()) +
                 "}");
         auto settings_key_known = false;
         runtime.federation.remote_key_resolver =
@@ -4962,11 +5014,11 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
             server.emplace_back([&] {
                 resident.serve();
             });
-            return merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+            return merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
         };
         auto const& store = runtime.database.persistent_store;
         auto const stored = [&](std::string_view event_type, std::string_view state_key) {
-            return merovingian::database::find_current_state_event_id(store, resident.room_id, event_type, state_key)
+            return merovingian::database::find_current_state_event_id(store, resident.room_id(), event_type, state_key)
                 .has_value();
         };
 
@@ -4996,7 +5048,7 @@ SCENARIO("A join is refused while a setting that protects the room cannot be ver
                     CAPTURE(type, second.reason);
                     CHECK(second.ok);
                     CHECK(stored(type, "") == protects);
-                    CHECK(stored("m.room.member", fixture.alice));
+                    CHECK(stored("m.room.member", fixture.alice()));
                 }
             }
         }
@@ -5052,7 +5104,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
         // Outlives the runtime, which may refer to it.
         auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto const joins = std::size_t{runtime.client_outbound_proxy_policy.per_client_cap};
         auto const joining_address = std::string{"203.0.113.7"};
         auto const leaving_address = GENERATE(as<std::string>{}, "203.0.113.7", "198.51.100.9");
@@ -5064,7 +5116,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
         }
         auto const forced_to = [&](merovingian::net::TcpAcceptor const& acceptor) {
             return merovingian::homeserver::TestOnlyForcedOutboundResolution{
-                "localhost", acceptor.bound_port(), {"127.0.0.1"}, fixture.certificate.certificate_pem};
+                "localhost", acceptor.bound_port(), {"127.0.0.1"}, fixture.certificate().certificate_pem};
         };
         // Accepts the connection and never answers.
         auto silent = merovingian::net::TcpAcceptor{};
@@ -5080,7 +5132,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
         auto stream = std::uint64_t{5U};
         auto const member_of = [&](std::string const& room, std::string const& membership) {
             REQUIRE(merovingian::database::store_membership(runtime.database.persistent_store,
-                                                            {room, fixture.alice, membership, stream++}) ==
+                                                            {room, fixture.alice(), membership, stream++}) ==
                     merovingian::database::MembershipStoreResult::stored);
         };
         member_of("!joined:closed.example.org", "join");
@@ -5095,7 +5147,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
             auto released = false;
             auto stalled = std::size_t{0U};
             auto const leave = [&](std::string const& room) {
-                return merovingian::homeserver::leave_room(runtime, fixture.token, room, leaving_address);
+                return merovingian::homeserver::leave_room(runtime, fixture.token(), room, leaving_address);
             };
             auto left = merovingian::homeserver::OperationResult{};
             auto rejected = merovingian::homeserver::OperationResult{};
@@ -5120,7 +5172,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
                     });
                     threads.emplace_back([&, index] {
                         std::ignore = merovingian::homeserver::join_room(
-                            runtime, fixture.token, residents[index]->room_id,
+                            runtime, fixture.token(), residents[index]->room_id(),
                             {"r" + std::to_string(index) + ".example.org"}, nullptr, joining_address);
                     });
                     auto lock = std::unique_lock{mutex};
@@ -5151,7 +5203,7 @@ SCENARIO("A user leaves rooms and rejects invites while stalled joins hold every
                     });
                     auto called = pollfd{silent.fd(), POLLIN, 0};
                     std::ignore = ::poll(&called, 1, 30'000);
-                    of_stalled_leave = runtime.leave_reserve_budget->active(fixture.alice);
+                    of_stalled_leave = runtime.leave_reserve_budget->active(fixture.alice());
                     during_stalled_leave = leave("!joined:closed.example.org");
                     silent.close();
                 }
@@ -5188,13 +5240,13 @@ SCENARIO("A make_join call that outlives its join keeps the join's slots",
     GIVEN("two candidates, one of which accepts the connection and never answers")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident = BoundedJoinResident{fixture, resident_server, "loser"};
         auto silent = merovingian::net::TcpAcceptor{};
         REQUIRE(silent.bind("127.0.0.1", 0U).ok);
         runtime.test_forced_outbound_resolution["silent.example.org"] =
             merovingian::homeserver::TestOnlyForcedOutboundResolution{
-                "localhost", silent.bound_port(), {"127.0.0.1"}, fixture.certificate.certificate_pem};
+                "localhost", silent.bound_port(), {"127.0.0.1"}, fixture.certificate().certificate_pem};
 
         WHEN("a client joins through the other one")
         {
@@ -5208,11 +5260,11 @@ SCENARIO("A make_join call that outlives its join keeps the join's slots",
                     resident.serve();
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id,
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(),
                                                        {resident_server, "silent.example.org"}, nullptr, "203.0.113.7");
             }
             auto const of_address = runtime.client_outbound_budget->active("203.0.113.7");
-            auto const of_account = runtime.membership_exchange_budget->active(fixture.alice);
+            auto const of_account = runtime.membership_exchange_budget->active(fixture.alice());
             silent.close();
             finish_background_workers(runtime);
 
@@ -5235,7 +5287,7 @@ SCENARIO("send_join ends with the deadline of the whole join, not with a time-ou
     GIVEN("a join that may take four seconds, and a resident that holds back its send_join answer for longer")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 2U;
         runtime.federation.config.join_timeout_seconds = 1U;
         auto resident = BoundedJoinResident{fixture, resident_server, "stall"};
@@ -5251,7 +5303,7 @@ SCENARIO("send_join ends with the deadline of the whole join, not with a time-ou
                 server.emplace_back([&] {
                     // make_join has arrived, so the deadline of this join is fixed, and the joining thread is waiting
                     // for the answer: nothing reads the setting meanwhile.
-                    auto called = pollfd{resident.acceptor.fd(), POLLIN, 0};
+                    auto called = pollfd{resident.acceptor().fd(), POLLIN, 0};
                     std::ignore = ::poll(&called, 1, 30'000);
                     runtime.federation.config.join_timeout_seconds = 180U;
                     resident.serve([&](std::string const&) {
@@ -5262,7 +5314,7 @@ SCENARIO("send_join ends with the deadline of the whole join, not with a time-ou
                     });
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
                 auto const lock = std::lock_guard{mutex};
                 returned = true;
                 changed.notify_all();
@@ -5287,7 +5339,7 @@ SCENARIO("A join holds a large send_join answer once while it verifies it",
     GIVEN("a room whose state takes several megabytes")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto const policy = *merovingian::rooms::find_room_version_policy("10");
         auto const chain = resident_room_chain("!large:resident.example.org", "@creator:resident.example.org", policy);
         auto large = merovingian::canonicaljson::Array{};
@@ -5303,12 +5355,12 @@ SCENARIO("A join holds a large send_join answer once while it verifies it",
         }
         auto resident = BoundedJoinResident{fixture, resident_server, "large", large};
         large.clear();
-        auto const answer_bytes = static_cast<std::int64_t>(resident.send_join_response.size());
+        auto const answer_bytes = static_cast<std::int64_t>(resident.send_join_response().size());
         auto before_answer = std::atomic<std::int64_t>{0};
         auto while_verifying = std::atomic<std::int64_t>{0};
         runtime.federation.remote_key_resolver =
             [&](std::string_view, std::string_view) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
-            while_verifying = allocated_bytes();
+            while_verifying = merovingian::tests::allocated_bytes();
             return resident_remote_runtime();
         };
 
@@ -5319,11 +5371,11 @@ SCENARIO("A join holds a large send_join answer once while it verifies it",
                 auto server = merovingian::tests::JoiningThreads{};
                 server.emplace_back([&] {
                     resident.serve([&](std::string const&) {
-                        before_answer = allocated_bytes();
+                        before_answer = merovingian::tests::allocated_bytes();
                     });
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("while its keys are fetched the answer is in memory once, not as text, tree and copy")
@@ -5370,17 +5422,16 @@ namespace
     auto const policy = *merovingian::rooms::find_room_version_policy("10");
     auto const join_id = reference_event_id(event_from_send_request(send_join_request), policy);
     auto const event = sign_test_event(
-        std::string{R"({"type":"m.room.message","room_id":")"} + resident.room_id +
+        std::string{R"({"type":"m.room.message","room_id":")"} + resident.room_id() +
             R"(","sender":"@creator:resident.example.org","depth":7,"origin_server_ts":1100,"prev_events":[")" +
-            join_id + R"("],"auth_events":[")" + resident.chain.create_id + R"(",")" + resident.chain.power_levels_id +
-            R"(",")" + resident.chain.creator_join_id + R"("],"content":{"msgtype":"m.text","body":")" + body +
-            R"("}})",
+            join_id + R"("],"auth_events":[")" + resident.chain().create_id + R"(",")" +
+            resident.chain().power_levels_id + R"(",")" + resident.chain().creator_join_id +
+            R"("],"content":{"msgtype":"m.text","body":")" + body + R"("}})",
         policy, resident_server, resident_key_id, resident_key_seed);
-    auto envelope = merovingian::federation::parse_inbound_pdu_envelope(
-        merovingian::canonicaljson::serialize_canonical(event).output, "10");
-    REQUIRE(envelope.has_value());
-    envelope->origin = resident_server;
-    return *envelope;
+    auto envelope = merovingian::tests::require_value(merovingian::federation::parse_inbound_pdu_envelope(
+        merovingian::canonicaljson::serialize_canonical(event).output, "10"));
+    envelope.origin = resident_server;
+    return envelope;
 }
 
 // Whether `event_id` waits in the retained PDUs to be asked of the resident.
@@ -5401,7 +5452,7 @@ SCENARIO("A join whose send_join answer finds no memory can be tried again, and 
     GIVEN("a room whose state holds many values, and other documents that hold the parse memory")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident =
             BoundedJoinResident{fixture, resident_server, "dense", dense_state("!dense:resident.example.org")};
         auto held_while_verifying = std::atomic<std::uint64_t>{0U};
@@ -5415,7 +5466,7 @@ SCENARIO("A join whose send_join answer finds no memory can be tried again, and 
             server.emplace_back([&] {
                 resident.serve();
             });
-            return merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+            return merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
         };
         auto others = std::optional<merovingian::core::ParseMemoryPermit>{};
         REQUIRE(merovingian::tests::take_free_parse_memory(others));
@@ -5452,7 +5503,7 @@ SCENARIO("A join gives its share of the parse memory back before it applies the 
     GIVEN("a room whose send_join answer needs a permit, and a PDU that arrives before that answer")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident =
             BoundedJoinResident{fixture, resident_server, "dense", dense_state("!dense:resident.example.org")};
         auto held_while_verifying = std::atomic<std::uint64_t>{0U};
@@ -5483,7 +5534,7 @@ SCENARIO("A join gives its share of the parse memory back before it applies the 
                     resident.serve(park);
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("the join held its share while it verified the answer, and holds none any more")
@@ -5491,8 +5542,7 @@ SCENARIO("A join gives its share of the parse memory back before it applies the 
                 CAPTURE(result.reason);
                 REQUIRE(result.ok);
                 CHECK(held_while_verifying > merovingian::core::unmetered_parse_cost);
-                REQUIRE(held_while_applying.has_value());
-                CHECK(*held_while_applying == 0U);
+                CHECK(merovingian::tests::require_value(held_while_applying) == 0U);
             }
         }
     }
@@ -5506,7 +5556,7 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
     GIVEN("three PDUs parked while a join waits for send_join, the first of which takes all the time there is")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.backfill_timeout_seconds = 1U;
         // The key that checked a PDU when it arrived is in the key cache, so no time is needed to check it again.
         runtime.federation.cached_pdu_key_lookup =
@@ -5554,7 +5604,7 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
                     resident.serve(park);
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("only the first is applied before the join answers, and the others wait for the retry job")
@@ -5571,8 +5621,7 @@ SCENARIO("PDUs parked during a join share one time limit and the rest is retaine
 
             AND_THEN("a recovery that the first one needs would have to end when that time does")
             {
-                REQUIRE(recovery_time_left.has_value());
-                CHECK(*recovery_time_left <= std::chrono::seconds{1});
+                CHECK(merovingian::tests::require_value(recovery_time_left) <= std::chrono::seconds{1});
             }
 
             AND_THEN("the join still held its outbound slot while it applied them")
@@ -5591,7 +5640,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
     GIVEN("a join that waits for send_join while the room's other events arrive")
     {
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident = BoundedJoinResident{fixture, resident_server, "refused"};
         auto wakes = std::atomic<std::size_t>{0U};
         runtime.deferred_pdu_retry_wake = [&] {
@@ -5602,7 +5651,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
             server.emplace_back([&] {
                 resident.serve(parking);
             });
-            return merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+            return merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
         };
         auto parked = std::vector<std::string>{};
         auto const park = [&](std::string const& request, std::string const& body) {
@@ -5655,7 +5704,7 @@ SCENARIO("A PDU parked during a join is retained when this server could not appl
                 {
                     auto const number = std::to_string(count);
                     runtime.database.persistent_store.deferred_pdus.push_back(
-                        {"$held" + number, resident.room_id, "held" + number + ".example", "{}", 0, 0U});
+                        {"$held" + number, resident.room_id(), "held" + number + ".example", "{}", 0, 0U});
                 }
                 runtime.federation.pdu_sink = [](merovingian::federation::InboundPduEnvelope const&)
                     -> merovingian::federation::PduIngestionResult {
@@ -5769,7 +5818,7 @@ SCENARIO("What an outbound call discovered without an answer for .well-known ser
         // Outlives the runtime, which may refer to it.
         auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.cached_discovery.reset();
         replaced_network =
             std::exchange(runtime.discovery_network,
@@ -5852,7 +5901,7 @@ SCENARIO("A join through a candidate that was asked late waits once for .well-kn
         // Outlives the runtime, which may refer to it.
         auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         runtime.federation.config.join_race_deadline_seconds = 4U;
         auto resident = BoundedJoinResident{fixture, resident_server, "late"};
         runtime.test_forced_outbound_resolution[resident_server].after_discovery = true;
@@ -5867,14 +5916,14 @@ SCENARIO("A join through a candidate that was asked late waits once for .well-kn
                     resident.serve();
                 });
                 result =
-                    merovingian::homeserver::join_room(runtime, fixture.token, resident.room_id, {resident_server});
+                    merovingian::homeserver::join_room(runtime, fixture.token(), resident.room_id(), {resident_server});
             }
 
             THEN("neither send_join nor a lookup with thirty seconds asks for .well-known again")
             {
                 CAPTURE(result.reason);
                 CHECK(result.ok);
-                CHECK(resident.requests.size() == 2U);
+                CHECK(resident.requests().size() == 2U);
                 CHECK(well_known_requests == 1U);
                 CHECK(runtime.cached_discovery->discover(resident_server, 30U).discovery_allowed);
                 CHECK(well_known_requests == 1U);
@@ -5895,7 +5944,7 @@ SCENARIO("A call that was discovered without the cache confirms nothing in it",
         auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto network_of_cache = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident = BoundedJoinResident{fixture, resident_server, "answers"};
         runtime.test_forced_outbound_resolution[resident_server].after_discovery = true;
         replaced_network = discover_without_well_known(runtime, well_known_requests, address_lookups);
@@ -5913,8 +5962,8 @@ SCENARIO("A call that was discovered without the cache confirms nothing in it",
             {
                 auto server = merovingian::tests::JoiningThreads{};
                 server.emplace_back([&] {
-                    run_resident_server(resident.acceptor, *resident.tls_context.context, resident.make_join_response,
-                                        {}, resident.requests, {}, {}, 1);
+                    run_resident_server(resident.acceptor(), *resident.tls_context().context,
+                                        resident.make_join_response(), {}, resident.requests(), {}, {}, 1);
                 });
                 auto const transaction = merovingian::federation::make_outbound_transaction(
                     resident_server, "GET", "/_matrix/federation/v1/version", runtime.config.server().server_name, "");
@@ -5968,9 +6017,9 @@ SCENARIO("Only a successful answer over main's own verified connection confirms 
         // Outlives the runtime, which may refer to it.
         auto replaced_network = std::unique_ptr<merovingian::federation::ServerDiscoveryNetwork>{};
         auto fixture = BoundedJoinFixture{};
-        auto& runtime = fixture.started.runtime;
+        auto& runtime = fixture.started().runtime;
         auto resident = BoundedJoinResident{fixture, resident_server, "answers"};
-        resident.make_join_response = json_http_response(std::string{answer.status}, std::string{answer.body});
+        resident.make_join_response() = json_http_response(std::string{answer.status}, std::string{answer.body});
         auto const other_authority = merovingian::tests::tls_mock::write_test_tls_certificate();
         auto& place = runtime.test_forced_outbound_resolution[resident_server];
         place.after_discovery = true;
@@ -5999,8 +6048,8 @@ SCENARIO("Only a successful answer over main's own verified connection confirms 
                 if (!answer.worker || answer.trust == unverified)
                 {
                     server.emplace_back([&] {
-                        run_resident_server(resident.acceptor, *resident.tls_context.context,
-                                            resident.make_join_response, {}, resident.requests, {}, {}, 1);
+                        run_resident_server(resident.acceptor(), *resident.tls_context().context,
+                                            resident.make_join_response(), {}, resident.requests(), {}, {}, 1);
                     });
                 }
                 auto const transaction = merovingian::federation::make_outbound_transaction(

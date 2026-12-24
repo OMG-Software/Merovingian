@@ -10,7 +10,10 @@
 // Spec: Matrix Client-Server API v1.19, "Syncing" and "Getting events for a room"
 // URL:  ../../docs/matrix-v1.19-spec/client-server-api.md#syncing
 
+#include "../support/AllocatedBytes.hpp"
 #include "../support/E2eeCapsSupport.hpp"
+#include "../support/JoiningThreads.hpp"
+#include "../support/RequireValue.hpp"
 #include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/database/PersistentProfile.hpp"
@@ -30,12 +33,14 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -483,6 +488,118 @@ SCENARIO("each endpoint that carries a room's messages asks for memory for them 
                 }
                 REQUIRE(messages.status == 200U);
                 REQUIRE(holds_each_once(messages.body, "m"));
+            }
+        }
+    }
+}
+
+// ADR-0936: each event of a page becomes text at once, and the events around a search result are no exception. The
+// trees of all of them used to live until the answer was made.
+SCENARIO("a search that shows what is around its result holds the tree of one event at a time",
+         "[integration][rooms][search][room-state-bound][security][adr-0936]")
+{
+    GIVEN("alice, in a room with a message after 25 events whose trees take many times their text")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = login(runtime, "alice");
+        auto const room_id = create_room(runtime, token);
+        constexpr auto neighbours = std::size_t{25U};
+        constexpr auto zeros = std::size_t{29000U};
+        auto dense = std::string{"[0"};
+        for (auto value = std::size_t{1U}; value < zeros; ++value)
+        {
+            dense += ",0";
+        }
+        dense += "]";
+        for (auto index = std::size_t{0U}; index < neighbours; ++index)
+        {
+            send(runtime, token, room_id, R"({"type":"org.example.dense","content":{"k":)" + dense + "}}");
+        }
+        send(runtime, token, room_id, R"({"type":"m.room.message","content":{"body":"needle"}})");
+
+        WHEN("she searches for the message with all of them as its context")
+        {
+            auto const body =
+                R"({"search_categories":{"room_events":{"search_term":"needle","event_context":{"before_limit":)" +
+                std::to_string(neighbours) + R"(,"after_limit":0}}}})";
+            auto done = std::atomic<bool>{false};
+            auto highest = std::int64_t{0};
+            auto answer = hs::LocalHttpResponse{};
+            auto const before = merovingian::tests::allocated_bytes();
+            {
+                auto threads = merovingian::tests::JoiningThreads{};
+                threads.emplace_back([&] {
+                    while (!done)
+                    {
+                        highest = std::max(highest, merovingian::tests::allocated_bytes());
+                        std::this_thread::yield();
+                    }
+                });
+                answer = call(runtime, token, "POST", "/_matrix/client/v3/search", body);
+                done = true;
+            }
+
+            THEN("the answer holds each of them, and never took more than a small multiple of their text")
+            {
+                REQUIRE(answer.status == 200U);
+                REQUIRE(count(answer.body, dense) == neighbours);
+                // One tree takes about 45 times its text. As text there are a few copies of each event.
+                constexpr auto limit = std::int64_t{neighbours * 2U * zeros * 12U};
+                CHECK(highest - before < limit);
+            }
+        }
+    }
+}
+
+SCENARIO("the events around a search result are byte for byte those of GET /context",
+         "[integration][rooms][search][room-state-bound][adr-0936]")
+{
+    GIVEN("alice, in a room with two matches that share neighbours, one of them edited and one in other alphabets")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = login(runtime, "alice");
+        auto const room_id = create_room(runtime, token);
+        auto const message = [&](std::string const& content) {
+            return send(runtime, token, room_id, R"({"type":"m.room.message","content":)" + content + "}");
+        };
+        auto const edited = message(R"({"body":"first","msgtype":"m.text"})");
+        auto const one = message(R"({"body":"needle one","msgtype":"m.text"})");
+        message(R"({"body":"\"\u00e4\" \ud83d\ude00 \u0001 \\ /","z":[1,{"b":null,"a":true}],"msgtype":"m.text"})");
+        auto const two = message(R"({"body":"needle two","msgtype":"m.text"})");
+        message(R"({"body":"* second","msgtype":"m.text","m.new_content":{"body":"second","msgtype":"m.text"},)"
+                R"("m.relates_to":{"rel_type":"m.replace","event_id":")" +
+                edited + R"("}})");
+
+        WHEN("she searches for them, and asks for the context of each by itself")
+        {
+            auto const answer = call(runtime, token, "POST", "/_matrix/client/v3/search",
+                                     R"({"search_categories":{"room_events":{"search_term":"needle",)"
+                                     R"("event_context":{"before_limit":3,"after_limit":3}}}})");
+            // `"events_after":[...],"events_before":[...],"start":"..."`, which both endpoints write in this order.
+            auto const events_around = [&](std::string const& event_id) {
+                auto const context = call(runtime, token, "GET",
+                                          "/_matrix/client/v3/rooms/" + room_id + "/context/" + event_id + "?limit=6");
+                REQUIRE(context.status == 200U);
+                auto const begin = context.body.find(R"("events_after":)");
+                auto const end = context.body.find(R"(,"state":)", begin);
+                REQUIRE(begin != std::string::npos);
+                REQUIRE(end != std::string::npos);
+                return context.body.substr(begin, end - begin);
+            };
+            auto const around_one = events_around(one);
+            auto const around_two = events_around(two);
+
+            THEN("each context has the same bytes, the bundled edit among them")
+            {
+                REQUIRE(answer.status == 200U);
+                CHECK(count(answer.body, around_one) == 1U);
+                CHECK(count(answer.body, around_two) == 1U);
+                CHECK(count(around_one, R"("m.replace":)") == 1U);
+                CHECK(count(around_two, R"("m.replace":)") == 1U);
             }
         }
     }
@@ -1048,8 +1165,7 @@ SCENARIO("the token of a sync is past the presence row that the sync wrote", "[i
             THEN("her presence took a place in the stream, and the token is at it")
             {
                 REQUIRE(store.next_sync_stream_id > before);
-                REQUIRE(next.has_value());
-                REQUIRE(next->sync_stream_id == store.next_sync_stream_id);
+                REQUIRE(merovingian::tests::require_value(next).sync_stream_id == store.next_sync_stream_id);
             }
         }
     }
