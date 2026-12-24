@@ -394,8 +394,15 @@ key is verified against the accompanying master key or the held one (`400 M_MISS
 M_INVALID_SIGNATURE` for a missing or wrong signature, ADR-0421). The three keys are then written by
 `database::store_cross_signing_keys` in one transaction, so a failed write leaves the previous set. `PUT /room_keys/keys` is
 refused whole (`room_key_batch_refusal`, 400 `M_BAD_JSON`) for a missing or non-object `rooms`, room, `sessions` or
-session, and writes its sessions with `database::store_key_backup_sessions` in one transaction; a failed write is a 500,
-never a 200 with an etag. Do not skip a malformed entry or ignore a write result.
+session, and so is the `PUT` of one room for a missing or non-object `sessions`. Each writes its sessions with
+`database::store_key_backup_sessions` in one transaction; a failed write is a 500, never a 200 with an etag. Do not skip a
+malformed entry or ignore a write result.
+
+A handler reads its body once and gives that tree to every check and to the store step (`handle_put_key_backup_sessions`,
+`handle_upload_signatures`, `handle_key_query`, `handle_key_claim`). Never parse the body again in a check: one parse can be
+refused for want of memory and the next succeed (ADR-0910), and a check that saw nothing lets everything through.
+`parsed_json_object` and `json_embed_raw` throw in that case, and the dispatcher answers 429; around a call that does not
+tell why it found nothing, use `require_no_parse_refusal_since`. Do so before anything is stored, sent or acknowledged.
 
 The upload asks for User-Interactive Authentication only when it changes a held key (spec v1.11 "Cross-signing", ADR-0794):
 `cross_signing_upload_is_uia_exempt` exempts an application service, a user with no master key, and an upload whose

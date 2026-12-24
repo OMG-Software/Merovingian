@@ -1054,15 +1054,38 @@ namespace
         return DispatchResult{DispatchResult::Status::complete, std::move(response), {}};
     }
 
+    // Throws when other documents hold the memory that a parse needed (ADR-0910); the dispatcher answers 429. A caller
+    // that went on would take what it could not read for absent, or for within its limit. So read before anything is
+    // stored, sent or acknowledged.
+    auto require_parse_memory(canonicaljson::ParseError error) -> void
+    {
+        if (error == canonicaljson::ParseError::memory_unavailable)
+        {
+            throw std::runtime_error{"no memory to read a JSON document now"};
+        }
+    }
+
+    // The same for calls whose result does not tell why it is empty. `refusals_before` is
+    // ParseMemoryGate::refusals_on_this_thread() from before them.
+    auto require_no_parse_refusal_since(std::uint64_t refusals_before) -> void
+    {
+        if (core::ParseMemoryGate::refusals_on_this_thread() != refusals_before)
+        {
+            require_parse_memory(canonicaljson::ParseError::memory_unavailable);
+        }
+    }
+
     // Embeds a pre-built JSON blob (e.g. a stored device key payload) inside
     // a larger response value. The blob is parsed strictly through the
     // canonical JSON parser so any escaping, structure, and UTF-8 issues
     // surface here rather than going onto the wire. On parse failure the
     // caller receives canonicaljson::Value{} (a null), which serializes to
-    // "null" and keeps the response body well-formed.
+    // "null" and keeps the response body well-formed. Throws when there is no
+    // memory for the parse now (require_parse_memory).
     [[nodiscard]] auto json_embed_raw(std::string_view raw) -> canonicaljson::Value
     {
         auto result = canonicaljson::parse_lossless(raw);
+        require_parse_memory(result.error);
         if (result.error != canonicaljson::ParseError::none)
         {
             return canonicaljson::Value{};
@@ -1750,9 +1773,11 @@ namespace
         return false;
     }
 
+    // nullopt when `body` is not a JSON object. Throws when there is no memory to tell now (require_parse_memory).
     [[nodiscard]] auto parsed_json_object(std::string_view body) -> std::optional<canonicaljson::Object>
     {
         auto parsed = canonicaljson::parse_lossless(body);
+        require_parse_memory(parsed.error);
         if (parsed.error != canonicaljson::ParseError::none)
         {
             return std::nullopt;
@@ -2022,13 +2047,8 @@ namespace
         {
             return;
         }
-        auto const parsed = canonicaljson::parse_lossless(data_extra_json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return;
-        }
-        auto const* extra = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        if (extra == nullptr)
+        auto const extra = parsed_json_object(data_extra_json);
+        if (!extra.has_value())
         {
             return;
         }
@@ -5440,6 +5460,8 @@ namespace
             return canonicaljson::Object{};
         }
         auto const parsed = canonicaljson::parse_json(*content);
+        // The caller writes the tags back: to take them for none would delete them.
+        require_parse_memory(parsed.error);
         auto const* root = parsed.error == canonicaljson::ParseError::none
                                ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
                                : nullptr;
@@ -7371,8 +7393,11 @@ namespace
         }
         auto const since_ordering = since_token.has_value() ? since_token->event_ordering : std::uint64_t{0U};
         auto const since_sync_stream_id = since_token.has_value() ? since_token->sync_stream_id : std::uint64_t{0U};
+        // A filter that cannot be read now is not the same as none.
+        auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
         auto const filter =
             request.filter.has_value() ? sync::parse_filter_argument(*request.filter) : sync::SyncFilter{};
+        require_no_parse_refusal_since(refusals_before);
 
         // Long-poll: when the caller passes `timeout` and there's nothing
         // new to deliver, block until the SyncNotifier fires or the timeout
@@ -10497,16 +10522,7 @@ namespace
     [[nodiscard]] auto key_backup_metadata_response(database::PersistentStore const& store,
                                                     database::PersistentKeyBackupVersion const& version) -> std::string
     {
-        auto metadata = canonicaljson::Object{};
-        auto const parsed = canonicaljson::parse_lossless(version.json);
-        if (parsed.error == canonicaljson::ParseError::none)
-        {
-            if (auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage()); object != nullptr)
-            {
-                metadata = *object;
-            }
-        }
-
+        auto metadata = parsed_json_object(version.json).value_or(canonicaljson::Object{});
         set_object_member(metadata, "count",
                           json_int(key_backup_session_count(store, version.user_id, version.version)));
         set_object_member(metadata, "etag", json_str(key_backup_etag(store, version.user_id, version.version)));
@@ -11248,7 +11264,7 @@ namespace
             return err(400U, "M_BAD_JSON", "key query body must contain device_keys");
         }
         // Run-3 C19 (ADR-0671): the same entry cap as the federation twin, before any lookup.
-        if (federation::key_request_exceeds_entry_cap(body, "device_keys"))
+        if (federation::key_request_exceeds_entry_cap(*requests))
         {
             return err(413U, "M_TOO_LARGE", "key query names too many users and devices");
         }
@@ -11616,7 +11632,7 @@ namespace
             return err(400U, "M_BAD_JSON", "key claim body must contain one_time_keys");
         }
         // Run-3 C13 (ADR-0670): refused whole before any key is claimed, so no key is burnt for a refused request.
-        if (federation::key_request_exceeds_entry_cap(body, "one_time_keys"))
+        if (federation::key_request_exceeds_entry_cap(*requests))
         {
             return err(413U, "M_TOO_LARGE", "key claim names too many users and devices");
         }
@@ -12684,25 +12700,14 @@ namespace
         return offered.forwarded_count <= held.forwarded_count;
     }
 
-    // Stores `session` unless the key the backup already holds for that session wins under
-    // key_backup_offer_replaces. True when the request is done (stored, or deliberately kept the
-    // held key); false only when the store refused to write.
+    // True when the key the backup already holds for `session` wins under key_backup_offer_replaces, so that `session`
+    // is not to be stored.
     [[nodiscard]] auto key_backup_session_is_kept(database::PersistentStore const& store,
                                                   database::PersistentKeyBackupSession const& session) -> bool
     {
         auto const* const held = database::find_key_backup_session(store, session.user_id, session.version,
                                                                    session.room_id, session.session_id);
         return held != nullptr && !key_backup_offer_replaces(held->json, session.json);
-    }
-
-    [[nodiscard]] auto store_key_backup_session_by_rules(database::PersistentStore& store,
-                                                         database::PersistentKeyBackupSession session) -> bool
-    {
-        if (key_backup_session_is_kept(store, session))
-        {
-            return true;
-        }
-        return database::store_key_backup_session(store, std::move(session));
     }
 
     [[nodiscard]] auto room_key_backup_path_parts(std::string_view target) -> std::optional<RoomKeyBackupPathParts>
@@ -15580,15 +15585,9 @@ namespace
     }
 
     // F-37, ADR-0338: true when any key of a /keys/signatures/upload body is over the bound on one key document.
-    // A body that does not parse is left for the store step to reject.
-    [[nodiscard]] auto signature_upload_has_oversized_key(std::string_view body) -> bool
+    [[nodiscard]] auto signature_upload_has_oversized_key(canonicaljson::Object const& body) -> bool
     {
-        auto const parsed = parsed_json_object(body);
-        if (!parsed.has_value())
-        {
-            return false;
-        }
-        for (auto const& user_member : *parsed)
+        for (auto const& user_member : body)
         {
             auto const* signed_keys = user_member.value == nullptr
                                           ? nullptr
@@ -15610,32 +15609,25 @@ namespace
 
     // ADR-0914: true when a /keys/signatures/upload body names a target user or a key by more than
     // `max_uploaded_key_id_bytes`. Every row of the upload repeats the user ID, and memory holds each ID three times.
-    [[nodiscard]] auto signature_upload_has_overlong_id(std::string_view body) -> bool
+    [[nodiscard]] auto signature_upload_has_overlong_id(canonicaljson::Object const& body) -> bool
     {
         auto const too_long = [](canonicaljson::ObjectMember const& member) {
             return member.key.size() > max_uploaded_key_id_bytes;
         };
-        auto const parsed = parsed_json_object(body);
-        return parsed.has_value() && std::ranges::any_of(*parsed, [&too_long](canonicaljson::ObjectMember const& user) {
-                   auto const* const keys =
-                       user.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&user.value->storage());
-                   return too_long(user) || (keys != nullptr && std::ranges::any_of(*keys, too_long));
-               });
+        return std::ranges::any_of(body, [&too_long](canonicaljson::ObjectMember const& user) {
+            auto const* const keys =
+                user.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&user.value->storage());
+            return too_long(user) || (keys != nullptr && std::ranges::any_of(*keys, too_long));
+        });
     }
 
     // CSAZ-10: true when storing the signatures in a /keys/signatures/upload
     // body would leave `signer` holding more than `max_key_signatures_per_user`
     // distinct (target user, target key) signatures. A pair the signer already
-    // has is replaced in place, so re-signing is not counted twice. A body that
-    // does not parse is left for the store step to reject.
+    // has is replaced in place, so re-signing is not counted twice.
     [[nodiscard]] auto signature_upload_exceeds_cap(ClientServerRuntime const& rt, std::string_view signer,
-                                                    std::string_view body) -> bool
+                                                    canonicaljson::Object const& body) -> bool
     {
-        auto const parsed = parsed_json_object(body);
-        if (!parsed.has_value())
-        {
-            return false;
-        }
         using TargetKey = std::pair<std::string_view, std::string_view>;
         auto held = std::set<TargetKey>{};
         // The signer's own rows through the per-signer index (run-3 C14, ADR-0672), never the whole table.
@@ -15645,7 +15637,7 @@ namespace
                                                     return true;
                                                 });
         auto added = std::set<TargetKey>{};
-        for (auto const& user_member : *parsed)
+        for (auto const& user_member : body)
         {
             if (user_member.value == nullptr)
             {
@@ -15706,6 +15698,13 @@ namespace
         std::string errcode;
         std::string message;
     };
+
+    [[nodiscard]] auto overlong_backup_id_refusal() -> KeyUploadRefusal
+    {
+        return {400U, "M_INVALID_PARAM",
+                "a room ID and a session ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
+                    " bytes each"};
+    }
 
     // The public key of a cross-signing key object, unpadded base64, when the object's `keys` is exactly one
     // property named `ed25519:<public key>` whose value is that same public key and the key decodes to
@@ -15893,12 +15892,12 @@ namespace
     // Spec (PUT /room_keys/keys): `rooms` is required, each room holds `sessions`, each session is a
     // KeyBackupData object. Nothing is skipped: one malformed entry refuses the whole body, before
     // anything is stored.
-    [[nodiscard]] auto room_key_batch_refusal(std::string_view request_body) -> std::optional<KeyUploadRefusal>
+    [[nodiscard]] auto room_key_batch_refusal(std::optional<canonicaljson::Object> const& body)
+        -> std::optional<KeyUploadRefusal>
     {
         auto const bad = [](std::string message) {
             return KeyUploadRefusal{400U, "M_BAD_JSON", std::move(message)};
         };
-        auto const body = parsed_json_object(request_body);
         if (!body.has_value())
         {
             return bad("the body must be a JSON object");
@@ -15969,19 +15968,14 @@ namespace
         return database::store_cross_signing_keys(store, std::move(keys));
     }
 
-    // POST /_matrix/client/v3/keys/signatures/upload: stores the uploaded key signatures.
+    // POST /_matrix/client/v3/keys/signatures/upload: stores the key signatures of `body`.
     [[nodiscard]] auto store_key_signature_upload(ClientServerRuntime& rt, std::string_view user,
-                                                  LocalHttpRequest const& req) -> bool
+                                                  canonicaljson::Object const& body) -> bool
     {
         auto& store = rt.homeserver.database.persistent_store;
-        auto const parsed = parsed_json_object(req.body);
-        if (!parsed.has_value())
-        {
-            return false;
-        }
         auto stored = true;
         auto rows = std::vector<database::PersistentKeySignature>{};
-        for (auto const& user_member : *parsed)
+        for (auto const& user_member : body)
         {
             auto const* signed_keys = std::get_if<canonicaljson::Object>(&user_member.value->storage());
             if (signed_keys == nullptr)
@@ -16004,91 +15998,6 @@ namespace
         return database::store_key_signatures(store, std::move(rows)) && stored;
     }
 
-    // Adds to `rows` the sessions of one room that the backup should store: those it does not hold, and those that
-    // replace the held one under key_backup_offer_replaces. False when a session is not canonical JSON.
-    [[nodiscard]] auto collect_key_backup_rows(database::PersistentStore const& store, std::string_view user,
-                                               std::string_view version, std::string const& room_id,
-                                               canonicaljson::Object const& sessions,
-                                               std::vector<database::PersistentKeyBackupSession>& rows) -> bool
-    {
-        for (auto const& session : sessions)
-        {
-            auto const session_json = canonicaljson::serialize_canonical(*session.value);
-            if (session_json.error != canonicaljson::CanonicalJsonError::none)
-            {
-                return false;
-            }
-            auto offered = database::PersistentKeyBackupSession{std::string{user}, std::string{version}, room_id,
-                                                                session.key, session_json.output};
-            if (!key_backup_session_is_kept(store, offered))
-            {
-                rows.push_back(std::move(offered));
-            }
-        }
-        return true;
-    }
-
-    // PUT /_matrix/client/v3/room_keys/keys/{roomId}: stores the sessions of one room in one transaction.
-    [[nodiscard]] auto store_room_key_backup_room(ClientServerRuntime& rt, std::string_view user,
-                                                  LocalHttpRequest const& req, std::string_view version) -> bool
-    {
-        auto& store = rt.homeserver.database.persistent_store;
-        auto const path = room_key_backup_path_parts(req.target);
-        if (!path.has_value() || path->session_id.has_value())
-        {
-            return false;
-        }
-        auto const body = parsed_json_object(req.body);
-        if (!body.has_value())
-        {
-            return false;
-        }
-        auto const* sessions = object_member_as_object(*body, "sessions");
-        if (sessions == nullptr)
-        {
-            return false;
-        }
-        auto rows = std::vector<database::PersistentKeyBackupSession>{};
-        // One transaction: a failed write stores none of the sessions and the request answers 500.
-        return collect_key_backup_rows(store, user, version, path->room_id, *sessions, rows) &&
-               database::store_key_backup_sessions(store, std::move(rows));
-    }
-
-    // PUT /_matrix/client/v3/room_keys/keys: stores every session of the body in one transaction.
-    [[nodiscard]] auto store_room_key_backup_batch(ClientServerRuntime& rt, std::string_view user,
-                                                   LocalHttpRequest const& req, std::string_view version) -> bool
-    {
-        auto& store = rt.homeserver.database.persistent_store;
-        // The route handler has already refused a malformed body (room_key_batch_refusal).
-        auto const body = parsed_json_object(req.body);
-        if (!body.has_value())
-        {
-            return false;
-        }
-        auto const* rooms = object_member_as_object(*body, "rooms");
-        if (rooms == nullptr)
-        {
-            return false;
-        }
-        auto sessions_to_store = std::vector<database::PersistentKeyBackupSession>{};
-        for (auto const& room : *rooms)
-        {
-            auto const* room_obj =
-                room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
-            auto const* sessions = room_obj == nullptr ? nullptr : object_member_as_object(*room_obj, "sessions");
-            if (sessions == nullptr)
-            {
-                return false;
-            }
-            if (!collect_key_backup_rows(store, user, version, room.key, *sessions, sessions_to_store))
-            {
-                return false;
-            }
-        }
-        // One transaction: a failed write stores none of the batch and the request answers 500.
-        return database::store_key_backup_sessions(store, std::move(sessions_to_store));
-    }
-
     [[nodiscard]] auto store_key_api_payload(ClientServerRuntime& rt, auth::KeyApiEndpoint endpoint,
                                              std::string_view user, std::string_view /*device_id*/,
                                              LocalHttpRequest const& req, std::string_view version) -> bool
@@ -16098,27 +16007,19 @@ namespace
         {
         case auth::KeyApiEndpoint::upload_cross_signing_keys:
             return store_cross_signing_key_upload(rt, user, req);
-        case auth::KeyApiEndpoint::upload_signatures:
-            return store_key_signature_upload(rt, user, req);
         case auth::KeyApiEndpoint::create_key_backup_version:
             // A new version's number is chosen by database::create_key_backup_version, in one transaction with
             // its counter (F-60, ADR-0384); the route handler calls it directly.
             return false;
         case auth::KeyApiEndpoint::update_key_backup_version:
             return database::store_key_backup_version(store, {std::string{user}, std::string{version}, req.body});
-        case auth::KeyApiEndpoint::put_room_key_backup: {
-            auto const path = room_key_backup_path_parts(req.target);
-            if (!path.has_value() || !path->session_id.has_value())
-            {
-                return false;
-            }
-            return store_key_backup_session_by_rules(
-                store, {std::string{user}, std::string{version}, path->room_id, *path->session_id, req.body});
-        }
+        case auth::KeyApiEndpoint::upload_signatures:
+        case auth::KeyApiEndpoint::put_room_key_backup:
         case auth::KeyApiEndpoint::put_room_key_backup_room:
-            return store_room_key_backup_room(rt, user, req, version);
         case auth::KeyApiEndpoint::put_room_key_backup_batch:
-            return store_room_key_backup_batch(rt, user, req, version);
+            // Their handlers store the tree that they judged (handle_upload_signatures,
+            // handle_put_key_backup_sessions).
+            return false;
         case auth::KeyApiEndpoint::delete_key_backup_version: {
             auto constexpr prefix = std::string_view{"/_matrix/client/v3/room_keys/version/"};
             auto const version_str = route_suffix(target_path(req.target), prefix);
@@ -16761,155 +16662,117 @@ namespace
         return resp(200U, "{}");
     }
 
-    // Run-3 C22 (ADR-0673): true when a PUT of backup sessions carries a session over `max_uploaded_key_document_bytes`
-    // (16 KiB, the limit of every other uploaded key document). A real session is a few hundred bytes; before this the
-    // only bound was the 1 MiB body, so one user could store sessions of that size up to the session-count cap. The
-    // size judged is the stored one: the body of a single-session PUT, the canonical form of a session in a room or
-    // batch PUT. A body that does not parse is left for the store step to refuse.
-    [[nodiscard]] auto key_backup_put_has_oversized_session(auth::KeyApiEndpoint endpoint, LocalHttpRequest const& req)
-        -> bool
+    // The sessions that a PUT names under one room. They belong to the tree of its body.
+    struct OfferedRoomSessions final
     {
-        auto const oversized_in = [](canonicaljson::Object const& sessions) {
-            return std::ranges::any_of(sessions, [](canonicaljson::ObjectMember const& session) {
-                if (session.value == nullptr)
-                {
-                    return false;
-                }
-                auto const serialized = canonicaljson::serialize_canonical(*session.value);
-                return serialized.error == canonicaljson::CanonicalJsonError::none &&
-                       serialized.output.size() > max_uploaded_key_document_bytes;
-            });
-        };
-        switch (endpoint)
-        {
-        case auth::KeyApiEndpoint::put_room_key_backup:
-            return req.body.size() > max_uploaded_key_document_bytes;
-        case auth::KeyApiEndpoint::put_room_key_backup_room: {
-            auto const body = parsed_json_object(req.body);
-            auto const* sessions = body.has_value() ? object_member_as_object(*body, "sessions") : nullptr;
-            return sessions != nullptr && oversized_in(*sessions);
-        }
-        case auth::KeyApiEndpoint::put_room_key_backup_batch: {
-            auto const body = parsed_json_object(req.body);
-            auto const* rooms = body.has_value() ? object_member_as_object(*body, "rooms") : nullptr;
-            if (rooms == nullptr)
-            {
-                return false;
-            }
-            return std::ranges::any_of(*rooms, [&oversized_in](canonicaljson::ObjectMember const& room) {
-                auto const* room_object =
-                    room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
-                auto const* sessions =
-                    room_object == nullptr ? nullptr : object_member_as_object(*room_object, "sessions");
-                return sessions != nullptr && oversized_in(*sessions);
-            });
-        }
-        default:
-            return false;
-        }
-    }
+        std::string room_id{};
+        canonicaljson::Object const* sessions{nullptr};
+    };
 
-    // ADR-0914: true when a PUT of backup sessions names a room or a session by more than `max_uploaded_key_id_bytes`,
-    // in the path or in the body. Every row of a room repeats the room ID.
-    [[nodiscard]] auto key_backup_put_has_overlong_id(auth::KeyApiEndpoint endpoint,
-                                                      LocalHttpRequest const& req) -> bool
+    // The rooms of a PUT of many sessions, or nullopt when it has not the form of its endpoint. `body` must outlive the
+    // result.
+    [[nodiscard]] auto offered_backup_rooms(auth::KeyApiEndpoint endpoint, LocalHttpRequest const& req,
+                                            canonicaljson::Object const& body)
+        -> std::optional<std::vector<OfferedRoomSessions>>
     {
-        auto const too_long = [](std::string_view id) {
-            return id.size() > max_uploaded_key_id_bytes;
-        };
-        auto const names_too_long_session = [&too_long](canonicaljson::Object const& holder) {
-            auto const* const sessions = object_member_as_object(holder, "sessions");
-            return sessions != nullptr &&
-                   std::ranges::any_of(*sessions, [&too_long](canonicaljson::ObjectMember const& session) {
-                       return too_long(session.key);
-                   });
-        };
-        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup ||
-            endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
-        {
-            auto const path = room_key_backup_path_parts(req.target);
-            if (path.has_value() &&
-                (too_long(path->room_id) || (path->session_id.has_value() && too_long(*path->session_id))))
-            {
-                return true;
-            }
-        }
+        auto offered = std::vector<OfferedRoomSessions>{};
         if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
         {
-            auto const body = parsed_json_object(req.body);
-            return body.has_value() && names_too_long_session(*body);
+            auto path = room_key_backup_path_parts(req.target);
+            auto const* const sessions = object_member_as_object(body, "sessions");
+            if (!path.has_value() || path->session_id.has_value() || sessions == nullptr)
+            {
+                return std::nullopt;
+            }
+            offered.push_back({std::move(path->room_id), sessions});
+            return offered;
         }
-        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_batch)
+        auto const* const rooms = object_member_as_object(body, "rooms");
+        if (rooms == nullptr)
         {
-            auto const body = parsed_json_object(req.body);
-            auto const* const rooms = body.has_value() ? object_member_as_object(*body, "rooms") : nullptr;
-            return rooms != nullptr && std::ranges::any_of(*rooms, [&](canonicaljson::ObjectMember const& room) {
-                       auto const* const holder =
-                           room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
-                       return too_long(room.key) || (holder != nullptr && names_too_long_session(*holder));
-                   });
+            return std::nullopt;
         }
-        return false;
+        for (auto const& room : *rooms)
+        {
+            auto const* const holder =
+                room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
+            auto const* const sessions = holder == nullptr ? nullptr : object_member_as_object(*holder, "sessions");
+            if (sessions == nullptr)
+            {
+                return std::nullopt;
+            }
+            offered.push_back({room.key, sessions});
+        }
+        return offered;
     }
 
-    // How many sessions a PUT of backup sessions names. A body that does not parse names none: the store step refuses
-    // it.
-    [[nodiscard]] auto key_backup_put_session_count(auth::KeyApiEndpoint endpoint, LocalHttpRequest const& req)
-        -> std::size_t
+    // Judges a PUT of many sessions before a row is made of any: how many it names, and by which IDs. Every row of a
+    // room repeats the room ID (ADR-0914).
+    [[nodiscard]] auto offered_backup_rooms_refusal(std::vector<OfferedRoomSessions> const& offered)
+        -> std::optional<KeyUploadRefusal>
     {
-        auto const sessions_in = [](canonicaljson::Object const& holder) {
-            auto const* const sessions = object_member_as_object(holder, "sessions");
-            return sessions == nullptr ? std::size_t{0U} : sessions->size();
-        };
-        if (endpoint != auth::KeyApiEndpoint::put_room_key_backup_room &&
-            endpoint != auth::KeyApiEndpoint::put_room_key_backup_batch)
-        {
-            return endpoint == auth::KeyApiEndpoint::put_room_key_backup ? 1U : 0U;
-        }
-        auto const body = parsed_json_object(req.body);
-        if (!body.has_value())
-        {
-            return 0U;
-        }
-        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup_room)
-        {
-            return sessions_in(*body);
-        }
         auto count = std::size_t{0U};
-        if (auto const* const rooms = object_member_as_object(*body, "rooms"); rooms != nullptr)
+        for (auto const& room : offered)
         {
-            for (auto const& room : *rooms)
-            {
-                auto const* const holder =
-                    room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
-                count += holder == nullptr ? 0U : sessions_in(*holder);
-            }
+            count += room.sessions->size();
         }
-        return count;
+        if (count > max_key_backup_sessions_per_upload)
+        {
+            return KeyUploadRefusal{413U, "M_TOO_LARGE",
+                                    "one request may upload at most " +
+                                        std::to_string(max_key_backup_sessions_per_upload) + " key backup sessions"};
+        }
+        auto const names_too_long = [](OfferedRoomSessions const& room) {
+            return room.room_id.size() > max_uploaded_key_id_bytes ||
+                   std::ranges::any_of(*room.sessions, [](canonicaljson::ObjectMember const& session) {
+                       return session.key.size() > max_uploaded_key_id_bytes;
+                   });
+        };
+        return std::ranges::any_of(offered, names_too_long) ? std::optional{overlong_backup_id_refusal()}
+                                                            : std::nullopt;
     }
 
-    // ADR-0606, ADR-0931: why a PUT of sessions must be refused, or nothing: it would leave the user holding more than
-    // `max_key_backup_sessions_per_user`, or it adds bytes and would leave them over `max_key_backup_bytes_per_user`.
+    // The rows of the sessions a PUT names, each in canonical form; nullopt when a session has none.
+    [[nodiscard]] auto offered_backup_rows(std::vector<OfferedRoomSessions> const& offered, std::string_view user,
+                                           std::string_view version)
+        -> std::optional<std::vector<database::PersistentKeyBackupSession>>
+    {
+        auto rows = std::vector<database::PersistentKeyBackupSession>{};
+        for (auto const& room : offered)
+        {
+            for (auto const& session : *room.sessions)
+            {
+                auto json = canonicaljson::serialize_canonical(*session.value);
+                if (json.error != canonicaljson::CanonicalJsonError::none)
+                {
+                    return std::nullopt;
+                }
+                rows.push_back(
+                    {std::string{user}, std::string{version}, room.room_id, session.key, std::move(json.output)});
+            }
+        }
+        return rows;
+    }
+
+    // ADR-0606, ADR-0931: why a PUT of `sessions` must be refused, or nothing: it would leave the user holding more
+    // than `max_key_backup_sessions_per_user`, or it adds bytes and would leave them over
+    // `max_key_backup_bytes_per_user`.
     // A request that only replaces held sessions with better ones may take a sixteenth more than that limit: a better
     // copy can be some bytes longer, and a user at the limit must not be left with the worse one. No request passes
     // that second mark, so replacing the same session again and again gains nothing.
     // Counts what the request changes: one already held in this version is replaced (or kept) in place, so
     // re-uploading a backup is never refused. Each offered session costs one index lookup, and nothing has been
-    // written when this answers. A body that does not parse is left for the store step to refuse.
-    [[nodiscard]] auto key_backup_put_cap_refusal(ClientServerRuntime const& rt, auth::KeyApiEndpoint endpoint,
-                                                  std::string_view user, std::string_view version,
-                                                  LocalHttpRequest const& req) -> std::optional<std::string>
+    // written when this answers. No session may be named twice.
+    [[nodiscard]] auto key_backup_put_cap_refusal(ClientServerRuntime const& rt, std::string_view user,
+                                                  std::vector<database::PersistentKeyBackupSession> const& sessions)
+        -> std::optional<std::string>
     {
         auto const& store = rt.homeserver.database.persistent_store;
         auto added = std::size_t{0U};
         auto added_bytes = std::uint64_t{0U};
         auto freed_bytes = std::uint64_t{0U};
-        auto offered = std::set<std::pair<std::string, std::string>>{};
-        auto const count_session = [&](database::PersistentKeyBackupSession const& session) {
-            if (!offered.emplace(session.room_id, session.session_id).second)
-            {
-                return;
-            }
+        for (auto const& session : sessions)
+        {
             auto const* const held = database::find_key_backup_session(store, session.user_id, session.version,
                                                                        session.room_id, session.session_id);
             if (held == nullptr)
@@ -16922,62 +16785,6 @@ namespace
                 added_bytes += database::key_backup_session_bytes(session);
                 freed_bytes += database::key_backup_session_bytes(*held);
             }
-        };
-        auto const count_room = [&](std::string const& room_id, canonicaljson::Object const& sessions) {
-            for (auto const& session : sessions)
-            {
-                auto json = canonicaljson::serialize_canonical(*session.value);
-                if (json.error == canonicaljson::CanonicalJsonError::none)
-                {
-                    count_session({std::string{user}, std::string{version}, room_id, session.key,
-                                   std::move(json.output)});
-                }
-            }
-        };
-        switch (endpoint)
-        {
-        case auth::KeyApiEndpoint::put_room_key_backup: {
-            auto const path = room_key_backup_path_parts(req.target);
-            if (!path.has_value() || !path->session_id.has_value())
-            {
-                return std::nullopt;
-            }
-            count_session({std::string{user}, std::string{version}, path->room_id, *path->session_id, req.body});
-            break;
-        }
-        case auth::KeyApiEndpoint::put_room_key_backup_room: {
-            auto const path = room_key_backup_path_parts(req.target);
-            auto const body = parsed_json_object(req.body);
-            auto const* sessions = body.has_value() ? object_member_as_object(*body, "sessions") : nullptr;
-            if (!path.has_value() || sessions == nullptr)
-            {
-                return std::nullopt;
-            }
-            count_room(path->room_id, *sessions);
-            break;
-        }
-        case auth::KeyApiEndpoint::put_room_key_backup_batch: {
-            auto const body = parsed_json_object(req.body);
-            auto const* rooms = body.has_value() ? object_member_as_object(*body, "rooms") : nullptr;
-            if (rooms == nullptr)
-            {
-                return std::nullopt;
-            }
-            for (auto const& room : *rooms)
-            {
-                auto const* room_object =
-                    room.value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&room.value->storage());
-                auto const* sessions =
-                    room_object == nullptr ? nullptr : object_member_as_object(*room_object, "sessions");
-                if (sessions != nullptr)
-                {
-                    count_room(room.key, *sessions);
-                }
-            }
-            break;
-        }
-        default:
-            return std::nullopt;
         }
         if (added != 0U &&
             database::count_user_key_backup_sessions(store, user) + added > rt.limits.max_key_backup_sessions_per_user)
@@ -16995,6 +16802,90 @@ namespace
         return std::nullopt;
     }
 
+    // Judges the `sessions` of a PUT to the current backup version and stores those that the backup does not hold, or
+    // holds in a worse copy (key_backup_offer_replaces), in one transaction: a failed write stores none.
+    [[nodiscard]] auto store_offered_backup_sessions(
+        ClientServerRuntime& rt, std::string_view user, std::string_view version,
+        std::vector<database::PersistentKeyBackupSession> sessions) -> LocalHttpResponse
+    {
+        auto& store = rt.homeserver.database.persistent_store;
+        // Run-3 C22 (ADR-0673): the limit of every other uploaded key document (16 KiB). A real session is a few
+        // hundred bytes; before this the only bound was the 1 MiB body, so one user could store sessions of that size
+        // up to the session-count cap. The size judged is the stored one.
+        if (std::ranges::any_of(sessions, [](database::PersistentKeyBackupSession const& session) {
+                return session.json.size() > max_uploaded_key_document_bytes;
+            }))
+        {
+            return err(400U, "M_TOO_LARGE",
+                       "a key backup session may be at most " + std::to_string(max_uploaded_key_document_bytes) +
+                           " bytes");
+        }
+        if (auto const refusal = key_backup_put_cap_refusal(rt, user, sessions); refusal.has_value())
+        {
+            // A warning, because the user's newest message keys are not backed up until the operator or the user acts.
+            auto const held = database::user_key_backup_bytes(store, user);
+            log_diagnostic("key_backup.upload_refused",
+                           {
+                               {"user_id",    std::string{user},    false},
+                               {"reason",     *refusal,             false},
+                               {"held_bytes", std::to_string(held), false}
+            },
+                           observability::LogEventSeverity::warning);
+            return err(400U, "M_TOO_LARGE", *refusal);
+        }
+        std::erase_if(sessions, [&store](database::PersistentKeyBackupSession const& session) {
+            return key_backup_session_is_kept(store, session);
+        });
+        if (!database::store_key_backup_sessions(store, std::move(sessions)))
+        {
+            return err(500U, "M_UNKNOWN", "key API persistence failed");
+        }
+        return resp(200U, room_keys_update_response(store, user, version));
+    }
+
+    // PUT under /_matrix/client/v3/room_keys/keys, to the current backup version. `body` is the request's body, read
+    // once for all checks and for the rows: a second reading could be refused for want of memory (ADR-0910), and a
+    // check that saw no session would let any number through.
+    [[nodiscard]] auto handle_put_key_backup_sessions(
+        ClientServerRuntime& rt, auth::KeyApiEndpoint endpoint, std::string_view user, std::string_view version,
+        LocalHttpRequest const& req, std::optional<canonicaljson::Object> const& body) -> LocalHttpResponse
+    {
+        if (endpoint == auth::KeyApiEndpoint::put_room_key_backup)
+        {
+            auto path = room_key_backup_path_parts(req.target);
+            if (!path.has_value() || !path->session_id.has_value())
+            {
+                return err(500U, "M_UNKNOWN", "key API persistence failed");
+            }
+            if (path->room_id.size() > max_uploaded_key_id_bytes ||
+                path->session_id->size() > max_uploaded_key_id_bytes)
+            {
+                auto const refusal = overlong_backup_id_refusal();
+                return err(refusal.status, refusal.errcode, refusal.message);
+            }
+            // The one session is stored as it was sent.
+            auto rows = std::vector<database::PersistentKeyBackupSession>{};
+            rows.push_back({std::string{user}, std::string{version}, std::move(path->room_id),
+                            *std::move(path->session_id), req.body});
+            return store_offered_backup_sessions(rt, user, version, std::move(rows));
+        }
+        auto const offered = body.has_value() ? offered_backup_rooms(endpoint, req, *body) : std::nullopt;
+        if (!offered.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "the body must be a JSON object with the sessions to store");
+        }
+        if (auto const refusal = offered_backup_rooms_refusal(*offered); refusal.has_value())
+        {
+            return err(refusal->status, refusal->errcode, refusal->message);
+        }
+        auto rows = offered_backup_rows(*offered, user, version);
+        if (!rows.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "each session must be a key backup data object");
+        }
+        return store_offered_backup_sessions(rt, user, version, *std::move(rows));
+    }
+
     // PUT and DELETE under /_matrix/client/v3/room_keys/keys: stores or deletes backed-up sessions in the current
     // version.
     [[nodiscard]] auto handle_room_key_backup_session_change(ClientServerRuntime& rt, auth::KeyApiRoute const& route,
@@ -17010,9 +16901,12 @@ namespace
             return resp(404U, matrix_error("M_NOT_FOUND", "no key backup version found"));
         }
         auto const session_ver = *session_ver_opt;
+        auto const is_put_of_many = route.endpoint == auth::KeyApiEndpoint::put_room_key_backup_room ||
+                                    route.endpoint == auth::KeyApiEndpoint::put_room_key_backup_batch;
+        auto const body = is_put_of_many ? parsed_json_object(req.body) : std::nullopt;
         if (route.endpoint == auth::KeyApiEndpoint::put_room_key_backup_batch)
         {
-            if (auto const refusal = room_key_batch_refusal(req.body); refusal.has_value())
+            if (auto const refusal = room_key_batch_refusal(body); refusal.has_value())
             {
                 return err(refusal->status, refusal->errcode, refusal->message);
             }
@@ -17027,37 +16921,9 @@ namespace
         {
             return wrong_room_keys_version_response(rt.homeserver.database.persistent_store, user);
         }
-        if (key_backup_put_session_count(route.endpoint, req) > max_key_backup_sessions_per_upload)
+        if (is_put_of_many || route.endpoint == auth::KeyApiEndpoint::put_room_key_backup)
         {
-            return err(413U, "M_TOO_LARGE",
-                       "one request may upload at most " + std::to_string(max_key_backup_sessions_per_upload) +
-                           " key backup sessions");
-        }
-        if (key_backup_put_has_overlong_id(route.endpoint, req))
-        {
-            return err(400U, "M_INVALID_PARAM",
-                       "a room ID and a session ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
-                           " bytes each");
-        }
-        if (key_backup_put_has_oversized_session(route.endpoint, req))
-        {
-            return err(400U, "M_TOO_LARGE",
-                       "a key backup session may be at most " + std::to_string(max_uploaded_key_document_bytes) +
-                           " bytes");
-        }
-        if (auto const refusal = key_backup_put_cap_refusal(rt, route.endpoint, user, session_ver, req);
-            refusal.has_value())
-        {
-            // A warning, because the user's newest message keys are not backed up until the operator or the user acts.
-            auto const held = database::user_key_backup_bytes(rt.homeserver.database.persistent_store, user);
-            log_diagnostic("key_backup.upload_refused",
-                           {
-                               {"user_id",    std::string{user},    false},
-                               {"reason",     *refusal,             false},
-                               {"held_bytes", std::to_string(held), false}
-            },
-                           observability::LogEventSeverity::warning);
-            return err(400U, "M_TOO_LARGE", *refusal);
+            return handle_put_key_backup_sessions(rt, route.endpoint, user, session_ver, req, body);
         }
         if (!store_key_api_payload(rt, route.endpoint, user, device_id, req, session_ver))
         {
@@ -17120,6 +16986,49 @@ namespace
         return resp(200U, "{}");
     }
 
+    // POST /_matrix/client/v3/keys/signatures/upload. The body is read once: the store step takes the tree that the
+    // checks have judged (ADR-0910).
+    [[nodiscard]] auto handle_upload_signatures(ClientServerRuntime& rt, auth::KeyApiRoute const& route,
+                                                std::string_view user, LocalHttpRequest const& req) -> LocalHttpResponse
+    {
+        auto const body = parsed_json_object(req.body);
+        if (!body.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "the request body must be a JSON object");
+        }
+        if (signature_upload_has_overlong_id(*body))
+        {
+            return err(400U, "M_INVALID_PARAM",
+                       "a user ID and a key ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
+                           " bytes each");
+        }
+        if (signature_upload_has_oversized_key(*body))
+        {
+            return err(400U, "M_TOO_LARGE",
+                       "a signed key may be at most " + std::to_string(max_uploaded_key_document_bytes) + " bytes");
+        }
+        if (signature_upload_exceeds_cap(rt, user, *body))
+        {
+            return err(400U, "M_TOO_LARGE",
+                       "signature upload would exceed the per-user limit of " +
+                           std::to_string(rt.limits.max_key_signatures_per_user));
+        }
+        if (!database::sync_stream_has_write_reserve(rt.homeserver.database.persistent_store) ||
+            !store_key_signature_upload(rt, user, *body))
+        {
+            return err(500U, "M_UNKNOWN", "key API persistence failed");
+        }
+        // Spec §11.11.1: signature upload changes the verified key graph; MUST propagate
+        // device_lists.changed so other devices discover the self-signed state.
+        auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
+        broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
+        if (!recorded)
+        {
+            return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
+        }
+        return resp(200U, key_api_success_body(route.endpoint));
+    }
+
     [[nodiscard]] auto handle_key_api_route(ClientServerRuntime& rt, auth::KeyApiRoute const& route,
                                             std::string_view user, std::string_view device_id,
                                             LocalHttpRequest const& req) -> LocalHttpResponse
@@ -17163,39 +17072,7 @@ namespace
         case auth::KeyApiEndpoint::upload_cross_signing_keys:
             return handle_upload_cross_signing_keys(rt, route, user, device_id, req);
         case auth::KeyApiEndpoint::upload_signatures:
-            if (signature_upload_has_overlong_id(req.body))
-            {
-                return err(400U, "M_INVALID_PARAM",
-                           "a user ID and a key ID may be at most " + std::to_string(max_uploaded_key_id_bytes) +
-                               " bytes each");
-            }
-            if (signature_upload_has_oversized_key(req.body))
-            {
-                return err(400U, "M_TOO_LARGE",
-                           "a signed key may be at most " + std::to_string(max_uploaded_key_document_bytes) + " bytes");
-            }
-            if (signature_upload_exceeds_cap(rt, user, req.body))
-            {
-                return err(400U, "M_TOO_LARGE",
-                           "signature upload would exceed the per-user limit of " +
-                               std::to_string(rt.limits.max_key_signatures_per_user));
-            }
-            if (!database::sync_stream_has_write_reserve(rt.homeserver.database.persistent_store) ||
-                !store_key_api_payload(rt, route.endpoint, user, device_id, req, {}))
-            {
-                return err(500U, "M_UNKNOWN", "key API persistence failed");
-            }
-            // Spec §11.11.1: signature upload changes the verified key graph; MUST propagate
-            // device_lists.changed so other devices discover the self-signed state.
-            {
-                auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
-                broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
-                if (!recorded)
-                {
-                    return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
-                }
-                return resp(200U, key_api_success_body(route.endpoint));
-            }
+            return handle_upload_signatures(rt, route, user, req);
         case auth::KeyApiEndpoint::create_key_backup_version: {
             // ADR-0606: refused before anything is written.
             if (database::count_key_backup_versions(rt.homeserver.database.persistent_store, user) >=
@@ -23382,7 +23259,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 sync_request.filter = stored->json;
             }
             // An inline filter, and one stored before the list cap existed, are refused the same way (ADR-0657).
-            if (auto const problem = sync::filter_list_cap_problem(*sync_request.filter); problem.has_value())
+            auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
+            auto const problem = sync::filter_list_cap_problem(*sync_request.filter);
+            require_no_parse_refusal_since(refusals_before);
+            if (problem.has_value())
             {
                 return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", *problem);
             }
@@ -25242,13 +25122,12 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     // Searches for users by display name or user ID per Matrix spec §user-directory.
     if (req.method == "POST" && request_path == "/_matrix/client/v3/user_directory/search")
     {
-        auto const body = canonicaljson::parse_lossless(req.body);
-        auto const* body_obj = std::get_if<canonicaljson::Object>(&body.value.storage());
-        auto const* search_term = (body_obj != nullptr) ? string_member(*body_obj, "search_term") : nullptr;
+        auto const body = parsed_json_object(req.body);
+        auto const* search_term = body.has_value() ? string_member(*body, "search_term") : nullptr;
         // Spec: "limit — The maximum number of results to return. Defaults to
         // 10." and "limited — Indicates if the result list has been truncated
         // by the limit." A negative limit returns nothing.
-        auto const* limit_value = (body_obj != nullptr) ? object_member(*body_obj, "limit") : nullptr;
+        auto const* limit_value = body.has_value() ? object_member(*body, "limit") : nullptr;
         auto const* limit_int = limit_value != nullptr ? std::get_if<std::int64_t>(&limit_value->storage()) : nullptr;
         // The spec sets no maximum for `limit`; a server one keeps the result list bounded and `limited` says
         // when it cut (ADR-0334).
@@ -25691,6 +25570,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             // TestFilter), and nothing is stored, counted against the user's cap or logged
             // as a stored filter.
             // A list over the 100-entry cap has its own answer, M_INVALID_PARAM (ADR-0657).
+            auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
             if (auto const problem = sync::filter_list_cap_problem(req.body); problem.has_value())
             {
                 return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", *problem);
@@ -25705,6 +25585,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             // The definition is stored in canonical form (the text as sent when it
             // is not parseable JSON) so that identical definitions compare equal.
             auto const filter_json = canonical_json_text(req.body).value_or(req.body);
+            // None of these three tells a body within its limits from one that could not be read now.
+            require_no_parse_refusal_since(refusals_before);
             auto const stored_filters =
                 summarise_stored_filters(rt.homeserver.database.persistent_store, path_user, filter_json);
             if (stored_filters.identical_filter_id.has_value())

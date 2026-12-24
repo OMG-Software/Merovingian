@@ -333,12 +333,17 @@ namespace
 
 } // namespace
 
+auto key_request_exceeds_entry_cap(canonicaljson::Object const& entries) -> bool
+{
+    return key_request_entry_count(entries) > max_key_request_entries;
+}
+
 auto key_request_exceeds_entry_cap(std::string_view request_body, std::string_view section) -> bool
 {
     auto const request = parsed_value(request_body);
     auto const* root = request.has_value() ? std::get_if<canonicaljson::Object>(&request->storage()) : nullptr;
     auto const* entries = root == nullptr ? nullptr : as_object(member_value(*root, section));
-    return entries != nullptr && key_request_entry_count(*entries) > max_key_request_entries;
+    return entries != nullptr && key_request_exceeds_entry_cap(*entries);
 }
 
 auto build_device_keys_query_response(database::PersistentStore const& store, std::string_view request_body,
@@ -369,7 +374,7 @@ auto build_device_keys_query_response(database::PersistentStore const& store, st
         return {};
     }
 
-    if (key_request_entry_count(*requested) > max_key_request_entries)
+    if (key_request_exceeds_entry_cap(*requested))
     {
         log_diagnostic("key_query.rejected", {
                                                  {"reason", "request names too many entries", false}
@@ -741,7 +746,7 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
         return {};
     }
 
-    if (key_request_entry_count(*requested) > max_key_request_entries)
+    if (key_request_exceeds_entry_cap(*requested))
     {
         log_diagnostic("otk_claim.rejected", {
                                                  {"reason", "request names too many entries", false}
