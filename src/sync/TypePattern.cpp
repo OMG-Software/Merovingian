@@ -20,9 +20,13 @@ auto normalised_type_pattern(std::string_view pattern) -> std::string
         {
             continue;
         }
-        if (character != '*' && ++literals > max_event_type_bytes)
+        if (character != '*')
         {
-            return {};
+            ++literals;
+            if (literals > max_event_type_bytes)
+            {
+                return {};
+            }
         }
         result += character;
     }
