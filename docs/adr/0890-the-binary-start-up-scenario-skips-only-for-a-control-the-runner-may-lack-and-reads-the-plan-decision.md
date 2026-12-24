@@ -15,9 +15,10 @@ drop the capability bounding set, and root fails the privilege-drop check. The s
 design. The scenario used to `WARN` and return on any refusal, which Catch2 counts as a pass, so a server that
 honoured the variable again would also pass. How should the scenario tell a runner's limit from a regression?
 
-On Linux the self-check cannot tell them apart. Start-up applies `no_new_privs` and the core dump policy outside the
-plan too, so on a runner without `CAP_SETPCAP` a plan left off changes only the capability bounding check, which
-that runner fails anyway.
+On Linux the self-check does not see every regression. `run_server` applies the whole plan before `start_runtime()`
+applies it again. A plan left off only in `start_runtime()` therefore changes no self-check result, and only the
+decision that `start_runtime()` logs shows it. (Left off in both places, the core dump policy is lost too, and the
+self-check reports that.)
 
 ## Considered Options
 
@@ -31,14 +32,16 @@ Chosen option: the third. The scenario fails unless every `event=start.hardening
 `accepted=true` with no reason (the federation worker's own fixed reason aside) and none gives the reason "left off
 by the test executable". A refusal then becomes a recorded `SKIP`, which `tests/expected_skips.json` must list for
 the job (ADR-0546), only when every control it names is on the scenario's list of runner and build controls
-(compiler and linker hardening, PIE, RELRO, stack protector, `FORTIFY_SOURCE`, privilege drop, filesystem
-restrictions, capability bounding, and seccomp on NetBSD only). A refusal over any other control fails.
+(compiler and linker hardening, PIE, RELRO, stack protector, `FORTIFY_SOURCE`, capability bounding, and seccomp on
+NetBSD only). A refusal over any other control fails. The privilege-drop and filesystem checks are not on the list:
+only root fails them, and the scenario skips for root before it starts the server.
 
 Rules for future changes:
 
 * Do not add a control the server applies to itself (seccomp off NetBSD, `no_new_privs`, the core dump policy,
   pledge/unveil, Capsicum) to that list to make a job green. Fix the server or the runner.
-* Do not drop the decision check because the self-check seems to cover it: it does not, as above.
+* Do not drop the decision check because the self-check seems to cover it: it does not see a plan left off only in
+  `start_runtime()`, as above.
 * The scenario never returns early as a pass: an unmet precondition is a `SKIP`, a broken build a failure.
 
 ### Positive Consequences

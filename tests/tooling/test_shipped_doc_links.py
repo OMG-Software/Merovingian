@@ -52,6 +52,8 @@ CI_JOBS = (
 )
 CI_DOCS_STEP = "python3 scripts/stage_release_docs.py artifacts"
 CI_CONFIG_STEP = "cp config/merovingian.conf.example artifacts/config/"
+# `set +e`, in a group of options (`set +eu`), after others (`set -u +e`), or by name (`set +o errexit`).
+ERREXIT_OFF = re.compile(r"\bset\s(?:[^;&|]*\s)?\+(?:[A-Za-z]*e[A-Za-z]*(?!\S)|o\s+errexit\b)")
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 CODE_SPAN = re.compile(r"(`+).+?\1")
@@ -157,11 +159,14 @@ def docs_staging_problems(job_text: str) -> list[str]:
     (workflow_steps), not from its text: a disabled step, or a stager chained to a command that
     hides its failure, would still name the command (ADR-0885).
 
-    Exactly one step runs the stager, and nothing else mentions it. That step has no `if`, no
-    `continue-on-error` and no `shell` (the default shell stops at the first failed command), does
-    not `set +e`, and runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own. No step
+    The job sets no `defaults` (which can change the shell of every step) and no `continue-on-error`.
+    Its `if` is not judged: a job that does not run ships no artifact. Exactly one step runs the
+    stager, and nothing else mentions it. That step has no `if`, no `continue-on-error` and no
+    `shell` (the default shell stops at the first failed command), does not turn errexit off, and runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own. No step
     copies Markdown itself."""
     problems: list[str] = []
+    for key in re.findall(r"^    (defaults|continue-on-error):", job_text, re.MULTILINE):
+        problems.append(f"the job sets {key}")
     steps = workflow_steps(job_text)
     commands = [(index, line) for index, step in enumerate(steps) for line in str(step.get("run", "")).splitlines()]
     stager = [(index, line) for index, line in commands if "stage_release_docs.py" in line]
@@ -178,7 +183,7 @@ def docs_staging_problems(job_text: str) -> list[str]:
             if key in step:
                 problems.append(f"the stager's step sets {key}: {step[key]}")
         lines = str(step.get("run", "")).splitlines()
-        if any(re.fullmatch(r"set\s+\+\w*e\w*", line) for line in lines):
+        if any(ERREXIT_OFF.search(line) for line in lines):
             problems.append("the stager's step turns off stopping at a failed command")
         if CI_CONFIG_STEP not in lines:
             problems.append("the stager's step does not copy the example config first")
@@ -272,6 +277,8 @@ class ShippedDocLinkTests(unittest.TestCase):
     def test_every_ci_artifact_stages_its_docs_with_the_one_stager(self) -> None:
         # GIVEN the CI workflow.
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
+        # Workflow-level defaults could change the shell of every job's steps.
+        self.assertNotRegex(workflow, r"(?m)^defaults:")
 
         for job in CI_JOBS:
             # WHEN the steps of the job that packs a CI artifact are read.
@@ -282,7 +289,6 @@ class ShippedDocLinkTests(unittest.TestCase):
             with self.subTest(job=job):
                 self.assertIn("-artifacts.tar.gz", text)
                 self.assertEqual(docs_staging_problems(text), [])
-
 
     def test_the_ci_artifact_links_resolve(self) -> None:
         # GIVEN an artifact directory with the example config, as every CI job stages it.
@@ -323,6 +329,9 @@ class DocsStagingStepRuleTests(unittest.TestCase):
         # GIVEN a job whose staging step copies the config and then runs the stager.
         # WHEN its steps are judged. THEN nothing is wrong.
         self.assertEqual(docs_staging_problems(self.job()), [])
+        # AND neither a job condition nor an option that leaves errexit on is a problem.
+        self.assertEqual(docs_staging_problems("    if: ${{ !cancelled() }}\n" + self.job()), [])
+        self.assertEqual(docs_staging_problems(self.job(docs="set +o pipefail\n          " + CI_DOCS_STEP)), [])
 
     def test_a_stager_that_cannot_fail_the_job_is_refused(self) -> None:
         # GIVEN staging steps that are disabled, that may fail without failing the job, or whose
@@ -335,6 +344,11 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             "or true": self.job(docs=CI_DOCS_STEP + " || true"),
             "and chained": self.job(docs="true && " + CI_DOCS_STEP),
             "errors ignored": self.job(docs="set +e\n          " + CI_DOCS_STEP),
+            "errors ignored by name": self.job(docs="set +o errexit\n          " + CI_DOCS_STEP),
+            "errors ignored among options": self.job(docs="set -u +e\n          " + CI_DOCS_STEP),
+            "job shell": "    defaults:\n      run:\n        shell: bash {0}\n" + self.job(),
+            "job shell after the steps": self.job() + "    defaults:\n      run:\n        shell: bash {0}\n",
+            "job continue-on-error": "    continue-on-error: true\n" + self.job(),
             "commented out": self.job(docs="# " + CI_DOCS_STEP),
             "twice": self.job(docs=CI_DOCS_STEP + "\n          " + CI_DOCS_STEP),
         }

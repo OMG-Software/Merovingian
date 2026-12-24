@@ -270,28 +270,21 @@ constexpr auto self_check_line = std::string_view{"Hardening self-check: "};
 
 // The controls a CI runner or a build may lack without a defect in the server:
 // a debug build has no _FORTIFY_SOURCE (and so no compiler hardening), a
-// sanitizer or coverage build can change the ELF properties, a process without
-// CAP_SETPCAP cannot drop the capability bounding set, and root fails the
-// privilege-drop and filesystem checks. NetBSD has no seccomp (ADR-0378). A
-// control the server applies to itself (seccomp, no_new_privs, the core dump
-// policy, pledge/unveil, Capsicum) is not here, so a refusal over one of those
-// fails. This list alone does not catch a plan left off: start-up applies
-// no_new_privs and the core dump policy outside the plan too, so on a runner
-// without CAP_SETPCAP a plan left off changes only the capability bounding
-// check, which is on the list. require_hardening_plan_applied() reads the
-// plan's own decision for that.
+// sanitizer or coverage build can change the ELF properties, and a process
+// without CAP_SETPCAP cannot drop the capability bounding set. NetBSD has no
+// seccomp (ADR-0378). A control the server applies to itself (seccomp,
+// no_new_privs, the core dump policy, pledge/unveil, Capsicum) is not here, so a
+// refusal over one of those fails. Nor are the privilege-drop and filesystem
+// checks: only root fails them, and the scenario skips for root before it
+// starts the server. This list alone does not catch a plan that start_runtime()
+// leaves off: on Linux run_server has already applied the whole plan by then, so
+// no self-check result changes. require_hardening_plan_applied() reads the
+// decision start_runtime() logs for that.
 [[nodiscard]] auto control_may_be_missing_on_this_runner(std::string_view name) -> bool
 {
-    static constexpr auto runner_or_build_controls = std::array<std::string_view, 9>{
-        "compiler hardening",
-        "linker hardening",
-        "PIE",
-        "RELRO",
-        "stack protector",
-        "FORTIFY_SOURCE",
-        "privilege drop",
-        "filesystem restrictions",
-        "capability bounding",
+    static constexpr auto runner_or_build_controls = std::array<std::string_view, 7>{
+        "compiler hardening", "linker hardening",    "PIE", "RELRO", "stack protector",
+        "FORTIFY_SOURCE",     "capability bounding",
     };
 #if defined(__NetBSD__)
     if (name == "seccomp")
