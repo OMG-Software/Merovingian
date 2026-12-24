@@ -42,10 +42,10 @@ Chosen option: "add a status, Exception, with its own list", decided by the owne
 * An exception does not block feature work. Closing one removes its entry, and its number is never reused. A row
   covered by another entry stays Exception; it goes back to Met only when its last exception closes.
 * `tests/tooling/test_casa_requirements.py` checks that the exception list names exactly the Exception rows, and that
-  each entry gives requirement numbers and, in its owner's-agreement cell, an ADR that is a file in `docs/adr/`. A link
-  in that cell must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file, and any other link form is refused
-  rather than parsed. It also refuses any entry it cannot read, in either list, so that a stale entry written as a
-  list item cannot pass unseen.
+  each entry gives requirement numbers and, in its owner's-agreement cell, an ADR that is a regular file in
+  `docs/adr/`, not a symlink. A link in that cell must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file, and
+  any other link form is refused rather than parsed. It also refuses any entry it cannot read, in either list, so
+  that a stale entry written as a list item, or as a table row without its leading pipe, cannot pass unseen.
 * 4.1.1 and 7.1.1 are now Exception: E1 is the loopback admin listener, and E2 is the listed application-service
   hosts.
 

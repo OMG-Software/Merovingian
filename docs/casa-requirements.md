@@ -59,9 +59,9 @@ A change that strengthens a control, or closes a gap, updates the affected rows 
 exactly one well-formed row with a defined status, that each row names at least one repository file as evidence (a
 directory alone is not enough), that the gap list names exactly the requirements whose status is Gap and that each of
 its rows gives requirement numbers, that the exception list names exactly the requirements whose status is Exception
-and that each of its rows gives requirement numbers and, in its owner's-agreement cell, an ADR that is a file in
-`docs/adr/` (a link there must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file; any other link form is
-refused), that neither list holds an entry it cannot read, and that every path named here under one of the project's top-level directories, or
+and that each of its rows gives requirement numbers and, in its owner's-agreement cell, an ADR that is a regular file
+(not a symlink) in `docs/adr/` (a link there must be `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own file; any other
+link form is refused), that neither list holds an entry it cannot read or a table row without its leading pipe, and that every path named here under one of the project's top-level directories, or
 as a file at the root, exists inside the repository (a `..` or symlink that leads out of it is refused). A root-level
 file is recognised by its extension in any case, and its name must match the file's name exactly. A root-level file name
 whose extension is one edit away from a recognised one, such as mkdocs.ymll, is reported as misspelt. A root-level file

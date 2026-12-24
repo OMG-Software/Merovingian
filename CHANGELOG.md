@@ -299,6 +299,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   scratch directory.
 * The CASA shape check now accepts an exception's ADR link only as `[ADR-NNNN](adr/NNNN-name.md)` for that ADR's own
   file, and refuses any other link form, so an entry cannot name one decision and link to another.
+* The CASA shape check now refuses an ADR file that is a symlink, and a gap or exception row without its leading
+  pipe, which it used to skip as prose.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
 

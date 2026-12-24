@@ -114,17 +114,22 @@ def is_list_header(row: list[str], heading: str) -> bool:
     return len(row) > 1 and row[0] == LISTS[heading][1] and row[1] == "CASA"
 
 
+def is_adr_file(path: Path) -> bool:
+    """Return whether path is a regular ADR file: not a directory, and not a symlink that could lead to another ADR."""
+    return path.is_file() and not path.is_symlink()
+
+
 def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> str | None:
     """Read one line of the gap or exception list into listed; return a problem when it cannot be read.
 
     Prose is allowed. A table line must be the header, the separator or a well-formed entry: `| G<n> | numbers |`
     in the gap list, `| E<n> | numbers |` naming an ADR in its owner's-agreement cell in the exception list. Every
-    ADR that cell names must be a regular file in `docs/adr/` under root, so an entry cannot cite a decision that
-    was never recorded or was removed (AGENTS.md: nothing may cite an ADR number that has no file); an ADR cited
-    only in another cell does not count. A link in that cell must be [ADR-NNNN](adr/NNNN-name.md) with the same
-    number and a file that exists, and any other link syntax there is refused rather than parsed, so an entry cannot
-    show one decision and link to another. A list item is refused, because the
-    check would otherwise skip it and a stale entry would pass unseen.
+    ADR that cell names must be a regular file in `docs/adr/` under root, not a symlink, so an entry cannot cite a
+    decision that was never recorded or was removed (AGENTS.md: nothing may cite an ADR number that has no file);
+    an ADR cited only in another cell does not count. A link in that cell must be [ADR-NNNN](adr/NNNN-name.md) with
+    the same number and a regular file, and any other link syntax there is refused rather than parsed, so an entry
+    cannot show one decision and link to another. A list item, and a table row without its leading pipe, are
+    refused, because the check would otherwise skip them and a stale entry would pass unseen.
     """
     letter, _, needs_adr = LISTS[heading]
     stripped = line.strip()
@@ -133,6 +138,10 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
     if LIST_ITEM.match(stripped):
         return f"the {LIST_NAMES[heading]} has an entry that is not a table row: {stripped[:60]!r}"
     if not stripped.startswith("|"):
+        # Markdown renders a row without its outer pipes as part of the table, so it must not pass as prose. A pipe
+        # inside inline code is prose.
+        if "|" in re.sub(r"`[^`]*`", "", stripped):
+            return f"the {LIST_NAMES[heading]} has a table row without its leading pipe: {stripped[:60]!r}"
         return None
     if TABLE_SEPARATOR.match(stripped):
         return None
@@ -153,16 +162,16 @@ def list_line_problem(line: str, heading: str, listed: set[str], root: Path) -> 
         if not numbers:
             return f"{entry} names no ADR for the owner's agreement"
         for number in numbers:
-            # is_file follows a symlink, so a directory or a dangling link with an ADR's name does not count.
+            # A directory, a dangling link or a link to another file with an ADR's name does not count.
             candidates = (root / "docs" / "adr").glob(f"{number.removeprefix('ADR-')}-*.md")
-            if not any(candidate.is_file() for candidate in candidates):
+            if not any(is_adr_file(candidate) for candidate in candidates):
                 return f"{entry} names {number}, which has no file in docs/adr/"
         if OTHER_LINK_SYNTAX.search(ADR_LINK.sub("", agreement)):
             return f"{entry} has a link that is not [ADR-NNNN](adr/NNNN-name.md) with that ADR's own number"
         for number, name in ADR_LINK.findall(agreement):
             # The destination is relative to docs/, where the CASA document is.
-            if not (root / "docs" / "adr" / name).is_file():
-                return f"{entry} links ADR-{number} to 'adr/{name}', which has no file"
+            if not is_adr_file(root / "docs" / "adr" / name):
+                return f"{entry} links ADR-{number} to 'adr/{name}', which is not a regular file in docs/adr/"
     listed.update(named)
     return None
 
@@ -495,8 +504,8 @@ class CasaShapeCheckTests(unittest.TestCase):
                 self.assertIn("exception E1 names ADR-9999, which has no file in docs/adr/", problems)
 
     def test_an_exception_whose_adr_is_a_directory_or_a_dangling_link_is_reported(self) -> None:
-        # GIVEN a repository whose docs/adr/ holds ADR-0887 as a file, ADR-9998 as a directory and ADR-9997 as a
-        # symlink to nothing, and an E1 entry that names one of the last two.
+        # GIVEN a repository whose docs/adr/ holds ADR-0887 as a file, ADR-9998 as a directory, ADR-9997 as a
+        # symlink to nothing and ADR-9996 as a symlink to ADR-0887, and an E1 entry that names one of the last three.
         root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, root)
         adr = root / "docs" / "adr"
@@ -504,7 +513,8 @@ class CasaShapeCheckTests(unittest.TestCase):
         (adr / "0887-recorded.md").write_text("# Recorded\n", encoding="utf-8")
         (adr / "9998-a-directory.md").mkdir()
         (adr / "9997-a-dangling-link.md").symlink_to(root / "missing.md")
-        for number in ("ADR-9998", "ADR-9997"):
+        (adr / "9996-a-link-to-another-adr.md").symlink_to("0887-recorded.md")
+        for number in ("ADR-9998", "ADR-9997", "ADR-9996"):
             with self.subTest(number=number):
                 text = sample(full_rows({"4.1.1": "Exception"}), [],
                               [f"| E1 | 4.1.1 | the case | {number} | the risk |"])
@@ -563,7 +573,28 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(text, REPO_ROOT)
 
         # THEN the entry is reported: the link must lead to a recorded decision.
-        self.assertIn("exception E1 links ADR-0887 to 'adr/0887-no-such-file.md', which has no file", problems)
+        self.assertIn("exception E1 links ADR-0887 to 'adr/0887-no-such-file.md', which is not a regular file in "
+                      "docs/adr/", problems)
+
+    def test_an_exception_whose_strict_adr_link_is_a_symlink_to_another_adr_is_reported(self) -> None:
+        # GIVEN a repository whose docs/adr/ holds ADR-0887 and ADR-0881 as files and 0887-linked-decision.md as a
+        # symlink to ADR-0881, and an E1 entry whose strict link leads to that symlink.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, root)
+        adr = root / "docs" / "adr"
+        adr.mkdir(parents=True)
+        (adr / "0887-recorded.md").write_text("# Recorded\n", encoding="utf-8")
+        (adr / "0881-other-decision.md").write_text("# Other\n", encoding="utf-8")
+        (adr / "0887-linked-decision.md").symlink_to("0881-other-decision.md")
+        text = sample(full_rows({"4.1.1": "Exception"}), [],
+                      ["| E1 | 4.1.1 | the case | [ADR-0887](adr/0887-linked-decision.md) | the risk |"])
+
+        # WHEN its shape is checked against that repository.
+        problems = document_problems(text, root)
+
+        # THEN the entry is reported: the link would lead to another decision.
+        self.assertIn("exception E1 links ADR-0887 to 'adr/0887-linked-decision.md', which is not a regular file in "
+                      "docs/adr/", problems)
 
     def test_an_exception_whose_adr_link_points_at_that_adr_passes(self) -> None:
         # GIVEN E1 entries whose ADR-0887 link is in the strict form and leads to ADR-0887's file, with and without
@@ -578,7 +609,7 @@ class CasaShapeCheckTests(unittest.TestCase):
                 problems = document_problems(text, REPO_ROOT)
 
                 # THEN nothing about the entry's ADR is reported.
-                self.assertFalse(any("ADR-" in problem for problem in problems), problems)
+                self.assertEqual(problems, [])
 
     def test_an_exception_that_names_a_recorded_adr_passes(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 whose E1 entry names ADR-0887, which has a file.
@@ -588,7 +619,37 @@ class CasaShapeCheckTests(unittest.TestCase):
         problems = document_problems(text, REPO_ROOT)
 
         # THEN nothing about the entry's ADR is reported.
-        self.assertFalse(any("ADR-" in problem for problem in problems), problems)
+        self.assertEqual(problems, [])
+
+    def test_a_list_row_without_its_leading_pipe_is_reported(self) -> None:
+        # GIVEN an exception list with a valid E1 entry and an E2 entry for a Met requirement, naming an ADR with no
+        # file, written without its leading pipe; and a gap list with an entry written the same way.
+        cases = (
+            (sample(full_rows({"4.1.1": "Exception"}), [],
+                    ["| E1 | 4.1.1 | the case | ADR-0887 | the risk |", "E2 | 7.1.1 | case | ADR-9999 | risk"]),
+             "the exception list has a table row without its leading pipe: 'E2 | 7.1.1 | case | ADR-9999 | risk'"),
+            (sample(full_rows(), ["G1 | 1.1.1 | what is missing | the plan |"]),
+             "the gap list has a table row without its leading pipe: 'G1 | 1.1.1 | what is missing | the plan |'"),
+        )
+        for text, expected in cases:
+            with self.subTest(expected=expected):
+                # WHEN its shape is checked.
+                problems = document_problems(text, REPO_ROOT)
+
+                # THEN the row is reported rather than read as prose, so a stale entry cannot pass unseen.
+                self.assertIn(expected, problems)
+
+    def test_prose_with_a_pipe_in_inline_code_in_a_list_passes(self) -> None:
+        # GIVEN an exception list whose prose holds a pipe only inside inline code, above a valid E1 entry.
+        text = sample(full_rows({"4.1.1": "Exception"}), [],
+                      ["Cells are split on `|` when this list is read.", "",
+                       "| E1 | 4.1.1 | the case | ADR-0887 | the risk |"])
+
+        # WHEN its shape is checked.
+        problems = document_problems(text, REPO_ROOT)
+
+        # THEN nothing is reported.
+        self.assertEqual(problems, [])
 
     def test_a_list_entry_that_starts_like_the_header_is_reported(self) -> None:
         # GIVEN an Exception row for CASA 4.1.1 listed as E1, a Met 7.1.1, and a stale entry for 7.1.1 whose first
