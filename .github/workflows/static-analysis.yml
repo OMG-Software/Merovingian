@@ -18,8 +18,9 @@ concurrency:
 jobs:
   clang-tidy:
     runs-on: ubuntu-latest
-    # Bounds the whole step: each file has its own timeout below.
-    timeout-minutes: 60
+    # Bounds the whole job: each file has its own timeout below. A change to several hundred files took 54 minutes on
+    # one runner, and more than an hour on a slower one.
+    timeout-minutes: 90
     env:
       CC: clang
       CXX: clang++
