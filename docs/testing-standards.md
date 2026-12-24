@@ -416,6 +416,10 @@ would pass with the test silently not run. Each CI job that runs Catch2 therefor
   change locally, run a binary with `MEROVINGIAN_CATCH_REPORT_DIR=/some/dir` and then
   `python3 scripts/check_expected_skips.py --job ubuntu --reports /some/dir`.
 
+Skip only what the host cannot do. Drop a privilege in a forked child, or test the property another way, before
+adding a skip. Ask the kernel, not the code under test, whether the host lacks a facility, and accept only the errors
+that say so; otherwise a defect in the code reads as a missing facility and skips.
+
 To add an expected skip: add an entry to the group whose runners skip it (or a new group, then name it under
 each job that needs it), with a one-line reason; add `message` when only one reason is acceptable. To add a job,
 add it under `jobs` and pass its name to the build script in the workflow. `tests/tooling/test_expected_skips.py`

@@ -47,6 +47,11 @@
 #include <utility>
 #include <vector>
 
+#if defined(__linux__)
+#include <linux/capability.h>
+#include <sys/syscall.h>
+#endif
+
 namespace
 {
 
@@ -943,6 +948,24 @@ SCENARIO("Derived keys and their copies occupy locked allocations", "[crypto][cr
 }
 
 #if defined(__linux__)
+namespace
+{
+// A process with CAP_IPC_LOCK, as root has, locks memory past RLIMIT_MEMLOCK. Raw calls: libcap is not a dependency.
+[[nodiscard]] auto drop_locked_memory_capability() noexcept -> bool
+{
+    auto header = __user_cap_header_struct{};
+    header.version = _LINUX_CAPABILITY_VERSION_3;
+    auto data = std::array<__user_cap_data_struct, _LINUX_CAPABILITY_U32S_3>{};
+    if (::syscall(SYS_capget, &header, data.data()) != 0)
+    {
+        return false;
+    }
+    static_assert(CAP_IPC_LOCK < 32, "the capability is in the first of the two words");
+    data[0].effective &= ~(1U << CAP_IPC_LOCK);
+    return ::syscall(SYS_capset, &header, data.data()) == 0;
+}
+} // namespace
+
 SCENARIO("Signing box cache fails closed when its key copy cannot be locked", "[crypto][cry4-cache]")
 {
     if (!mlock_intercepted_by.empty())
@@ -963,6 +986,10 @@ SCENARIO("Signing box cache fails closed when its key copy cannot be locked", "[
                 if (::setrlimit(RLIMIT_MEMLOCK, &limit) != 0)
                 {
                     ::_exit(20);
+                }
+                if (!drop_locked_memory_capability())
+                {
+                    ::_exit(23);
                 }
                 try
                 {
