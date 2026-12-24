@@ -4440,12 +4440,14 @@ auto finish_background_workers(merovingian::homeserver::HomeserverRuntime& runti
 // Bytes the C library has handed out and not had back, where it can say; 0 elsewhere.
 [[nodiscard]] auto allocated_bytes() -> std::int64_t
 {
-#if defined(__GLIBC__) && __GLIBC_PREREQ(2, 33)
+    // Two conditions, not one: without glibc, __GLIBC_PREREQ is no macro and cannot stand in the same line.
+#if defined(__GLIBC__)
+#if __GLIBC_PREREQ(2, 33)
     auto const info = ::mallinfo2();
     return static_cast<std::int64_t>(info.uordblks + info.hblkhd);
-#else
-    return 0;
 #endif
+#endif
+    return 0;
 }
 
 } // namespace
