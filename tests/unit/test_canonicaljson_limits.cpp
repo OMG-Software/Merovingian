@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/WithoutAllocationFill.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/ParseResult.hpp"
@@ -29,6 +30,7 @@
 
 #if defined(__GLIBC__)
 #include <malloc.h>
+#include <sys/prctl.h>
 #endif
 
 // Resident memory says nothing about the allocator under a sanitizer, which keeps freed memory on purpose.
@@ -142,30 +144,35 @@ auto give_back_free_memory_of_earlier_tests() -> void
     return 0U;
 }
 
-auto reset_peak_resident_bytes() -> void
+// False when the kernel does not let this process do it: the peak is then the one of an earlier test.
+[[nodiscard]] auto reset_peak_resident_bytes() -> bool
 {
-    std::ofstream{"/proc/self/clear_refs"} << "5";
+    auto clear_refs = std::ofstream{"/proc/self/clear_refs"};
+    clear_refs << "5" << std::flush;
+    return clear_refs.good();
 }
 
-// `meson test` sets MALLOC_PERTURB_, with which glibc writes to every byte it hands out. The room that yyjson reserves
-// and never uses then counts as resident, as it does not in the server. Off while this lives, and only for the
-// measurement: the fill finds reads of uninitialised memory in the other tests.
-class WithoutAllocationFill final
+// A test of the runtime hardening makes the whole test process undumpable, and /proc/self/clear_refs then belongs to
+// root. Dumpable while this lives.
+class DumpableProcess final
 {
 public:
-    WithoutAllocationFill()
+    DumpableProcess()
+        : m_before{::prctl(PR_GET_DUMPABLE, 0, 0, 0, 0)}
     {
-        std::ignore = mallopt(M_PERTURB, 0);
+        std::ignore = ::prctl(PR_SET_DUMPABLE, 1, 0, 0, 0);
     }
 
-    WithoutAllocationFill(WithoutAllocationFill const&) = delete;
-    auto operator=(WithoutAllocationFill const&) -> WithoutAllocationFill& = delete;
+    DumpableProcess(DumpableProcess const&) = delete;
+    auto operator=(DumpableProcess const&) -> DumpableProcess& = delete;
 
-    ~WithoutAllocationFill() noexcept
+    ~DumpableProcess() noexcept
     {
-        auto const* const configured = std::getenv("MALLOC_PERTURB_");
-        std::ignore = mallopt(M_PERTURB, configured == nullptr ? 0 : std::atoi(configured));
+        std::ignore = ::prctl(PR_SET_DUMPABLE, m_before, 0, 0, 0);
     }
+
+private:
+    int m_before;
 };
 #endif
 } // namespace
@@ -649,10 +656,12 @@ SCENARIO("No document takes more memory at its peak than it is charged", "[canon
             auto error = merovingian::canonicaljson::ParseError::too_many_values;
             auto before = std::size_t{0U};
             auto peak = std::size_t{0U};
-            auto const without_fill = WithoutAllocationFill{};
+            auto reset = false;
+            auto const without_fill = merovingian::tests::WithoutAllocationFill{};
+            auto const dumpable = DumpableProcess{};
             auto worker = std::thread{[&] {
                 give_back_free_memory_of_earlier_tests();
-                reset_peak_resident_bytes();
+                reset = reset_peak_resident_bytes();
                 before = resident_bytes();
                 auto const parsed = merovingian::canonicaljson::parse_lossless(input);
                 peak = peak_resident_bytes();
@@ -663,6 +672,7 @@ SCENARIO("No document takes more memory at its peak than it is charged", "[canon
             THEN("the peak, the text included, is within the charge")
             {
                 REQUIRE(error == merovingian::canonicaljson::ParseError::none);
+                REQUIRE(reset);
                 REQUIRE(peak > before);
                 REQUIRE(peak - before + input.size() <=
                         merovingian::canonicaljson::parse_cost_bytes(input.size(), values));

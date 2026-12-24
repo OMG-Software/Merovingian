@@ -774,8 +774,26 @@ SCENARIO("The origins of retained PDUs take turns, the one that waited longest f
 
         WHEN("the retry job runs twice")
         {
+            // Whoever has used the least time goes first (ADR-0896). On a loaded machine one answer can take longer than
+            // the others, so each pass starts when nothing used is left and only the waiting counts.
+            auto const nothing_used = [&origin_of] {
+                auto const now = std::chrono::steady_clock::now();
+                return std::ranges::all_of(origin_of, [now](auto const& entry) {
+                    return homeserver::PduRecoveryLedger::process().view(entry.second, now).used.count() == 0;
+                });
+            };
+            auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{120};
+            auto const wait_until_nothing_is_used = [&nothing_used, give_up] {
+                while (!nothing_used() && std::chrono::steady_clock::now() < give_up)
+                {
+                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                }
+                REQUIRE(nothing_used());
+            };
+            wait_until_nothing_is_used();
             fixture.retry();
             auto const after_one = origins_asked();
+            wait_until_nothing_is_used();
             fixture.retry();
             auto const after_two = origins_asked();
 

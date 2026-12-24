@@ -62,6 +62,7 @@
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -131,17 +132,24 @@ constexpr auto peer_key_id = "ed25519:peer";
     return canonicaljson::Value{std::move(result)};
 }
 
+// The peers call this and serialized() on threads of their own, where Catch2 allows no assertion.
 [[nodiscard]] auto parsed(std::string const& json) -> canonicaljson::Object
 {
     auto const value = canonicaljson::parse_lossless(json);
-    REQUIRE(value.error == canonicaljson::ParseError::none);
+    if (value.error != canonicaljson::ParseError::none)
+    {
+        throw std::runtime_error{"not a JSON document: " + json};
+    }
     return std::get<canonicaljson::Object>(value.value.storage());
 }
 
 [[nodiscard]] auto serialized(canonicaljson::Object value) -> std::string
 {
     auto result = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(value)});
-    REQUIRE(result.error == canonicaljson::CanonicalJsonError::none);
+    if (result.error != canonicaljson::CanonicalJsonError::none)
+    {
+        throw std::runtime_error{"a JSON object that cannot be written"};
+    }
     return result.output;
 }
 
@@ -859,6 +867,9 @@ private:
         INFO(m_server->reason);
         REQUIRE(m_server->started);
         homeserver::wire_federation_callbacks(runtime());
+        // Nothing here waits for a delivery to the peers. Their names are addresses that no network routes, so where
+        // such packets are dropped and not refused, each test would wait for an attempt to time out at its end.
+        runtime().dispatch_worker.reset();
         for (auto const& [server, port] : {
                  std::pair{honest,  m_honest_peer->port() },
                  std::pair{hostile, m_hostile_peer->port()}

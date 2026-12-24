@@ -7,6 +7,7 @@
 
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
+#include "../support/WithoutAllocationFill.hpp"
 #include "FederationSigningTestSupport.hpp"
 #include "merovingian/database/PersistentFederationDestination.hpp"
 #include "merovingian/database/PersistentFederationTransaction.hpp"
@@ -709,6 +710,7 @@ SCENARIO("What a withdrawal costs does not grow with the invites of its server",
 
     GIVEN("servers with 32 and with 256 large invites, and as many withdrawals of others as they may have queued")
     {
+        auto const without_fill = tests::WithoutAllocationFill{};
         auto refused = std::map<std::size_t, double>{
             {32U,  1e9},
             {256U, 1e9}

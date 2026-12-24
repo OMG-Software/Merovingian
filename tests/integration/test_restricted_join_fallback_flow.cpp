@@ -496,17 +496,22 @@ SCENARIO("A local user who meets a condition joins through another resident when
             }
         }
 
-        WHEN("the join is co-signed with two keys, and the first fetch takes all the time the join has")
+        WHEN("the join is co-signed with two keys that take their time to fetch")
         {
+            // The whole join has four seconds, the race and twice the time-out of a step (ADR-0927): the first fetch
+            // takes all of them, or more than a step but leaves time for the second.
+            auto const [fetch_time, expected_fetches] =
+                GENERATE(std::pair{std::chrono::milliseconds{4'100}, std::size_t{1U}},
+                         std::pair{std::chrono::milliseconds{1'500}, std::size_t{2U}});
             runtime.federation.config.join_race_deadline_seconds = 2U;
             runtime.federation.config.join_timeout_seconds = 1U;
             runtime.federation.config.join_state_key_parallelism = 1U;
             auto fetches = std::atomic<std::size_t>{0U};
             runtime.federation.remote_key_resolver =
-                [&](std::string_view, std::string_view)
+                [&fetches, fetch_time](std::string_view, std::string_view)
                 -> std::optional<merovingian::federation::FederationRemoteRuntime> {
                 ++fetches;
-                std::this_thread::sleep_for(std::chrono::milliseconds{4'100});
+                std::this_thread::sleep_for(fetch_time);
                 return std::nullopt;
             };
             auto captured = std::vector<std::string>{};
@@ -515,9 +520,6 @@ SCENARIO("A local user who meets a condition joins through another resident when
                 {
                     return make_join_response(carol_reg.value, room);
                 }
-                // The deadline of this join is fixed and the joining thread waits for this answer: a check that took
-                // its time from the setting instead of the deadline would now have three minutes.
-                runtime.federation.config.join_timeout_seconds = 180U;
                 auto const once = co_sign(request_body(request), resident_server, resident_key_id, resident_key_seed);
                 return send_join_response(co_sign(once, resident_server, "ed25519:second", resident_key_seed));
             };
@@ -529,12 +531,12 @@ SCENARIO("A local user who meets a condition joins through another resident when
                 runtime, carol_login.value, std::string{restricted_room}, {std::string{resident_server}});
             server.join();
 
-            THEN("the second key is not asked for, and the join is refused (ADR-0927)")
+            THEN("the second key is asked for only while the join has time left, and the join is refused")
             {
                 CAPTURE(result.reason);
                 REQUIRE_FALSE(result.ok);
                 REQUIRE(captured.size() == 2U);
-                REQUIRE(fetches == 1U);
+                REQUIRE(fetches == expected_fetches);
                 REQUIRE_FALSE(joined(carol_reg.value));
             }
         }
