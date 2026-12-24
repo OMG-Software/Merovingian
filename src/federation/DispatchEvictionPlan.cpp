@@ -18,8 +18,7 @@ auto tried_in_vain(DispatchQueueEntry const& entry, DispatchDestinationRecord co
 
 DispatchEvictionPlan::DispatchEvictionPlan(
     std::deque<DispatchQueueEntry> const& queue,
-    std::unordered_map<std::string, DispatchDestinationRecord> const& destinations,
-    std::map<std::string, bool, std::less<>> const& in_flight)
+    std::unordered_map<std::string, DispatchDestinationRecord> const& destinations)
     : queue_{queue}
     , holder_at_(queue.size(), nullptr)
     , taken_(queue.size(), false)
@@ -44,11 +43,11 @@ DispatchEvictionPlan::DispatchEvictionPlan(
             holder.domain->tried_in_vain.push_back(position);
         }
     }
-    for (auto const& destination : std::views::keys(in_flight))
+    for (auto const& [destination, record] : destinations)
     {
-        if (auto const record = destinations.find(destination); record != destinations.end())
+        if (record.limited_slots() > 0U)
         {
-            std::ignore = holder_of(record->first, record->second);
+            std::ignore = holder_of(destination, record);
         }
     }
     for (auto& holder : std::views::values(holders_))
@@ -68,7 +67,26 @@ DispatchEvictionPlan::DispatchEvictionPlan(
     }
 }
 
-auto DispatchEvictionPlan::holder_of(std::string const& destination, DispatchDestinationRecord const& record) -> Holder&
+auto DispatchEvictionPlan::count_admitted(DispatchQueueEntry const& entry, DispatchDestinationRecord const& record)
+    -> void
+{
+    if (entry.send && record.proven())
+    {
+        return;
+    }
+    auto const answered = std::size_t{record.answered() ? 1U : 0U};
+    auto const slots = entry.slots;
+    // The record's own name, because the plan keeps a view of it.
+    auto& holder = holder_of(record.state.server_name, record);
+    holder.slots = record.limited_slots();
+    auto& share = holder.domain->unproven[answered];
+    share.slots += slots;
+    unproven_slots_[answered] += slots;
+    share.holders.emplace(rank_of(holder), &holder);
+    unproven_domains_[answered].emplace(rank_of(share), holder.domain);
+}
+
+auto DispatchEvictionPlan::holder_of(std::string_view destination, DispatchDestinationRecord const& record) -> Holder&
 {
     auto const [found, added] = holders_.try_emplace(destination);
     auto& holder = found->second;
@@ -209,7 +227,7 @@ auto DispatchEvictionPlan::take_unproven_surplus(std::size_t newcomer_slots) -> 
     return take_unproven_of(unproven_slots_[1U] > unproven_slots_[0U], newcomer_slots + 1U);
 }
 
-auto DispatchEvictionPlan::take_unproven(std::string_view domain) -> std::optional<std::size_t>
+auto DispatchEvictionPlan::take_unproven(std::string_view domain, bool for_answered) -> std::optional<std::size_t>
 {
     auto const found = domains_.find(domain);
     if (found == domains_.end())
@@ -217,6 +235,10 @@ auto DispatchEvictionPlan::take_unproven(std::string_view domain) -> std::option
         return std::nullopt;
     }
     auto& shares = found->second.unproven;
+    if (!for_answered)
+    {
+        return take_from(shares[0U]);
+    }
     auto const larger = std::size_t{shares[1U].slots > shares[0U].slots ? 1U : 0U};
     auto const position = take_from(shares[larger]);
     return position.has_value() ? position : take_from(shares[1U - larger]);

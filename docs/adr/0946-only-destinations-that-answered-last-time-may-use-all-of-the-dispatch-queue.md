@@ -131,14 +131,18 @@ from `enqueue` to delivery, "before" is the first version of this decision, with
   Until the first delivery nothing tells a server never contacted from the attacker's names, so its place is a draw.
   After it a server waits about 40 s at most, or 147 s when the names answer now and then, but in one run 319 s. Without
   ADR-0948 it was refused 41 to 51 times and got its first delivery after 5.5 to 6 h.
+
+  Measured before ADR-0948 got its rule that a name that never answered takes only from names that never answered. So
+  the rows "never contacted" hold for an attacker's names that never answered either; against names that answered once
+  and then fail, such a server is refused while they hold all the domain has.
 * Ordinary load: the slowest 0.1 % of the deliveries, in the minutes after many servers die at once, wait up to about a
   quarter longer than with shares only. There are two causes. A class that has waited 60 s goes first, so the retries of
   the failing servers take a thread from those that answer. And in a class that has waited 60 s every second turn goes
   to the most recent, so some of the oldest wait one turn more. Both are what ends the starvation, so this is accepted.
 * Owners of names under a suffix that is not in the table, such as `com.es`, share one part with each other.
 * The first transaction to a server never contacted before can be refused, pushed out, or dropped once it has failed,
-  while others use up the share. The server recovers missed events as in ADR-0177; a to-device message is retried by its
-  client.
+  while others use up the share. The server recovers missed events as in ADR-0177. A to-device message has no such way
+  back: its client tries again when it is refused, but one that was accepted and then removed is lost silently.
 * With fewer than 4 delivery threads there is no kept thread, and a turn can take one stalled attempt longer.
 * Choosing the next transaction reads the whole queue each time, under the worker's mutex.
 

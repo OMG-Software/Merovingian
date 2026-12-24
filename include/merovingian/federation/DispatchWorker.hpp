@@ -234,9 +234,10 @@ private:
     auto unpark_locked(DispatchQueueEntry const& entry) -> void;
     auto find_oldest_parked_sends_locked() -> void;
     // Why the bounds of the queue refuse a new transaction, empty when they do not. The one admission rule, for
-    // enqueue, replay and promotion.
-    [[nodiscard]] auto admission_refusal_locked(DispatchQueueEntry const& entry,
-                                                std::uint64_t now) const -> std::string_view;
+    // enqueue, replay and promotion. `given_in_domain` slots of its domain were given up for it: with enough of them
+    // the domain does not grow, so its bounds do not refuse.
+    [[nodiscard]] auto admission_refusal_locked(DispatchQueueEntry const& entry, std::uint64_t now,
+                                                std::size_t given_in_domain = 0U) const -> std::string_view;
     // Makes room for a newcomer the bounds refuse, if its destination holds no slot: `plan` chooses which transactions
     // give up their slots, one at a time until the newcomer fits, and none more. They stay in the queue until
     // evict_locked. Answers the refusal that is left, empty when it fits. `plan` is made when it is first needed.

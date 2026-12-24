@@ -9,9 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
-#include <functional>
 #include <limits>
-#include <map>
 #include <optional>
 #include <queue>
 #include <string>
@@ -35,24 +33,31 @@ namespace merovingian::federation
 // destinations of a domain. Of holders of the same size the one that answered longest ago gives first, and of domains
 // of the same size the one whose transaction has been queued longest.
 //
+// Anybody can invent names under a server's domain, so within a domain a name that never answered is given only what is
+// held for others that never did.
+//
 // It answers positions in the queue and keeps references into it and into the records: both must outlive it, and the
 // queue must not change. Used under the worker's mutex.
 class DispatchEvictionPlan final
 {
 public:
-    // `in_flight` has the destinations with an attempt running, whose slots count although they are not in the queue.
+    // The slots of what is not in the queue, in flight or admitted from the batch before, count although nothing can
+    // be taken for them.
     DispatchEvictionPlan(std::deque<DispatchQueueEntry> const& queue,
-                         std::unordered_map<std::string, DispatchDestinationRecord> const& destinations,
-                         std::map<std::string, bool, std::less<>> const& in_flight);
+                         std::unordered_map<std::string, DispatchDestinationRecord> const& destinations);
+
+    // Counts a transaction admitted since the plan was made, for which `record` has the slots already.
+    auto count_admitted(DispatchQueueEntry const& entry, DispatchDestinationRecord const& record) -> void;
 
     // The newest transaction to a name that never answered and has had its try; anywhere, or in one domain.
     [[nodiscard]] auto take_tried_in_vain() -> std::optional<std::size_t>;
     [[nodiscard]] auto take_tried_in_vain(std::string_view domain) -> std::optional<std::size_t>;
-    // A transaction that counts against the share of the destinations that are not proven; anywhere, or in one domain.
+    // A transaction that counts against the share of the destinations that are not proven.
     [[nodiscard]] auto take_unproven() -> std::optional<std::size_t>;
     // The same, but only from a domain that holds more than `newcomer_slots`: for a domain that has none.
     [[nodiscard]] auto take_unproven_surplus(std::size_t newcomer_slots) -> std::optional<std::size_t>;
-    [[nodiscard]] auto take_unproven(std::string_view domain) -> std::optional<std::size_t>;
+    // The same in one domain, for a destination there that has answered before or never has.
+    [[nodiscard]] auto take_unproven(std::string_view domain, bool for_answered) -> std::optional<std::size_t>;
 
     // Leaves transactions taken before in the queue after all. The plan may not offer them again.
     auto keep(std::vector<std::size_t> const& positions) -> void;
@@ -80,8 +85,9 @@ private:
         std::vector<std::size_t> positions{};
     };
 
-    // The holders of one group in one domain. The ranks in the queue can be out of date. They fall, except that `keep`
-    // raises them, after which the holder only gives later than it would.
+    // The holders of one group in one domain. The ranks in the queue can be out of date. They fall, except that
+    // `count_admitted` raises them, which adds the new one, and `keep`, after which the holder only gives later than it
+    // would.
     struct Share final
     {
         std::size_t slots{0U};
@@ -99,7 +105,8 @@ private:
 
     [[nodiscard]] static auto rank_of(Holder const& holder) -> HolderRank;
     [[nodiscard]] static auto rank_of(Share const& share) -> DomainRank;
-    [[nodiscard]] auto holder_of(std::string const& destination, DispatchDestinationRecord const& record) -> Holder&;
+    // Its slots are what the record has when it is made.
+    [[nodiscard]] auto holder_of(std::string_view destination, DispatchDestinationRecord const& record) -> Holder&;
     [[nodiscard]] auto take_newest(std::vector<std::size_t>& positions) -> std::optional<std::size_t>;
     [[nodiscard]] auto take_from(Share& share) -> std::optional<std::size_t>;
     [[nodiscard]] auto take_unproven_of(bool answered, std::size_t least_held) -> std::optional<std::size_t>;

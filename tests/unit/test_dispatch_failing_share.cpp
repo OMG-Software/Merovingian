@@ -1174,15 +1174,191 @@ SCENARIO("What was accepted for a server that answers is not given to another",
             REQUIRE(worker.enqueue(transaction_for("live" + std::to_string(index) + ".example", 0U)));
         }
 
-        WHEN("a third server that answers gets a transaction, for which the three would not be enough room")
+        WHEN("a third server that answers gets a transaction of four slots, for which the three are not enough room")
         {
-            auto const third = worker.enqueue(transaction_for("third.shared.example", 0U));
+            auto large = transaction_for("third.shared.example", 0U);
+            large.body = R"({"pad":")" + std::string(3U * federation::dispatch_slot_body_bytes, 'x') + R"("})";
+            auto const third = worker.enqueue(std::move(large));
 
             THEN("it is refused, and the three keep their places")
             {
                 REQUIRE_FALSE(third);
                 REQUIRE(worker.summary().dropped == 0U);
                 REQUIRE(worker.summary().pending == 51U);
+            }
+        }
+
+        WHEN("the third server gets a transaction of one slot")
+        {
+            auto const third = worker.enqueue(transaction_for("third.shared.example", 0U));
+
+            THEN("it gets the place of one of the three, and the domain holds as much as before")
+            {
+                REQUIRE(third);
+                REQUIRE(worker.summary().dropped == 1U);
+                REQUIRE(worker.summary().pending == 51U);
+                REQUIRE(rows_of("one.shared.example") == 14);
+                REQUIRE(rows_of("two.shared.example") == 14);
+            }
+        }
+    }
+}
+
+// ADR-0948. The bound of a domain is what is free of the share, and each transaction it gave raised it by one: a domain
+// far above its bound gave about half of what it held for a single newcomer. Nothing brings back a room key lost so.
+SCENARIO("A newcomer takes no more from its domain than the place it needs",
+         "[federation][dispatch-worker][dispatch-failing-share][security]")
+{
+    auto now = start_ms;
+    auto client = merovingian::http::OutboundClient{};
+    auto opened = merovingian::database::open_persistent_store();
+    REQUIRE(opened.ok);
+    auto const knows = [&opened](std::string const& name, std::uint32_t failures) {
+        return merovingian::database::store_federation_destination(
+            opened.store,
+            {name, failures == 0U ? "ok" : "backoff", failures == 0U ? 0U : start_ms + day_ms, start_ms, failures});
+    };
+    auto const rows_of = [&opened](std::string_view server) {
+        return std::ranges::count_if(opened.store.federation_transactions, [server](auto const& row) {
+            return row.server_name == server;
+        });
+    };
+    auto const make_worker = [&] {
+        return federation::DispatchWorker{config_with_depth(4096U),
+                                          client,
+                                          {},
+                                          [&now] {
+                                              return now;
+                                          },
+                                          {},
+                                          &opened.store};
+    };
+
+    GIVEN("a failing server that answered before with 256 transactions, and the rest of the share held by names of "
+          "other domains")
+    {
+        REQUIRE(knows("matrix.shared.example", 3U));
+        REQUIRE(knows("other.shared.example", 0U));
+        auto worker = make_worker();
+        REQUIRE(worker.replay_pending() == 0U);
+        auto held = std::vector<federation::OutboundTransaction>{};
+        for (auto serial = std::size_t{0U}; serial < 256U; ++serial)
+        {
+            held.push_back(transaction_for("matrix.shared.example", serial));
+        }
+        for (auto name = std::size_t{0U}; name < 2048U - 256U; ++name)
+        {
+            held.push_back(transaction_for(dead_peer(name), 0U));
+        }
+        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+
+        WHEN("one batch names 128 servers of its domain that never answered")
+        {
+            auto invented = std::vector<federation::OutboundTransaction>{};
+            for (auto name = std::size_t{0U}; name < 128U; ++name)
+            {
+                invented.push_back(transaction_for("n" + std::to_string(name) + ".shared.example", 0U));
+            }
+            auto const accepted = worker.enqueue_batch(std::move(invented));
+
+            THEN("they are refused, and nothing that was accepted is lost")
+            {
+                REQUIRE(std::ranges::count(accepted, true) == 0);
+                REQUIRE(rows_of("matrix.shared.example") == 256);
+                REQUIRE(worker.summary().dropped == 0U);
+            }
+        }
+
+        WHEN("a server of its domain that answered last time gets a transaction while the queue is full")
+        {
+            auto live = std::vector<federation::OutboundTransaction>{};
+            for (auto index = std::size_t{0U}; index < 2048U; ++index)
+            {
+                auto const name = "live" + std::to_string(index) + ".example";
+                REQUIRE(knows(name, 0U));
+                live.push_back(transaction_for(name, 0U));
+            }
+            // Read with the stored destinations, so by a worker that starts now.
+            auto restarted = make_worker();
+            REQUIRE(restarted.replay_pending() == 2048U);
+            REQUIRE(std::ranges::count(restarted.enqueue_batch(std::move(live)), true) == 2048);
+            auto const accepted = restarted.enqueue(transaction_for("other.shared.example", 0U));
+
+            THEN("the failing one gives up one place for it and no more")
+            {
+                REQUIRE(accepted);
+                REQUIRE(rows_of("matrix.shared.example") == 255);
+                REQUIRE(restarted.summary().dropped == 1U);
+            }
+        }
+    }
+
+    GIVEN("a full share with forty names of one domain that never answered, more than its bound is now")
+    {
+        auto worker = make_worker();
+        auto held = std::vector<federation::OutboundTransaction>{};
+        for (auto name = std::size_t{0U}; name < 40U; ++name)
+        {
+            held.push_back(transaction_for("n" + std::to_string(name) + ".shared.example", 0U));
+        }
+        for (auto name = std::size_t{0U}; name < 2048U - 40U; ++name)
+        {
+            held.push_back(transaction_for(dead_peer(name), 0U));
+        }
+        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+
+        WHEN("another server there that never answered gets a transaction")
+        {
+            auto const accepted = worker.enqueue(transaction_for("honest.shared.example", 0U));
+
+            THEN("it gets the place of one of them")
+            {
+                REQUIRE(accepted);
+                REQUIRE(worker.summary().dropped == 1U);
+                REQUIRE(worker.summary().pending == 2048U);
+            }
+        }
+    }
+
+    GIVEN("a full share: 1280 slots of five failing servers that answered before, and 768 of names that never did")
+    {
+        auto held = std::vector<federation::OutboundTransaction>{};
+        for (auto server = std::size_t{0U}; server < 5U; ++server)
+        {
+            auto const name = "down" + std::to_string(server) + ".example";
+            REQUIRE(knows(name, 3U));
+            for (auto serial = std::size_t{0U}; serial < 256U; ++serial)
+            {
+                held.push_back(transaction_for(name, serial));
+            }
+        }
+        for (auto name = std::size_t{0U}; name < 768U; ++name)
+        {
+            held.push_back(transaction_for(dead_peer(name), 0U));
+        }
+        auto worker = make_worker();
+        REQUIRE(worker.replay_pending() == 0U);
+        REQUIRE(std::ranges::count(worker.enqueue_batch(std::move(held)), true) == 2048);
+
+        WHEN("one batch names 400 servers of other domains that never answered")
+        {
+            auto names = std::vector<federation::OutboundTransaction>{};
+            for (auto name = std::size_t{0U}; name < 400U; ++name)
+            {
+                names.push_back(transaction_for("new" + std::to_string(name) + ".example", 0U));
+            }
+            auto const accepted = worker.enqueue_batch(std::move(names));
+
+            THEN("the batch's own members count: they get places until both groups hold half of the share")
+            {
+                REQUIRE(std::ranges::count(accepted, true) == 256);
+                auto kept = std::ptrdiff_t{0};
+                for (auto server = std::size_t{0U}; server < 5U; ++server)
+                {
+                    kept += rows_of("down" + std::to_string(server) + ".example");
+                }
+                REQUIRE(kept == 1024);
+                REQUIRE(worker.summary().dropped == 256U);
             }
         }
     }

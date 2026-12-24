@@ -351,6 +351,10 @@ auto DispatchWorker::enqueue_batch(std::vector<OutboundTransaction> batch) -> st
                 continue;
             }
             take_slots_locked(entry);
+            if (plan.has_value())
+            {
+                plan->count_admitted(entry, record_locked(entry.transaction.destination));
+            }
             taken.push_back(member);
         }
         if (plan.has_value() && !evict_locked(*plan, "made room for a destination without a place"))
@@ -617,8 +621,8 @@ auto DispatchWorker::find_oldest_parked_sends_locked() -> void
     }
 }
 
-auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry,
-                                              std::uint64_t now) const -> std::string_view
+auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry, std::uint64_t now,
+                                              std::size_t given_in_domain) const -> std::string_view
 {
     auto const destination_share = effective_max_pending_per_destination(config_);
     auto const limited_share = effective_max_pending_failing(config_);
@@ -640,7 +644,7 @@ auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry,
     auto const domain_minimum = std::max<std::size_t>(16U, destination_share / 8U);
     auto const domain =
         domains_.find(found != destinations_.end() ? record.domain : destination_domain(entry.transaction.destination));
-    if (domain != domains_.end())
+    if (domain != domains_.end() && given_in_domain < entry.slots)
     {
         auto const free_slots = [](std::size_t bound, std::size_t used) {
             return bound - std::min(bound, used);
@@ -684,12 +688,16 @@ auto DispatchWorker::make_room_locked(DispatchQueueEntry const& newcomer, std::u
         return refusal; // it has its place already
     }
     auto const domain = known ? found->second.domain : destination_domain(destination);
+    auto const answered = known && found->second.answered();
     auto const answers = newcomer.send && known && found->second.proven();
     if (!plan.has_value())
     {
-        plan.emplace(queue_, destinations_, in_flight_destinations_);
+        plan.emplace(queue_, destinations_);
     }
     auto victims = std::vector<std::size_t>{};
+    // A domain far above its bound gives only what the newcomer takes: each slot it gives raises the bound by one, so
+    // to come below it the domain would have to give about half of what it holds.
+    auto given_in_domain = std::size_t{0U};
     while (!refusal.empty())
     {
         auto victim = std::optional<std::size_t>{};
@@ -712,23 +720,29 @@ auto DispatchWorker::make_room_locked(DispatchQueueEntry const& newcomer, std::u
             break;
         }
         // The same within its domain, which has only its own share to give: a server there would otherwise be kept out
-        // by any number of names under the same domain. What was accepted for a server that answers is never given.
+        // by any number of names under the same domain. What was accepted for a server that answers is never given, and
+        // what waits for one that answered before not to a name that never did: anybody can invent those.
         if (!victim.has_value())
         {
             victim = plan->take_tried_in_vain(domain);
         }
         if (!victim.has_value())
         {
-            victim = plan->take_unproven(domain);
+            victim = plan->take_unproven(domain, answered);
         }
         if (!victim.has_value())
         {
             break;
         }
+        auto const& given = queue_[*victim];
         victims.push_back(*victim);
-        queued_slots_ -= queue_[*victim].slots;
-        release_slots_locked(queue_[*victim]);
-        refusal = admission_refusal_locked(newcomer, now);
+        queued_slots_ -= given.slots;
+        release_slots_locked(given);
+        if (record_locked(given.transaction.destination).domain == domain)
+        {
+            given_in_domain += given.slots;
+        }
+        refusal = admission_refusal_locked(newcomer, now, given_in_domain);
     }
     if (!refusal.empty())
     {
@@ -902,9 +916,9 @@ auto DispatchWorker::shed_to_locked(std::size_t budget, std::string_view reason)
     {
         return;
     }
-    // Newest first, so each destination keeps the transactions it is retrying. What a peer misses it fetches itself
-    // once it is reachable (prev_events, /get_missing_events).
-    auto plan = DispatchEvictionPlan{queue_, destinations_, in_flight_destinations_};
+    // Newest first, so each destination keeps the transactions it is retrying. A PDU that a peer misses it fetches
+    // itself once it is reachable (prev_events, /get_missing_events); a to-device message is lost.
+    auto plan = DispatchEvictionPlan{queue_, destinations_};
     while (limited_slots_ > budget)
     {
         auto const position = plan.take_unproven();
