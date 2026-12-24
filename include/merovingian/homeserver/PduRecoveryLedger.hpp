@@ -112,8 +112,9 @@ public:
     auto cancel(std::string_view server_name, Work work) noexcept -> void;
 
     [[nodiscard]] auto view(std::string_view server_name, Clock::time_point now) const -> View;
-    // Whether a name of `account` is trusted. For what is shared between accounts only.
-    [[nodiscard]] auto has_trusted_name(std::string_view account, Clock::time_point now) const -> bool;
+    // Whether a name of `domain`, as federation::destination_domain writes it, is trusted. For what is shared between
+    // domains only. A domain is one account, or all accounts of a /24 of IPv4 addresses, and only those are looked at.
+    [[nodiscard]] auto has_trusted_name(std::string_view domain, Clock::time_point now) const -> bool;
     [[nodiscard]] auto accounts() const -> std::size_t;
     [[nodiscard]] auto names() const -> std::size_t;
     // Forgets every account that has no recovery running. For tests, whose scenarios share the process.

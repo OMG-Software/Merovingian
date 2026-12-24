@@ -5,9 +5,12 @@
 
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/DeferredPduShares.hpp"
+#include "merovingian/homeserver/PduRecoveryLedger.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -24,6 +27,7 @@ using merovingian::database::max_deferred_pdus_per_room;
 using merovingian::database::max_deferred_pdus_total;
 using merovingian::database::PersistentDeferredPdu;
 using merovingian::homeserver::deferred_pdus_to_replace;
+using merovingian::homeserver::PduRecoveryLedger;
 using merovingian::homeserver::server_name_host;
 
 using Rows = std::vector<PersistentDeferredPdu>;
@@ -238,6 +242,56 @@ SCENARIO("Many domains with one retained PDU each do not push out a server that 
             THEN("the flood's newest goes")
             {
                 CHECK(to_replace(rows, newcomer("known.example", "!room"), "known.example") == Gone{newest});
+            }
+        }
+    }
+}
+
+SCENARIO("What the ledger of recoveries knows of a server counts for its domain in the limits",
+         "[homeserver][deferred_pdu][pdu_recovery][security]")
+{
+    GIVEN("a room filled by eight PDUs of a server that has answered and then by one of each of many domains")
+    {
+        // A name, an IPv4 address, whose domain is its /24, and an IPv6 address, whose domain is its /48.
+        auto const server = GENERATE(as<std::string>{}, "known.example", "203.0.113.9:8448", "[2001:db8::1]");
+        CAPTURE(server);
+        auto const now = PduRecoveryLedger::Clock::time_point{} + std::chrono::hours{1000};
+        auto ledger = PduRecoveryLedger{};
+        REQUIRE(ledger.try_begin(server, PduRecoveryLedger::Work::retry_job, 4U, std::chrono::seconds{45}, now)
+                    .has_value());
+        ledger.finish(server, PduRecoveryLedger::Work::retry_job, PduRecoveryLedger::Outcome::in_time,
+                      std::chrono::milliseconds{0}, now);
+        auto const replaced_by = [&ledger, now](Rows const& rows, PersistentDeferredPdu const& row) {
+            return deferred_pdus_to_replace(rows, row, [&ledger, now](std::string_view domain) {
+                return ledger.has_trusted_name(domain, now);
+            });
+        };
+        auto rows = Rows{};
+        for (auto count = 0; count < 8; ++count)
+        {
+            add(rows, server, "!room");
+        }
+        while (rows.size() < max_deferred_pdus_per_room)
+        {
+            add(rows, "flood" + std::to_string(rows.size()) + ".example", "!room");
+        }
+        auto const newest = rows.back().event_id;
+
+        WHEN("a domain nothing is known of sends one")
+        {
+            THEN("it is refused, and the server loses none")
+            {
+                CHECK(replaced_by(rows, newcomer("new.example", "!room")) == std::nullopt);
+            }
+        }
+
+        WHEN("the server has seven and sends an eighth")
+        {
+            rows.front().origin = "other.example";
+
+            THEN("the newest of the many domains goes")
+            {
+                CHECK(replaced_by(rows, newcomer(server, "!room")) == Gone{newest});
             }
         }
     }

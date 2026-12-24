@@ -49,7 +49,8 @@ Chosen option: "turns by registered domain, several retries at once, and limits 
   same is asked of the hosts inside the newcomer's own domain. Otherwise the newcomer is refused, and its sender is
   told.
 * **What a trusted domain holds counts an eighth**, and the only row of another domain does give way to it. A domain is
-  trusted here when one of its names is: this only decides how the table is shared. Otherwise
+  trusted here when one of its names is, so a /24 when one of its IPv4 addresses is, although each of those is an
+  account of its own (ADR-0949): this only decides how the table is shared. Otherwise
   500 domains with one row each could keep a room closed for the servers that are known to answer. A row that goes is
   logged and audited like an expired one.
 * **The server of the event's own sender takes over.** It is sure to have the history, and no other server may decide by

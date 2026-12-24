@@ -55,6 +55,14 @@ namespace
         return account.starts_with('[') || account.contains('/') || account == "ip" || is_ipv4_address(account);
     }
 
+    // What every address of an IPv4 network of federation::destination_domain ("203.0.113.0/24") starts with, its last
+    // dot included. Empty for any other domain.
+    [[nodiscard]] auto ipv4_network_prefix(std::string_view domain) noexcept -> std::string_view
+    {
+        constexpr auto network_end = std::string_view{"0/24"};
+        return domain.ends_with(".0/24") ? domain.substr(0U, domain.size() - network_end.size()) : std::string_view{};
+    }
+
     // The usual form of an IPv4 address, or nullopt for any other host. One address has many names, because a resolver
     // also takes fewer than four parts and other bases.
     [[nodiscard]] auto ipv4_address(std::string_view host) -> std::optional<std::string>
@@ -276,11 +284,28 @@ auto PduRecoveryLedger::view(std::string_view server_name, Clock::time_point now
             .paused_until = known.paused_until};
 }
 
-auto PduRecoveryLedger::has_trusted_name(std::string_view account, Clock::time_point now) const -> bool
+auto PduRecoveryLedger::has_trusted_name(std::string_view domain, Clock::time_point now) const -> bool
 {
+    auto const prefix = ipv4_network_prefix(domain);
     auto const lock = std::lock_guard{m_mutex};
-    auto const found = m_accounts.find(account);
-    return found != m_accounts.end() && has_trusted(found->second, now);
+    if (auto const found = m_accounts.find(domain); found != m_accounts.end() && has_trusted(found->second, now))
+    {
+        return true;
+    }
+    if (prefix.empty())
+    {
+        return false;
+    }
+    // Each IPv4 address is an account of its own. Those of one network stand together in the map, at most 256.
+    for (auto entry = m_accounts.lower_bound(prefix); entry != m_accounts.end() && entry->first.starts_with(prefix);
+         ++entry)
+    {
+        if (has_trusted(entry->second, now))
+        {
+            return true;
+        }
+    }
+    return false;
 }
 
 auto PduRecoveryLedger::accounts() const -> std::size_t

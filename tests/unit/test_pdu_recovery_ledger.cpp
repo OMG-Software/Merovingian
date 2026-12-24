@@ -3,6 +3,7 @@
 
 // Which servers may fetch missing PDU history (ADR-0949), with a clock of the test's own.
 
+#include "merovingian/federation/DestinationDomain.hpp"
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -280,6 +281,49 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
                 CHECK_FALSE(before.has_value());
                 CHECK(view_before.busy);
                 CHECK(after.has_value());
+            }
+        }
+    }
+
+    GIVEN("one address that has answered, and others that have not")
+    {
+        auto ledger = PduRecoveryLedger{};
+        REQUIRE(recover(ledger, "0xcb007109:8448", Outcome::in_time, seconds{0}, start)); // 203.0.113.9
+        REQUIRE(recover(ledger, "203.0.113.8", Outcome::out_of_time, seconds{5}, start));
+        REQUIRE(recover(ledger, "203.0.11.3", Outcome::out_of_time, seconds{5}, start + seconds{5}));
+        REQUIRE(recover(ledger, "203.0.114.9", Outcome::out_of_time, seconds{5}, start + seconds{10}));
+
+        WHEN("it is asked which networks have a name that answers")
+        {
+            auto const trusted = [&ledger](std::string const& server_name) {
+                return ledger.has_trusted_name(merovingian::federation::destination_domain(server_name),
+                                               start + seconds{15});
+            };
+
+            THEN("it is the network of that address only, however a server in it is named")
+            {
+                CHECK(trusted("203.0.113.9"));
+                CHECK(trusted("203.0.113.8"));
+                CHECK(trusted("[::ffff:203.0.113.1]"));
+                CHECK_FALSE(trusted("203.0.11.3"));
+                CHECK_FALSE(trusted("203.0.114.9"));
+                CHECK_FALSE(trusted("20.0.113.9"));
+                CHECK_FALSE(trusted("[2001:db8::1]"));
+                CHECK_FALSE(trusted("known.example"));
+            }
+        }
+    }
+
+    GIVEN("an IPv4 address that has answered under a name that wraps it in an IPv6 address")
+    {
+        auto ledger = PduRecoveryLedger{};
+        REQUIRE(recover(ledger, "[::ffff:203.0.113.9]:8448", Outcome::in_time, seconds{0}, start));
+
+        WHEN("it is asked for the network of the address")
+        {
+            THEN("that has a name that answers")
+            {
+                CHECK(ledger.has_trusted_name(merovingian::federation::destination_domain("203.0.113.9"), start));
             }
         }
     }

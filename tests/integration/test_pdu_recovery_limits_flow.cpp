@@ -46,6 +46,7 @@
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 #include "merovingian/homeserver/PduRecoveryScope.hpp"
+#include "merovingian/homeserver/RuntimeMutex.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
@@ -56,6 +57,7 @@
 #include "merovingian/http/OutboundResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <atomic>
@@ -910,6 +912,48 @@ SCENARIO("One sender cannot keep the others out of the retained PDUs of a room",
                 CHECK(again == PduIngestionStatus::deferred);
                 CHECK(fixture.runtime().database.persistent_store.deferred_pdus.size() ==
                       database::max_deferred_pdus_per_room);
+            }
+        }
+    }
+}
+
+// ADR-0896: a server that is known to answer gets a place that many domains with one row each would keep from it. What
+// is known of it is in the ledger of recoveries, which the limits ask for the network of an address (/24).
+SCENARIO("A server named by an IPv4 address that has answered gets a place in a full room",
+         "[pdu_ingestion][pdu_recovery][deferred_pdu][security]")
+{
+    GIVEN("a room filled by one PDU of such a server and one of each of many domains not known to answer")
+    {
+        auto fixture = LimitsFixture{};
+        auto const address = std::string{"203.0.113.9:8448"};
+        auto const answered = GENERATE(true, false);
+        CAPTURE(answered);
+        // Straight to the table, without the recovery that would make a server one that has answered.
+        auto const retain = [&fixture](InboundPduEnvelope const& pdu) {
+            auto const lock = homeserver::RuntimeLock{fixture.runtime().mutex};
+            return homeserver::defer_unresolved_pdu(fixture.runtime(), pdu, pdu.json);
+        };
+        auto const own = fixture.unfillable(address);
+        REQUIRE((answered ? fixture.ingest(own) == PduIngestionStatus::deferred : retain(own)));
+        auto newest = std::string{};
+        for (auto count = std::size_t{1U}; count < database::max_deferred_pdus_per_room; ++count)
+        {
+            auto const pdu = fixture.unfillable("flood" + std::to_string(count) + ".example");
+            REQUIRE(retain(pdu));
+            newest = pdu.event_id;
+        }
+
+        WHEN("that server sends another")
+        {
+            auto const another = fixture.unfillable(address);
+            auto const kept = retain(another);
+
+            THEN("it gets the place of the newest if it answered the recovery of the first, and is refused if not")
+            {
+                CHECK(kept == answered);
+                CHECK(fixture.retained(another.event_id).has_value() == answered);
+                CHECK(fixture.retained(newest).has_value() != answered);
+                CHECK(fixture.retained(own.event_id).has_value());
             }
         }
     }
