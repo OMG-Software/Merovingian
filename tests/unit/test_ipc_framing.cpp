@@ -1622,7 +1622,7 @@ SCENARIO("A fed_request with non-UTF-8 bytes reaches the peer byte-exact over a 
         auto received = std::promise<merovingian::homeserver::LocalHttpRequest>{};
         auto received_future = received.get_future();
         pair.client->set_request_handler([&pair, &received](std::uint64_t id, std::string json) {
-            received.set_value(merovingian::ipc::deserialize_fed_request(json));
+            received.set_value(merovingian::ipc::read_worker_request(json).fed_request);
             pair.client->send_response(id, R"({"type":"fed_response","status":200,"headers":[],"body":""})");
         });
         pair.server->start();
@@ -2064,6 +2064,39 @@ SCENARIO("A request frame that cannot be read for want of memory fails its sende
                 others.reset();
                 CHECK(pair.client->send_request(large, std::chrono::seconds{30}).has_value());
                 CHECK(handled.load() == 2U);
+            }
+        }
+
+        pair.server->stop();
+        pair.client->stop();
+    }
+}
+
+// ADR-0910: a handler can find no memory for a frame the reader had read.
+SCENARIO("A handler can fail a request at once", "[ipc][channel][request_response]")
+{
+    GIVEN("a channel pair whose handler fails every request")
+    {
+        auto pair = make_channel_pair();
+        pair.server->set_request_handler([&pair](std::uint64_t id, std::string /*json*/) {
+            pair.server->send_failure(id);
+        });
+        pair.server->start();
+        pair.client->start();
+
+        WHEN("the client sends a request with a long timeout")
+        {
+            auto reply = std::async(std::launch::async, [&] {
+                return pair.client->send_request(R"({"type":"ping"})", std::chrono::seconds{60});
+            });
+            auto const released = reply.wait_for(std::chrono::seconds{30}) == std::future_status::ready;
+
+            THEN("it has no answer long before its timeout, and the channel stays healthy")
+            {
+                REQUIRE(released);
+                CHECK_FALSE(reply.get().has_value());
+                CHECK(pair.client->healthy());
+                CHECK(pair.server->healthy());
             }
         }
 

@@ -247,6 +247,24 @@ namespace
         return 0U;
     }
 
+    [[nodiscard]] auto fed_request_of(canonicaljson::Object const& frame) -> homeserver::LocalHttpRequest
+    {
+        auto request = homeserver::LocalHttpRequest{};
+        request.method = get_str(frame, "method");
+        request.target = get_lossless_str(frame, "target");
+        request.remote_addr = get_str(frame, "remote_addr");
+        // #323: the worker receives the verified identity, not the raw credential.
+        request.sig_verified = get_bool(frame, "sig_verified");
+        request.verified_origin = get_str(frame, "verified_origin");
+        request.verified_key_id = get_str(frame, "verified_key_id");
+        request.body = get_lossless_str(frame, "body");
+        if (auto const* headers = get_array(frame, "headers"))
+        {
+            extract_headers(*headers, request.headers);
+        }
+        return request;
+    }
+
 } // namespace
 
 auto ipc_json_str(std::string_view s) -> std::string
@@ -408,28 +426,22 @@ auto serialize_fed_request(homeserver::LocalHttpRequest const& request) -> std::
     return body;
 }
 
-auto deserialize_fed_request(std::string_view json) -> homeserver::LocalHttpRequest
+auto read_worker_request(std::string_view json) -> WorkerRequestFrame
 {
-    auto request = homeserver::LocalHttpRequest{};
+    auto frame = WorkerRequestFrame{};
     auto const parsed = canonicaljson::parse_json(json);
+    frame.memory_refused = parsed.error == canonicaljson::ParseError::memory_unavailable;
     auto const* obj = object_of(parsed.value);
     if (parsed.error != canonicaljson::ParseError::none || obj == nullptr)
     {
-        return request;
+        return frame;
     }
-    request.method = get_str(*obj, "method");
-    request.target = get_lossless_str(*obj, "target");
-    request.remote_addr = get_str(*obj, "remote_addr");
-    // #323: the worker receives the verified identity, not the raw credential.
-    request.sig_verified = get_bool(*obj, "sig_verified");
-    request.verified_origin = get_str(*obj, "verified_origin");
-    request.verified_key_id = get_str(*obj, "verified_key_id");
-    request.body = get_lossless_str(*obj, "body");
-    if (auto const* headers = get_array(*obj, "headers"))
+    frame.type = get_str(*obj, "type");
+    if (frame.type == "fed_request")
     {
-        extract_headers(*headers, request.headers);
+        frame.fed_request = fed_request_of(*obj);
     }
-    return request;
+    return frame;
 }
 
 auto serialize_fed_response(homeserver::LocalHttpResponse const& response) -> std::string

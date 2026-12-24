@@ -40,7 +40,7 @@ definition of valid, so the two cannot disagree.
 `serialize_fed_request` sends `target`, each header value (`v`) and `body` through `append_lossless_member`: a value
 that is valid UTF-8 is a plain JSON string exactly as before, and one that is not is sent as `target_b64`, `v_b64` or
 `body_b64` (standard base64, as ADR-0043 does for response bodies) and restored byte for byte by
-`deserialize_fed_request`. Neither side needs a flag: a key is either present or its `_b64` twin is. Valid text keeps
+`read_worker_request`. Neither side needs a flag: a key is either present or its `_b64` twin is. Valid text keeps
 its plain form because that is almost every request, it stays readable in a trace, and it costs no 4/3 expansion; the
 frame budget (`frame_bytes_for_transport_caps`) already allows six times the request size. Header names, the method
 and the verified identity are tokens and values this server wrote, so they use `ipc_json_str` and are never

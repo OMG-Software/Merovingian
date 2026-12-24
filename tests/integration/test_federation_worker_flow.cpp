@@ -4450,7 +4450,7 @@ public:
             channels_.server->send_response(id, response);
         });
         channels_.client->set_request_handler([this](std::uint64_t id, std::string frame) {
-            auto const request = merovingian::ipc::deserialize_fed_request(frame);
+            auto const request = merovingian::ipc::read_worker_request(frame).fed_request;
             auto guard = std::lock_guard{mutex_};
             if (releasing_)
             {

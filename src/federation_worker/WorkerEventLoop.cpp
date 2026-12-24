@@ -1270,13 +1270,19 @@ auto WorkerEventLoop::run() -> void
 
     dispatch_gate.open([&runtime, channel_ptr, &local_pool, &relay_pool, &outbound_pool, &reload_pool,
                         &reload_coalescer, &run_reload_round, signal_shutdown](std::uint64_t id, std::string json) {
-        auto const type = ipc::ipc_json_get_str(json, "type");
-        if (type == "fed_request")
+        // Deserializing here (cheap JSON parsing, no I/O) rather than inside
+        // the submitted task lets us classify the endpoint and pick a pool
+        // before committing a thread — the whole point of the split.
+        auto frame = ipc::read_worker_request(json);
+        auto const& type = frame.type;
+        if (frame.memory_refused)
         {
-            // Deserializing here (cheap JSON parsing, no I/O) rather than inside
-            // the submitted task lets us classify the endpoint and pick a pool
-            // before committing a thread — the whole point of the split.
-            auto request = ipc::deserialize_fed_request(json);
+            // The reader had the memory, and others took it since (ADR-0910). Main answers 503 for no answer.
+            channel_ptr->send_failure(id);
+        }
+        else if (type == "fed_request")
+        {
+            auto request = std::move(frame.fed_request);
             auto const route_match = federation::match_federation_route(request.method, request.target);
             auto const needs_relay =
                 route_match.matched && federation::federation_endpoint_requires_main_relay(route_match.route.endpoint);

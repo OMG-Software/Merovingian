@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/FreeParseMemory.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/ipc/IpcChannel.hpp"
 #include "merovingian/ipc/FederationIpcFrames.hpp"
 
@@ -9,6 +11,7 @@
 
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <string>
 
 namespace
@@ -20,7 +23,6 @@ using merovingian::http::OutboundError;
 using merovingian::http::OutboundHeader;
 using merovingian::http::OutboundRequest;
 using merovingian::http::OutboundResult;
-using merovingian::ipc::deserialize_fed_request;
 using merovingian::ipc::deserialize_fed_response;
 using merovingian::ipc::deserialize_outbound_http_request;
 using merovingian::ipc::deserialize_outbound_http_response;
@@ -30,6 +32,7 @@ using merovingian::ipc::ipc_json_get_str;
 using merovingian::ipc::ipc_json_get_u64;
 using merovingian::ipc::ipc_json_str;
 using merovingian::ipc::kIpcMaxFrameBytes;
+using merovingian::ipc::read_worker_request;
 using merovingian::ipc::serialize_fed_request;
 using merovingian::ipc::serialize_fed_response;
 using merovingian::ipc::serialize_outbound_http_request;
@@ -137,7 +140,7 @@ SCENARIO("fed_request frame round-trips a LocalHttpRequest", "[ipc][federation][
         WHEN("it is serialized and deserialized")
         {
             auto const serialized = serialize_fed_request(original);
-            auto const roundtripped = deserialize_fed_request(serialized);
+            auto const roundtripped = read_worker_request(serialized).fed_request;
 
             THEN("method, target, body and remote address are preserved")
             {
@@ -162,7 +165,7 @@ SCENARIO("fed_request frame escapes body content that contains JSON delimiters",
 
         WHEN("it is serialized and deserialized")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("the body is identical to the original")
             {
@@ -193,7 +196,7 @@ SCENARIO("fed_request body containing a headers-shaped substring is not misparse
 
         WHEN("it is serialized and deserialized")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("the body is preserved verbatim and only the real header survives")
             {
@@ -223,7 +226,7 @@ SCENARIO("fed_request frame strips credential headers but preserves other header
 
         WHEN("it is serialized and deserialized for IPC")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("the credential headers are dropped and only the safe header survives")
             {
@@ -449,7 +452,7 @@ SCENARIO("fed_request frame carries the verified identity, not the raw access_to
         WHEN("the request is serialized and deserialized for IPC")
         {
             auto const serialized = serialize_fed_request(original);
-            auto const roundtripped = deserialize_fed_request(serialized);
+            auto const roundtripped = read_worker_request(serialized).fed_request;
 
             THEN("the verified identity is preserved and the raw credential is absent")
             {
@@ -485,7 +488,7 @@ SCENARIO("fed_request frame carries the verified identity, not the raw access_to
 
         WHEN("it is serialized and deserialized for IPC")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("sig_verified is false and the verified identity fields are empty")
             {
@@ -509,7 +512,7 @@ SCENARIO("fed_request frame tolerates empty bodies and skipped headers", "[ipc][
 
         WHEN("it is serialized and deserialized")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("method, target and remote address are preserved and the body is empty")
             {
@@ -532,7 +535,7 @@ SCENARIO("fed_request frame tolerates empty bodies and skipped headers", "[ipc][
 
         WHEN("it is serialized and deserialized")
         {
-            auto const roundtripped = deserialize_fed_request(serialize_fed_request(original));
+            auto const roundtripped = read_worker_request(serialize_fed_request(original)).fed_request;
 
             THEN("the empty-name header is dropped and the valid header is kept")
             {
@@ -1051,7 +1054,7 @@ SCENARIO("fed_request frame carries non-UTF-8 request bytes losslessly and as va
             }
             AND_THEN("deserializing returns every byte exactly")
             {
-                auto const back = deserialize_fed_request(serialized);
+                auto const back = read_worker_request(serialized).fed_request;
                 REQUIRE(back.target == original.target);
                 REQUIRE(back.body == original.body);
                 REQUIRE(back.headers.size() == 2U);
@@ -1075,7 +1078,55 @@ SCENARIO("fed_request frame carries non-UTF-8 request bytes losslessly and as va
             THEN("the fields stay plain JSON strings, not a second encoding")
             {
                 REQUIRE(serialized.find("_b64") == std::string::npos);
-                REQUIRE(deserialize_fed_request(serialized).body == original.body);
+                REQUIRE(read_worker_request(serialized).fed_request.body == original.body);
+            }
+        }
+    }
+}
+
+// ADR-0910. The worker's channel has read the frame once when it hands it over, and another thread can take the memory
+// since. The request then came out empty, and the other server got a 404, or no answer until its timeout.
+SCENARIO("A request frame that there is no memory to read is told from one that says nothing", "[ipc][memory-gate]")
+{
+    GIVEN("a signed request with a body of 6 MiB")
+    {
+        auto original = LocalHttpRequest{};
+        original.method = "PUT";
+        original.target = "/_matrix/federation/v1/send/1";
+        original.body = std::string(std::size_t{6U} * 1024U * 1024U, 'x');
+        auto const serialized = serialize_fed_request(original);
+        auto held = std::optional<merovingian::core::ParseMemoryPermit>{};
+
+        WHEN("other documents hold the parse memory, and then not")
+        {
+            REQUIRE(merovingian::tests::take_free_parse_memory(held));
+            auto const refused = read_worker_request(serialized);
+            held.reset();
+            auto const read = read_worker_request(serialized);
+
+            THEN("the refusal is said, and the request is read when there is memory")
+            {
+                REQUIRE(refused.memory_refused);
+                REQUIRE(refused.type.empty());
+                REQUIRE_FALSE(read.memory_refused);
+                REQUIRE(read.type == "fed_request");
+                REQUIRE(read.fed_request.target == original.target);
+                REQUIRE(read.fed_request.body == original.body);
+            }
+        }
+
+        WHEN("a frame is no JSON, or of another type")
+        {
+            auto const broken = read_worker_request("{");
+            auto const other = read_worker_request(R"({"type":"shutdown","method":"GET"})");
+
+            THEN("neither is a refusal, and only a request's fields are read")
+            {
+                REQUIRE_FALSE(broken.memory_refused);
+                REQUIRE(broken.type.empty());
+                REQUIRE_FALSE(other.memory_refused);
+                REQUIRE(other.type == "shutdown");
+                REQUIRE(other.fed_request.method.empty());
             }
         }
     }

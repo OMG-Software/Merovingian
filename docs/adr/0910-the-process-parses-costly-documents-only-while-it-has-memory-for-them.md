@@ -116,6 +116,9 @@ while.
 * A frame of more than 5.3 MiB between main and the worker can be refused, and the request it belongs to then fails
   and has to be tried again: large transactions, and, from 4 MiB on since they travel as base64, recovery answers, the
   answers to a `send_join` and the snapshots of rooms with more than about 5,000 members.
+* The channel's reader gives its permit back before the frame is handled, or one frame would need two. Others can take the
+  memory in between, so the handler asks again: the worker reads a frame once (`read_worker_request`), and either side
+  answers a refusal with `IpcChannel::send_failure`, so that the request fails at once and not at its timeout.
 * A client body needs a permit from about 155,000 values on. No client sends one.
 
 ## Pros and Cons of the Options

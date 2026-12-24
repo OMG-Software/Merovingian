@@ -1612,7 +1612,15 @@ WorkerPool::WorkerPool(config::FederationWorkerConfig const& cfg, HomeserverRunt
             [this, shard_index = i](std::shared_ptr< // SHARED_PTR: reviewed - queued receiver.
                                         ipc::IpcChannel> const& ch,
                                     std::uint64_t id, std::string json) {
+                auto const refusals_before = core::ParseMemoryGate::refusals_on_this_thread();
                 auto const type = json_get_str(json, "type");
+                auto const room_id = type == "pdu_ingest" ? json_get_str(json, "room_id") : std::string{};
+                if (ch && core::ParseMemoryGate::refusals_on_this_thread() != refusals_before)
+                {
+                    // Others took the memory since the reader had it (ADR-0910): the worker fails now and tries again.
+                    ch->send_failure(id);
+                    return;
+                }
                 // The supervisor supplies the exact receiving channel. Capture it
                 // in each task: a later snapshot could be another worker generation
                 // with colliding channel-local parent IDs.
@@ -1624,7 +1632,6 @@ WorkerPool::WorkerPool(config::FederationWorkerConfig const& cfg, HomeserverRunt
                 }
                 if (type == "pdu_ingest")
                 {
-                    auto const room_id = json_get_str(json, "room_id");
                     if (!submit_limited(handler_pool_, ch, [this, ch, id, room_id, json = std::move(json)]() mutable {
                             auto const guard = InFlightGuard{*ch};
                             auto const result = handle_pdu_ingest_request(runtime_, json);

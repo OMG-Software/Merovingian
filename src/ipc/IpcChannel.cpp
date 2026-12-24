@@ -610,6 +610,11 @@ auto IpcChannel::send_response(std::uint64_t reply_to, std::string_view json_bod
     std::ignore = write_frame(frame);
 }
 
+auto IpcChannel::send_failure(std::uint64_t reply_to) -> void
+{
+    send_response(reply_to, failed_response_body);
+}
+
 auto IpcChannel::send_notification(std::string_view json_body) -> bool
 {
     if (json_body.size() > max_frame_bytes_)
@@ -819,7 +824,7 @@ auto IpcChannel::dispatcher_loop() -> void
         }
         if (item.second.empty())
         {
-            send_response(item.first, failed_response_body);
+            send_failure(item.first);
             continue;
         }
         // Invoked outside dispatch_mu_ so a long-running handler never blocks

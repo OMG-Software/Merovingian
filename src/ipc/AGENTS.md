@@ -8,8 +8,8 @@ and `merovingian-fed-worker`. There is no filesystem socket path: the fd is inhe
 
 | File | Responsibility |
 |---|---|
-| `IpcChannel.cpp` | `IpcChannel`: handshake, AEAD framing, reader and dispatch threads, `send_request` / `send_response` / `send_notification` |
-| `FederationIpcFrames.cpp` | JSON (de)serialisation of `fed_request` / `fed_response`, `outbound_http_request` / `outbound_http_response`, `room_sync`, and `membership_template_ingest` (a worker's `make_join`, ADR-0184) frame bodies; and the worker store frames (ADR-0733): `room_list_request` / `room_list_page`, `room_snapshot_request` / `room_snapshot_page`, `server_keys_request` / `server_keys_result`, with `paginate_room_list` and `paginate_room_snapshot` |
+| `IpcChannel.cpp` | `IpcChannel`: handshake, AEAD framing, reader and dispatch threads, `send_request` / `send_response` / `send_failure` / `send_notification` |
+| `FederationIpcFrames.cpp` | `read_worker_request` (a frame's type and its `fed_request`, with one parse); JSON (de)serialisation of `fed_request` / `fed_response`, `outbound_http_request` / `outbound_http_response`, `room_sync`, and `membership_template_ingest` (a worker's `make_join`, ADR-0184) frame bodies; and the worker store frames (ADR-0733): `room_list_request` / `room_list_page`, `room_snapshot_request` / `room_snapshot_page`, `server_keys_request` / `server_keys_result`, with `paginate_room_list` and `paginate_room_snapshot` |
 | `RoomSnapshotAssembler.cpp` | `RoomSnapshotAssembler`: joins a room snapshot's pages on the worker, in order, one room and generation, every row of that room |
 
 ## Security model — non-negotiable
