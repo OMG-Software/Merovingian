@@ -416,6 +416,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * Sliding sync reads only the device's own one-time and fallback keys on each request, not every user's.
 * The device lists sent to a joiner's server are queued in commits of up to 512, not one for each device.
 * A room directory query over federation costs less for a room with members of many servers.
+* A room of a space whose only server is slow to answer is asked for again on the next page of the space listing. It was
+  left out, and so was the rest of a space on that server (ADR-0902).
+* A server named by an IPv4 address that has answered counts as known when places for retained events are shared out
+  (ADR-0896).
+* A join gives its share of the parse memory back before it applies the events that arrived meanwhile, so other large
+  joins are not refused for up to 45 seconds more (ADR-0910).
+* An event that arrives during a join is retained when this server has no room to take it in. It was lost (ADR-0929).
 
 ## Release notes
 
