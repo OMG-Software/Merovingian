@@ -324,6 +324,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   domain has a share, and a refused key is looked up later, in turns (ADR-0966).
 * On SQLite, a small event into a very large room no longer stops everyone's requests while the room is read again for
   the federation worker: no read holds the database for longer than a few hundred rows take (ADR-0967).
+* On SQLite with a slow disk, constant writes no longer keep a federation worker's room reads from starting (ADR-0967).
 
 ## Bug fixes
 

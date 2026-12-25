@@ -53,8 +53,9 @@ Chosen option: the first.
   reload.
 * **Nobody starves.** A commit that waits keeps new slices out (SQLite's PENDING lock), so it waits for one slice. A
   slice that waits is let in by the next write transaction (`SqliteReaderTurns`, 50 ms at most), because a connection
-  that commits back to back leaves no gap that polling finds. Reading a row by its rowid costs far less than the commit
-  that changed it, so the reader catches up.
+  that commits back to back leaves no gap that polling finds. Opening a reader connection and listing the rooms wait
+  for their turn in the same way (`wait_for_shared_lock`): on a slow disk they failed after 5 s of such commits, before
+  the first slice. Reading a row by its rowid costs far less than the commit that changed it, so the reader catches up.
 * **A minimum time between reloads.** `RoomReloadThread` in the worker lets a room rest for three times as long as its
   reload took, at most a minute. A reload under 50 ms needs no rest. Other rooms take their turns meanwhile, and main
   serves the resting room's reads ([ADR-0748](0748-main-serves-a-rooms-federation-reads-while-the-workers-reload-is-pending.md)).

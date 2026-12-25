@@ -5,7 +5,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/SqliteChangeFeed.hpp"
 #include "merovingian/database/SqliteExecution.hpp"
-#include "merovingian/database/SqliteReaderTurns.hpp"
+#include "merovingian/database/SqliteLockWait.hpp"
 #include "merovingian/database/StickyEventRowText.hpp"
 
 #include <sqlite3.h>
@@ -20,7 +20,6 @@
 #include <optional>
 #include <string>
 #include <string_view>
-#include <thread>
 #include <tuple>
 #include <unordered_set>
 #include <utility>
@@ -33,62 +32,8 @@ namespace
 
     // How often a read starts again because another process changed the database during it.
     constexpr auto max_attempts = 3;
-    // How long one slice waits for its lock, and how often it looks.
+    // How long one slice waits for its lock.
     constexpr auto lock_wait = std::chrono::seconds{30};
-    constexpr auto lock_poll = std::chrono::milliseconds{1};
-    // An extended SQLite result code has the primary one in its low byte.
-    constexpr auto primary_code_mask = 0xFF;
-
-    // SQLite answers a taken lock at once while this lives, instead of waiting for it.
-    class WithoutBusyTimeout final
-    {
-    public:
-        explicit WithoutBusyTimeout(sqlite3& connection)
-            : m_connection{connection}
-            , m_set{sqlite3_busy_timeout(&connection, 0) == SQLITE_OK}
-        {
-        }
-        ~WithoutBusyTimeout() noexcept
-        {
-            std::ignore = sqlite3_busy_timeout(&m_connection, sqlite_busy_timeout_ms);
-        }
-        WithoutBusyTimeout(WithoutBusyTimeout const&) = delete;
-        auto operator=(WithoutBusyTimeout const&) -> WithoutBusyTimeout& = delete;
-        WithoutBusyTimeout(WithoutBusyTimeout&&) = delete;
-        auto operator=(WithoutBusyTimeout&&) -> WithoutBusyTimeout& = delete;
-
-        [[nodiscard]] auto set() const noexcept -> bool
-        {
-            return m_set;
-        }
-
-    private:
-        sqlite3& m_connection;
-        bool m_set;
-    };
-
-    // Counts this reader among those that wait for the lock while this lives. One that stayed counted would hold up
-    // every later write.
-    class WaitingReader final
-    {
-    public:
-        explicit WaitingReader(SqliteReaderTurns& turns)
-            : m_turns{turns}
-        {
-            m_turns.reader_waits();
-        }
-        ~WaitingReader() noexcept
-        {
-            m_turns.reader_done_waiting();
-        }
-        WaitingReader(WaitingReader const&) = delete;
-        auto operator=(WaitingReader const&) -> WaitingReader& = delete;
-        WaitingReader(WaitingReader&&) = delete;
-        auto operator=(WaitingReader&&) -> WaitingReader& = delete;
-
-    private:
-        SqliteReaderTurns& m_turns;
-    };
 
     // How one table is read in pages. `key` selects the rows: the room, or the event or state group they belong to.
     // Pages follow `cursor`, the rest of the primary key, so that an index gives each page without reading others.
@@ -400,24 +345,9 @@ auto SqliteRoomReader::ensure_slice() -> bool
 
 auto SqliteRoomReader::take_shared_lock() -> bool
 {
-    // SQLite's own wait polls every 100 ms in the end, and commits that follow each other leave gaps far shorter than
-    // that. So the waiting is done here, where the next writer lets this reader go first.
-    auto const no_wait = WithoutBusyTimeout{m_connection};
-    if (!no_wait.set())
-    {
-        return false;
-    }
-    auto result = try_shared_lock();
-    if ((result & primary_code_mask) == SQLITE_BUSY)
-    {
-        auto const waiting = WaitingReader{m_feed.reader_turns()};
-        auto const deadline = std::chrono::steady_clock::now() + lock_wait;
-        while ((result & primary_code_mask) == SQLITE_BUSY && std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(lock_poll);
-            result = try_shared_lock();
-        }
-    }
+    auto const result = wait_for_shared_lock(m_connection, lock_wait, [this] {
+        return try_shared_lock();
+    });
     return result == SQLITE_ROW || result == SQLITE_DONE;
 }
 

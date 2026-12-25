@@ -15,8 +15,8 @@ struct sqlite3;
 struct sqlite3_file;
 struct sqlite3_stmt;
 
-// Module-internal: the SQLite statement helpers that SqliteStore.cpp, SqliteRoomReader.cpp and SqliteWriterWatch.cpp
-// share. Not public API.
+// Module-internal: the SQLite statement helpers that SqliteStore.cpp, SqliteRoomReader.cpp, SqliteWriterWatch.cpp and
+// SqliteLockWait.cpp share. Not public API.
 namespace merovingian::database::detail
 {
 

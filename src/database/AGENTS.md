@@ -11,7 +11,8 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `SqliteRoomReader.cpp` | Reads one room in short transactions, as one commit left it (rule 10, ADR-0967) |
 | `SqliteChangeFeed.cpp`, `SqliteChangeListener.cpp` | Which rows each commit of this process changed, by file change counter, for the room reads in progress (ADR-0967) |
 | `SqliteWriterWatch.cpp` | The update, commit and rollback hooks of a read-write connection, which feed `SqliteChangeFeed`; owned by the connection's deleter. A transaction that wrote no page is not published (ADR-0967) |
-| `SqliteReaderTurns.cpp` | Lets a room read that waits for the lock start before the next write transaction (ADR-0967) |
+| `SqliteReaderTurns.cpp` | Lets a reader that waits for the lock start before the next write transaction (ADR-0967) |
+| `SqliteLockWait.cpp` | `wait_for_shared_lock`: takes a reader's lock in turn with this process's commits. Opening a reader, listing the rooms and each slice use it, never SQLite's busy handler (ADR-0967) |
 | `SqliteRoomTable.cpp`, `SqliteChangedRow.hpp` | The tables of a room snapshot in read order, and a changed row's name |
 | `SqliteExecution.cpp`, `SqliteReadTransaction.cpp`, `SqliteStatementDeleter.cpp` | The statement helpers and the read transaction that the SQLite files share |
 | `PostgresqlStore.cpp` | PostgreSQL backend — used for production |

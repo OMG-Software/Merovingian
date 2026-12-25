@@ -36,6 +36,7 @@
 #include "merovingian/database/SqliteChangeFeed.hpp"
 #include "merovingian/database/SqliteConnectionDeleter.hpp"
 #include "merovingian/database/SqliteExecution.hpp"
+#include "merovingian/database/SqliteLockWait.hpp"
 #include "merovingian/database/SqliteRoomReader.hpp"
 #include "merovingian/database/SqliteStatementDeleter.hpp"
 #include "merovingian/database/SqliteWritePool.hpp"
@@ -84,6 +85,9 @@ namespace
     using detail::sqlite_transient_destructor;
     using detail::SqliteStatement;
     using detail::text_is_true;
+
+    // How long a reader connection waits for the lock while it is opened, and before it lists the rooms.
+    constexpr auto reader_lock_wait = std::chrono::milliseconds{detail::sqlite_busy_timeout_ms};
 
     auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
@@ -333,7 +337,12 @@ namespace
             }
             return read_only ? SQLITE_OK : sqlite3_exec(raw, "PRAGMA journal_mode = DELETE", nullptr, nullptr, nullptr);
         };
-        if (retry_false_hot_journal(*raw, pin_pragmas) != SQLITE_OK)
+        auto const pin = [raw, &pin_pragmas] {
+            return retry_false_hot_journal(*raw, pin_pragmas);
+        };
+        // A reader waits its turn among this process's commits (ADR-0967).
+        auto const pinned = read_only ? detail::wait_for_shared_lock(*raw, reader_lock_wait, pin) : pin();
+        if (pinned != SQLITE_OK)
         {
             log_diagnostic("connection.rejected",
                            {
@@ -1342,6 +1351,19 @@ namespace
         return step == SQLITE_DONE;
     }
 
+    // The same for a reader connection without parameters, which waits its turn among this process's commits
+    // (ADR-0967). The lock is taken before the first row, so a read that is run again has delivered none.
+    template <typename RowLoader>
+    [[nodiscard]] auto load_rows_in_turn(sqlite3& connection, std::string const& sql, RowLoader const& load_row) -> bool
+    {
+        auto loaded = false;
+        std::ignore = detail::wait_for_shared_lock(connection, reader_lock_wait, [&] {
+            loaded = load_rows_bound(connection, sql, {}, load_row);
+            return loaded ? SQLITE_OK : sqlite3_errcode(&connection);
+        });
+        return loaded;
+    }
+
     [[nodiscard]] auto bind_statement_parameters(sqlite3_stmt& statement, PreparedStatement const& prepared) -> bool
     {
         for (auto index = std::size_t{0U}; index < prepared.parameters.size(); ++index)
@@ -1805,7 +1827,7 @@ namespace detail
         // A first read now (ADR-0739): it proves the reader works while a failure can still be fixed, before main
         // enters a sandbox that forbids opening files, and opens whatever SQLite opens lazily on a first read.
         if (!connection.has_value() || !execute_sql(**connection, "PRAGMA foreign_keys = ON") ||
-            !load_rows_bound(**connection, "SELECT 1 FROM rooms LIMIT 1", {}, [](sqlite3_stmt& /*row*/) {
+            !load_rows_in_turn(**connection, "SELECT 1 FROM rooms LIMIT 1", [](sqlite3_stmt& /*row*/) {
             }))
         {
             log_diagnostic("room_snapshot.read_failed",
@@ -2038,10 +2060,10 @@ namespace detail
     auto load_room_ids_from_sqlite_connection(SqliteConnection& connection) -> std::optional<std::vector<std::string>>
     {
         auto room_ids = std::vector<std::string>{};
-        if (!load_rows_bound(*connection, "SELECT room_id FROM rooms ORDER BY room_id", {},
-                             [&room_ids](sqlite3_stmt& row) {
-                                 room_ids.push_back(column_text(row, 0));
-                             }))
+        if (!load_rows_in_turn(*connection, "SELECT room_id FROM rooms ORDER BY room_id",
+                               [&room_ids](sqlite3_stmt& row) {
+                                   room_ids.push_back(column_text(row, 0));
+                               }))
         {
             return std::nullopt;
         }

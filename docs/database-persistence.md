@@ -1508,7 +1508,8 @@ one `REPEATABLE READ READ ONLY` transaction, which blocks no writer. On SQLite a
 `SqliteRoomReader` reads in slices of at most 256 rows or about 1 MiB, each a transaction of its own ([ADR-0967](adr/0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)). A room that fits in
 the first slice is read in that one. For a larger one, `SqliteChangeFeed` names the rows that main's commits changed
 between the slices, and they are read again, in slices of up to 1,024 rows or about 4 MiB, until one finds none left. A commit of another process is noticed by the
-file change counter, and the read starts again, at most three times. The worker's whole-store startup load stays one
+file change counter, and the read starts again, at most three times. Main's next write transaction lets a reader that waits
+for the lock go first, also while the reader is opened and before it lists the rooms. The worker's whole-store startup load stays one
 statement per table, so it never holds SQLite's SHARED lock for the whole load.
 
 ### Event table indexes (0.12.39)

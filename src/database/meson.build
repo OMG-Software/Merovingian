@@ -46,6 +46,7 @@ database_sources = files(
   'SqliteChangeFeed.cpp',
   'SqliteChangeListener.cpp',
   'SqliteExecution.cpp',
+  'SqliteLockWait.cpp',
   'SqliteReadTransaction.cpp',
   'SqliteReaderTurns.cpp',
   'SqliteRoomReader.cpp',

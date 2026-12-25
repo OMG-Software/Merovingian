@@ -35,9 +35,11 @@ public:
     // Called before a write transaction begins, with no lock held: returns once every reader that waits now is done
     // waiting. Readers that come later wait for this write.
     auto let_waiting_readers_start() -> void;
+    // How many readers wait now. For tests.
+    [[nodiscard]] auto waiting() const -> std::uint64_t;
 
 private:
-    std::mutex m_mutex{};
+    mutable std::mutex m_mutex{};
     std::condition_variable m_done{};
     std::uint64_t m_waiting{0U};
     std::uint64_t m_finished{0U};

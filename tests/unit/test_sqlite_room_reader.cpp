@@ -11,6 +11,9 @@
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
 #include "merovingian/database/PreparedStatement.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
+#include "merovingian/database/SnapshotReaderConnections.hpp"
+#include "merovingian/database/SqliteChangeFeed.hpp"
+#include "merovingian/database/SqliteReaderTurns.hpp"
 #include "merovingian/database/SqliteRoomReader.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -22,10 +25,13 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -49,6 +55,32 @@ constexpr auto small = 5;
     ok = ok && sqlite3_exec(raw, sql.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK;
     sqlite3_close(raw);
     return ok;
+}
+
+// Holds the database's lock on a connection of its own while `read` runs on another thread, until a reader waits for
+// its turn or two seconds are over. Gives the number of readers that waited.
+[[nodiscard]] auto readers_waiting_during(std::filesystem::path const& path, std::function<void()> const& read)
+    -> std::uint64_t
+{
+    sqlite3* raw = nullptr;
+    REQUIRE(sqlite3_open(path.string().c_str(), &raw) == SQLITE_OK);
+    auto const locked = sqlite3_exec(raw, "BEGIN EXCLUSIVE", nullptr, nullptr, nullptr) == SQLITE_OK;
+    auto waiting = std::uint64_t{0U};
+    {
+        auto reader = merovingian::tests::JoiningThreads{};
+        reader.emplace_back(read);
+        auto const& turns = db::detail::SqliteChangeFeed::of(*raw).reader_turns();
+        auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{2};
+        while (waiting == 0U && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            waiting = turns.waiting();
+        }
+        std::ignore = sqlite3_exec(raw, "ROLLBACK", nullptr, nullptr, nullptr);
+    }
+    sqlite3_close(raw);
+    CHECK(locked);
+    return waiting;
 }
 
 // A room with `size` rows in each table of a room snapshot, and one row of another room in some of them.
@@ -487,6 +519,45 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
             {
                 CHECK_FALSE(snapshot.has_value());
                 CHECK(value > 0);
+            }
+        }
+    }
+}
+
+SCENARIO("A reader that is opened or lists the rooms gets its turn among commits too",
+         "[database][sqlite-locks][room-reader][adr-0967]")
+{
+    GIVEN("main's SQLite database, locked by a write transaction")
+    {
+        auto const database = Database{small};
+
+        WHEN("a reader is opened meanwhile")
+        {
+            auto opened = false;
+            auto const waiting = readers_waiting_during(database.path(), [&] {
+                opened = db::detail::open_sqlite_snapshot_reader(database.path().string()).has_value();
+            });
+
+            THEN("it waits for its turn, which the next commit gives it, and is opened")
+            {
+                CHECK(waiting == 1U);
+                CHECK(opened);
+            }
+        }
+
+        WHEN("an open reader lists the rooms meanwhile")
+        {
+            auto reader = db::detail::open_sqlite_snapshot_reader(database.path().string());
+            REQUIRE(reader.has_value());
+            auto rooms = std::optional<std::vector<std::string>>{};
+            auto const waiting = readers_waiting_during(database.path(), [&] {
+                rooms = db::detail::load_room_ids_from_sqlite_connection(*reader);
+            });
+
+            THEN("it waits for its turn too, and lists each room once")
+            {
+                CHECK(waiting == 1U);
+                CHECK(rooms == std::vector<std::string>{"!other:local.example", std::string{room_id}});
             }
         }
     }
