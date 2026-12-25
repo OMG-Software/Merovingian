@@ -397,6 +397,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   replace a newer one (ADR-0850).
 * The scenarios that race a request against a password hash pause the hash until the other request is made, so a slow
   runner can no longer make them fail, or pass without testing the race (ADR-0851).
+* The scenario of a live federation worker whose channel fails answers the worker's room list request, so a slow runner
+  can no longer end the worker before the test has read its process ID.
 * The test-only local router runs inbound federation without `runtime.mutex`, as the server does, so its PDU sink no
   longer refuses every transaction's PDUs for a held lock (ADR-0848).
 * The directory, profile, device keys, user devices and one-time-key claim federation providers take `runtime.mutex`

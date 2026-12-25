@@ -4361,7 +4361,7 @@ SCENARIO("WorkerSupervisor restarts an unexpectedly exited worker with exponenti
 SCENARIO("WorkerSupervisor restarts a live worker whose main-side channel has failed",
          "[integration][federation-worker][supervisor][lifecycle][f08]")
 {
-    GIVEN("a running real worker whose first frame to main makes main's request handler throw")
+    GIVEN("a running real worker whose first room_sync_result makes main's request handler throw")
     {
         if (worker_binary_path().empty())
         {
@@ -4382,12 +4382,27 @@ SCENARIO("WorkerSupervisor restarts a live worker whose main-side channel has fa
         auto supervisor = WorkerSupervisor{
             std::string{worker_binary_path()}, config_path.string(), config.federation_worker().request_timeout_seconds,
             0U, derive_worker_ipc_auth_key_material(config.security().secrets.master_key_file)};
-        auto frames_seen = std::atomic<std::size_t>{0U};
+        auto results_seen = std::atomic<std::size_t>{0U};
         supervisor.set_channel_request_handler(
-            [&frames_seen](std::shared_ptr<merovingian::ipc::IpcChannel> const&, // SHARED_PTR: reviewed — handler type
-                           std::uint64_t, std::string) {
-                // Only the first frame fails, so the replacement worker is not failed in turn.
-                if (frames_seen.fetch_add(1U) == 0U)
+            [&results_seen](
+                std::shared_ptr<merovingian::ipc::IpcChannel> const& channel, // SHARED_PTR: reviewed — handler type
+                std::uint64_t const id, std::string const& frame) {
+                auto const type = merovingian::ipc::ipc_json_get_str(frame, "type");
+                // A worker asks for the room list as soon as it starts (ADR-0733). It is answered, or the failure
+                // below could end the worker before the test has read its pid, and its replacement would wait for a
+                // list.
+                if (type == "room_list_request")
+                {
+                    auto const pages = merovingian::ipc::paginate_room_list({}, 4096U);
+                    channel->send_response(id, pages.at(0U));
+                }
+                else if (type == "room_snapshot_request")
+                {
+                    channel->send_response(
+                        id, merovingian::ipc::serialize_worker_store_refusal("room_snapshot_page", "no such room"));
+                }
+                // Only the first result fails, so the replacement worker is not failed in turn.
+                else if (type == "room_sync_result" && results_seen.fetch_add(1U) == 0U)
                 {
                     throw std::runtime_error{"simulated handler failure"};
                 }
