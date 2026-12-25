@@ -7788,8 +7788,10 @@ namespace
             // the full membership state of every joined room on every 5-second
             // cycle, causing clients to receive the same stale payload repeatedly
             // and making it appear as if the room is stuck.
-            if (since_token.has_value() && window_begin == matched.end() && room_account_data.empty() &&
-                state.chosen.empty() && ephemeral_events.empty() && sticky_events.empty())
+            // A timeline that ended at its budget is news: `next_batch` passes the events it left out, so only
+            // `limited` and `prev_batch` tell the client of them (ADR-0977).
+            if (since_token.has_value() && window_begin == matched.end() && !window.budget_ran_out &&
+                room_account_data.empty() && state.chosen.empty() && ephemeral_events.empty() && sticky_events.empty())
             {
                 continue;
             }
@@ -9809,13 +9811,15 @@ namespace
                                                   visible_event_ordering, device_id, &request_lookups.value());
             mark_sliding_summary_removals(conn.rooms_seen, room_id, room);
             // Per MSC4186, only include a room in rooms{} when it has actual
-            // changes: first appearance (initial), post-pos timeline events, changed
-            // required_state, a changed `is_dm`, or a changed or removed name or avatar
-            // (ADR-0865).  Unread counts are sent when the room is included for
+            // changes: first appearance (initial), post-pos timeline events or a
+            // timeline cut at its budget, which tells the client of the gap
+            // (ADR-0977), changed required_state, a changed `is_dm`, or a changed or
+            // removed name or avatar (ADR-0865).  Unread counts are sent when the room is included for
             // another reason; they must not pull an unchanged room back into the
             // response, otherwise the client receives identical data under the same
             // pos and may loop.
-            auto const has_room_updates = is_initial || !room.timeline_json.empty() || !room.required_state.empty() ||
+            auto const has_room_updates = is_initial || !room.timeline_json.empty() || room.timeline_cut ||
+                                          !room.required_state.empty() ||
                                           room.is_dm != conn.rooms_seen.contains(sliding_dm_seen_key(room_id)) ||
                                           sliding_summary_changed(conn.rooms_seen, room_id, room);
             fill_common_fields(room_id, "join", room);

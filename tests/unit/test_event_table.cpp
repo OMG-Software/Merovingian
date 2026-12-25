@@ -5,6 +5,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
 #include "merovingian/database/RelationKind.hpp"
+#include "merovingian/database/RowRelation.hpp"
 #include "merovingian/database/TimeDirection.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -756,12 +757,12 @@ using merovingian::database::RelationKind;
 }
 
 // The children of `target` as "id:kind" strings: each kind's children newest listed first, the kinds in
-// the order replace, thread, reference.
+// the order replace, thread, reference, other.
 [[nodiscard]] auto children_of(EventTable const& table, std::string_view target, std::size_t cap = 100U)
     -> std::vector<std::string>
 {
     auto seen = std::vector<std::string>{};
-    for (auto const kind : {RelationKind::replace, RelationKind::thread, RelationKind::reference})
+    for (auto const kind : {RelationKind::replace, RelationKind::thread, RelationKind::reference, RelationKind::other})
     {
         std::ignore = table.for_each_relation_child_newest_first(
             target, kind,
@@ -776,6 +777,7 @@ using merovingian::database::RelationKind;
 const auto replace_kind = std::to_string(static_cast<int>(RelationKind::replace));
 const auto thread_kind = std::to_string(static_cast<int>(RelationKind::thread));
 const auto reference_kind = std::to_string(static_cast<int>(RelationKind::reference));
+const auto other_kind = std::to_string(static_cast<int>(RelationKind::other));
 
 // The IDs of room `room_id`'s rows as a whole-table walk in stream order selects them: the reference
 // the per-room index must equal.
@@ -993,17 +995,17 @@ SCENARIO("An event table lists the children of an event without scanning its row
         batch.push_back(make_related_event("$ref", 3U, "$parent", "m.reference"));
         batch.push_back(make_related_event("$react", 4U, "$parent", "m.annotation"));
         batch.push_back(make_related_event("$odd", 5U, "$parent", "org.example.custom"));
-        // The reaction and the custom relation type are stored but not indexed. Only thread, replace and reference
-        // children are listed.
         REQUIRE(table.insert_all(std::move(batch)) == 5U);
 
         WHEN("the children of the parent are visited")
         {
-            THEN("the aggregated kinds are indexed, each in its own list, and annotations and other types are not")
+            THEN("each aggregated kind has its own list, and annotations and other types share one")
             {
                 REQUIRE(children_of(table, "$parent") ==
-                        std::vector<std::string>{"$reply:" + thread_kind, "$ref:" + reference_kind});
-                REQUIRE(table.relation_child_count("$parent") == 2U);
+                        std::vector<std::string>{"$reply:" + thread_kind, "$ref:" + reference_kind,
+                                                 "$odd:" + other_kind, "$react:" + other_kind});
+                REQUIRE(table.relation_child_count("$parent") == 4U);
+                REQUIRE(table.relation_child_count("$parent", RelationKind::other) == 2U);
             }
         }
     }
@@ -1048,6 +1050,78 @@ SCENARIO("An event table lists the children of an event without scanning its row
             {
                 REQUIRE(table.relation_child_count("") == 0U);
                 REQUIRE(table.relation_child_count(std::string(300U, 'a')) == 0U);
+            }
+        }
+    }
+}
+
+// /relations and /threads choose their events by this, so it must follow every change of the table (ADR-0990).
+SCENARIO("An event table tells how a row relates to another without a parse", "[database][event-table][relations]")
+{
+    using merovingian::database::relation_text_tag;
+
+    GIVEN("a message, a reaction to it, a reply without a rel_type, and a thread reply")
+    {
+        auto table = EventTable{};
+        REQUIRE(table.insert(make_event("$parent", 1U)));
+        REQUIRE(table.insert(make_related_event("$react", 2U, "$parent", "m.annotation")));
+        auto untyped = make_event("$untyped", 3U);
+        untyped.json = R"({"type":"m.room.message","content":{"m.relates_to":{"event_id":"$parent"}}})";
+        REQUIRE(table.insert(untyped));
+        REQUIRE(table.insert(make_related_event("$reply", 4U, "$parent", "m.thread")));
+
+        THEN("each row has the target, the kind and the tags that its JSON gives it")
+        {
+            REQUIRE(table.relation_of("$parent") == nullptr);
+            REQUIRE(table.relation_of("$unknown") == nullptr);
+            auto const message = relation_text_tag("m.room.message");
+            REQUIRE(*table.relation_of("$react") ==
+                    merovingian::database::RowRelation{"$parent", RelationKind::other,
+                                                       relation_text_tag("m.annotation"), message});
+            REQUIRE(*table.relation_of("$untyped") ==
+                    merovingian::database::RowRelation{"$parent", RelationKind::other, relation_text_tag(""), message});
+            REQUIRE(table.relation_of("$reply")->kind == RelationKind::thread);
+        }
+
+        WHEN("an earlier row is erased, so the others move")
+        {
+            REQUIRE(table.erase_if([](PersistentEvent const& row) {
+                return row.event_id == "$react";
+            }) == 1U);
+
+            THEN("each row left has its own relation, and the erased one has none")
+            {
+                REQUIRE(table.relation_of("$react") == nullptr);
+                REQUIRE(table.relation_of("$parent") == nullptr);
+                REQUIRE(table.relation_of("$untyped")->rel_type_tag == relation_text_tag(""));
+                REQUIRE(table.relation_of("$reply")->kind == RelationKind::thread);
+            }
+        }
+
+        WHEN("a row is redacted, and another is given a new target")
+        {
+            table.modify(table.find("$react"), [](PersistentEvent& row) {
+                row.json = R"({"type":"m.reaction","content":{}})";
+            });
+            table.modify(table.find("$reply"), [](PersistentEvent& row) {
+                row.json = make_related_event("$reply", 4U, "$untyped", "m.reference").json;
+            });
+
+            THEN("the first has no relation any more, and the second the new one")
+            {
+                REQUIRE(table.relation_of("$react") == nullptr);
+                REQUIRE(table.relation_of("$reply")->target == "$untyped");
+                REQUIRE(table.relation_of("$reply")->kind == RelationKind::reference);
+            }
+        }
+
+        WHEN("the table is cleared")
+        {
+            table.clear();
+
+            THEN("no row has a relation")
+            {
+                REQUIRE(table.relation_of("$reply") == nullptr);
             }
         }
     }

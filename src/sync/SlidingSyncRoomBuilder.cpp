@@ -942,6 +942,7 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
     bool const timeline_over_limit = timeline_events.size() > limit;
     // A walk that ran out of budget may have left older events out, so the timeline is limited (ADR-0616).
     bool const timeline_limited = timeline_over_limit || window.budget_ran_out;
+    resp.timeline_cut = window.budget_ran_out && limit > 0U;
     // MSC4186 §rooms[roomId] `prev_batch`: a /messages `from` that pages back to the
     // events before this timeline. /messages?dir=b returns events strictly older than
     // `from`, so it is the oldest returned event's ordering (as /v3/sync's prev_batch),

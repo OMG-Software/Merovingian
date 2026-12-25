@@ -37,7 +37,9 @@ Chosen option: 1.
   as in a search. So every page gets further, and paging reaches the oldest event.
 * The timelines of one `/sync`, and of one sliding sync request, share one budget by the rule of ADR-0904: 512 KiB for
   each room, 12 MiB for the request, and 4 KiB kept back for each room. It is apart from the budget of the counts. When
-  it refuses a read, the window ends before that row, is `limited`, and `prev_batch` leads to the row. The events a
+  it refuses a read, the window ends before that row, is `limited`, and `prev_batch` leads to the row. An incremental
+  sync shows such a room even when its window is empty: otherwise the client would never hear of what is there, because
+  the next sync starts after it. The events a
   timeline returns are not charged: the limits of rooms and of events bound them, and shorter timelines would harm every
   first sync.
 * Whether a user may see an event from before their join depends on their deepest join. `HistoryVisibility` now reads
@@ -57,6 +59,8 @@ Chosen option: 1.
 * A filter that few events pass gives more pages, some of them empty, once about 2,000 events of 1 KB were looked at.
 * When only events of ignored users are left, `/messages` still gives an `end`, and the page after it is empty.
 * The budget is for one request. The rate limits bound the requests.
+* `/relations` and `/threads` choose their pages from an index and have a budget too
+  ([ADR-0990](0990-relations-and-threads-choose-a-page-from-the-relation-index-and-end-it-at-a-budget-of-bytes.md)).
 * The bundled aggregations of the returned events are outside this budget, as in ADR-0922.
 * A user with no recorded state for old events (stored before ADR-0064) and more than 2 MiB of member events of their
   own in one room does not see those old events.

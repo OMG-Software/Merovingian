@@ -47,6 +47,10 @@ struct SlidingSyncRoomResponse final
     // MSC4186 `limited`: older events exist that the timeline does not hold, so the client must
     // paginate (`prev_batch`) to show them. Serialised only when true ("Absence means false").
     bool limited{false};
+    // The walk for the timeline ended at its budget and the client asked for a timeline, so events may be left out.
+    // Not sent: the handler includes such a room although nothing else of it changed, as the connection does not look
+    // below this response again (ADR-0977).
+    bool timeline_cut{false};
     // MSC4186 `prev_batch`: the `from` for /rooms/{roomId}/messages?dir=b that returns the events
     // just before the timeline — a plain stream ordering, as /v3/sync's prev_batch.
     std::optional<std::string> prev_batch{};

@@ -6,6 +6,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/RelationKind.hpp"
 #include "merovingian/sync/BundledAggregations.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
 
@@ -317,10 +318,11 @@ SCENARIO("A reaction is not a child the aggregation looks at", "[sync][aggregati
             auto examined = std::size_t{0U};
             auto const served = aggregate(store, alice, "$root", {}, &examined);
 
-            THEN("the reactions cost no window, and are not indexed at all")
+            THEN("the reactions cost no window: they are listed apart from the thread's replies")
             {
                 REQUIRE(examined == 1U);
-                REQUIRE(store.events.relation_child_count("$root") == 1U);
+                REQUIRE(store.events.relation_child_count("$root", merovingian::database::RelationKind::thread) == 1U);
+                REQUIRE(store.events.relation_child_count("$root", merovingian::database::RelationKind::other) == 50U);
                 REQUIRE(thread_of(served) != nullptr);
             }
         }

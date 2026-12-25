@@ -3147,7 +3147,9 @@ nothing, all from trusting the worker's view or the hook's transport.
   tree for every page, `/threads` parsed every event on the server and looked roots up linearly, and one long message
   multiplied body length, pattern length and rule count in push matching. **Mitigation:** a state index and a set
   (ADR-0344); a page-bounded walk of at most 4096 rooms and a 10000-event, per-room, hash-keyed thread scan
-  (ADR-0345); a 2^21-step budget per recipient and event over the first 4096 bytes of the body (ADR-0343); globs on other keys draw from the same budget and refuse a wildcard match on a value over 4096 bytes (ADR-0607).
+  (ADR-0345), which now parses no event to find the threads (ADR-0990); a 2^21-step budget per recipient and event
+  over the first 4096 bytes of the body (ADR-0343); globs on other keys draw from the same budget and refuse a
+  wildcard match on a value over 4096 bytes (ADR-0607).
   **Residual risk:** past those bounds a very large space or busy room is answered from its first rooms or newest
   events, and `/members` still walks the server-wide `memberships` vector once. A hierarchy request is also bounded
   in bytes (ADR-0902, see below). Tests: `[f10]`, `[f32]`, `[f33]`,
@@ -3458,7 +3460,8 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   runtime lock held. **Mitigation:** a page, or a side of `/context`, is chosen within 2 MiB of event JSON, and the timelines of a sync within
   512 KiB for a room and 12 MiB for the request. The page ends early, and its token goes on from there (ADR-0977).
   **Residual risk:** a filter that nothing passes still costs about 40 ms for each request, up to the request limit of
-  the account; the bundled aggregations of the returned events are not limited by it.
+  the account; the bundled aggregations of the returned events are not limited by it. `/relations` and `/threads` find
+  their events in an index, and a page of them ends at the same 2 MiB (ADR-0990).
 - **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before

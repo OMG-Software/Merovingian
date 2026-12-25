@@ -11,6 +11,7 @@ sync_sources = files(
   'ReadMarkers.cpp',
   'ReceiptContentBuilder.cpp',
   'ReceiptVisibility.cpp',
+  'RelationsPage.cpp',
   'ResolvedState.cpp',
   'RoomAccess.cpp',
   'RoomPageWalk.cpp',

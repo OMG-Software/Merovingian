@@ -228,8 +228,9 @@ restart alike: names as JSON writes them, so a control character is six bytes.
 
 ## The relation index (ADR-0430)
 
-`EventTable` lists every row with a usable `content."m.relates_to"` of an aggregated `rel_type` (`m.replace`,
-`m.thread`, `m.reference`; never `m.annotation`) under its target event ID and kind
+`EventTable` lists every row with a usable `content."m.relates_to"` under its target event ID and kind: `m.replace`,
+`m.thread`, `m.reference`, or `other` for every other `rel_type`, which the aggregations never read. `relation_of` gives a
+row's own relation, with tags (hashes) of its `rel_type` and type to choose by, never to answer with (ADR-0990)
 (`relation_child_count`, `for_each_relation_child_newest_first(target, kind, ...)`: one window per kind). It is derived from the row JSON, so `insert`,
 `insert_all`, `erase_if`, `modify` (a redaction drops the child) and `clear` keep it current and a writer that
 bypasses them does not compile. Status and room are not in the key: the reader judges them. Never scan the

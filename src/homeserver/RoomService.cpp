@@ -44,6 +44,8 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/RedactionView.hpp"
+#include "merovingian/database/RelationKind.hpp"
+#include "merovingian/database/RowRelation.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/AuthEventMap.hpp"
 #include "merovingian/events/Authorization.hpp"
@@ -160,7 +162,10 @@
 #include "merovingian/rooms/RoomEncryptionRequest.hpp"
 #include "merovingian/rooms/RoomPreset.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/RelationsPage.hpp"
+#include "merovingian/sync/RoomPageWalk.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSyncPos.hpp"
@@ -10633,21 +10638,27 @@ namespace
                sync::room_is_world_readable(store, room_id);
     }
 
-    // GET /relations?recurse=true (ADR-0475): the most levels of relationships walked, direct ones being the
-    // first. The spec asks for at least 3 and sets no maximum.
-    constexpr auto relations_max_depth = std::int64_t{3};
-    // The most relation-bearing events offered to the walk beyond the first level, however the graph is
-    // shaped, so a client that builds a wide tree cannot make one request do unbounded work under the lock.
-    constexpr auto relations_max_indirect_examined = std::size_t{2048U};
-
-    // An event whose content carries an `m.relates_to` naming an event.
-    struct RelationEdge final
+    // Whether `event`, in its client form, has the `rel_type` and the type a /relations request names, if it names any:
+    // the page chose it by the tags of the two (database::relation_text_tag).
+    [[nodiscard]] auto has_requested_relation(canonicaljson::Value const& event, FetchRelationsRequest const& request)
+        -> bool
     {
-        database::PersistentEvent const* event{nullptr};
-        std::string target{};
-        std::optional<std::string> rel_type{};
-        std::optional<std::string> event_type{};
-    };
+        auto const object_of = [](canonicaljson::Value const* value) {
+            return value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&value->storage());
+        };
+        auto const* const object = object_of(&event);
+        auto const* const content = object == nullptr ? nullptr : object_of(object_member(*object, "content"));
+        auto const* const relates = content == nullptr ? nullptr : object_of(object_member(*content, "m.relates_to"));
+        if (relates == nullptr)
+        {
+            return false;
+        }
+        auto const matches = [](std::optional<std::string> const& wanted, std::string const* held) {
+            return !wanted.has_value() || (held != nullptr && *held == *wanted);
+        };
+        return matches(request.rel_type, string_member(*relates, "rel_type")) &&
+               matches(request.event_type, string_member(*object, "type"));
+    }
 
     [[nodiscard]] auto parse_stream_ordering_token(std::optional<std::string> const& token)
         -> std::optional<std::uint64_t>
@@ -10710,133 +10721,7 @@ namespace
         return make_operation_result(false, {}, "parent event not found", 404U);
     }
 
-    // One pass over the room's events collects those that relate to an event; an event with no
-    // `m.relates_to` costs a substring search, not a parse. The edges are then grouped by target.
-    auto edges = std::vector<RelationEdge>{};
-    for (auto const& event : store.events.room_in_stream_order(request.room_id))
-    {
-        if (event.json.find("\"m.relates_to\"") == std::string::npos)
-        {
-            continue;
-        }
-        auto const parsed = canonicaljson::parse_lossless(event.json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            continue;
-        }
-        auto const* event_obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        auto const* content_value = event_obj == nullptr ? nullptr : object_member(*event_obj, "content");
-        auto const* content_obj =
-            content_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&content_value->storage());
-        auto const* relates_value = content_obj == nullptr ? nullptr : object_member(*content_obj, "m.relates_to");
-        auto const* relates_obj =
-            relates_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&relates_value->storage());
-        auto const* related_event_id = relates_obj == nullptr ? nullptr : string_member(*relates_obj, "event_id");
-        if (related_event_id == nullptr)
-        {
-            continue;
-        }
-        auto edge = RelationEdge{&event, *related_event_id, std::nullopt, std::nullopt};
-        if (auto const* rel_type = string_member(*relates_obj, "rel_type"); rel_type != nullptr)
-        {
-            edge.rel_type = *rel_type;
-        }
-        if (auto const* type = string_member(*event_obj, "type"); type != nullptr)
-        {
-            edge.event_type = *type;
-        }
-        edges.push_back(std::move(edge));
-    }
-    auto edges_by_target = std::unordered_map<std::string_view, std::vector<std::size_t>>{};
-    for (auto index = std::size_t{0U}; index < edges.size(); ++index)
-    {
-        edges_by_target[edges[index].target].push_back(index);
-    }
-
-    // Level 1 is the direct relations of the parent. With `recurse=true` each level after it is the
-    // relations of the events the level before returned (never of an event the filters or the viewer's
-    // history visibility left out: "Events ... whose only relation to the original given event is through a
-    // non-matching intermediate event, will not be included"). The walk stops after relations_max_depth
-    // levels or when it has offered relations_max_indirect_examined events beyond the first level; the
-    // response reports the levels it completed.
-    auto const recurse = request.recurse.value_or(false);
-    auto matches = std::vector<database::PersistentEvent const*>{};
-    auto seen = std::unordered_set<std::string>{request.event_id};
-    auto frontier = std::vector<std::string_view>{request.event_id};
-    auto indirect_examined = std::size_t{0U};
-    auto levels_completed = std::int64_t{0};
-    auto const levels_wanted = recurse ? relations_max_depth : std::int64_t{1};
-    for (auto level = std::int64_t{1}; level <= levels_wanted; ++level)
-    {
-        auto next_frontier = std::vector<std::string_view>{};
-        auto stopped = false;
-        for (auto const target : frontier)
-        {
-            auto const children = edges_by_target.find(target);
-            if (children == edges_by_target.end())
-            {
-                continue;
-            }
-            for (auto const index : children->second)
-            {
-                if (level > 1)
-                {
-                    if (indirect_examined == relations_max_indirect_examined)
-                    {
-                        stopped = true;
-                        break;
-                    }
-                    ++indirect_examined;
-                }
-                auto const& edge = edges[index];
-                if (request.event_type.has_value() &&
-                    (!edge.event_type.has_value() || *edge.event_type != *request.event_type))
-                {
-                    continue;
-                }
-                if (request.rel_type.has_value() && (!edge.rel_type.has_value() || *edge.rel_type != *request.rel_type))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(*edge.event) || !seen.insert(edge.event->event_id).second)
-                {
-                    continue;
-                }
-                matches.push_back(edge.event);
-                next_frontier.push_back(edge.event->event_id);
-            }
-            if (stopped)
-            {
-                break;
-            }
-        }
-        if (stopped)
-        {
-            break;
-        }
-        // A level with nothing to walk from completes every level after it as well.
-        levels_completed = next_frontier.empty() ? levels_wanted : level;
-        if (next_frontier.empty())
-        {
-            break;
-        }
-        frontier = std::move(next_frontier);
-    }
-
     auto const forward = request.dir.has_value() && *request.dir == "f";
-    if (forward)
-    {
-        std::ranges::sort(matches, {}, [](database::PersistentEvent const* event) {
-            return event->stream_ordering;
-        });
-    }
-    else
-    {
-        std::ranges::sort(matches, std::ranges::greater{}, [](database::PersistentEvent const* event) {
-            return event->stream_ordering;
-        });
-    }
-
     // `from` may be "a next_batch token from /sync". This endpoint's own tokens are
     // inclusive positions (forward keeps events at or after one, backward at or before one);
     // a /sync next_batch names the newest event that sync delivered, so forward starts
@@ -10865,76 +10750,45 @@ namespace
         limit = max_limit;
     }
 
-    auto start = std::size_t{0U};
-    if (from_token.has_value())
-    {
-        if (forward)
-        {
-            while (start < matches.size() && matches[start]->stream_ordering < *from_token)
-            {
-                ++start;
-            }
-        }
-        else
-        {
-            while (start < matches.size() && matches[start]->stream_ordering > *from_token)
-            {
-                ++start;
-            }
-        }
-    }
-
-    auto end = matches.size();
-    if (to_token.has_value())
-    {
-        if (forward)
-        {
-            while (end > start && matches[end - 1U]->stream_ordering > *to_token)
-            {
-                --end;
-            }
-        }
-        else
-        {
-            while (end > start && matches[end - 1U]->stream_ordering < *to_token)
-            {
-                --end;
-            }
-        }
-    }
-
-    // `end` is now the end of the requested range. A page cut by `limit` ends before it and has a
-    // next_batch; a range that `to` closed has no more results to offer.
-    auto const range_end = end;
-    if (end - start > static_cast<std::size_t>(limit))
-    {
-        end = start + static_cast<std::size_t>(limit);
-    }
-
+    // The relation index names the events, so none is parsed to choose the page, and the page ends at a budget of bytes
+    // (ADR-0990).
+    auto const page =
+        sync::read_relations_page(store, visibility,
+                                  {.room_id = request.room_id,
+                                   .event_id = request.event_id,
+                                   .rel_type = request.rel_type,
+                                   .event_type = request.event_type,
+                                   .recurse = request.recurse.value_or(false),
+                                   .forward = forward,
+                                   .from = from_token,
+                                   .to = to_token,
+                                   .limit = static_cast<std::size_t>(limit),
+                                   .rows = runtime.config.server().client_api.max_messages_events_examined});
     auto chunk = canonicaljson::Array{};
-    chunk.reserve(end - start);
-    for (auto index = start; index < end; ++index)
+    chunk.reserve(page.events.size());
+    for (auto const* const event : page.events)
     {
-        chunk.push_back(aggregations.apply(*matches[index], client_event_with_id(store, *matches[index])));
+        if (auto client_event = client_event_with_id(store, *event); has_requested_relation(client_event, request))
+        {
+            chunk.push_back(aggregations.apply(*event, std::move(client_event)));
+        }
     }
 
     auto response = canonicaljson::Object{};
     response.push_back(canonicaljson::make_member("chunk", canonicaljson::Value{std::move(chunk)}));
-
-    if (start > 0U)
+    if (page.previous.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "prev_batch", canonicaljson::Value{std::to_string(matches[start - 1U]->stream_ordering)}));
+        response.push_back(
+            canonicaljson::make_member("prev_batch", canonicaljson::Value{std::to_string(*page.previous)}));
     }
-    if (end < range_end)
+    if (page.next.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "next_batch", canonicaljson::Value{std::to_string(matches[end]->stream_ordering)}));
+        response.push_back(canonicaljson::make_member("next_batch", canonicaljson::Value{std::to_string(*page.next)}));
     }
     if (request.recurse.has_value())
     {
         // Spec: mandatory when `recurse` was supplied: "the actual depth to which the server recursed".
-        response.push_back(canonicaljson::make_member("recursion_depth", canonicaljson::Value{levels_completed}));
+        response.push_back(canonicaljson::make_member("recursion_depth", canonicaljson::Value{page.depth}));
     }
 
     auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(response)});
@@ -10987,20 +10841,21 @@ namespace
     // a thread, and a root they may not see is not listed.
     auto visibility = sync::HistoryVisibility{store, *user_id};
 
-    // One walk over the room's newest events collects, for every thread root, the number of
-    // m.thread children, the most recent child, and whether the caller participated. The walk
+    // One walk over the room's newest events collects, for every thread root, the most recent
+    // m.thread child, and whether the caller participated. The walk
     // reads the room's own events through the per-room time index and offers at most
     // `max_events_examined` of them (F-33, ADR-0345); aggregation is keyed by root ID, so the cost
-    // is linear in the rows offered.
+    // is linear in the rows offered. Finding out what the caller may see has a budget of bytes; the children after
+    // it ends are left out, as those after `max_events_examined` are (ADR-0990).
     struct ThreadAggregate final
     {
         database::PersistentEvent const* root{nullptr};
         database::PersistentEvent const* latest_child{nullptr};
-        std::int64_t count{0};
         bool participated{false};
     };
     auto aggregates = std::unordered_map<std::string, ThreadAggregate>{};
     auto const max_events_examined = request.max_events_examined.value_or(max_thread_events_examined);
+    auto child_reads = sync::EventReadBudget{sync::room_page_event_bytes};
 
     std::ignore = store.events.walk_room_newest_first(
         request.room_id,
@@ -11011,51 +10866,21 @@ namespace
             {
                 return;
             }
-            auto const parsed = canonicaljson::parse_lossless(event.json);
-            if (parsed.error != canonicaljson::ParseError::none)
-            {
-                return;
-            }
-            auto const* event_obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-            if (event_obj == nullptr)
-            {
-                return;
-            }
-            auto const* content_value = object_member(*event_obj, "content");
-            auto const* content_obj =
-                content_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&content_value->storage());
-            if (content_obj == nullptr)
-            {
-                return;
-            }
-            auto const* relates_value = object_member(*content_obj, "m.relates_to");
-            auto const* relates_obj =
-                relates_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&relates_value->storage());
-            if (relates_obj == nullptr)
-            {
-                return;
-            }
-            auto const* rel_type = string_member(*relates_obj, "rel_type");
-            auto const* root_id = string_member(*relates_obj, "event_id");
-            if (rel_type == nullptr || *rel_type != "m.thread" || root_id == nullptr)
+            // The table keeps each row's relation, so no event is parsed here (ADR-0990).
+            auto const* const relation = store.events.relation_of(event.event_id);
+            if (relation == nullptr || relation->kind != database::RelationKind::thread)
             {
                 return;
             }
             // The relation's target is client-chosen text: one that is not a well-formed event ID
-            // (appendices, "Event IDs": at most 255 bytes) names no event, and would only cost
+            // (appendices, "Event IDs"; the table keeps none over 255 bytes) names no event, and would only cost
             // memory as a key.
-            if (root_id->size() > events::max_id_length_bytes || !events::event_id_is_valid(*root_id))
+            if (!events::event_id_is_valid(relation->target) || !visibility.can_see(event, child_reads))
             {
                 return;
             }
 
-            if (!visibility.can_see(event))
-            {
-                return;
-            }
-
-            auto& aggregate = aggregates[*root_id];
-            ++aggregate.count;
+            auto& aggregate = aggregates[relation->target];
             if (aggregate.latest_child == nullptr || sync::is_later_in_thread(event, *aggregate.latest_child))
             {
                 aggregate.latest_child = &event;
@@ -11074,7 +10899,7 @@ namespace
     for (auto& [root_id, aggregate] : aggregates)
     {
         auto const root = store.events.find_in_room(request.room_id, root_id);
-        if (root == store.events.end() || !visibility.can_see(*root))
+        if (root == store.events.end())
         {
             continue;
         }
@@ -11129,21 +10954,31 @@ namespace
     auto constexpr default_limit = std::uint64_t{50U};
     auto const max_limit = static_cast<std::uint64_t>(runtime.config.server().client_api.max_threads_page_size);
     auto const limit = std::min(request.limit.value_or(default_limit), max_limit);
-    auto end = listed.size();
-    if (end - start > static_cast<std::size_t>(limit))
-    {
-        end = start + static_cast<std::size_t>(limit);
-    }
-
     auto const* version_policy =
         rooms::find_room_version_policy(room_version_for_room(runtime.database.persistent_store, request.room_id));
 
     auto aggregations = make_bundled_aggregations(store, visibility, *user_id, ignored_senders);
     auto chunk = canonicaljson::Array{};
-    chunk.reserve(end - start);
-    for (auto index = start; index < end; ++index)
+    // Spec: next_batch is "Not present when there are no further results."
+    auto next = std::optional<std::uint64_t>{};
+    // The page also ends after room_page_event_bytes of the roots and latest children it returns. Its first thread is
+    // always dealt with, so that paging gets past it.
+    auto page_reads = sync::EventReadBudget{sync::room_page_event_bytes};
+    for (auto index = start; index < listed.size() && !next.has_value(); ++index)
     {
         auto const& aggregate = listed[index];
+        // A root the caller may not see is no thread to list.
+        auto const shown = visibility.can_see(*aggregate.root, page_reads) &&
+                           page_reads.spend_parse(aggregate.root->json.size() + aggregate.latest_child->json.size());
+        if ((page_reads.refused() && index > start) || (shown && chunk.size() == static_cast<std::size_t>(limit)))
+        {
+            next = aggregate.latest_child->stream_ordering;
+            continue;
+        }
+        if (!shown)
+        {
+            continue;
+        }
         auto root_event = client_event_with_id(store, *aggregate.root);
         // Spec: "If the thread root event was sent by an ignored user, the event is
         // returned redacted to the caller." The thread itself still exists, so the
@@ -11165,11 +11000,9 @@ namespace
 
     auto response = canonicaljson::Object{};
     response.push_back(canonicaljson::make_member("chunk", canonicaljson::Value{std::move(chunk)}));
-    // Spec: next_batch is "Not present when there are no further results."
-    if (end < listed.size())
+    if (next.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "next_batch", canonicaljson::Value{std::to_string(listed[end].latest_child->stream_ordering)}));
+        response.push_back(canonicaljson::make_member("next_batch", canonicaljson::Value{std::to_string(*next)}));
     }
 
     auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(response)});

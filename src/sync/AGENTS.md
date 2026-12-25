@@ -19,6 +19,7 @@ Spec authority:
 | `ParkedPollRegistry.cpp` | `ParkedPollRegistry`: parked long-polls (an opaque `ParkedPoll` each) indexed by user and by deadline, one thread that resumes woken and expired ones through a callback; mutex is a leaf; owned by `SyncNotifier` (ADR-0569) |
 | `TimelineWindow.cpp` | `newest_timeline_window`: a classic `/sync` room's timeline, read newest first through the room index, stopping when full and after `max_timeline_rows_skipped` rows not taken (ADR-0616) |
 | `TimelineEventSelector.cpp`, `RoomPageWalk.cpp` | Whether an event of a timeline is for the user (filter, ignore list, history visibility), and one walk that fills a page of `/messages`, `/context` or `/initialSync`; both charge an `EventReadBudget` (ADR-0977) |
+| `RelationsPage.cpp` | `read_relations_page`: a page of `GET /relations`, chosen from the relation index of `EventTable` and ended by `RoomPageWalk` (ADR-0990) |
 | `SlidingSyncParser.cpp` | Parses MSC4186 request body (list operators, range, required_state, etc.) |
 | `SlidingSyncPos.cpp` | `encode_sliding_sync_pos` / `decode_sliding_sync_pos`: a sliding sync `pos`, a stream token and an optional `.<page>` read strictly (ADR-0862); `decode_sync_position_token`, a stream token or a bound `pos` as a pagination token (ADR-0866) |
 | `SlidingSyncRequestLookups.cpp` | `SlidingSyncRequestLookups`: one per sliding sync request, learns the caller's joined, invited, knocked and departed rooms (own membership rows; `include_departed_rooms` decides which departed ones a list holds, ADR-0867), encryption and room type (state index), `m.direct`, favourites and read markers (the user's own receipt rows per room, through the receipt index, ADR-0737), and the `by_recency`/`by_name` keys per room (ADR-0666; `recency` reads at most 1000 rows and 128 KiB of their JSON, ADR-0655), each once; every list and `build_room_response` reads it (ADR-0665) |
@@ -626,6 +627,8 @@ directly. Rules:
 - The timelines of one request share one budget (`SlidingSyncRequestLookups::timeline_reads` for sliding sync), apart
   from the one of the counts. Call `begin_room_walk(room_id)` for each room, and give the budget to
   `newest_timeline_window`, which ends the window before a row whose read was refused.
+- A room whose window was cut is in the answer even when nothing is in the window: an incremental sync that left it out
+  would never tell the client of the events, for the next one starts after them.
 
 ## Room reads that skip rows a reader may not see take an examination budget (ADR-0656)
 

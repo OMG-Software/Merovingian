@@ -1,0 +1,55 @@
+# Relations and threads choose a page from the relation index and end it at a budget of bytes
+
+* Status: accepted; refines [ADR-0430](0430-bundled-aggregations-are-built-from-a-relation-index-in-the-event-table.md) (what its index lists), [ADR-0345](0345-hierarchy-and-threads-reads-are-bounded-by-the-page-and-a-visit-budget.md) and [ADR-0475](0475-relations-recursion-is-three-levels-and-two-thousand-events.md) (their limits of rows)
+* Deciders: James Chapman
+* Date: 2026-12-25
+
+Technical Story: review of the fix for security audit run-1, room reads that [ADR-0977](0977-a-page-of-a-rooms-events-is-chosen-within-a-budget-of-bytes.md) left out
+
+## Context and Problem Statement
+
+`GET /relations` parsed every event of the room that names a relation, and `GET /threads` parsed up to 10,000 of its
+newest events, both with `runtime.mutex` held. The senders choose how large those events are, so one request could parse
+hundreds of megabytes. How do both get the limit that ADR-0977 gave `/messages`?
+
+## Considered Options
+
+1. The table remembers, for each row, which event it relates to and how. Both requests choose their events by that, and
+   a page ends after 2 MiB of the events it returns.
+2. The budget of ADR-0977 over the walks as they are. `/relations` would return empty pages in a room with large events,
+   although the few children of the event asked for are known.
+3. The relation stored in columns. It needs a migration that parses every stored event.
+
+## Decision Outcome
+
+Chosen option: 1.
+
+* `EventTable` derives a `RowRelation` from the JSON of a row when the row is added or changed: the target, the kind, and
+  a tag of the `rel_type` and of the event type. It is kept as the index of ADR-0430 is, so no writer can forget it.
+  Relations of any other type, `m.annotation` included, are listed under the kind `other`. The bundled aggregations never
+  read that kind.
+* A tag is a hash. It only chooses: `fetch_relations` compares the real `rel_type` and type in the event it is about to
+  return, which it parses for the answer anyway.
+* `sync::read_relations_page` takes the events from the index. The page ends at its `limit`, after
+  `max_messages_events_examined` events, or after 2 MiB of the events it returns (`room_page_event_bytes`).
+* `/threads` finds the threads without a parse. The visibility check of the children has 2 MiB, and the roots and latest
+  replies that a page returns have 2 MiB.
+* `next_batch` names the first event or thread that was not dealt with. The first one of a page is always dealt with, so
+  paging reaches the end, and nothing is lost or given twice.
+
+### Positive Consequences
+
+* What a request parses to choose a page does not grow with the room or with the size of its events.
+* A `/relations` request no longer walks the room.
+
+### Negative Consequences
+
+* A page of large events is shorter than `limit`. The specification allows it.
+* Each event with a relation takes some 100 bytes more in memory.
+* When finding out what the caller may see costs more than 2 MiB, `/threads` leaves out the threads whose replies come
+  after that, as it leaves out those older than the newest 10,000 events.
+
+## Links
+
+* Tests: `tests/unit/test_relations_page.cpp`, `tests/unit/test_event_table.cpp`,
+  `tests/integration/test_room_scan_byte_budget_flow.cpp`

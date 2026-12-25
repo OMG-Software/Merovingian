@@ -356,6 +356,92 @@ SCENARIO("a sliding sync timeline parses a bounded number of bytes for a room",
     }
 }
 
+// The answer's `next_batch` or `pos` passes the events the walk did not reach, so a room that is left out of it hides
+// them for good.
+SCENARIO("an incremental sync tells the client of the messages its budget did not reach",
+         "[sync][sliding-sync][security][adr-0977]")
+{
+    GIVEN("a message by carol, and then twenty events of 60 KB by bob, whom alice ignores, since alice last synced")
+    {
+        auto started = make_runtime();
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const bob = merovingian::tests::state_after_support::register_user(runtime, "bob");
+        auto const carol = merovingian::tests::state_after_support::register_user(runtime, "carol");
+        auto const room_id = create_room(runtime, token);
+        for (auto const& member : {bob, carol})
+        {
+            std::ignore = call(runtime, "POST", room_path(room_id) + "/join", member, "{}");
+        }
+        std::ignore =
+            call(runtime, "PUT", "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.ignored_user_list",
+                 token, R"({"ignored_users":{"@bob:example.org":{}}})");
+        auto const sliding_path = std::string{"/_matrix/client/unstable/org.matrix.simplified_msc3575/sync"};
+        auto const sliding_body =
+            std::string{R"({"lists":{"all":{"ranges":[[0,9]],"timeline_limit":5,"required_state":[]}}})"};
+        auto const pos =
+            merovingian::tests::string_field(call(runtime, "POST", sliding_path, token, sliding_body), "pos");
+        auto const classic_path =
+            std::string{R"(/_matrix/client/v3/sync?use_state_after=true&filter={"room":{"state":{"types":[]}}})"};
+        auto const since = merovingian::tests::string_field(call(runtime, "GET", classic_path, token), "next_batch");
+        auto const message = send(runtime, carol, room_id, "m.room.message", "missed",
+                                  R"({"msgtype":"m.text","body":"did you see this?"})");
+        send_large(runtime, bob, room_id, 20U, R"(,"state_key":"")");
+
+        auto const pages_back_to_the_message = [&](std::string const& prev_batch) {
+            auto from = std::stoull(prev_batch);
+            for (auto pages = 0; pages < 20; ++pages)
+            {
+                auto const page = messages(runtime, token, room_id, "from=" + std::to_string(from));
+                if (page.body.contains(message))
+                {
+                    return true;
+                }
+                if (!page.end.has_value())
+                {
+                    return false;
+                }
+                from = *page.end;
+            }
+            return false;
+        };
+
+        WHEN("she syncs from there with a sliding sync")
+        {
+            auto const synced = parse_object(call(runtime, "POST", sliding_path + "?pos=" + pos, token, sliding_body));
+            auto const* const rooms = object_member_as_object(synced, "rooms");
+            REQUIRE(rooms != nullptr);
+            auto const* const room = object_member_as_object(*rooms, room_id);
+
+            THEN("the room is there, limited, with a token that leads to carol's message")
+            {
+                REQUIRE(room != nullptr);
+                REQUIRE(std::get<bool>(object_member(*room, "limited")->storage()));
+                REQUIRE(pages_back_to_the_message(*string_member(*room, "prev_batch")));
+            }
+        }
+
+        WHEN("she syncs from there with /sync and use_state_after")
+        {
+            auto const synced = parse_object(call(runtime, "GET", classic_path + "&since=" + since, token));
+            auto const* const rooms = object_member_as_object(synced, "rooms");
+            REQUIRE(rooms != nullptr);
+            auto const* const joined = object_member_as_object(*rooms, "join");
+            REQUIRE(joined != nullptr);
+            auto const* const room = object_member_as_object(*joined, room_id);
+
+            THEN("the room is there, limited, with a token that leads to carol's message")
+            {
+                REQUIRE(room != nullptr);
+                auto const* const timeline = object_member_as_object(*room, "timeline");
+                REQUIRE(timeline != nullptr);
+                REQUIRE(std::get<bool>(object_member(*timeline, "limited")->storage()));
+                REQUIRE(pages_back_to_the_message(*string_member(*timeline, "prev_batch")));
+            }
+        }
+    }
+}
+
 SCENARIO("the messages of a room's initial sync parse a bounded number of bytes", "[messages][security][adr-0977]")
 {
     GIVEN("a room whose history visibility was set sixty times, with 60 KB each time")
@@ -383,6 +469,105 @@ SCENARIO("the messages of a room's initial sync parse a bounded number of bytes"
             {
                 REQUIRE(events > 5U);
                 REQUIRE(events <= page_rows);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// What the pages of a listing hold, followed from `next_batch` to `next_batch`.
+struct Listing final
+{
+    std::vector<std::string> event_ids{};
+    std::vector<std::size_t> page_sizes{};
+};
+
+[[nodiscard]] auto follow_pages(hs::ClientServerRuntime& runtime, std::string const& token, std::string const& target)
+    -> Listing
+{
+    auto listing = Listing{};
+    auto from = std::string{};
+    for (auto pages = 0; pages < 100; ++pages)
+    {
+        auto const page = parse_object(call(runtime, "GET", target + from, token));
+        auto const& chunk = std::get<json::Array>(object_member(page, "chunk")->storage());
+        listing.page_sizes.push_back(chunk.size());
+        for (auto const& event : chunk)
+        {
+            listing.event_ids.push_back(*string_member(std::get<json::Object>(event.storage()), "event_id"));
+        }
+        auto const* const next = string_member(page, "next_batch");
+        if (next == nullptr)
+        {
+            return listing;
+        }
+        from = "&from=" + *next;
+    }
+    FAIL("the listing has no end");
+    return listing;
+}
+
+} // namespace
+
+// Both read every event of the room before, so a room of large events cost the server its size for each page.
+SCENARIO("the relations of an event and the threads of a room come in pages of a bounded number of bytes",
+         "[relations][threads][security][adr-0990]")
+{
+    GIVEN("a room with sixty messages, each with a thread reply of 60 KB, and sixty references of 60 KB to the first")
+    {
+        auto started = make_runtime();
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const room_id = create_room(runtime, token);
+        auto const related = [&](std::string const& target, std::string const& rel_type, std::string const& name) {
+            return send(runtime, token, room_id, "org.example.large", name,
+                        R"({"m.relates_to":{"event_id":")" + target + R"(","rel_type":")" + rel_type + R"("},"pad":")" +
+                            std::string(large_event_bytes, 'x') + "\"}");
+        };
+        constexpr auto count = std::size_t{60U};
+        auto roots = std::vector<std::string>{};
+        for (auto number = std::size_t{0U}; number < count; ++number)
+        {
+            roots.push_back(send(runtime, token, room_id, "m.room.message", "root" + std::to_string(number),
+                                 R"({"body":"b","msgtype":"m.text"})"));
+        }
+        for (auto const& root : roots)
+        {
+            std::ignore = related(root, "m.thread", "reply" + root.substr(1U));
+        }
+        auto references = std::vector<std::string>{};
+        for (auto number = std::size_t{0U}; number < count; ++number)
+        {
+            references.push_back(related(roots.front(), "m.reference", "reference" + std::to_string(number)));
+        }
+        auto const relations_path = "/_matrix/client/v1/rooms/" + room_id + "/relations/" + roots.front();
+
+        WHEN("the references are paged through, oldest first and newest first")
+        {
+            auto const forward = follow_pages(runtime, token, relations_path + "/m.reference?dir=f&limit=100");
+            auto backward = follow_pages(runtime, token, relations_path + "/m.reference?dir=b&limit=100");
+
+            THEN("no page holds more than its bytes allow, and each reference is listed once, in order")
+            {
+                CHECK(std::ranges::max(forward.page_sizes) <= page_rows);
+                CHECK(std::ranges::max(backward.page_sizes) <= page_rows);
+                REQUIRE(forward.event_ids == references);
+                std::ranges::reverse(backward.event_ids);
+                REQUIRE(backward.event_ids == references);
+            }
+        }
+
+        WHEN("the threads are paged through")
+        {
+            auto threads = follow_pages(runtime, token, "/_matrix/client/v1/rooms/" + room_id + "/threads?limit=100");
+
+            THEN("no page holds more than its bytes allow, and each thread is listed once, the latest first")
+            {
+                CHECK(std::ranges::max(threads.page_sizes) <= page_rows);
+                std::ranges::reverse(threads.event_ids);
+                REQUIRE(threads.event_ids == roots);
             }
         }
     }
