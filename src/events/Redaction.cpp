@@ -3,6 +3,7 @@
 
 #include "merovingian/events/Redaction.hpp"
 
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/events/RedactionResult.hpp"
 
 #include <string_view>
@@ -45,6 +46,17 @@ namespace
         }
 
         return nullptr;
+    }
+
+    // True when `content`, or the `third_party_invite` in it, is text that is already serialised. Both are taken apart
+    // below, and either would be replaced by an empty object: the hash and the signature would then differ from the
+    // event's own without an error (ADR-0909).
+    [[nodiscard]] auto redaction_would_lose_serialized_json(canonicaljson::Value const& content) noexcept -> bool
+    {
+        auto const* object = std::get_if<canonicaljson::Object>(&content.storage());
+        auto const* invite = object == nullptr ? nullptr : object_member_value(*object, "third_party_invite");
+        return std::holds_alternative<canonicaljson::SerializedJson>(content.storage()) ||
+               (invite != nullptr && std::holds_alternative<canonicaljson::SerializedJson>(invite->storage()));
     }
 
     [[nodiscard]] auto string_member(canonicaljson::Object const& object, std::string_view key) noexcept
@@ -173,6 +185,10 @@ auto redact_event(canonicaljson::Value const& event, rooms::RoomVersionPolicy co
         policy.create_event_is_room_id && event_type != nullptr && *event_type == "m.room.create";
     for (auto const& member : *object)
     {
+        if (member.key == "content" && redaction_would_lose_serialized_json(*member.value))
+        {
+            return {{}, "event content is already serialised JSON"};
+        }
         if (member.key == "room_id" && create_event_omits_room_id)
         {
             continue;

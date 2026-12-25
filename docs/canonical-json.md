@@ -32,6 +32,11 @@ Implemented now:
   per object (`max_object_members`, `include/merovingian/canonicaljson/Parser.hpp`),
   with `O(n)` duplicate-key detection (`std::unordered_set`, not a quadratic
   scan) on both parse (`Parser.cpp`) and serialize (`Serializer.cpp`)
+- A document may hold at most `max_values_for(size)` values, 2^23 or one for each 8 bytes, counted before anything is
+  allocated (`too_many_values`, ADR-0908). A document that takes more than 16 MiB of memory needs its share of
+  `core::ParseMemoryGate` and fails with `memory_unavailable`, a temporary error, while others hold it (ADR-0910).
+- `serialize_response()` serialises response bodies and is the only serialiser that writes a `SerializedJson`
+  (finished JSON text, ADR-0909); `serialize_canonical()` and `serialize_canonical_strict()` refuse it.
 - stable parser and serializer error names
 - signable object view scaffolding
 - Matrix spec conformance fixture suites in `tests/conformance/`: room-version

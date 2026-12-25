@@ -1,4 +1,6 @@
 events_sources = files(
+  'AuthChainEvents.cpp',
+  'AuthChainFacts.cpp',
   'Authorization.cpp',
   'Event.cpp',
   'EventId.cpp',

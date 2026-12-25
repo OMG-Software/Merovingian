@@ -9,8 +9,8 @@
 
 #include "../support/MasterKey.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
@@ -19,10 +19,12 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/database/PersistentEventEdge.hpp"
+#include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
-#include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -30,6 +32,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <variant>
@@ -177,6 +180,75 @@ SCENARIO("A send_join snapshot whose last entry for a key repeats an earlier eve
                 });
                 REQUIRE(bob_entry != ingested.state_entries.end());
                 REQUIRE(bob_entry->event_id == bob_state->event_id);
+            }
+        }
+
+        std::filesystem::remove(path);
+    }
+}
+
+// ADR-0897, ADR-0344: a resident writes the snapshot, so the size of the room and every unverified signature entry are
+// its choice. The join must be kept, and the work must follow the snapshot, not everything the server holds.
+SCENARIO("A large send_join snapshot with junk signature entries is stored without reading other rooms' state",
+         "[homeserver][federation][send_join][send-join-snapshot][adr-0897]")
+{
+    GIVEN("a SQLite-backed runtime with 2000 state rows of other rooms, and a snapshot of 200 members")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto const path = unique_sqlite_path();
+        std::filesystem::remove(path);
+        auto started = merovingian::homeserver::start_runtime(sqlite_config(path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.database.persistent_store;
+        for (auto index = 0; index < 2000; ++index)
+        {
+            store.state.push_back({"!other" + std::to_string(index) + ":remote.example.org", "m.room.topic", "",
+                                   "$other" + std::to_string(index)});
+        }
+        merovingian::database::rebuild_state_index(store);
+
+        auto const room_id = std::string{"!large:remote.example.org"};
+        auto const junk =
+            R"(,"":{"ed25519:1":"aaaa"},"junk.example.org":{"":"aaaa","ed25519:2":"","ed25519:3\u0000":"a"})"
+            R"(,"nul\u0000.example.org":{"ed25519:1":"aaaa"},")" +
+            std::string(3000U, 'n') + R"(":{"ed25519:1":"aaaa"}}})";
+        auto snapshot = merovingian::canonicaljson::Array{};
+        auto const add = [&snapshot, &junk](std::string json) {
+            // The entry ends with the closing braces of its signatures and of itself.
+            json.replace(json.size() - 2U, 2U, junk);
+            auto const parsed = merovingian::canonicaljson::parse_lossless(json);
+            REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
+            snapshot.push_back(parsed.value);
+        };
+        add(R"({"type":"m.room.create","state_key":"","room_id":")" + room_id +
+            R"(","sender":"@alice:remote.example.org","depth":1,"origin_server_ts":1000,)"
+            R"("prev_events":["$gone","$gone"],"auth_events":["$gone","$gone"],"hashes":{"sha256":"aGFzaA"},)"
+            R"("content":{"room_version":"10"},"signatures":{"remote.example.org":{"ed25519:auto":"aaaa"}}})");
+        for (auto index = 0; index < 200; ++index)
+        {
+            add(member_event(room_id, "@member" + std::to_string(index) + ":remote.example.org", "join", index + 2));
+        }
+        auto const policy = *merovingian::rooms::find_room_version_policy("10");
+
+        WHEN("the snapshot is ingested")
+        {
+            auto const before = store.state_rows_examined.value();
+            auto const ingested = merovingian::homeserver::ingest_send_join_state(runtime, room_id, snapshot, policy);
+
+            THEN("every entry is recorded with its real signature, and only the entries' own rows were read")
+            {
+                REQUIRE(ingested.recorded_state_events == snapshot.size());
+                REQUIRE(ingested.joined_members.size() == 200U);
+                REQUIRE(store.state.size() == 2000U + snapshot.size());
+                // Two lookups for each entry: one prepares its statements, one changes the row.
+                REQUIRE(store.state_rows_examined.value() - before <= snapshot.size() * 2U);
+                REQUIRE(std::ranges::count_if(store.event_signatures, [](auto const& row) {
+                            return row.server_name == "remote.example.org" && row.signature == "aaaa";
+                        }) == static_cast<std::ptrdiff_t>(snapshot.size()));
+                REQUIRE(store.event_signatures.size() == snapshot.size());
+                REQUIRE(std::ranges::count(store.event_edges, std::string{"$gone"},
+                                           &merovingian::database::PersistentEventEdge::prev_event_id) == 1);
             }
         }
 

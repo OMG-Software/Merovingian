@@ -6,6 +6,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/database/AdminTotpRowText.hpp"
 #include "merovingian/database/ConnectionPool.hpp"
 #include "merovingian/database/DelayedEventRowText.hpp"
@@ -39,6 +40,7 @@
 #include "merovingian/database/SqliteConnectionDeleter.hpp"
 #include "merovingian/database/SqliteWritePool.hpp"
 #include "merovingian/database/StickyEventRowText.hpp"
+#include "merovingian/database/StoredRowRepair.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -1824,6 +1826,82 @@ namespace
         return true;
     }
 
+    // The SQL function `sqlite_text_is_utf8_function`: SQLite calls it for each row, with one argument.
+    auto text_is_utf8(sqlite3_context* context, int /*argument_count*/, sqlite3_value** arguments) -> void
+    {
+        // The blob form gives the stored bytes as they are. It is null for an empty value.
+        auto const* bytes = static_cast<char const*>(sqlite3_value_blob(*arguments));
+        auto const size = static_cast<std::size_t>(sqlite3_value_bytes(*arguments));
+        sqlite3_result_int(context, bytes == nullptr || core::utf8_is_valid(std::string_view{bytes, size}) ? 1 : 0);
+    }
+
+    // Deletes the stored rows that harm the server when they are loaded (ADR-0899). False when it could not: loading
+    // the rows then would be the harm, so the store is not opened.
+    [[nodiscard]] auto repair_stored_rows(sqlite3& connection) -> bool
+    {
+        if (sqlite3_create_function_v2(&connection, std::string{sqlite_text_is_utf8_function}.c_str(), 1,
+                                       SQLITE_UTF8 | SQLITE_DETERMINISTIC | SQLITE_DIRECTONLY, nullptr, text_is_utf8,
+                                       nullptr, nullptr, nullptr) != SQLITE_OK)
+        {
+            log_transaction_failure(connection, "function", sqlite_text_is_utf8_function);
+            return false;
+        }
+        auto const now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        // Counted first: a database with nothing to delete is only read, so it can be opened while another connection
+        // holds the write lock.
+        auto needed = std::vector<std::pair<PreparedStatement, std::string>>{};
+        for (auto& [count, remove] : stored_row_repairs(PersistentStoreBackend::sqlite, now_ms))
+        {
+            auto statement = prepare(connection, count.sql);
+            if (!statement.has_value() || !bind_statement_parameters(*statement->get(), count) ||
+                first_step(connection, *statement->get()) != SQLITE_ROW)
+            {
+                log_transaction_failure(connection, "count", count.name);
+                return false;
+            }
+            if (auto rows = column_text(*statement->get(), 0); rows != "0")
+            {
+                needed.emplace_back(std::move(remove), std::move(rows));
+            }
+        }
+        if (needed.empty())
+        {
+            return true;
+        }
+        auto transaction = SqliteTransaction{connection};
+        if (!transaction.active())
+        {
+            log_transaction_failure(connection, "begin", "stored_row_repair");
+            return false;
+        }
+        for (auto const& [remove, rows] : needed)
+        {
+            if (!execute_prepared(connection, remove))
+            {
+                log_transaction_failure(connection, "statement", remove.name);
+                return false;
+            }
+        }
+        if (!transaction.commit())
+        {
+            log_transaction_failure(connection, "commit", "stored_row_repair");
+            return false;
+        }
+        // The number of rows, never what they held.
+        for (auto const& [remove, rows] : needed)
+        {
+            log_diagnostic("store.rows_repaired",
+                           {
+                               {"statement", remove.name, false},
+                               {"rows",      rows,        false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        return true;
+    }
+
 } // namespace
 
 namespace detail
@@ -1967,6 +2045,15 @@ auto open_sqlite_persistent_store(std::string const& path, TableLoadProfile prof
                            {"path",    path,                                 false},
                            {"version", std::to_string(store.schema.version), false}
         });
+    }
+    if (!read_only && !repair_stored_rows(sqlite))
+    {
+        log_diagnostic("store.rejected",
+                       {
+                           {"path",   path,                                    false},
+                           {"reason", "unable to remove unusable stored rows", false}
+        });
+        return {false, "unable to remove unusable stored rows from the SQLite database", {}};
     }
     auto hydrated_events = std::vector<PersistentEvent>{};
     if (!load_persistent_rows(sqlite, store, profile, hydrated_events))

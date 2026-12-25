@@ -67,6 +67,11 @@ held across a network call, which was harmless with one thread, would dangle as 
 * The scan for the next ready transaction is linear in the queue, under the worker's mutex (not `runtime.mutex`), bounded by
   `outbound_queue_capacity`.
 
+Note, 2026-12-22: "only its oldest can be taken" now holds for the `/send` transactions of a destination. They no longer
+wait for an invite in backoff, and a quarter of the threads is kept for destinations that answer:
+[ADR-0945](0945-a-queued-invite-has-its-own-retry-state-and-never-holds-back-a-servers-transactions.md),
+[ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md).
+
 ## Pros and Cons of the Options
 
 ### One thread per destination

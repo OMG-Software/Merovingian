@@ -21,6 +21,8 @@
 #include "merovingian/config/LogModulesConfig.hpp"
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentPresence.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -61,6 +63,7 @@ namespace
 constexpr auto remote_server = std::string_view{"remote.example.org"};
 constexpr auto remote_bob = std::string_view{"@bob:remote.example.org"};
 constexpr auto local_alice = std::string_view{"@alice:example.org"};
+constexpr auto sliding_sync_target = std::string_view{"/_matrix/client/unstable/org.matrix.msc4186/sync"};
 constexpr auto shared_room = std::string_view{"!shared:example.org"};
 
 [[nodiscard]] auto presence_config(bool enabled = true) -> merovingian::config::Config
@@ -1207,6 +1210,70 @@ SCENARIO("A /sync refused for its filter changes no presence", "[integration][pr
     }
 }
 
+// ADR-0932: a sync whose answer finds no memory is refused, and like every refused sync it says nothing about the user.
+SCENARIO("A sync refused for want of memory changes no presence",
+         "[integration][presence][sync][sliding-sync][security]")
+{
+    GIVEN("alice shares a room with bob on another server, holds 900 KB of account data and has never set her presence")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(presence_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        install_unstarted_dispatch_worker(runtime);
+        auto const token = register_alice(runtime);
+        share_room_with_remote_bob(runtime);
+        for (auto const* type : {"org.one", "org.two", "org.three", "org.four"})
+        {
+            REQUIRE(call(runtime, "PUT",
+                         "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/" + std::string{type}, token,
+                         R"({"k":")" + std::string(230000U, 'x') + "\"}")
+                        .status == 200U);
+        }
+        auto holder =
+            merovingian::core::ParseMemoryGate::for_answers().try_acquire(merovingian::core::answer_memory_budget);
+        REQUIRE(holder.has_value());
+        auto const sync = [&] {
+            return call(runtime, "GET", "/_matrix/client/v3/sync?timeout=0", token);
+        };
+        auto const sliding = [&] {
+            return call(runtime, "POST", std::string{sliding_sync_target}, token,
+                        R"({"extensions":{"account_data":{"enabled":true}}})");
+        };
+
+        WHEN("she syncs both ways while other answers hold the budget")
+        {
+            auto const synced = sync();
+            auto const slid = sliding();
+            auto const state = alice_presence_state(runtime);
+            auto const told = queued_presence_edus(runtime).size();
+            auto const put = put_alice_presence(runtime, token, R"({"presence":"unavailable"})");
+
+            THEN("both are refused, nothing was stored or sent, and no window stops her next change")
+            {
+                REQUIRE(synced.status == 429U);
+                REQUIRE(slid.status == 429U);
+                REQUIRE(state == "none");
+                REQUIRE(told == 0U);
+                REQUIRE(put.status == 200U);
+            }
+        }
+
+        WHEN("she syncs once there is memory")
+        {
+            holder.reset();
+            auto const synced = sync();
+
+            THEN("she is online, and bob's server is told once")
+            {
+                REQUIRE(synced.status == 200U);
+                REQUIRE(alice_presence_state(runtime) == "online");
+                REQUIRE(queued_presence_edus(runtime).size() == 1U);
+            }
+        }
+    }
+}
+
 // ADR-0876: a change dropped in a window is dropped, never kept for later. A long-polling sync whose change was
 // dropped is run again after a wake-up or its timeout (`rerun_waiting_sync`); that rerun is the same request and does
 // not apply its `set_presence` again, even once the window has ended.
@@ -1253,8 +1320,6 @@ SCENARIO("A parked sync run again does not apply its set_presence a second time"
 
 namespace
 {
-
-constexpr auto sliding_sync_target = std::string_view{"/_matrix/client/unstable/org.matrix.msc4186/sync"};
 
 // The `pos` of a sliding sync that answers at once and leaves alice's presence alone.
 [[nodiscard]] auto sliding_sync_pos(ClientServerRuntime& runtime, std::string const& token) -> std::string

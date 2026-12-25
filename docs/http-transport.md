@@ -720,6 +720,12 @@ This is not TLS, hardened-worker, raw-wire-NUL,
 query/body, or all-route socket coverage; see proposed
 [ADR-0137](adr/0137-reject-nul-before-mutation-and-path-decoding.md).
 
+## Response write deadline
+
+| Wait | Bound |
+|---|---|
+| Response with its body in memory, first byte to last | 60 s and 1 s for each 128 KiB (`http::response_write_allowance`, ADR-0937); each 64 KiB piece 15 s |
+
 ## Slowloris policy
 
 The slowloris guard tracks bytes received versus elapsed time using:
@@ -1268,10 +1274,10 @@ The paths under the budget:
 | `POST /_matrix/client/v3/publicRooms?server=<remote>` | federation `GET` or `POST /publicRooms` |
 | `GET /_matrix/client/v3/directory/room/{alias}` for a remote alias | federation `GET /query/directory` |
 | `POST /_matrix/client/v3/join/{roomIdOrAlias}` for a remote alias | federation `GET /query/directory`, 10 s directory deadline (F-17, ADR-0350) |
-| `POST .../join`, `POST .../knock` and `POST .../leave`, when this server must ask a resident | federation `make_*` and `send_*`: one slot for the whole exchange, taken at once, 429 when none is free (ADR-0622) |
+| `POST .../join`, `POST .../knock` and `POST .../leave`, when this server must ask a resident | federation `make_*` and `send_*`: one slot for the whole exchange, taken at once, 429 when none is free (ADR-0622). The slot is also counted by account; a join holds it until its last call has ended and ends at `join_race_deadline` plus two times `join_timeout`; a leave or rejection refused a slot takes one of a small reserve (ADR-0927) |
 | `POST /_matrix/client/v3/keys/query` and `/keys/claim`, for a user of another server | federation `POST /user/keys/query` and `/user/keys/claim`: one slot and one 30 s deadline (`remote_keys_deadline_seconds`) for all of the request's remote servers, at most 16 distinct servers (`remote_keys_max_servers`); a server not asked is reported in `failures` and the local answer is still returned, so no slot is not a 429 (F-17, ADR-0350) |
 | `GET /_matrix/client/v3/profile/{userId}[/{keyName}]` for a user of another server | federation `GET /query/profile`, 10 s directory deadline; a server that gave no answer (no address, connection, TLS session or response) is answered 502 `M_UNKNOWN` without a call for 60 s after (`RecentlyUnreachableServers`, ADR-0761) |
-| `GET /_matrix/client/v1/rooms/{roomId}/hierarchy`, once a child room is not held locally | federation `GET /hierarchy/{roomId}` to the link's `via` servers: one slot and one 10 s deadline for the whole walk, at most 3 servers per room and 16 requests per walk; the slot is taken at the first such request and `429 M_LIMIT_EXCEEDED` answers the whole walk when it is refused |
+| `GET /_matrix/client/v1/rooms/{roomId}/hierarchy`, once a child room is not held locally | federation `GET /hierarchy/{roomId}` to the link's `via` servers: one slot and one 10 s deadline for the whole walk, at most 3 servers per room and 16 requests per walk, each answer at most 2 MiB (ADR-0902); the slot is taken at the first such request and `429 M_LIMIT_EXCEEDED` answers the whole walk when it is refused |
 | `GET /_matrix/client/v1/room_summary/{roomIdOrAlias}?via=...`, for a room not held locally (with or without a token, ADR-0556) | federation `GET /hierarchy/{roomId}` to at most 3 of the `via` servers: one slot (never the waiting form; 429 `M_LIMIT_EXCEEDED` at once without one) and one 10 s deadline |
 | `GET /_matrix/client/v1/rooms/{roomId}/timestamp_to_event`, when the local answer is missing or sits at a gap (ADR-0299) | federation `GET /timestamp_to_event` and `GET /event` to at most 3 servers with joined members: one slot and one 10 s deadline; the request waits for the slot within that deadline (ADR-0306) |
 | `POST /_matrix/client/v3/rooms/{roomId}/invite` and createRoom's `invite` list, for a user of another server | federation `PUT /v2/invite`: one slot per request, one deadline (30 s, or `remote_timeout`) for all offers (ADR-0307) |
@@ -1310,7 +1316,7 @@ Rules:
 - **Deadline.** 10 s for directory lookups (`timestamp_to_event` included), 30 s
   for remote media, for offering remote invites (one for all of a createRoom's) and for the remote half of one key query or claim, in total:
   server discovery and the request(s) that follow draw from one
-  `OutboundDeadline`. Never longer than the operator's
+  `OutboundDeadline`, and discovery gets half of a call's time-out (ADR-0928). Never longer than the operator's
   `security.federation.remote_timeout` when that is set. The federation-worker
   round trip for these calls may exceed the deadline by at most 2 s
   (`ClientOutboundProxyPolicy::worker_margin_seconds`), where other worker

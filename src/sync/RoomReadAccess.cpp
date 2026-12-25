@@ -236,9 +236,9 @@ auto state_anchor_event(database::PersistentStore const& store, std::string_view
     return newest;
 }
 
-auto room_state_event_ids(database::PersistentStore const& store, std::string_view room_id,
-                          RoomReadAccess const& access, std::optional<std::uint64_t> at)
-    -> std::optional<std::vector<std::string>>
+auto room_state_entries(database::PersistentStore const& store, std::string_view room_id, RoomReadAccess const& access,
+                        std::optional<std::uint64_t> at)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
 {
     if (access.kind == RoomReadKind::none)
     {
@@ -246,19 +246,20 @@ auto room_state_event_ids(database::PersistentStore const& store, std::string_vi
     }
     if (access.kind == RoomReadKind::current && !at.has_value())
     {
-        auto ids = std::vector<std::string>{};
-        database::for_each_room_state_row(store, room_id, [&ids](database::PersistentStateEvent const& state) {
-            ids.push_back(state.event_id);
+        auto entries = std::vector<database::PersistentStateGroupStateEntry>{};
+        database::for_each_room_state_row(store, room_id, [&entries](database::PersistentStateEvent const& state) {
+            entries.push_back({{}, state.event_type, state.state_key, state.event_id});
         });
-        return ids;
+        return entries;
     }
 
     auto const* const newest = state_anchor_event(store, room_id, access, at);
     if (newest == nullptr)
     {
-        return std::vector<std::string>{}; // before the room's first event there is no state
+        // Before the room's first event there is no state.
+        return std::vector<database::PersistentStateGroupStateEntry>{};
     }
-    return state_event_ids_after(store, *newest);
+    return state_entries_after(store, *newest);
 }
 
 auto room_state_event_id(database::PersistentStore const& store, std::string_view room_id, RoomReadAccess const& access,
@@ -272,7 +273,7 @@ auto room_state_event_id(database::PersistentStore const& store, std::string_vie
     {
         return database::find_current_state_event_id(store, room_id, event_type, state_key);
     }
-    // The anchor `room_state_event_ids` reads, and one key of its recorded group, by the group's own index.
+    // The anchor `room_state_entries` reads, and one key of its recorded group, by the group's own index.
     auto const* const anchor = state_anchor_event(store, room_id, access, std::nullopt);
     if (anchor == nullptr)
     {
@@ -292,26 +293,15 @@ auto room_state_event_id(database::PersistentStore const& store, std::string_vie
     return std::string{*found};
 }
 
-auto state_event_ids_after(database::PersistentStore const& store, database::PersistentEvent const& event)
-    -> std::optional<std::vector<std::string>>
+auto state_entries_after(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
 {
     auto const group_id = database::find_event_state_group(store, event.event_id);
     if (!group_id.has_value())
     {
         return std::nullopt;
     }
-    auto const full_state = database::read_state_group_full_state(store, *group_id);
-    if (!full_state.has_value())
-    {
-        return std::nullopt;
-    }
-    auto ids = std::vector<std::string>{};
-    ids.reserve(full_state->size());
-    for (auto const& entry : *full_state)
-    {
-        ids.push_back(entry.event_id);
-    }
-    return ids;
+    return database::read_state_group_full_state(store, *group_id);
 }
 
 } // namespace merovingian::sync

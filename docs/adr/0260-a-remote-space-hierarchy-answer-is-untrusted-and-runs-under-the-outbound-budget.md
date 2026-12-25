@@ -3,6 +3,10 @@
 * Status: accepted
 * Date: 2026-10-28
 
+Amended 2026-12-22 by [ADR-0902](0902-a-hierarchy-request-parses-1-mib-and-its-token-names-a-place-in-the-tree.md): an answer
+is asked for with a cap of 2 MiB and charged to the request's byte budget before it is parsed. A room that is left when the
+16 requests or the deadline are used up is no longer counted as absent: the page ends, and the next one asks for it.
+
 Technical Story: Complement run 9 (D20)
 
 ## Context and Problem Statement

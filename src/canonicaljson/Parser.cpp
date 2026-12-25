@@ -4,7 +4,10 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseMemory.hpp"
 #include "merovingian/canonicaljson/ParseResult.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/core/Utf8.hpp"
 #include "yyjson_adapter.h"
 
@@ -13,9 +16,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
 
@@ -158,6 +163,23 @@ namespace
         return {Value{parsed}, ParseError::none};
     }
 
+    // How many members come before the first one whose key was seen already. A hash set makes the check O(1) for each
+    // member: the scan it replaced was O(n^2) in the member count, which an unauthenticated body of 1 MiB of unique
+    // keys drove to roughly 1e10 comparisons. The keys are views into the yyjson document.
+    [[nodiscard]] auto count_unique_leading_members(MerovingianYyjsonValue* object) -> std::size_t
+    {
+        auto seen_keys = std::unordered_set<std::string_view>{};
+        std::ignore = merovingian_yyjson_object_foreach(
+            object,
+            [](char const* key_data, std::size_t key_length, MerovingianYyjsonValue*, void* user_data) -> int {
+                auto& seen = *static_cast<std::unordered_set<std::string_view>*>(user_data);
+                // A key without data is not counted; the conversion reports it.
+                return key_data != nullptr && seen.insert(std::string_view{key_data, key_length}).second ? 1 : 0;
+            },
+            &seen_keys);
+        return seen_keys.size();
+    }
+
     // yyjson owns parsed values through the document; conversion copies into
     // Merovingian's canonical JSON tree before the document is released.
     // NOLINTNEXTLINE(misc-no-recursion)
@@ -262,26 +284,21 @@ namespace
             auto object = Object{};
             object.reserve(merovingian_yyjson_object_size(value));
 
+            // The members up to the first repeated key, or all of them. The set of keys is gone before any member is
+            // converted: kept for that long, one would be alive for each level of nesting, and nested wide objects
+            // would take a quarter more memory (ADR-0910).
+            auto const unique_members = count_unique_leading_members(value);
+
             struct ObjectContext final
             {
                 Object* object;
                 std::size_t depth;
                 bool preserve_numbers;
-                // Tracks keys already inserted into *object so the duplicate
-                // check below is O(1) amortized per member instead of the
-                // previous O(n) std::ranges::any_of scan, which made the
-                // overall parse O(n^2) in the member count — exploitable as
-                // an unauthenticated CPU-exhaustion DoS (a ~1 MiB body of
-                // unique keys drove roughly 1e10 comparisons). Owns copies
-                // of the keys rather than aliasing *object's strings, so the
-                // duplicate check keeps running exactly where it did before
-                // (ahead of converting the member's value) without depending
-                // on *object's iterator/reference stability.
-                std::unordered_set<std::string> seen_keys;
+                std::size_t unique_members;
                 ParseError error{ParseError::none};
             };
 
-            auto context = ObjectContext{&object, depth, preserve_numbers, {}};
+            auto context = ObjectContext{&object, depth, preserve_numbers, unique_members};
             auto const completed = merovingian_yyjson_object_foreach(
                 value,
                 [](char const* key_data, std::size_t key_length, MerovingianYyjsonValue* member_value,
@@ -292,8 +309,7 @@ namespace
                         callback_context.error = ParseError::invalid_string;
                         return 0;
                     }
-                    auto key_value = std::string{key_data, key_length};
-                    if (!callback_context.seen_keys.insert(key_value).second)
+                    if (callback_context.object->size() == callback_context.unique_members)
                     {
                         callback_context.error = ParseError::duplicate_object_key;
                         return 0;
@@ -306,7 +322,8 @@ namespace
                         callback_context.error = converted.error;
                         return 0;
                     }
-                    callback_context.object->push_back(make_member(std::move(key_value), std::move(converted.value)));
+                    callback_context.object->push_back(
+                        make_member(std::string{key_data, key_length}, std::move(converted.value)));
                     return 1;
                 },
                 &context);
@@ -356,6 +373,10 @@ auto parse_error_name(ParseError error) noexcept -> char const*
         return "nesting_too_deep";
     case ParseError::too_many_object_members:
         return "too_many_object_members";
+    case ParseError::too_many_values:
+        return "too_many_values";
+    case ParseError::memory_unavailable:
+        return "memory_unavailable";
     }
 
     return "unexpected_token";
@@ -369,25 +390,62 @@ auto utf8_is_valid(std::string_view value) noexcept -> bool
 namespace
 {
 
-    [[nodiscard]] auto parse_with_raw_numbers(std::string_view input, bool preserve_numbers) -> ParseResult
+    using YyjsonReader = MerovingianYyjsonDoc* (*)(char const*, std::size_t, MerovingianYyjsonReadCode*);
+
+    // The number of values `input` holds if it is JSON, counted as yyjson counts them; counting stops once it is past
+    // `enough`. It only reads the text, so a document is judged before yyjson takes 16 bytes for each of its values.
+    // Every value but the first follows a comma, a colon, or the bracket of a container that is not empty.
+    [[nodiscard]] auto count_values(std::string_view input, std::size_t enough) noexcept -> std::size_t
     {
-        if (input_is_blank(input))
+        auto count = std::size_t{1U};
+        auto in_string = false;
+        auto after_open_bracket = false;
+        for (auto index = std::size_t{0U}; index < input.size(); ++index)
         {
-            return {{}, ParseError::unexpected_end};
+            auto const character = input[index];
+            if (in_string)
+            {
+                if (character == '\\')
+                {
+                    ++index;
+                }
+                in_string = character != '"';
+                continue;
+            }
+            if (character == ' ' || character == '\n' || character == '\r' || character == '\t')
+            {
+                continue;
+            }
+            auto const first_in_container = after_open_bracket && character != ']' && character != '}';
+            if (first_in_container || character == ',' || character == ':')
+            {
+                ++count;
+            }
+            if (count > enough)
+            {
+                return count;
+            }
+            after_open_bracket = character == '[' || character == '{';
+            in_string = character == '"';
         }
+        return count;
+    }
 
-        if (!utf8_is_valid(input))
-        {
-            return {{}, ParseError::invalid_string};
-        }
-
-        auto owned_input = std::string{input};
+    [[nodiscard]] auto parse_admitted_document(std::string_view input, std::size_t value_limit,
+                                               std::optional<core::ParseMemoryPermit> permit, YyjsonReader read,
+                                               bool preserve_numbers) -> ParseResult
+    {
+        auto result = ParseResult{
+            ParseMemory{input.size(), std::move(permit)},
+            {},
+            ParseError::none
+        };
         auto error = MEROVINGIAN_YYJSON_READ_SUCCESS;
-        auto* raw_document = merovingian_yyjson_read_raw_numbers(owned_input.data(), owned_input.size(), &error);
-        auto document = YyjsonDocument{raw_document};
+        auto const document = YyjsonDocument{read(input.data(), input.size(), &error)};
         if (document == nullptr)
         {
-            return {{}, map_yyjson_error(error)};
+            result.error = map_yyjson_error(error);
+            return result;
         }
 
         // C5: reject trailing-garbage payloads. yyjson stops after one value by
@@ -395,55 +453,80 @@ namespace
         // count as an error code; we have to compare document->dat_read against
         // the input length ourselves. A successful read that did not consume
         // every byte is treated as trailing_data, per canonical JSON.
-        if (merovingian_yyjson_doc_bytes_read(document.get()) != owned_input.size())
+        if (merovingian_yyjson_doc_bytes_read(document.get()) != input.size())
         {
-            return {{}, ParseError::trailing_data};
+            result.error = ParseError::trailing_data;
+            return result;
+        }
+
+        // yyjson's own count decides; the count of the text above only spares its allocations.
+        if (merovingian_yyjson_doc_value_count(document.get()) > value_limit)
+        {
+            result.error = ParseError::too_many_values;
+            return result;
         }
 
         auto converted = convert_yyjson_value(merovingian_yyjson_doc_root(document.get()), 0U, preserve_numbers);
-        return {std::move(converted.value), converted.error};
+        result.value = std::move(converted.value);
+        result.error = converted.error;
+        return result;
+    }
+
+    [[nodiscard]] auto parse_document(std::string_view input, std::size_t max_values, YyjsonReader read,
+                                      bool preserve_numbers) -> ParseResult
+    {
+        if (input_is_blank(input))
+        {
+            return {{}, {}, ParseError::unexpected_end};
+        }
+
+        if (!utf8_is_valid(input))
+        {
+            return {{}, {}, ParseError::invalid_string};
+        }
+
+        auto const value_limit = std::min(max_values, max_values_for(input.size()));
+        // A value takes at least two bytes and the first one may take one, so most input is judged by its size alone.
+        auto values = input.size() / 2U + 1U;
+        if (values > value_limit || parse_cost_bytes(input.size(), values) > core::unmetered_parse_cost)
+        {
+            values = count_values(input, value_limit);
+        }
+        if (values > value_limit)
+        {
+            return {{}, {}, ParseError::too_many_values};
+        }
+        // Leave to take the memory this document needs; none while others hold too much.
+        auto permit = core::ParseMemoryGate::process_wide().try_acquire(parse_cost_bytes(input.size(), values));
+        if (!permit.has_value())
+        {
+            return {{}, {}, ParseError::memory_unavailable};
+        }
+
+        auto result = parse_admitted_document(input, value_limit, std::move(permit), read, preserve_numbers);
+        if (result.error != ParseError::none)
+        {
+            // There is no tree, so nothing is held for it while the caller answers.
+            return {{}, {}, result.error};
+        }
+        return result;
     }
 
 } // namespace
 
-auto parse_lossless(std::string_view input) -> ParseResult
+auto parse_lossless(std::string_view input, std::size_t max_values) -> ParseResult
 {
-    return parse_with_raw_numbers(input, false);
+    return parse_document(input, max_values, merovingian_yyjson_read_raw_numbers, false);
 }
 
-auto parse_preserving_numbers(std::string_view input) -> ParseResult
+auto parse_preserving_numbers(std::string_view input, std::size_t max_values) -> ParseResult
 {
-    return parse_with_raw_numbers(input, true);
+    return parse_document(input, max_values, merovingian_yyjson_read_raw_numbers, true);
 }
 
-auto parse_json(std::string_view input) -> ParseResult
+auto parse_json(std::string_view input, std::size_t max_values) -> ParseResult
 {
-    if (input_is_blank(input))
-    {
-        return {{}, ParseError::unexpected_end};
-    }
-
-    if (!utf8_is_valid(input))
-    {
-        return {{}, ParseError::invalid_string};
-    }
-
-    auto owned_input = std::string{input};
-    auto error = MEROVINGIAN_YYJSON_READ_SUCCESS;
-    auto* document_ptr = merovingian_yyjson_read_numbers(owned_input.data(), owned_input.size(), &error);
-    auto document = YyjsonDocument{document_ptr};
-    if (document == nullptr)
-    {
-        return {{}, map_yyjson_error(error)};
-    }
-
-    if (merovingian_yyjson_doc_bytes_read(document.get()) != owned_input.size())
-    {
-        return {{}, ParseError::trailing_data};
-    }
-
-    auto converted = convert_yyjson_value(merovingian_yyjson_doc_root(document.get()), 0U);
-    return {std::move(converted.value), converted.error};
+    return parse_document(input, max_values, merovingian_yyjson_read_numbers, false);
 }
 
 } // namespace merovingian::canonicaljson

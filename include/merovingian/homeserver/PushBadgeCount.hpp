@@ -5,6 +5,7 @@
 #include "merovingian/homeserver/PushBadgeBudget.hpp"
 #include "merovingian/push/PushEvaluationBudget.hpp"
 #include "merovingian/push/PushRuleset.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -34,25 +35,26 @@ struct PushBadgeCount final
     // receipts, and the classifier's (PushRuleUnreadClassifier::table_walks). Each once per badge,
     // however many rooms the user is in.
     std::uint64_t table_walks{0U};
-    // The walk ran out of rows before every room was settled. `unread` is then a lower bound: an
+    // The walk ran out of rows, glob steps or bytes before every room was settled. `unread` is then a lower bound: an
     // unsettled room counts only events above the lowest row visited.
     bool capped{false};
+    // Every event above this stream ordering has been counted, or is known not to count; one at it may not have been.
+    // 0 when the walk was not capped. So with a capped `unread` of 0 only an event at or below it can be unread.
+    std::uint64_t counted_above{0U};
 };
 
 // The badge for `user_id` by `ruleset` (the rules delivery already loaded for them), over at most
 // `row_budget` rows. Before the walk it reads the joined rooms and each read receipt's position.
 // The walk meets every row newest first, so by the time it reaches a candidate event it has met
-// every own event (which reads its thread) and every membership change above it. A room is
-// settled, and its rows below are skipped, once nothing below can change its count: the walk has
-// passed below a non-join membership change, which pins the start of the current join, or has met
-// a join at or below the unthreaded read marker with only joins above. The walk stops when every
-// joined room is settled. Its rules are sync::count_unread_by_thread's over read_markers_for and
-// current_join_start, so an uncapped badge equals the sum of those exact per-room counts.
+// every own event (which reads its thread) above it. A room is settled, and its rows below are
+// skipped, once nothing below can change its count: before the walk when it is read up to its newest
+// event, else when the walk is at or below its unthreaded read marker or the start of the user's
+// current join (PushRuleUnreadClassifier::counted_after, asked at the room's first unread row). The
+// walk stops when every joined room is settled. Its rules are sync::count_unread_by_thread's over
+// read_markers_for, so an uncapped badge equals the sum of those exact per-room counts.
 //
 // Capped, it never counts more than the exact count: an unsettled room counts only candidates
-// above the lowest row visited, from the earliest join met there, or, when it met no membership
-// change, from its membership row's ordering (at or after the join start), and nothing when that
-// is 0.
+// above the lowest row visited.
 //
 // Call with runtime.mutex held.
 [[nodiscard]] auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id,
@@ -60,16 +62,18 @@ struct PushBadgeCount final
     -> PushBadgeCount;
 
 // count_push_badge(runtime, user_id, ruleset, row_budget), with every rule evaluation drawing its glob steps from
-// `glob` (C15, ADR-0722). When `glob` is spent the walk stops there, `capped`, and the row that spent it is not
-// counted, so the badge stays a lower bound. Call with runtime.mutex held.
+// `glob` (C15, ADR-0722), and every parse of an event or a thread parent charged to `reads` first (ADR-0904). When
+// `glob` is spent, or `reads` refuses, the walk stops there, `capped`, and that row is not counted, so the badge stays
+// a lower bound. Call with runtime.mutex held.
 [[nodiscard]] auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id,
                                     push::PushRuleset const& ruleset, std::uint64_t row_budget,
-                                    push::PushEvaluationBudget& glob) -> PushBadgeCount;
+                                    push::PushEvaluationBudget& glob, sync::EventReadBudget& reads) -> PushBadgeCount;
 
 // The badge for one recipient of an event whose recipients share `budget` (ADR-0608). With a call
 // and rows left it is count_push_badge over at most min(budget.rows_left, push_badge_row_budget)
 // rows, and the budget is charged what the walk used; exact whenever it ends uncapped. With
-// either spent it walks nothing and returns nullopt: there is no count to send. Call with
+// either spent, or its bytes refused to an earlier walk (ADR-0904), it walks nothing and returns nullopt: there is no
+// count to send. Call with
 // runtime.mutex held.
 [[nodiscard]] auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id,
                                     push::PushRuleset const& ruleset, PushBadgeBudget& budget)

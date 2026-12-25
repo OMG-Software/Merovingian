@@ -379,6 +379,8 @@ value. Test fixtures that do not exercise persistence select it through
   and is updated by `database::allocate_sync_stream_id()` before the ID is
   used for ephemeral events such as typing notifications and read receipts. This
   prevents the monotonic sync stream counter from rolling back across restarts.
+  Receipts, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
+  ADR-0898, ADR-0901), and a refused batch still records the positions it took.
 - `database::restore_sync_stream_id()` writes the highest `sync_stream_id` found
   in durable rows (account data, to-device messages, device-list changes,
   presence, read receipts) into the watermark on startup, so a restart starts from the
@@ -395,6 +397,17 @@ value. Test fixtures that do not exercise persistence select it through
   this rule (duplicates per pair) are harmless, are collapsed by
   `sync::collect_device_list_delta()` on read, and are replaced the next time
   their pair changes.
+  A change finds the row it replaces by an (observer, subject) index in memory and deletes it by the whole primary
+  key (ADR-0898).
+- One key upload, one key claim, one key backup upload and one `PUT /sendToDevice` each write their rows in one
+  transaction, not one for each key or device (ADR-0901, ADR-0921).
+- Every start deletes, by SQL and before a table is loaded, rows of earlier versions that do harm once loaded:
+  server names, IDs and account-data types over 255 bytes, unused delivery records of servers that never answered,
+  and on SQLite types and transaction IDs that are not UTF-8. It logs each count as `store.rows_repaired` and does
+  not start when the deletion fails (ADR-0899).
+- An event's signature entries and `prev_events` / `auth_events` references that its rows cannot hold are left out
+  of the rows; the event is stored (ADR-0897).
+- A PostgreSQL database must have the encoding `UTF8`; the server refuses any other at start (ADR-0900).
 - `event_stream_watermark` table stores the highest allocated timeline
   `stream_ordering` and is updated by `homeserver::allocate_stream_ordering()`
   (via `database::persist_event_stream_watermark()`) on every allocation. Some
@@ -634,9 +647,10 @@ value. Test fixtures that do not exercise persistence select it through
 - `deferred_pdus` table (R03, ADR-0165) holds the federation PDUs
   `ingest_pdu_event` could not yet place because a `prev_event` or `auth_event`
   is unknown or a `prev_event` has no state group. Columns: `event_id`
-  (primary key), `room_id` (indexed), `origin` (the server it arrived from, to
-  backfill from), `pdu_json` (the envelope exactly as ingestion would have
-  stored it, which is the redacted copy after a content-hash mismatch),
+  (primary key), `room_id` (indexed), `origin` (the server to backfill from: the
+  one it arrived from, or the server of the event's sender once that one sends
+  it, ADR-0896), `pdu_json` (the envelope exactly as ingestion would have stored
+  it, which is the redacted copy after a content-hash mismatch),
   `received_at_ms` (kept across attempts) and `attempts` (retries that did not
   place it). Every number is `TEXT`, like the neighbouring tables, and is parsed
   back at hydration. `PersistentDeferredPdu` and
@@ -644,10 +658,12 @@ value. Test fixtures that do not exercise persistence select it through
   `deferred_pdus_for_room`
   ([PersistentStore.hpp](../include/merovingian/database/PersistentStore.hpp))
   are implemented for both SQLite and PostgreSQL, hydrated on backend open. The
-  store is bounded: 100 rows per room, 1000 in total, 16 MiB of `pdu_json` in
+  store is bounded: 500 rows per room, 2000 in total, 32 MiB of `pdu_json` in
   total (`max_deferred_pdus_per_room`, `max_deferred_pdus_total`,
   `max_deferred_pdu_json_bytes`); a new row that would exceed one is refused
-  (`DeferredPduUpsert::refused_full`) while an update of a held row never is.
+  (`DeferredPduUpsert::refused_full`) while an update of a held row never is. Before
+  that, `homeserver` chooses whether a row of the domain that holds most gives way
+  (`DeferredPduShares.cpp`, ADR-0896).
   Rows older than 24 hours (`max_deferred_pdu_age`) or retried 10 times
   (`max_deferred_pdu_attempts`) are dropped by
   `homeserver::retry_deferred_pdus` and audited. The next-attempt time is not

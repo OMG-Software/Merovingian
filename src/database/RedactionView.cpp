@@ -90,17 +90,27 @@ auto add_redaction_compat(canonicaljson::Object& client_event) -> void
 auto attach_redacted_because(PersistentStore const& store, std::string_view event_id,
                              canonicaljson::Object& client_event) -> void
 {
+    if (auto const* const redaction = applied_redaction_event(store, event_id); redaction != nullptr)
+    {
+        attach_redacted_because(redaction->event_id, redaction->json, client_event);
+    }
+}
+
+auto applied_redaction_event(PersistentStore const& store, std::string_view event_id) -> PersistentEvent const*
+{
     auto const redaction_id = applied_redaction_of(store, event_id);
     if (!redaction_id.has_value())
     {
-        return;
+        return nullptr;
     }
     auto const redaction = store.events.find(*redaction_id);
-    if (redaction == store.events.end())
-    {
-        return;
-    }
-    auto const parsed = canonicaljson::parse_lossless(redaction->json);
+    return redaction == store.events.end() ? nullptr : &*redaction;
+}
+
+auto attach_redacted_because(std::string_view redaction_event_id, std::string_view redaction_json,
+                             canonicaljson::Object& client_event) -> void
+{
+    auto const parsed = canonicaljson::parse_lossless(redaction_json);
     auto const* stored = parsed.error == canonicaljson::ParseError::none
                              ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
                              : nullptr;
@@ -112,7 +122,7 @@ auto attach_redacted_because(PersistentStore const& store, std::string_view even
     std::erase_if(because, [](canonicaljson::ObjectMember const& member) {
         return member.key == "event_id" || member.key == "unsigned";
     });
-    because.push_back(canonicaljson::make_member("event_id", canonicaljson::Value{*redaction_id}));
+    because.push_back(canonicaljson::make_member("event_id", canonicaljson::Value{std::string{redaction_event_id}}));
     add_redaction_compat(because);
 
     auto unsigned_object = canonicaljson::Object{};

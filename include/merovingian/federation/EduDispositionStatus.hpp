@@ -12,6 +12,9 @@ enum class EduDispositionStatus : std::uint8_t
     accepted,
     rejected_invalid,
     dropped_unknown_type,
+    // This server cannot take it now, for want of memory or because main is at its in-flight cap (ADR-0910). The
+    // transaction is answered 503, so the sender tries again.
+    memory_unavailable,
 };
 
 } // namespace merovingian::federation

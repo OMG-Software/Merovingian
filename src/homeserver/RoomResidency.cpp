@@ -6,8 +6,6 @@
 #include "merovingian/auth/Identity.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
 
-#include <algorithm>
-
 namespace merovingian::homeserver
 {
 
@@ -18,10 +16,12 @@ auto room_state_is_current(database::PersistentStore const& store, std::string_v
     {
         return false;
     }
-    return std::ranges::any_of(store.memberships, [&](database::PersistentMembership const& membership) {
-        return membership.room_id == room_id && membership.membership == "join" &&
-               auth::user_id_server_name(membership.user_id) == local_server;
+    auto joined = false;
+    database::for_each_room_membership_row(store, room_id, [&](database::PersistentMembership const& membership) {
+        joined = joined ||
+                 (membership.membership == "join" && auth::user_id_server_name(membership.user_id) == local_server);
     });
+    return joined;
 }
 
 } // namespace merovingian::homeserver

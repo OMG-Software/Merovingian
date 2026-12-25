@@ -1,6 +1,6 @@
 # Bound account-data rows and the tags of a room
 
-* Status: accepted
+* Status: accepted; the rows of one user together are bounded by [ADR-0931](0931-one-user-stores-a-limited-number-of-bytes-of-account-data-and-of-key-backups.md) (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-11-03
 

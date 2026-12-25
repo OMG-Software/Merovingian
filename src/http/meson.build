@@ -10,6 +10,7 @@ http_sources = files(
   'Request.cpp',
   'RequestLimits.cpp',
   'ResponseHead.cpp',
+  'ResponseWrite.cpp',
 )
 
 http_lib = static_library(

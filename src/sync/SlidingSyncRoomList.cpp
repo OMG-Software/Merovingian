@@ -6,7 +6,6 @@
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/sync/RoomListResult.hpp"
 #include "merovingian/sync/SlidingSyncRequestLookups.hpp"
-#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -98,12 +97,12 @@ namespace
     // (#417) and counted by the user's push rules (R15). Without the receipt
     // baseline this sort key degenerates to "total message count" and every
     // room sorts identically regardless of read state. The same count as the
-    // room's notification_count.
-    [[nodiscard]] auto notification_key(SlidingSyncRequestLookups& lookups, database::PersistentStore const& store,
-                                        std::string_view room_id, std::string_view user, UnreadEventClassifier& unread)
-        -> std::uint64_t
+    // room's notification_count, counted once for every list of the request
+    // (ADR-0904).
+    [[nodiscard]] auto notification_key(SlidingSyncRequestLookups& lookups, std::string_view room_id,
+                                        UnreadEventClassifier& unread) -> std::uint64_t
     {
-        return count_notifications(store, room_id, user, lookups.read_markers(room_id), unread);
+        return lookups.unread_counts(room_id, unread).notification_count;
     }
 
     // ── Ops generation ─────────────────────────────────────────────────────
@@ -171,9 +170,9 @@ auto compute_room_list(homeserver::HomeserverRuntime const& /*rt*/, std::string_
     return compute_room_list(user, list, prev_window, store, unread, lookups);
 }
 
-auto compute_room_list(std::string_view user, SlidingSyncList const& list, std::vector<std::string> const& prev_window,
-                       database::PersistentStore const& store, UnreadEventClassifier& unread,
-                       SlidingSyncRequestLookups& lookups) -> RoomListResult
+auto compute_room_list(std::string_view /*user*/, SlidingSyncList const& list,
+                       std::vector<std::string> const& prev_window, database::PersistentStore const& /*store*/,
+                       UnreadEventClassifier& unread, SlidingSyncRequestLookups& lookups) -> RoomListResult
 {
 
     // Step 1 — the rooms where the user is joined, from the user's own membership rows (ADR-0609), read once per
@@ -227,9 +226,8 @@ auto compute_room_list(std::string_view user, SlidingSyncList const& list, std::
         for (auto const& room_id : room_ids)
         {
             // A room the user is not joined to has no unread count they may be told (ADR-0864, ADR-0867).
-            notification_keys.emplace(room_id, lookups.is_unjoined(room_id)
-                                                   ? std::uint64_t{0U}
-                                                   : notification_key(lookups, store, room_id, user, unread));
+            notification_keys.emplace(
+                room_id, lookups.is_unjoined(room_id) ? std::uint64_t{0U} : notification_key(lookups, room_id, unread));
         }
     }
     auto recency = std::unordered_map<std::string, std::uint64_t>{};

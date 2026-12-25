@@ -222,16 +222,19 @@ private:
     std::string key_material_{};
 };
 
-[[nodiscard]] auto signed_json_pdu(std::string const& origin, std::string const& key_id, std::string const& token)
-    -> std::string
+[[nodiscard]] auto signed_json_pdu(std::string const& origin, std::string const& key_id, std::string const& token,
+                                   std::string const& content = R"({"body":"hi","msgtype":"m.text"})",
+                                   std::uint64_t origin_server_ts = 1U) -> std::string
 {
     auto public_key = std::array<unsigned char, crypto_sign_PUBLICKEYBYTES>{};
     auto secret_key = std::array<unsigned char, crypto_sign_SECRETKEYBYTES>{};
     REQUIRE(derive_test_keypair(token, public_key, secret_key));
-    auto const event_json =
-        "{\"auth_events\":[],\"content\":{\"body\":\"hi\",\"msgtype\":\"m.text\"},\"depth\":1,\"hashes\":{\"sha256\":"
-        "\"hash\"},\"origin_server_ts\":1,\"prev_events\":[],\"room_id\":\"!room:example.org\",\"sender\":\"@alice:" +
-        origin + "\",\"type\":\"m.room.message\"}";
+    auto const event_json = "{\"auth_events\":[],\"content\":" + content +
+                            ",\"depth\":1,\"hashes\":{\"sha256\":"
+                            "\"hash\"},\"origin_server_ts\":" +
+                            std::to_string(origin_server_ts) +
+                            ",\"prev_events\":[],\"room_id\":\"!room:example.org\",\"sender\":\"@alice:" + origin +
+                            "\",\"type\":\"m.room.message\"}";
     auto const parsed = merovingian::canonicaljson::parse_lossless(event_json);
     auto const* policy = merovingian::rooms::find_room_version_policy("12");
     REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
@@ -824,6 +827,60 @@ SCENARIO("Homeserver routes signed inbound federation transactions through runti
     }
 }
 
+// A valid event of 64 KiB can hold about 32,000 values. A transaction refused whole for that would lose the events of
+// other rooms in it, which ADR-0398 and ADR-0908 forbid.
+SCENARIO("A transaction with many dense events gives a result for each of its events",
+         "[integration][federation][send-transaction][values]")
+{
+    GIVEN("a runtime with the default transaction size and a peer's transaction of 50 events, 19 of them dense")
+    {
+        auto config = federation_config();
+        config.security().federation.max_transaction_size =
+            merovingian::config::SecurityConfig{}.federation.max_transaction_size;
+        auto started = merovingian::homeserver::start_runtime(std::move(config));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const origin = std::string{"matrix.example.org"};
+        auto const key_id = std::string{"ed25519:auto"};
+        auto const token = std::string{"verify-token"};
+        merovingian::federation::upsert_remote(runtime.federation, remote_for(origin, key_id, token));
+        auto zeros = std::string{"0"};
+        for (auto index = 1U; index < 32000U; ++index)
+        {
+            zeros += ",0";
+        }
+        auto pdus = std::string{};
+        for (auto index = 0U; index < 50U; ++index)
+        {
+            pdus += index == 0U ? "" : ",";
+            pdus += index < 19U ? signed_json_pdu(origin, key_id, token, R"({"x":[)" + zeros + "]}", index + 1U)
+                                : signed_json_pdu(origin, key_id, token, R"({"body":"hi"})", index + 1U);
+        }
+        auto const target = std::string{"/_matrix/federation/v1/send/dense"};
+        auto const body = transaction_body(origin, pdus);
+        auto const authorization = federation_authorization(origin, key_id, token, "PUT", target, body);
+
+        WHEN("the signed transaction reaches the local router")
+        {
+            auto const response =
+                merovingian::homeserver::handle_local_http_request(runtime, {"PUT", target, authorization, body});
+
+            THEN("it is answered 200 with 50 results")
+            {
+                REQUIRE(response.status == 200U);
+                auto const parsed = merovingian::canonicaljson::parse_lossless(response.body);
+                REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
+                auto const* root = std::get_if<merovingian::canonicaljson::Object>(&parsed.value.storage());
+                REQUIRE(root != nullptr);
+                auto const* results = object_member_as_object(*root, "pdus");
+                REQUIRE(results != nullptr);
+                REQUIRE(results->size() == 50U);
+                REQUIRE(runtime.federation.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
+    }
+}
+
 SCENARIO("The local router hands a transaction's PDUs to the sink with runtime.mutex released",
          "[integration][federation][lock_order]")
 {
@@ -861,6 +918,45 @@ SCENARIO("The local router hands a transaction's PDUs to the sink with runtime.m
                 REQUIRE(response.status == 200U);
                 REQUIRE(sink_calls == 1U);
                 REQUIRE_FALSE(sink_saw_lock_held);
+            }
+        }
+    }
+}
+
+// Spec: server-server-api.md, GET /_matrix/federation/v1/query/directory: "servers: ... An array of server names that
+// are likely to hold the given room".
+SCENARIO("The directory answer names each server of the room once, this server first", "[integration][federation]")
+{
+    GIVEN("an alias of a room with members of several servers")
+    {
+        auto started = merovingian::homeserver::start_runtime(federation_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        auto& store = runtime.database.persistent_store;
+        REQUIRE(store.room_aliases.insert({"#hall:localhost", "!hall:localhost", "@a:localhost"}));
+        for (auto const* user : {"@b:two.example", "@a:localhost", "@c:one.example", "@d:two.example"})
+        {
+            store.memberships.push_back({"!hall:localhost", user, "join", 1U});
+        }
+        store.memberships.push_back({"!hall:localhost", "@e:left.example", "leave", 1U});
+        store.memberships.push_back({"!other:localhost", "@f:other.example", "join", 1U});
+
+        WHEN("the alias is looked up")
+        {
+            auto const found = runtime.federation.directory_query_provider("#hall:localhost");
+
+            THEN("the servers are in the order of their first member, each once")
+            {
+                auto const this_server = runtime.config.server().server_name;
+                REQUIRE(found.room_id == "!hall:localhost");
+                auto expected = std::vector<std::string>{this_server, "two.example"};
+                if (this_server != "localhost")
+                {
+                    expected.emplace_back("localhost");
+                }
+                expected.emplace_back("one.example");
+                REQUIRE(found.servers == expected);
             }
         }
     }

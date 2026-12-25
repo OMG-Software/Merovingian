@@ -25,6 +25,8 @@ struct NewEventBasis final
     // room's extremities along with `prev_event_ids` (ADR-0225).
     std::vector<std::string> retired_extremities{};
     std::string reason{};
+    // Whether `state_before` rests on a state one peer listed (StateBeforeResult::asserted, ADR-0917).
+    bool asserted{false};
 };
 
 } // namespace merovingian::homeserver

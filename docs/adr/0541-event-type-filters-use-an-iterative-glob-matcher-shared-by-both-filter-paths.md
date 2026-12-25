@@ -1,6 +1,6 @@
 # Event type filters use one iterative glob matcher, shared by both filter paths
 
-* Status: accepted
+* Status: accepted; "both bounded by the request body limit" superseded by [ADR-0922](0922-the-context-walks-of-one-search-share-one-budget-and-an-event-filter-holds-at-most-16-inner-wildcard-patterns.md): a pattern keeps at most 511 characters (2026-12-22)
 * Date: 2026-11-07
 
 Technical Story: analysis finding S3, `types` and `not_types` supported only `*` and a trailing `prefix*`

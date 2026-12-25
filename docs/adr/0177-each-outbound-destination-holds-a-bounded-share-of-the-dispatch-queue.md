@@ -63,6 +63,9 @@ Every destination gets its own transaction ID, in both fan-outs.
 * The in-memory destination list (`destinations_`) is still not evicted; it grows with the number
   of distinct peers ever contacted.
 
+Note, 2026-12-22: the last point no longer holds. [ADR-0947](0947-the-dispatch-worker-remembers-a-bounded-number-of-valid-destinations-and-counts-queue-slots-by-size.md)
+bounds the remembered destinations, and counts the shares above in slots of 32 KiB, not in transactions.
+
 ## Pros and Cons of the Options
 
 ### Skip destinations in backoff at fan-out

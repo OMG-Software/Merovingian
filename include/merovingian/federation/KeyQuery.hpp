@@ -44,8 +44,13 @@ namespace merovingian::federation
 inline constexpr auto max_key_request_entries = std::size_t{25000U};
 
 // True when the body's `section` object (`device_keys` for a query, `one_time_keys` for a claim) names more than
-// `max_key_request_entries` entries. False for a body that does not parse: the builders refuse that as malformed.
+// `max_key_request_entries` entries. False for a body that does not parse, which can also mean that there is no memory
+// for it now (ADR-0910): the builders read it again and count for themselves.
 [[nodiscard]] auto key_request_exceeds_entry_cap(std::string_view request_body, std::string_view section) -> bool;
+
+// True when `entries`, that object itself, names more. For a caller that goes on with the tree it has: no second
+// reading of the body can then come out differently.
+[[nodiscard]] auto key_request_exceeds_entry_cap(canonicaljson::Object const& entries) -> bool;
 
 // Accepts `origin`'s `/user/keys/query` response to a query for
 // `requested_users` (all of which are on `origin`). Keeps only entries for

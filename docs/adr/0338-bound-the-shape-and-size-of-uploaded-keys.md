@@ -4,6 +4,10 @@
 * Deciders: James Chapman
 * Date: 2026-11-03
 
+Amended 2026-12-22: the user ID and the key ID of `signatures/upload` are at most 255 bytes each. This limit counted only the
+value, so the stored bytes were not bounded by it alone; see
+[ADR-0914](0914-an-id-a-client-chooses-is-at-most-255-bytes-before-it-is-stored.md).
+
 Technical Story: security audit run-2 F-37, key rows were capped by count and never by size
 
 ## Context and Problem Statement

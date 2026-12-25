@@ -308,3 +308,126 @@ SCENARIO("a large key backup batch costs one index lookup per session and reads 
         }
     }
 }
+
+// The sizes of the documents were limited, the IDs that name them were not: each stored row repeats its room or user
+// ID, and memory holds it several times, so one upload of short documents under long IDs cost many times its own size
+// (ADR-0914). Spec: appendices.md, "User Identifiers" and "Room IDs": the length "MUST
+// NOT exceed 255 bytes".
+SCENARIO(
+    "a room, session, user or key ID of 256 bytes is refused in a backup or signature upload, and one of 255 is not",
+    "[integration][key-backup][quota][security][adr-0914]")
+{
+    GIVEN("a user with a backup version")
+    {
+        auto started = merovingian::homeserver::start_client_server(backup_config(100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        REQUIRE(create_version(runtime, token).status == 200U);
+        auto const& store = runtime.homeserver.database.persistent_store;
+        // An ID of exactly `size` bytes: `sigil`, filler, then `domain`.
+        auto const id = [](std::string const& sigil, std::size_t size, std::string const& domain) {
+            return sigil + std::string(size - sigil.size() - domain.size(), 'a') + domain;
+        };
+        auto const room = [&id](std::size_t size) {
+            return id("!", size, ":example.org");
+        };
+        auto const session = [&id](std::size_t size) {
+            return id("s", size, "");
+        };
+        auto const keys_path = std::string{"/_matrix/client/v3/room_keys/keys"};
+        auto const version = std::string{"?version=1"};
+        // Each of the eight places a client names an ID, given that ID's length.
+        auto const put_at = [&](std::string_view position, std::size_t size) {
+            if (position == "batch room")
+            {
+                return put_batch(runtime, token, R"({"rooms":{")" + room(size) + R"(":{"sessions":{"s":{}}}}})");
+            }
+            if (position == "batch session")
+            {
+                return put_batch(runtime, token,
+                                 R"({"rooms":{"!r:example.org":{"sessions":{")" + session(size) + R"(":{}}}}})");
+            }
+            if (position == "room path")
+            {
+                return call(runtime, token, "PUT", keys_path + "/" + room(size) + version, R"({"sessions":{"s":{}}})");
+            }
+            if (position == "room body session")
+            {
+                return call(runtime, token, "PUT", keys_path + "/!r:example.org" + version,
+                            R"({"sessions":{")" + session(size) + R"(":{}}})");
+            }
+            if (position == "session path room")
+            {
+                return call(runtime, token, "PUT", keys_path + "/" + room(size) + "/s" + version, "{}");
+            }
+            if (position == "session path session")
+            {
+                return call(runtime, token, "PUT", keys_path + "/!r:example.org/" + session(size) + version, "{}");
+            }
+            auto const user = position == "signature user" ? id("@", size, ":example.org") : "@alice:example.org";
+            auto const key = position == "signature key" ? session(size) : std::string{"KEY"};
+            return call(runtime, token, "POST", "/_matrix/client/v3/keys/signatures/upload",
+                        R"({")" + user + R"(":{")" + key + R"(":{"signatures":{}}}})");
+        };
+
+        for (auto const position : {"batch room", "batch session", "room path", "room body session",
+                                    "session path room", "session path session", "signature user", "signature key"})
+        {
+            WHEN("the " + std::string{position} + " is 256 bytes long, then 255")
+            {
+                auto const refused = put_at(position, 256U);
+                auto const rows_after_refusal = session_count(runtime) + store.key_signatures.size();
+                auto const accepted = put_at(position, 255U);
+
+                THEN("the first is 400 M_INVALID_PARAM and stores nothing, the second is accepted")
+                {
+                    CHECK(refused.status == 400U);
+                    CHECK(refused.body.find("M_INVALID_PARAM") != std::string::npos);
+                    CHECK(rows_after_refusal == 0U);
+                    CHECK(accepted.status == 200U);
+                    CHECK(session_count(runtime) + store.key_signatures.size() == 1U);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("an account data type of 256 bytes is refused, and one of 255 is stored",
+         "[integration][account-data][quota][security][adr-0914]")
+{
+    GIVEN("a user in a room")
+    {
+        auto started = merovingian::homeserver::start_client_server(backup_config(100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const& rows = runtime.homeserver.database.persistent_store.account_data;
+        auto const user = std::string{"/_matrix/client/v3/user/@alice:example.org"};
+        auto const created = call(runtime, token, "POST", "/_matrix/client/v3/createRoom", "{}");
+        REQUIRE(created.status == 200U);
+        auto const room_id = merovingian::tests::string_field(created.body, "room_id");
+
+        for (auto const* kind : {"global", "room"})
+        {
+            WHEN(std::string{"a type of each length is written as "} + kind + " account data")
+            {
+                auto const scope = std::string_view{kind} == "global" ? std::string{"/account_data/"}
+                                                                      : "/rooms/" + room_id + "/account_data/";
+                auto const before = rows.size();
+                auto const refused = call(runtime, token, "PUT", user + scope + std::string(256U, 't'), "{}");
+                auto const after_refusal = rows.size();
+                auto const accepted = call(runtime, token, "PUT", user + scope + std::string(255U, 't'), "{}");
+
+                THEN("the longer is 400 M_INVALID_PARAM and stores nothing")
+                {
+                    CHECK(refused.status == 400U);
+                    CHECK(refused.body.find("M_INVALID_PARAM") != std::string::npos);
+                    CHECK(after_refusal == before);
+                    CHECK(accepted.status == 200U);
+                    CHECK(rows.size() == before + 1U);
+                }
+            }
+        }
+    }
+}

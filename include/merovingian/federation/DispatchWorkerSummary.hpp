@@ -14,7 +14,7 @@ struct DispatchWorkerSummary final
     std::size_t failed{0U};
     std::size_t dropped{0U};
     std::size_t pending{0U};
-    // Transactions refused at enqueue because the queue, or the destination's share of it, was
+    // Transactions refused at enqueue because the queue, or the destination's or its group's share of it, was
     // full. A malformed transaction or one offered during shutdown is not counted.
     std::size_t rejected{0U};
 };

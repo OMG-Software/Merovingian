@@ -18,6 +18,8 @@
 namespace merovingian::sync
 {
 
+class EventReadBudget;
+
 // Maps the wire value to the enum. Spec (client-server-api.md, "Room History Visibility",
 // server behaviour): "if no `history_visibility` is set, or if the value is not understood,
 // the visibility is assumed to be `shared`", so anything unrecognised is `shared`.
@@ -77,6 +79,15 @@ public:
 
     // True when the user may see `event`.
     [[nodiscard]] auto can_see(database::PersistentEvent const& event) -> bool;
+
+    // can_see(event), charging `reads` before each state or member event it parses (ADR-0904): every event can name a
+    // visibility event of its own, up to 64 KiB, that only this check reads. False when `reads` refused
+    // (`reads.refused()`), and nothing learnt from the unread part is kept: a later can_see() decides anew.
+    [[nodiscard]] auto can_see(database::PersistentEvent const& event, EventReadBudget& reads) -> bool;
+
+    // The `membership` of the stored m.room.member event `event_id`, parsed at most once per request and charged to
+    // `reads` before. nullopt when the event is not held, has none, or `reads` refused.
+    [[nodiscard]] auto membership_of(std::string_view event_id, EventReadBudget& reads) -> std::optional<std::string>;
 
     // The user's `m.room.member` membership at `event`: the `membership` of their member state in the
     // state immediately after the event, "leave" when they have none yet (client-server-api.md,
@@ -164,8 +175,13 @@ private:
     // that room now. History visibility is not applied to it.
     [[nodiscard]] auto is_sticky_for_joined_user(database::PersistentEvent const& event) -> bool;
 
+    // Drops what the caches say about `event`'s room and state group, after a refused read left them incomplete.
+    auto forget_room_of(database::PersistentEvent const& event) -> void;
+
     database::PersistentStore const& store_;
     std::string user_id_;
+    // What content_string charges, while a call that was lent a budget runs; nullptr otherwise.
+    EventReadBudget* reads_{nullptr};
 
     std::unordered_map<std::string, GroupView> group_views_{};
     std::unordered_map<std::string, std::optional<std::string>> content_cache_{};

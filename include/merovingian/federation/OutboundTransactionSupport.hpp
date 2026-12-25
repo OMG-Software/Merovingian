@@ -68,6 +68,10 @@ namespace merovingian::federation
 // caller-pinned addresses for SSRF defense, the request body verbatim, and
 // the X-Matrix Authorization header derived through
 // `make_federation_signature`.
+//
+// When no signature can be made, the returned request has an empty URL and no header, so every client refuses it as
+// invalid_url before any I/O. One reason is temporary: core::ParseMemoryGate has no memory left for a large body
+// (ADR-0910). A request with an empty signature would be refused by the destination and count against it.
 [[nodiscard]] auto build_outbound_request(OutboundCall const& call) -> http::OutboundRequest;
 
 // A transaction was delivered, but the attempt took long enough to count against the destination
@@ -84,7 +88,8 @@ auto apply_outbound_result(FederationDestination& destination, OutboundTransacti
 
 // Executes a single attempt against the destination. Returns early with
 // `error == "circuit_open"` and no network I/O when
-// `destination_should_retry` rejects the attempt. Otherwise calls
+// `destination_should_retry` rejects the attempt, and with `error == "not_signed"` when the request could not be
+// signed. Neither changes the destination. Otherwise calls
 // `client.perform()` and applies the result through `apply_outbound_result`.
 // `now_ts` gates the attempt (destination backoff). `finished_clock`, when given, is read after the
 // exchange and is when a failure's backoff starts (ADR-0309): an attempt can take longer than the

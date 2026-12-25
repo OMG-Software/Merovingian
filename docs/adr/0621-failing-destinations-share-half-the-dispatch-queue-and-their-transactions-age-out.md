@@ -51,6 +51,10 @@ on how many peers are failing.
   for the length of one attempt each. Their first failures then cut them to the share.
 * Slots of attempts in flight cannot be cut, so the share can be exceeded by at most `delivery_threads`.
 
+Note, 2026-12-22: the first point was wrong about the length (an attempt takes up to 40 s, so thousands of names took
+hours) and no longer holds. [ADR-0946](0946-only-destinations-that-answered-last-time-may-use-all-of-the-dispatch-queue.md)
+counts a destination that never answered against the share too, and narrows the exception for one past its backoff.
+
 ## Links
 
 * Refines [ADR-0177](0177-each-outbound-destination-holds-a-bounded-share-of-the-dispatch-queue.md)

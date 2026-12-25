@@ -1,6 +1,9 @@
 federation_sources = files(
   'CachedServerDiscovery.cpp',
+  'DestinationDomain.cpp',
   'DeviceDisplayNames.cpp',
+  'DispatchEvictionPlan.cpp',
+  'DispatchQueueEntry.cpp',
   'DispatchWorker.cpp',
   'EduIdempotenceWindow.cpp',
   'EventQuery.cpp',
@@ -15,6 +18,9 @@ federation_sources = files(
   'OutboundMembership.cpp',
   'OutboundTransactionSupport.cpp',
   'PublicRooms.cpp',
+  'RecoveryKeyQueue.cpp',
+  'RecoveryKeyScope.cpp',
+  'RecoveryKeyServers.cpp',
   'RemoteKeyCache.cpp',
   'RuntimeFederationConfig.cpp',
   'Security.cpp',
@@ -22,6 +28,7 @@ federation_sources = files(
   'ServerAclGlob.cpp',
   'ServerDiscovery.cpp',
   'ThirdPartyInvite.cpp',
+  'TimeLimitedDiscoveryNetwork.cpp',
   'Transactions.cpp',
   'WorkerRelayBinding.cpp',
 )

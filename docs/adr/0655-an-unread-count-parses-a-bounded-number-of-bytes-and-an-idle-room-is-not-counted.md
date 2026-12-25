@@ -50,3 +50,6 @@ Chosen option: the first.
 ## Links
 
 * Builds on ADR-0617 and ADR-0616.
+* Refined by [ADR-0904](0904-the-unread-reads-of-one-request-share-one-byte-budget.md) (2026-12-22): the read markers and
+  the push badge have a byte budget too, all rooms of a request share one, a row the reader may not see is charged, and a
+  parent that does not fit ends the count instead of placing the event in the main timeline.

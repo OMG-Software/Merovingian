@@ -2,9 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/homeserver/MediaBodyStream.hpp"
 
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <utility>
@@ -39,6 +41,9 @@ struct LocalHttpResponse final
     // (`apply_client_response_headers` adds only `X-Content-Type-Options`), and nothing downstream rewrites it: the
     // client API's `wrap()` of a router answer returns a page unchanged. Internal only, never written to the wire.
     bool page{false};
+    // The share of `core::ParseMemoryGate::for_answers()` a body with much stored data holds (ADR-0932). It goes back
+    // when the last copy of the response goes, which is after the HTTP layer has written it.
+    std::shared_ptr<core::ParseMemoryPermit const> memory{}; // SHARED_PTR: reviewed — a response can be copied
 };
 
 } // namespace merovingian::homeserver

@@ -5,6 +5,7 @@
 
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/core/Utf8.hpp"
 #include "merovingian/database/DelayedEventTable.hpp"
 #include "merovingian/database/PersistentDelayedEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -54,6 +55,12 @@ auto ViewerEventUnsigned::transaction_id_of(database::PersistentEvent const& eve
     }
     auto const* record = database::find_client_txn_by_event_id(store_, event.event_id);
     if (record == nullptr || record->user_id != user_id_ || record->device_id != device_id_)
+    {
+        return std::nullopt;
+    }
+    // A row stored before request targets were held to UTF-8 (ADR-0913) can hold an ID no answer can carry. The sender
+    // is served the event without it.
+    if (!core::utf8_is_valid(record->txn_id))
     {
         return std::nullopt;
     }

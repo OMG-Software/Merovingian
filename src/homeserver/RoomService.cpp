@@ -8,7 +8,11 @@
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseMemory.hpp"
+#include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/BoundedParallel.hpp"
@@ -55,6 +59,7 @@
 #include "merovingian/events/UnsignedData.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
 #include "merovingian/federation/DiscoveryCachePolicy.hpp"
+#include "merovingian/federation/DispatchWorker.hpp"
 #include "merovingian/federation/FederationKeyRecord.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
@@ -70,12 +75,14 @@
 #include "merovingian/federation/ThirdPartyInviteExchange.hpp"
 #include "merovingian/federation/VerificationKeyResolution.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
+#include "merovingian/homeserver/AnswerMemory.hpp"
 #include "merovingian/homeserver/AppserviceDelivery.hpp"
 #include "merovingian/homeserver/AppserviceEphemeral.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/BoundedOutboundLimits.hpp"
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/CreateRoomOptions.hpp"
+#include "merovingian/homeserver/DeferredPduRetry.hpp"
 #include "merovingian/homeserver/EmailPush.hpp"
 #include "merovingian/homeserver/EventBookkeeping.hpp"
 #include "merovingian/homeserver/FederationProxy.hpp"
@@ -83,6 +90,7 @@
 #include "merovingian/homeserver/FetchThreadsRequest.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/InvitePermission.hpp"
+#include "merovingian/homeserver/JoinKeyTurn.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/LocalDatabase.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
@@ -95,6 +103,8 @@
 #include "merovingian/homeserver/OperationResult.hpp"
 #include "merovingian/homeserver/OutboundCallResult.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/PendingStreamOrdering.hpp"
 #include "merovingian/homeserver/PersistOutcome.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
@@ -111,10 +121,13 @@
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeSigningKeyStore.hpp"
 #include "merovingian/homeserver/SendJoinAnswerAuthorization.hpp"
+#include "merovingian/homeserver/SendJoinDependencies.hpp"
 #include "merovingian/homeserver/SendJoinStateIngestResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StateContentCheck.hpp"
 #include "merovingian/homeserver/StateContentRefusal.hpp"
+#include "merovingian/homeserver/StateEventRefs.hpp"
+#include "merovingian/homeserver/StateEventRendering.hpp"
 #include "merovingian/homeserver/StickyEventRecording.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
@@ -163,6 +176,7 @@
 #include <exception>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <limits>
 #include <map>
 #include <memory>
@@ -1146,8 +1160,17 @@ namespace
         -> std::vector<std::string>
     {
         auto events = std::vector<std::string>{};
-        auto const strip = [&](std::optional<std::string> const& event_json) {
-            if (!event_json.has_value())
+        // Matrix v1.19 #stripped-state: persist a room summary, not the roster
+        // or private state. The exact type allowlist is our disclosure policy. It
+        // is judged on the state's row, so the other events are never parsed
+        // (ADR-0936).
+        auto const strip = [&](std::string_view type, std::string_view state_key,
+                               std::optional<std::string> const& event_json) {
+            auto const is_summary =
+                state_key.empty() && (type == "m.room.create" || type == "m.room.name" || type == "m.room.avatar" ||
+                                      type == "m.room.topic" || type == "m.room.join_rules" ||
+                                      type == "m.room.canonical_alias" || type == "m.room.encryption");
+            if (!event_json.has_value() || (!is_summary && !(type == "m.room.member" && state_key == invitee)))
             {
                 return;
             }
@@ -1161,29 +1184,17 @@ namespace
             {
                 return;
             }
-            auto const* type = string_member(*event, "type");
-            auto const* state_key = string_member(*event, "state_key");
             auto const* sender = string_member(*event, "sender");
             auto const* content = object_member(*event, "content");
-            if (type == nullptr || state_key == nullptr || sender == nullptr || content == nullptr ||
+            if (sender == nullptr || content == nullptr ||
                 !std::holds_alternative<canonicaljson::Object>(content->storage()))
-            {
-                return;
-            }
-            // Matrix v1.19 #stripped-state: persist a room summary, not the roster
-            // or private state. The exact type allowlist is our disclosure policy.
-            auto const is_summary =
-                state_key->empty() && (*type == "m.room.create" || *type == "m.room.name" || *type == "m.room.avatar" ||
-                                       *type == "m.room.topic" || *type == "m.room.join_rules" ||
-                                       *type == "m.room.canonical_alias" || *type == "m.room.encryption");
-            if (!is_summary && !(*type == "m.room.member" && *state_key == invitee))
             {
                 return;
             }
             auto stripped = canonicaljson::Object{};
             stripped.push_back(canonicaljson::make_member("sender", canonicaljson::Value{*sender}));
-            stripped.push_back(canonicaljson::make_member("type", canonicaljson::Value{*type}));
-            stripped.push_back(canonicaljson::make_member("state_key", canonicaljson::Value{*state_key}));
+            stripped.push_back(canonicaljson::make_member("type", canonicaljson::Value{std::string{type}}));
+            stripped.push_back(canonicaljson::make_member("state_key", canonicaljson::Value{std::string{state_key}}));
             stripped.push_back(canonicaljson::make_member("content", *content));
             auto const serialized = serialize_canonical_string(canonicaljson::Value{std::move(stripped)});
             if (serialized.has_value())
@@ -1195,15 +1206,15 @@ namespace
         database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
             if (pending_invite_json.has_value() && state.event_type == "m.room.member" && state.state_key == invitee)
             {
-                strip(std::string{*pending_invite_json});
+                strip(state.event_type, state.state_key, std::string{*pending_invite_json});
                 pending_used = true;
                 return;
             }
-            strip(event_json_for_id(store, state.event_id));
+            strip(state.event_type, state.state_key, event_json_for_id(store, state.event_id));
         });
         if (pending_invite_json.has_value() && !pending_used)
         {
-            strip(std::string{*pending_invite_json});
+            strip("m.room.member", invitee, std::string{*pending_invite_json});
         }
         return events;
     }
@@ -1230,6 +1241,7 @@ namespace
     {
         auto const our_server = runtime.config.server().server_name;
         auto servers = std::vector<std::string>{};
+        auto seen = std::unordered_set<std::string>{};
         for (auto const& membership : runtime.database.persistent_store.memberships)
         {
             if (membership.room_id != room_id || membership.membership != "join")
@@ -1237,7 +1249,7 @@ namespace
                 continue;
             }
             auto const server = std::string{auth::identifier_server_name(membership.user_id)};
-            if (!server.empty() && server != our_server && std::ranges::find(servers, server) == servers.end())
+            if (!server.empty() && server != our_server && seen.insert(server).second)
             {
                 servers.push_back(server);
             }
@@ -1684,16 +1696,6 @@ namespace
         return event_ids;
     }
 
-    auto append_unique_member(std::vector<std::string>& members, std::string_view user_id) -> void
-    {
-        if (!std::ranges::any_of(members, [&](std::string const& member) {
-                return member == user_id;
-            }))
-        {
-            members.emplace_back(user_id);
-        }
-    }
-
     [[nodiscard]] auto is_local_user(LocalDatabase const& database, std::string_view user_id) noexcept -> bool
     {
         return std::ranges::any_of(database.users, [user_id](LocalUser const& user) {
@@ -1703,8 +1705,7 @@ namespace
 
     // Spec (client-server-api.md, "Tracking the device list for a user"): a user who starts sharing a
     // room with a local user is added to that user's `device_lists.changed`. Called once the joiner is
-    // on the room's roster. One batch, so one stream position and two commits (the watermark, then the
-    // rows) however large the room is
+    // on the room's roster. One batch, so one stream position and one commit however large the room is
     // (the roster of a federated room is chosen by a remote server).
     [[nodiscard]] auto record_room_share_started_device_changes(HomeserverRuntime& runtime, std::string_view room_id,
                                                                 std::string_view joining_user_id) -> bool
@@ -2538,6 +2539,19 @@ namespace
             // refused them, so the mapping started empty and the write below destroyed the
             // user's existing direct rooms.
             auto const parsed = canonicaljson::parse_json(*existing);
+            if (parsed.error == canonicaljson::ParseError::memory_unavailable)
+            {
+                // This server's shortage says nothing about the mapping, so it stays as it is (ADR-0910). The room
+                // exists already: a failure here would make the client create it again.
+                log_diagnostic("room.create.m_direct_not_updated",
+                               {
+                                   {"actor",   std::string{user_id},                 false},
+                                   {"room_id", std::string{room_id},                 false},
+                                   {"reason",  "no memory to read the mapping now", false}
+                },
+                               observability::LogEventSeverity::warning);
+                return true;
+            }
             if (parsed.error == canonicaljson::ParseError::none)
             {
                 if (auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage()); obj != nullptr)
@@ -2887,7 +2901,30 @@ namespace
                                          std::uint64_t max_response_bytes,
                                          std::optional<BoundedOutboundLimits> const& bounded) -> OutboundCallResult
 {
-    if (bounded.has_value() && bounded->deadline.expired())
+    // Server discovery and the request draw from one deadline (ADR-0928): the caller's own, else `timeout_seconds` from
+    // now. Each used to get the whole time-out, so a call could take twice its limit. Only a call with neither falls
+    // back to the OutboundCall defaults.
+    auto const limits = bounded.has_value() || timeout_seconds == 0U
+                            ? bounded
+                            : std::optional<BoundedOutboundLimits>{
+                                  BoundedOutboundLimits{OutboundDeadline{timeout_seconds}, default_worker_ipc_margin}
+    };
+    // What the next step may take. A caller's deadline without a time-out of its own is the only limit.
+    auto const step_seconds = [&limits, timeout_seconds] {
+        if (!limits.has_value())
+        {
+            return timeout_seconds;
+        }
+        auto const remaining = limits->deadline.remaining_seconds();
+        return timeout_seconds > 0U ? std::min(timeout_seconds, remaining) : remaining;
+    };
+    // What discovery may take of that: half, so that a well-known host which never answers leaves time to ask the
+    // server itself on its federation port (ADR-0928).
+    auto const discovery_seconds = [&limits, &step_seconds] {
+        return limits.has_value() ? std::max(step_seconds() / 2U, std::uint32_t{1U})
+                                  : federation::dispatch_discovery_timeout_seconds;
+    };
+    if (limits.has_value() && limits->deadline.expired())
     {
         log_diagnostic(diagnostic_event, {
                                              {"reason", "deadline exceeded", false}
@@ -2919,14 +2956,9 @@ namespace
     auto resolved_port = std::uint16_t{8448U};
     auto pinned_addresses = std::vector<std::string>{};
     auto trusted_ca_pem = std::string{};
-    if (forced)
-    {
-        resolved_host = forced_it->second.resolved_host;
-        resolved_port = forced_it->second.resolved_port;
-        pinned_addresses = forced_it->second.pinned_addresses;
-        trusted_ca_pem = forced_it->second.trusted_ca_pem;
-    }
-    else
+    // What the discovery cache gave, if this call goes there.
+    auto from_cache = std::optional<federation::ServerDiscoveryResult>{};
+    if (!forced || forced_it->second.after_discovery)
     {
         auto* discovery_network = runtime.discovery_network.get();
         if (discovery_network == nullptr)
@@ -2944,17 +2976,20 @@ namespace
         // lifetime (server-server-api.md, "Resolving server names": responses
         // "should be cached"); a remembered failure is not served, so a retry
         // after the peer recovers is not refused. The cache is used only while it
-        // wraps this runtime's current discovery network.
+        // wraps this runtime's current discovery network. A result without an answer for .well-known, which a delegated
+        // server can give in more time, is kept for the calls that would wait no longer for it (ADR-0928).
         auto* const cached = runtime.cached_discovery.get();
         auto const use_cache = cached != nullptr && &cached->upstream() == discovery_network;
-        auto const resolution = [&]() {
+        auto resolution = [&]() {
             auto const unlocked = RuntimeLockRelease{};
             if (use_cache)
             {
-                return cached->discover(transaction.destination, timeout_seconds,
-                                        federation::DiscoveryCachePolicy::successes_only);
+                return cached->discover_until(transaction.destination, discovery_seconds(),
+                                              limits.has_value() ? limits->deadline.end()
+                                                                 : std::chrono::steady_clock::time_point::max(),
+                                              federation::DiscoveryCachePolicy::successes_only);
             }
-            return federation::discover_server(transaction.destination, *discovery_network, timeout_seconds);
+            return federation::discover_server(transaction.destination, *discovery_network, discovery_seconds());
         }();
         if (!resolution.discovery_allowed)
         {
@@ -2968,6 +3003,18 @@ namespace
         tls_server_name = resolution.tls_server_name;
         resolved_port = resolution.resolved_port;
         pinned_addresses = resolution.pinned_addresses;
+        if (use_cache)
+        {
+            from_cache = std::move(resolution);
+        }
+    }
+    if (forced)
+    {
+        resolved_host = forced_it->second.resolved_host;
+        tls_server_name.clear();
+        resolved_port = forced_it->second.resolved_port;
+        pinned_addresses = forced_it->second.pinned_addresses;
+        trusted_ca_pem = forced_it->second.trusted_ca_pem;
     }
     auto constexpr expected_secret_bytes = crypto::ed25519_secret_key_bytes;
     if (secret_key.bytes().size() != expected_secret_bytes)
@@ -2992,26 +3039,20 @@ namespace
     // 0 means "not configured — use FederationCall defaults (connect=10s, total=60s)".
     // Overwriting with 0 would make the IPC wait only 10 s (0+10 buffer in WorkerPool),
     // so only apply the caller's budget when it is actually set.
-    if (bounded.has_value())
+    if (limits.has_value())
     {
         // Discovery and everything before this point drew from the same
         // deadline; what is left is all this request may take.
-        auto const remaining = bounded->deadline.remaining_seconds();
-        if (remaining == 0U)
+        auto const total = step_seconds();
+        if (total == 0U)
         {
             log_diagnostic(diagnostic_event, {
                                                  {"reason", "deadline exceeded", false}
             });
             return {false, "deadline exceeded"};
         }
-        auto const total = std::min(timeout_seconds, remaining);
         call.connect_timeout_seconds = std::min(total, 30U);
         call.total_timeout_seconds = total;
-    }
-    else if (timeout_seconds > 0U)
-    {
-        call.connect_timeout_seconds = std::min(timeout_seconds, 30U);
-        call.total_timeout_seconds = timeout_seconds;
     }
     // 0 means "use the OutboundCall default (16 MiB)"; only override when the
     // caller supplied a larger, endpoint-specific budget (e.g. send_join).
@@ -3032,6 +3073,7 @@ namespace
     // signing stays valid even if runtime.mutex is released.
     auto outcome = http::OutboundResult{};
     auto const via_worker = trust == OutboundAnswerTrust::signature_verified;
+    auto over_own_connection = false;
     if (via_worker && runtime.test_worker_outbound_route)
     {
         auto const unlocked = RuntimeLockRelease{};
@@ -3041,12 +3083,13 @@ namespace
     {
         auto const unlocked = RuntimeLockRelease{};
         outcome = runtime.federation_proxy->send_outbound_request(
-            request, room_id, bounded.has_value() ? bounded->worker_margin : default_worker_ipc_margin);
+            request, room_id, limits.has_value() ? limits->worker_margin : default_worker_ipc_margin);
     }
     else if (runtime.outbound_client)
     {
         auto const unlocked = RuntimeLockRelease{};
         outcome = runtime.outbound_client->perform(request);
+        over_own_connection = true;
     }
     else
     {
@@ -3073,7 +3116,16 @@ namespace
                 !outcome.ok && destination_gave_no_answer(outcome.error),
                 outcome.ok || destination_sent_a_response(outcome.error)};
     }
-    return {true, outcome.response.body, outcome.response.status, {}, false, true};
+    // The server answered where discovery said, so nobody has to wait for its .well-known file again while the entry
+    // lives (ADR-0928): neither send_join nor a key lookup after a make_join that had little time. What the worker
+    // says is no proof of that: only the remote server may say it (ADR-0349). Nor is a page of a web server that
+    // answers every request with 200: the answers this is for are JSON objects.
+    if (over_own_connection && from_cache.has_value() && outcome.response.body.starts_with('{'))
+    {
+        runtime.cached_discovery->confirm(transaction.destination, *from_cache);
+    }
+    // Moved: a send_join answer is up to join_response_max_size.
+    return {true, std::move(outcome.response.body), outcome.response.status, {}, false, true};
 }
 
 // How long a published signing key advertises itself as valid. Federation peers
@@ -4506,6 +4558,7 @@ auto stripped_state_pdus(database::PersistentStore const& store, std::string_vie
 auto parse_join_via_servers(std::string_view query) -> std::optional<std::vector<std::string>>
 {
     auto servers = std::vector<std::string>{};
+    auto seen = std::unordered_set<std::string>{};
     while (!query.empty())
     {
         auto const amp = query.find('&');
@@ -4527,7 +4580,7 @@ auto parse_join_via_servers(std::string_view query) -> std::optional<std::vector
             return std::nullopt;
         }
         auto decoded = core::percent_decode_path_component(encoded);
-        if (!decoded.empty() && std::ranges::find(servers, decoded) == servers.end())
+        if (!decoded.empty() && seen.insert(decoded).second)
         {
             servers.push_back(std::move(decoded));
         }
@@ -4539,8 +4592,10 @@ auto join_candidate_servers(std::vector<std::string> const& via_servers, std::st
                             std::string_view our_server) -> std::vector<std::string>
 {
     auto candidates = std::vector<std::string>{};
+    // Views into `via_servers` and `room_id`, which both outlive it.
+    auto seen = std::unordered_set<std::string_view>{};
     auto const add = [&](std::string_view server) {
-        if (!server.empty() && server != our_server && std::ranges::find(candidates, server) == candidates.end())
+        if (!server.empty() && server != our_server && seen.insert(server).second)
         {
             candidates.emplace_back(server);
         }
@@ -4657,6 +4712,50 @@ namespace
         auto const agrees = held.has_value() && *held == claimed_event_id;
         auto const holds_a_row = held.has_value() || !current_state_membership(store, room_id, user_id).empty();
         return {agrees || !holds_a_row, std::move(held)};
+    }
+
+    // What one step of a federated join may take: `join_timeout`, which a large room's answer needs, else
+    // `remote_timeout`, else the default of `join_timeout`.
+    [[nodiscard]] auto join_step_seconds(federation::RuntimeFederationConfig const& config) noexcept -> std::uint32_t
+    {
+        auto constexpr default_join_timeout_seconds = std::uint32_t{180U};
+        if (config.join_timeout_seconds > 0U)
+        {
+            return config.join_timeout_seconds;
+        }
+        return config.remote_timeout_seconds > 0U ? config.remote_timeout_seconds : default_join_timeout_seconds;
+    }
+
+    // One deadline for a whole federated join (ADR-0927): the make_join race, then one `join_timeout` for the send_join
+    // answer and one for the signing keys of the servers in it, which both of its lists share. The answer always has
+    // its full time, however long the race took, so what could be joined over a slow link still can. A step that ends
+    // early leaves its time to the next. With a race deadline of 0 the race has no end of its own but this one: it can
+    // then use up the time of the steps after it.
+    [[nodiscard]] auto federated_join_deadline(federation::RuntimeFederationConfig const& config) noexcept
+        -> OutboundDeadline
+    {
+        auto const step = std::uint64_t{join_step_seconds(config)};
+        auto const race =
+            config.join_race_deadline_seconds > 0U ? std::uint64_t{config.join_race_deadline_seconds} : step;
+        return OutboundDeadline{static_cast<std::uint32_t>(
+            std::min(race + 2U * step, std::uint64_t{std::numeric_limits<std::uint32_t>::max()}))};
+    }
+
+    // The key of `server_name` this server already holds: what is left to a verification that may no longer fetch one.
+    [[nodiscard]] auto cached_join_state_key(federation::FederationRuntimeState& federation_state,
+                                             std::string_view server_name,
+                                             std::string_view key_id) -> std::optional<federation::FederationKeyRecord>
+    {
+        if (!federation_state.cached_pdu_key_lookup)
+        {
+            return std::nullopt;
+        }
+        auto key = federation_state.cached_pdu_key_lookup(server_name, key_id);
+        if (!key.has_value() || key->server_name != server_name || key->key_id != key_id)
+        {
+            return std::nullopt;
+        }
+        return key;
     }
 } // namespace
 
@@ -4984,268 +5083,353 @@ namespace
     {
         if (!member.empty())
         {
-            append_unique_member(joined_members, member);
+            // One entry for each state key (`recorded_keys`), so no member is here twice.
+            joined_members.push_back(member);
         }
     }
     return result;
 }
 
-auto filter_verified_send_join_events(HomeserverRuntime& runtime, canonicaljson::Array const& events,
-                                      rooms::RoomVersionPolicy const& policy, std::string_view our_server)
-    -> canonicaljson::Array
+namespace
 {
-    if (events.empty())
+
+    // ADR-0390: the operator's policy for each server that wrote part of an answer. Asked once per server, since a
+    // large room's answer has thousands of events and the admin's rules are read under runtime.mutex.
+    class OperatorPolicyAnswers final
     {
-        return {};
-    }
-    // ADR-0390: the operator's policy for each server that wrote part of the answer. Asked once per server, since
-    // a large room's answer has thousands of events and the admin's rules are read under runtime.mutex.
-    auto policy_refused_servers = std::map<std::string, bool, std::less<>>{};
+    public:
+        explicit OperatorPolicyAnswers(HomeserverRuntime& runtime) noexcept
+            : m_runtime{runtime}
+        {
+        }
+        [[nodiscard]] auto refuses(std::string_view server) -> bool
+        {
+            if (auto const known = m_refused.find(server); known != m_refused.end())
+            {
+                return known->second;
+            }
+            auto const refused = !federation::operator_policy_refusal(m_runtime.federation, server).empty();
+            m_refused.emplace(std::string{server}, refused);
+            return refused;
+        }
+
+    private:
+        HomeserverRuntime& m_runtime;
+        std::map<std::string, bool, std::less<>> m_refused{};
+    };
+
+    struct JoinKeyRequest final
+    {
+        std::string server_name{};
+        std::string key_id{};
+        JoinKeyTurn turn{JoinKeyTurn::members_and_history};
+    };
+
+    // The distinct keys a list of events needs, in the order the events name them. A key named twice keeps its
+    // earliest turn.
+    class JoinKeyRequests final
+    {
+    public:
+        auto add(std::string_view server_name, std::string key_id, JoinKeyTurn turn) -> void
+        {
+            auto const [known, inserted] =
+                m_positions.try_emplace(std::pair{std::string{server_name}, key_id}, m_requests.size());
+            if (inserted)
+            {
+                m_requests.push_back({std::string{server_name}, std::move(key_id), turn});
+                return;
+            }
+            auto& request = m_requests[known->second];
+            request.turn = std::min(request.turn, turn);
+        }
+        // The requests in the order they are to be fetched.
+        [[nodiscard]] auto take_in_fetch_order() -> std::vector<JoinKeyRequest>
+        {
+            m_positions.clear();
+            std::ranges::stable_sort(m_requests, {}, &JoinKeyRequest::turn);
+            return std::move(m_requests);
+        }
+
+    private:
+        std::map<std::pair<std::string, std::string>, std::size_t> m_positions{};
+        std::vector<JoinKeyRequest> m_requests{};
+    };
+
+    using JoinKeys = std::map<std::pair<std::string, std::string>, std::optional<federation::FederationKeyRecord>>;
+
     // Spec: "Checks performed on receipt of a PDU", step 1. A resident's answer is held to the room version's event
     // format like any other received event, so what breaks it is dropped before a key is fetched for it (ADR-0399).
-    auto in_format = std::vector<std::reference_wrapper<canonicaljson::Value const>>{};
-    in_format.reserve(events.size());
-    for (auto const& entry : events)
+    auto drop_events_out_of_format(canonicaljson::Array& events, rooms::RoomVersionPolicy const& policy) -> void
     {
-        if (auto const violation = federation::pdu_format_violation(entry, policy); !violation.empty())
+        std::erase_if(events, [&policy](canonicaljson::Value const& entry) {
+            auto const violation = federation::pdu_format_violation(entry, policy);
+            if (!violation.empty())
+            {
+                log_diagnostic("room.join.state_event_rejected",
+                               {
+                                   {"reason", violation, false}
+                },
+                               observability::LogEventSeverity::warning);
+            }
+            return !violation.empty();
+        });
+    }
+
+    // Adds every key the verification of `entry` may ask for, this server's own excepted.
+    auto request_keys_of_event(canonicaljson::Value const& entry, rooms::RoomVersionPolicy const& policy,
+                               std::string_view our_server, OperatorPolicyAnswers& operator_policy, JoinKeyTurn turn,
+                               JoinKeyRequests& requests) -> void
+    {
+        auto const parsed = events::parse_event_envelope(entry);
+        if (!parsed.error.empty())
         {
-            log_diagnostic("room.join.state_event_rejected",
+            return;
+        }
+        // A restricted join's authorising server is verified too (ADR-0171); fetch every key the verifier may try
+        // (at most max_authorising_signature_keys) in the same pass. A room version without restricted joins has no
+        // such rule to check (ADR-0356).
+        if (auto authorising =
+                policy.restricted_join_rule ? federation::join_authorising_signature_key(entry) : std::nullopt;
+            authorising.has_value() && authorising->server_name != our_server &&
+            !operator_policy.refuses(authorising->server_name))
+        {
+            for (auto& key_id : authorising->key_ids)
+            {
+                requests.add(authorising->server_name, std::move(key_id), turn);
+            }
+        }
+        auto const dom = sender_domain_from_user_id(parsed.event.sender);
+        if (dom.empty() || dom == our_server || operator_policy.refuses(dom))
+        {
+            return;
+        }
+        // R05 (ADR-0183): every key the sender check may try, at most max_signature_keys_per_server per event.
+        for (auto& key_id : federation::signature_key_ids_for_server(parsed.event.signatures, dom))
+        {
+            requests.add(dom, std::move(key_id), turn);
+        }
+    }
+
+    // Fetches the keys of an answer, started in the order of their turns (ADR-0927). In parallel, so that a state array
+    // carrying one m.room.member per room member (thousands for a large room) does not pay N serial key discovery+fetch
+    // round trips. Capped by join_state_key_parallelism (default 100); a configured value of 0 is clamped to 1
+    // defensively (config validation already rejects 0).
+    //
+    // No fetch starts after `deadline` (none given: `join_timeout` from now). A key this server already holds is still
+    // used then.
+    [[nodiscard]] auto resolve_join_keys(HomeserverRuntime& runtime, JoinKeyRequests requests,
+                                         std::optional<std::chrono::steady_clock::time_point> deadline) -> JoinKeys
+    {
+        auto keys = JoinKeys{};
+        auto const ordered = requests.take_in_fetch_order();
+        if (!runtime.federation.remote_key_resolver || ordered.empty())
+        {
+            return keys;
+        }
+        static constexpr auto k_max_join_state_key_parallelism = std::uint32_t{1024};
+        auto& federation_state = runtime.federation;
+        auto const& federation_config = federation_state.config;
+        // FED-10, ADR-0155: each fetch takes one of the process-wide key-resolution slots, so more tasks than slots
+        // would only wait.
+        auto const parallelism =
+            std::min({std::max(std::uint32_t{1U}, federation_config.join_state_key_parallelism),
+                      k_max_join_state_key_parallelism,
+                      std::max(std::uint32_t{1U}, federation_config.key_resolution_max_in_flight)});
+        // A slot is waited for, never refused, but not for longer than the caller's exchange may take.
+        auto const fetch_until = deadline.value_or(std::chrono::steady_clock::now() +
+                                                   std::chrono::seconds{join_step_seconds(federation_config)});
+        auto not_fetched = std::atomic<std::size_t>{0U};
+        auto resolved = std::vector<std::optional<federation::FederationKeyRecord>>(ordered.size());
+        // Started in this order, and no turn waits for the one before it to end: that would make every turn wait for
+        // its slowest server. Every task writes only its own slot of `resolved`, and the call returns only once all of
+        // them have finished. A lookup that throws gives its slot back.
+        core::run_bounded_parallel(ordered.size(), parallelism, [&](std::size_t const position) {
+            auto const& request = ordered[position];
+            // resolve_join_state_key looks at the deadline only while it waits for a slot, and this pass never has more
+            // fetches than there are slots: without this check a list of slow servers would go on for as long as it is
+            // (ADR-0927). A fetch that has started may take `remote_timeout` more.
+            if (std::chrono::steady_clock::now() < fetch_until)
+            {
+                resolved[position] = federation::resolve_join_state_key(federation_state, request.server_name,
+                                                                        request.key_id, fetch_until);
+                return;
+            }
+            resolved[position] = cached_join_state_key(federation_state, request.server_name, request.key_id);
+            if (!resolved[position].has_value())
+            {
+                ++not_fetched;
+            }
+        });
+        if (auto const missed = not_fetched.load(); missed > 0U)
+        {
+            log_diagnostic("room.join.keys_not_fetched",
                            {
-                               {"reason", violation, false}
+                               {"keys",   std::to_string(ordered.size()),       false},
+                               {"missed", std::to_string(missed),               false},
+                               {"reason", "the exchange's deadline has passed", false}
             },
                            observability::LogEventSeverity::warning);
-            continue;
         }
-        in_format.emplace_back(entry);
-    }
-    auto const refused_by_policy = [&runtime, &policy_refused_servers](std::string_view server) {
-        auto const known = policy_refused_servers.find(server);
-        if (known != policy_refused_servers.end())
+        for (auto position = std::size_t{0U}; position < ordered.size(); ++position)
         {
-            return known->second;
+            keys.emplace(std::pair{ordered[position].server_name, ordered[position].key_id},
+                         std::move(resolved[position]));
         }
-        auto const refused = !federation::operator_policy_refusal(runtime.federation, server).empty();
-        policy_refused_servers.emplace(std::string{server}, refused);
-        return refused;
-    };
-    // Pre-resolve distinct (sender_domain, key_id) pairs in parallel so a state
-    // array carrying one m.room.member per room member (thousands for a large
-    // room) does not pay N serial key discovery+fetch round trips. Mirrors the
-    // fan-out pattern in src/federation/InboundRequest.cpp's parallel inbound
-    // PDU sender-key resolution. Fan-out is capped by join_state_key_parallelism
-    // (default 100); a configured value of 0 is clamped to 1 defensively
-    // (config validation already rejects 0).
-    auto sender_key_map =
-        std::map<std::pair<std::string, std::string>, std::optional<federation::FederationKeyRecord>>{};
-    if (runtime.federation.remote_key_resolver)
+        return keys;
+    }
+
+    // Verifies each event's signatures against `keys` and this server's own keys, dropping events that fail; nothing is
+    // fetched. Fail-closed (src/federation/AGENTS.md rule 2): an event whose sender-domain key is not in `keys`, or
+    // whose signature does not verify, is dropped, never persisted.
+    [[nodiscard]] auto events_verified_with(HomeserverRuntime& runtime, canonicaljson::Array events,
+                                            rooms::RoomVersionPolicy const& policy, std::string_view our_server,
+                                            OperatorPolicyAnswers& operator_policy, JoinKeys const& keys)
+        -> canonicaljson::Array
     {
-        auto distinct_pairs = std::vector<std::pair<std::string, std::string>>{};
-        auto seen = std::set<std::pair<std::string, std::string>>{};
-        for (canonicaljson::Value const& entry : in_format)
+        // FED-1 (ADR-0083): an event naming our own domain is verified like any other, against this server's OWN
+        // signing keys — never fetched over the network. federation::find_own_server_signing_key reads only the rows
+        // for our server name that hold a secret (the keys we generated: the current one and every retired one); a row
+        // without a secret is a copy fetched from somewhere and is not trusted as ours. It takes the store's
+        // signing-key lock, so this is safe with runtime.mutex released.
+        auto const key_of = [&](std::string_view server_name, std::string_view key_id) {
+            if (server_name == our_server)
+            {
+                return federation::VerificationKeyResolution{
+                    federation::find_own_server_signing_key(runtime.database.persistent_store, our_server, key_id)};
+            }
+            auto const known = keys.find(std::pair{std::string{server_name}, std::string{key_id}});
+            return federation::VerificationKeyResolution{known != keys.end() ? known->second : std::nullopt};
+        };
+        auto const log_rejected = [](std::string_view dom, std::string_view reason) {
+            log_diagnostic("room.join.state_event_rejected",
+                           {
+                               {"sender_domain", std::string{dom},    false},
+                               {"reason",        std::string{reason}, false}
+            },
+                           observability::LogEventSeverity::warning);
+        };
+        auto verified = canonicaljson::Array{};
+        verified.reserve(events.size());
+        for (canonicaljson::Value& entry : events)
         {
             auto const parsed = events::parse_event_envelope(entry);
             if (!parsed.error.empty())
             {
                 continue;
             }
-            // A restricted join's authorising server is verified below too
-            // (ADR-0171); fetch every key the verifier may try (at most
-            // max_authorising_signature_keys) in the same parallel pass. A room version
-            // without restricted joins has no such rule to check (ADR-0356).
-            if (auto const authorising =
-                    policy.restricted_join_rule ? federation::join_authorising_signature_key(entry) : std::nullopt;
-                authorising.has_value() && authorising->server_name != our_server &&
-                !refused_by_policy(authorising->server_name))
-            {
-                for (auto const& authorising_key_id : authorising->key_ids)
-                {
-                    auto key = std::make_pair(authorising->server_name, authorising_key_id);
-                    if (seen.insert(key).second)
-                    {
-                        distinct_pairs.push_back(std::move(key));
-                    }
-                }
-            }
             auto const dom = sender_domain_from_user_id(parsed.event.sender);
-            if (dom.empty() || dom == our_server || refused_by_policy(dom))
+            if (dom.empty())
             {
                 continue;
             }
-            // R05 (ADR-0183): every key the sender check may try, at most
-            // max_signature_keys_per_server per event, in the same pass.
-            for (auto& key_id : federation::signature_key_ids_for_server(parsed.event.signatures, dom))
+            if (operator_policy.refuses(dom))
             {
-                auto key = std::make_pair(std::string{dom}, std::move(key_id));
-                if (seen.insert(key).second)
-                {
-                    distinct_pairs.push_back(std::move(key));
-                }
+                log_rejected(dom, "server is denied by operator policy");
+                continue;
             }
-        }
-        if (!distinct_pairs.empty())
-        {
-            static constexpr auto k_max_join_state_key_parallelism = std::ptrdiff_t{1024};
-            auto const& federation_config = runtime.federation.config;
-            auto const configured = federation_config.join_state_key_parallelism;
-            // FED-10, ADR-0155: each fetch takes one of the process-wide
-            // key-resolution slots, so more tasks than slots would only wait.
-            auto const parallelism = std::min(
-                {static_cast<std::ptrdiff_t>(std::max(std::uint32_t{1U}, configured)), k_max_join_state_key_parallelism,
-                 static_cast<std::ptrdiff_t>(
-                     std::max(std::uint32_t{1U}, federation_config.key_resolution_max_in_flight))});
-            // A slot is waited for, never refused, but not for longer than a
-            // join may take.
-            auto constexpr fallback_join_timeout = std::chrono::seconds{180};
-            auto const deadline =
-                std::chrono::steady_clock::now() + (federation_config.join_timeout_seconds > 0U
-                                                        ? std::chrono::seconds{federation_config.join_timeout_seconds}
-                                                        : fallback_join_timeout);
-            auto resolved = std::vector<std::optional<federation::FederationKeyRecord>>(distinct_pairs.size());
-            auto& federation_state = runtime.federation;
-            // Every task writes only its own slot of `resolved`, and the call
-            // returns only once all of them have finished. A lookup that throws
-            // gives its slot back (the slot used to be released by hand, so
-            // `parallelism` throws left the next acquire waiting forever).
-            core::run_bounded_parallel(
-                distinct_pairs.size(), static_cast<std::size_t>(parallelism), [&](std::size_t const i) {
-                    auto const& pair = distinct_pairs[i];
-                    resolved[i] =
-                        federation::resolve_join_state_key(federation_state, pair.first, pair.second, deadline);
-                });
-            for (auto i = std::size_t{0U}; i < distinct_pairs.size(); ++i)
+            if (federation::signature_key_ids_for_server(parsed.event.signatures, dom).empty())
             {
-                sender_key_map[distinct_pairs[i]] = std::move(resolved[i]);
+                log_rejected(dom, "no signature from event sender's domain");
+                continue;
             }
+            if (runtime.crypto_provider == nullptr)
+            {
+                continue;
+            }
+            // R05 (ADR-0183): every listed key that is known and unexpired must verify, and at least one must.
+            // ADR-0075: from room v5 a key counts only if it was still valid at the event's origin_server_ts, the same
+            // rule every received event is held to.
+            auto const verification = federation::verify_server_signatures_on_event(
+                entry, policy, dom, parsed.event.signatures, key_of, *runtime.crypto_provider);
+            if (!verification.accepted)
+            {
+                log_rejected(dom, verification.reason);
+                continue;
+            }
+            // EVT-1, ADR-0171: a restricted join in the resident's state must also be validly signed by its
+            // authorising server, like on every other ingestion path.
+            auto const authorising =
+                federation::verify_join_authorising_server_signature(entry, policy, key_of, *runtime.crypto_provider);
+            if (!authorising.accepted)
+            {
+                log_rejected(dom, authorising.reason);
+                continue;
+            }
+            // Spec, "Checks performed on receipt of a PDU", step 3: a hash mismatch redacts the event before it is
+            // processed further. The signature and the event ID cover only the redacted form, so a resident can change
+            // what redaction removes and keep both (F-45, ADR-0369). The redacted form is what goes on.
+            if (events::verify_pdu_content_hash(entry))
+            {
+                // Moved, not copied: a large room's answer is tens of megabytes, and nothing reads the entry again.
+                verified.push_back(std::move(entry));
+                continue;
+            }
+            auto redacted = events::redact_event(entry, policy);
+            if (!redacted.error.empty())
+            {
+                log_rejected(dom, "content hash mismatch and redaction failed");
+                continue;
+            }
+            verified.push_back(std::move(redacted.event));
         }
+        return verified;
     }
-    // FED-1 (ADR-0083): an event naming our own domain is verified like any
-    // other, against this server's OWN signing keys — never fetched over the
-    // network. federation::find_own_server_signing_key reads only the rows
-    // for our server name that hold a secret (the keys we generated: the
-    // current one and every retired one); a row without a secret is a copy
-    // fetched from somewhere and is not trusted as ours. It takes the store's
-    // signing-key lock, so this is safe with runtime.mutex released.
-    auto const own_signing_key = [&](std::string_view key_id) -> std::optional<federation::FederationKeyRecord> {
-        return federation::find_own_server_signing_key(runtime.database.persistent_store, our_server, key_id);
-    };
-    // Verify each event's signature against its sender-domain key, dropping
-    // events that fail. Fail-closed (src/federation/AGENTS.md rule 2): an event
-    // whose sender-domain key was not found, or whose signature does not
-    // verify, is silently dropped — never persisted.
-    auto verified = canonicaljson::Array{};
-    verified.reserve(in_format.size());
-    for (canonicaljson::Value const& entry : in_format)
+
+    struct VerifiedSendJoinAnswer final
     {
-        auto const parsed = events::parse_event_envelope(entry);
-        if (!parsed.error.empty())
+        canonicaljson::Array state{};
+        canonicaljson::Array auth_chain{};
+    };
+
+    // Verifies both lists of a send_join answer like `filter_verified_send_join_events`, with the keys of both fetched
+    // in one pass before either is checked: neither list can use up the time of the other, and the keys `join_event`
+    // depends on are asked for before any other (ADR-0927). Both lists are consumed.
+    [[nodiscard]] auto verified_send_join_answer(HomeserverRuntime& runtime, canonicaljson::Array state,
+                                                 canonicaljson::Array auth_chain,
+                                                 canonicaljson::Value const& join_event,
+                                                 rooms::RoomVersionPolicy const& policy, std::string_view our_server,
+                                                 std::chrono::steady_clock::time_point deadline)
+        -> VerifiedSendJoinAnswer
+    {
+        auto operator_policy = OperatorPolicyAnswers{runtime};
+        drop_events_out_of_format(state, policy);
+        drop_events_out_of_format(auth_chain, policy);
+        auto requests = JoinKeyRequests{};
         {
-            continue;
-        }
-        auto const dom = sender_domain_from_user_id(parsed.event.sender);
-        if (dom.empty())
-        {
-            continue;
-        }
-        if (refused_by_policy(dom))
-        {
-            log_diagnostic("room.join.state_event_rejected",
-                           {
-                               {"sender_domain", std::string{dom},                      false},
-                               {"reason",        "server is denied by operator policy", false}
-            },
-                           observability::LogEventSeverity::warning);
-            continue;
-        }
-        if (federation::signature_key_ids_for_server(parsed.event.signatures, dom).empty())
-        {
-            log_diagnostic("room.join.state_event_rejected",
-                           {
-                               {"sender_domain", std::string{dom},                          false},
-                               {"reason",        "no signature from event sender's domain", false}
-            },
-                           observability::LogEventSeverity::warning);
-            continue;
-        }
-        if (runtime.crypto_provider == nullptr)
-        {
-            continue;
-        }
-        // R05 (ADR-0183): every listed key that is known and unexpired must
-        // verify, and at least one must. Each is one of ours (never fetched) or
-        // was resolved in the pass above. ADR-0075: from room v5 a key counts
-        // only if it was still valid at the event's origin_server_ts, the same
-        // rule every received event is held to.
-        auto const verification = federation::verify_server_signatures_on_event(
-            entry, policy, dom, parsed.event.signatures,
-            [&](std::string_view server_name, std::string_view key_id) {
-                if (server_name == our_server)
+            auto const turns = send_join_key_turns(state, auth_chain, join_event, policy);
+            auto position = std::size_t{0U};
+            for (auto const* list : {&state, &auth_chain})
+            {
+                for (auto const& entry : *list)
                 {
-                    return federation::VerificationKeyResolution{own_signing_key(key_id)};
+                    request_keys_of_event(entry, policy, our_server, operator_policy, turns[position], requests);
+                    ++position;
                 }
-                auto const map_it = sender_key_map.find(
-                    std::pair<std::string, std::string>{std::string{server_name}, std::string{key_id}});
-                return federation::VerificationKeyResolution{map_it != sender_key_map.end() ? map_it->second
-                                                                                            : std::nullopt};
-            },
-            *runtime.crypto_provider);
-        if (!verification.accepted)
-        {
-            log_diagnostic("room.join.state_event_rejected",
-                           {
-                               {"sender_domain", std::string{dom},    false},
-                               {"reason",        verification.reason, false}
-            },
-                           observability::LogEventSeverity::warning);
-            continue;
+            }
         }
-        // EVT-1, ADR-0171: a restricted join in the resident's state must also be
-        // validly signed by its authorising server, like on every other ingestion
-        // path. Its key was resolved in the pass above (or is one of ours).
-        auto const authorising = federation::verify_join_authorising_server_signature(
-            entry, policy,
-            [&](std::string_view server_name, std::string_view authorising_key_id) {
-                if (server_name == our_server)
-                {
-                    return federation::VerificationKeyResolution{own_signing_key(authorising_key_id)};
-                }
-                auto const map_it = sender_key_map.find(
-                    std::pair<std::string, std::string>{std::string{server_name}, std::string{authorising_key_id}});
-                return federation::VerificationKeyResolution{map_it != sender_key_map.end() ? map_it->second
-                                                                                            : std::nullopt};
-            },
-            *runtime.crypto_provider);
-        if (!authorising.accepted)
-        {
-            log_diagnostic("room.join.state_event_rejected",
-                           {
-                               {"sender_domain", std::string{dom},   false},
-                               {"reason",        authorising.reason, false}
-            },
-                           observability::LogEventSeverity::warning);
-            continue;
-        }
-        // Spec, "Checks performed on receipt of a PDU", step 3: a hash mismatch redacts the event before it is
-        // processed further. The signature and the event ID cover only the redacted form, so a resident can change
-        // what redaction removes and keep both (F-45, ADR-0369). The redacted form is what goes on.
-        if (events::verify_pdu_content_hash(entry))
-        {
-            verified.push_back(entry);
-            continue;
-        }
-        auto redacted = events::redact_event(entry, policy);
-        if (!redacted.error.empty())
-        {
-            log_diagnostic("room.join.state_event_rejected",
-                           {
-                               {"sender_domain", std::string{dom},                             false},
-                               {"reason",        "content hash mismatch and redaction failed", false}
-            },
-                           observability::LogEventSeverity::warning);
-            continue;
-        }
-        verified.push_back(std::move(redacted.event));
+        auto const keys = resolve_join_keys(runtime, std::move(requests), deadline);
+        auto answer = VerifiedSendJoinAnswer{};
+        answer.state = events_verified_with(runtime, std::move(state), policy, our_server, operator_policy, keys);
+        answer.auth_chain =
+            events_verified_with(runtime, std::move(auth_chain), policy, our_server, operator_policy, keys);
+        return answer;
     }
-    return verified;
+
+} // namespace
+
+auto filter_verified_send_join_events(
+    HomeserverRuntime& runtime, canonicaljson::Array events, rooms::RoomVersionPolicy const& policy,
+    std::string_view our_server, std::optional<std::chrono::steady_clock::time_point> deadline) -> canonicaljson::Array
+{
+    auto operator_policy = OperatorPolicyAnswers{runtime};
+    drop_events_out_of_format(events, policy);
+    auto requests = JoinKeyRequests{};
+    for (auto const& entry : events)
+    {
+        request_keys_of_event(entry, policy, our_server, operator_policy, JoinKeyTurn::members_and_history, requests);
+    }
+    auto const keys = resolve_join_keys(runtime, std::move(requests), deadline);
+    return events_verified_with(runtime, std::move(events), policy, our_server, operator_policy, keys);
 }
 
 namespace
@@ -5260,6 +5444,10 @@ namespace
     // `join_room` returns it verbatim.
     struct FederatedJoinOutcome final
     {
+        // What the answer that the arrays below came from takes of core::ParseMemoryGate (ADR-0910). Declared first, so
+        // a join that fails gives it back last, once the arrays are freed. One that succeeds gives it back as soon as
+        // it has stored them, before it applies the parked PDUs.
+        canonicaljson::ParseMemory answer_memory{};
         std::optional<OperationResult> failure{};
         // Held by value. The lookup returns a pointer into a static table, but
         // storing that pointer here would make the caller's dereference depend on
@@ -5348,7 +5536,8 @@ namespace
     [[nodiscard]] auto verify_resident_signed_join(HomeserverRuntime& runtime, canonicaljson::Object const& answer,
                                                    rooms::RoomVersionPolicy const& policy, std::string_view our_server,
                                                    std::string_view expected_event_id,
-                                                   canonicaljson::Value const& own_signed_event) -> ResidentSignedJoin
+                                                   canonicaljson::Value const& own_signed_event,
+                                                   OutboundDeadline const& deadline) -> ResidentSignedJoin
     {
         auto const* event_value = object_member(answer, "event");
         if (event_value == nullptr || !std::holds_alternative<canonicaljson::Object>(event_value->storage()))
@@ -5391,8 +5580,8 @@ namespace
         {
             return {{}, "the authorising server's signatures could not be added to the join"};
         }
-        auto const verified =
-            filter_verified_send_join_events(runtime, canonicaljson::Array{*combined}, policy, our_server);
+        auto const verified = filter_verified_send_join_events(runtime, canonicaljson::Array{*combined}, policy,
+                                                               our_server, deadline.end());
         if (verified.size() != 1U)
         {
             return {{}, "the join's signatures did not verify"};
@@ -5410,6 +5599,34 @@ namespace
         auto outcome = FederatedJoinOutcome{};
         outcome.failure = make_operation_result(false, {}, std::move(reason), status);
         return outcome;
+    }
+
+    // Why the join is refused when the checks of the answer did not keep a setting that protects the room, which it
+    // held (ADR-0942); empty when all were kept. `held` and `kept` are the protecting_settings before and after the
+    // checks.
+    [[nodiscard]] auto lost_protection_refusal(std::map<std::string, std::string> const& held,
+                                               std::map<std::string, std::string> const& kept,
+                                               std::string_view room_id) -> std::string
+    {
+        auto lost = std::string{};
+        for (auto const& [type, server] : held)
+        {
+            if (kept.contains(type))
+            {
+                continue;
+            }
+            log_diagnostic("room.join.protection_not_verified",
+                           {
+                               {"room_id",       std::string{room_id}, false},
+                               {"event_type",    type,                 false},
+                               {"sender_domain", server,               false}
+            },
+                           observability::LogEventSeverity::warning);
+            lost += (lost.empty() ? "" : ", ") + type;
+        }
+        return lost.empty()
+                   ? lost
+                   : "this server could not verify " + lost + " of the room, so it did not join. Try again later";
     }
 
     // Runs the whole federated join — make_join race, sign, send_join, signature
@@ -5470,8 +5687,8 @@ namespace
         bool active_{false};
     };
 
-    // Tells the race state, on every way out of a worker, that the worker has ended: the last one releases the
-    // request's client-outbound slot (C33).
+    // Tells the race state, on every way out of a worker, that the worker has ended: the last one gives up the workers'
+    // share of the request's client-outbound slot (C33).
     class MakeJoinWorkerExit final
     {
     public:
@@ -5511,9 +5728,9 @@ namespace
         std::vector<std::string> candidates, std::vector<std::string> const& supported_versions,
         std::optional<database::PersistentServerSigningKey> const& signing_key, std::string_view key_id,
         core::SecretBuffer secret_key, std::optional<database::PersistentProfile> const& profile,
-        FederatedJoinPurpose purpose = FederatedJoinPurpose::enter_room,
-        std::optional<http::InFlightBudget::Slot>* outbound_slot = nullptr) -> FederatedJoinOutcome
+        FederatedJoinPurpose purpose, OutboundSlotShare const& outbound_slot) -> FederatedJoinOutcome
     {
+        auto const exchange_deadline = federated_join_deadline(runtime.federation.config);
         // Parallel make_join race: fire up to join_parallelism concurrent make_join
         // calls and return on the first successful response. Still-running losers are
         // moved into runtime.orphan_futures_ to complete in the background; they are
@@ -5535,18 +5752,20 @@ namespace
                                           ? runtime.federation.config.join_timeout_seconds
                                           : runtime.federation.config.remote_timeout_seconds;
         // C33: at most `parallelism` worker threads for this join, each taking the next candidate when it has finished
-        // the last, never one thread per candidate. The request's client-outbound slot moves into the race state below,
-        // so the last worker to end releases it, not this request's return.
+        // the last, never one thread per candidate. The race state takes a share of the request's client-outbound slot
+        // below, so the slot is held until the last worker has ended as well as until this request returns.
         auto const worker_total =
             MakeJoinRaceState::worker_count(static_cast<std::size_t>(parallelism), candidates.size());
         auto race_state = std::make_shared<MakeJoinRaceState>(candidates, worker_total);
-        // C33: the whole race, and so every call a candidate makes, ends at the race deadline (when one is set).
-        auto const race_bounds = std::optional<BoundedOutboundLimits>{
-            runtime.federation.config.join_race_deadline_seconds > 0U
-                ? std::optional<BoundedOutboundLimits>{BoundedOutboundLimits{
-                      OutboundDeadline{runtime.federation.config.join_race_deadline_seconds},
-                      std::chrono::seconds{runtime.client_outbound_proxy_policy.worker_margin_seconds}}}
-                : std::nullopt};
+        // C33: the whole race, and so every call a candidate makes, ends at the race deadline, or with the exchange
+        // when none is set.
+        auto const race_deadline = runtime.federation.config.join_race_deadline_seconds > 0U
+                                       ? OutboundDeadline{runtime.federation.config.join_race_deadline_seconds}
+                                       : exchange_deadline;
+        auto const race_bounds = std::optional{
+            BoundedOutboundLimits{race_deadline,
+                                  std::chrono::seconds{runtime.client_outbound_proxy_policy.worker_margin_seconds}}
+        };
         // Owned copies so tasks moved into orphan_futures_ are self-contained
         // and do not dangle on stack variables in join_room.
         auto room_id_copy = std::string{room_id};
@@ -5585,32 +5804,18 @@ namespace
                     }
                 }));
         }
-        if (outbound_slot != nullptr)
-        {
-            race_state->adopt_slot(std::move(*outbound_slot));
-            outbound_slot->reset();
-        }
+        race_state->adopt_slot(outbound_slot);
         // Block until first winner, all candidates exhausted, or the overall race
         // deadline elapses — whichever comes first. The deadline bounds the WHOLE
         // race (unlike per_call_timeout, which bounds one candidate), so a large via
         // list cannot grind past what a calling client's own HTTP timeout allows.
-        // A deadline of 0 (unconfigured) preserves the old unbounded wait.
         auto race_deadline_exceeded = false;
         {
             auto lk = std::unique_lock{race_state->mtx};
             auto const predicate = [&race_state] {
                 return race_state->winner.has_value() || race_state->remaining <= 0;
             };
-            if (runtime.federation.config.join_race_deadline_seconds > 0U)
-            {
-                auto const deadline = std::chrono::steady_clock::now() +
-                                      std::chrono::seconds(runtime.federation.config.join_race_deadline_seconds);
-                race_deadline_exceeded = !race_state->cv.wait_until(lk, deadline, predicate);
-            }
-            else
-            {
-                race_state->cv.wait(lk, predicate);
-            }
+            race_deadline_exceeded = !race_state->cv.wait_until(lk, race_deadline.end(), predicate);
         }
         // C33: from here no candidate that has not made its call makes one.
         race_state->cancel();
@@ -5811,15 +6016,12 @@ namespace
         });
         // send_join can return megabytes of room state for large rooms, so give it
         // the full join budget rather than the shorter remote_timeout used for key
-        // and discovery calls.  Mirror the same fallback chain as make_join.
-        auto const send_join_timeout = runtime.federation.config.join_timeout_seconds > 0U
-                                           ? runtime.federation.config.join_timeout_seconds
-                                           : runtime.federation.config.remote_timeout_seconds;
-        auto send_join_call =
-            perform_outbound_call(runtime, OutboundAnswerTrust::unverified, room_id, send_join_tx, key_id,
-                                  std::move(secret_key), "room.join.remote.send_join_failed", send_join_timeout,
-                                  runtime.federation.config.join_response_max_bytes, std::nullopt);
-        auto const& send_body = send_join_call.body;
+        // and discovery calls.
+        auto send_join_call = perform_outbound_call(
+            runtime, OutboundAnswerTrust::unverified, room_id, send_join_tx, key_id, std::move(secret_key),
+            "room.join.remote.send_join_failed", join_step_seconds(runtime.federation.config),
+            runtime.federation.config.join_response_max_bytes,
+            BoundedOutboundLimits{exchange_deadline, default_worker_ipc_margin});
         if (!send_join_call.ok)
         {
             // As for make_join: the resident refusing the join event is a 403 to the client.
@@ -5832,11 +6034,24 @@ namespace
                                {"reason",  "send_join failed",     false}
             },
                            observability::LogEventSeverity::warning);
-            return federated_join_failure("send_join failed: " + send_body, status);
+            return federated_join_failure("send_join failed: " + send_join_call.body, status);
         }
         // Parse the send_join response. The v2 send_join response is
         // ["200", { ... }] per MSC328; extract the inner object.
-        auto send_response = canonicaljson::parse_lossless(send_body);
+        // The text, up to join_response_max_size, ends with this block: nothing reads it again. It is moved out because
+        // assigning an empty string would keep its buffer.
+        auto send_response = std::invoke([&send_join_call] {
+            auto const text = std::move(send_join_call.body);
+            return canonicaljson::parse_lossless(text);
+        });
+        if (send_response.error == canonicaljson::ParseError::memory_unavailable)
+        {
+            // Other large documents hold the memory (ADR-0910). The resident may count the user as joined already, and
+            // joining again is safe, so the client is told to try again.
+            auto refused = FederatedJoinOutcome{};
+            refused.failure = client_outbound_limit_result(runtime);
+            return refused;
+        }
         auto const* send_obj = std::get_if<canonicaljson::Object>(&send_response.value.storage());
         // If wrapped in ["200", {...}], unwrap the array element.
         auto const* send_arr = std::get_if<canonicaljson::Array>(&send_response.value.storage());
@@ -5860,8 +6075,9 @@ namespace
         }
         if (purpose == FederatedJoinPurpose::join_through_resident)
         {
-            auto resident_join = verify_resident_signed_join(runtime, *send_obj, *policy, our_server,
-                                                             event_id_result.event_id, signed_value.value);
+            auto resident_join =
+                verify_resident_signed_join(runtime, *send_obj, *policy, our_server, event_id_result.event_id,
+                                            signed_value.value, exchange_deadline);
             if (!resident_join.refusal.empty())
             {
                 log_resident_join_refusal(user_id, room_id, remote_server, resident_join.refusal);
@@ -5888,8 +6104,9 @@ namespace
         auto join_value = signed_value.value;
         if (!join_authorising_user_of(signed_value.value).empty())
         {
-            auto resident_join = verify_resident_signed_join(runtime, *send_obj, *policy, our_server,
-                                                             event_id_result.event_id, signed_value.value);
+            auto resident_join =
+                verify_resident_signed_join(runtime, *send_obj, *policy, our_server, event_id_result.event_id,
+                                            signed_value.value, exchange_deadline);
             if (!resident_join.refusal.empty())
             {
                 log_resident_join_refusal(user_id, room_id, remote_server, resident_join.refusal);
@@ -5905,26 +6122,35 @@ namespace
         // that state, so no member may be left out of it. Signature verification
         // (network-bound key resolution) runs here, inside the released region,
         // so it never holds runtime.mutex.
-        auto const state_arr_member = std::ranges::find_if(*send_obj, [](canonicaljson::ObjectMember const& m) {
-            return m.key == "state";
-        });
-        auto const* state_arr = state_arr_member != send_obj->end()
-                                    ? std::get_if<canonicaljson::Array>(&state_arr_member->value->storage())
-                                    : nullptr;
         // FED-1 (ADR-0083): only the joined room's events go any further — an
         // entry naming any other room is dropped before key resolution. The
         // response's own `event` field is never read: the join event we store
         // is the one signed above from the validated make_join template.
+        auto const events_of_this_room = [&](std::string_view key) {
+            auto const* list = object_member(*send_obj, key);
+            auto const* entries = list == nullptr ? nullptr : std::get_if<canonicaljson::Array>(&list->storage());
+            return entries == nullptr ? canonicaljson::Array{}
+                                      : filter_send_join_events_for_room(*entries, room_id, *policy);
+        };
+        auto state_events = events_of_this_room("state");
+        auto auth_events = events_of_this_room("auth_chain");
+        auto const held_protection = protecting_settings(state_events);
+        // What is left of the answer is not read again. Its tree is several times the size of its text, and the
+        // verification below can take minutes, so it is freed first; `send_obj` and `send_arr` end with it.
+        // Its share of core::ParseMemoryGate is kept for the copies made from it, which take as much (ADR-0910).
+        send_response.value = canonicaljson::Value{};
+        send_obj = nullptr;
+        send_arr = nullptr;
         // Verify each event's signature before it enters the event graph
         // (src/federation/AGENTS.md rule 2) — resolves distinct sender-domain
         // signing keys with bounded parallelism rather than trusting the
         // resident server's response wholesale. Unverifiable events are
-        // silently dropped, not persisted.
-        auto verified_state =
-            state_arr != nullptr
-                ? filter_verified_send_join_events(
-                      runtime, filter_send_join_events_for_room(*state_arr, room_id, *policy), *policy, our_server)
-                : canonicaljson::Array{};
+        // dropped, not persisted; when the join depends on one of them, or
+        // one of them protects the room, the join is refused below.
+        auto verified_answer = verified_send_join_answer(runtime, std::move(state_events), std::move(auth_events),
+                                                         join_value, *policy, our_server, exchange_deadline.end());
+        auto verified_state = std::move(verified_answer.state);
+        auto verified_auth_chain = std::move(verified_answer.auth_chain);
         // A room's version is the one its m.room.create declares; one without room_version is
         // room version 1 (ADR-0076). The make_join answer only names it. Joining under a version
         // the create event does not declare would let each component judge the room by a
@@ -5954,17 +6180,6 @@ namespace
                                               502U);
             }
         }
-        auto const auth_arr_member = std::ranges::find_if(*send_obj, [](canonicaljson::ObjectMember const& m) {
-            return m.key == "auth_chain";
-        });
-        auto const* auth_arr = auth_arr_member != send_obj->end()
-                                   ? std::get_if<canonicaljson::Array>(&auth_arr_member->value->storage())
-                                   : nullptr;
-        auto verified_auth_chain =
-            auth_arr != nullptr
-                ? filter_verified_send_join_events(
-                      runtime, filter_send_join_events_for_room(*auth_arr, room_id, *policy), *policy, our_server)
-                : canonicaljson::Array{};
         // Step 4 of the receipt checks, with runtime.mutex still released (F-45, ADR-0369).
         auto authorized_answer =
             authorize_send_join_answer(verified_state, verified_auth_chain, join_value, *policy, room_id);
@@ -5984,10 +6199,17 @@ namespace
         {
             return federated_join_failure(authorized_answer.refusal, 502U);
         }
+        if (auto refusal =
+                lost_protection_refusal(held_protection, protecting_settings(authorized_answer.state), room_id);
+            !refusal.empty())
+        {
+            return federated_join_failure(std::move(refusal), 502U);
+        }
         verified_state = std::move(authorized_answer.state);
         verified_auth_chain = std::move(authorized_answer.auth_chain);
 
         auto outcome = FederatedJoinOutcome{};
+        outcome.answer_memory = std::move(send_response.memory);
         outcome.policy = *policy;
         outcome.remote_server = std::move(remote_server);
         outcome.signed_event = std::move(join_signed_event);
@@ -6000,16 +6222,16 @@ namespace
 
     // A PDU parked during a join, rebuilt under the room's real version: its event ID is the one that version
     // derives, and every signature that version covers has been checked. Empty when it fails or no longer parses.
-    // Called with runtime.mutex released: a signature check may fetch a key.
-    [[nodiscard]] auto pending_pdu_under_room_version(HomeserverRuntime& runtime,
-                                                      federation::InboundPduEnvelope const& pending,
-                                                      rooms::RoomVersionPolicy const& policy,
-                                                      std::string_view our_server)
-        -> std::optional<federation::InboundPduEnvelope>
+    // Called with runtime.mutex released: a signature check may fetch a key, until `deadline`.
+    [[nodiscard]] auto pending_pdu_under_room_version(
+        HomeserverRuntime& runtime, federation::InboundPduEnvelope const& pending,
+        rooms::RoomVersionPolicy const& policy, std::string_view our_server,
+        std::chrono::steady_clock::time_point deadline) -> std::optional<federation::InboundPduEnvelope>
     {
         auto const parsed = canonicaljson::parse_lossless(pending.json);
         if (parsed.error != canonicaljson::ParseError::none ||
-            filter_verified_send_join_events(runtime, canonicaljson::Array{parsed.value}, policy, our_server).empty())
+            filter_verified_send_join_events(runtime, canonicaljson::Array{parsed.value}, policy, our_server, deadline)
+                .empty())
         {
             return std::nullopt;
         }
@@ -6020,6 +6242,53 @@ namespace
         }
         envelope->room_version = std::string{policy.id};
         return envelope;
+    }
+
+    // True for the outcomes after which a PDU is neither stored nor retained although nothing is wrong with it: this
+    // server had no room for the work, or a fault. /send reports them, and the sender sends the PDU again.
+    [[nodiscard]] auto refused_for_our_own_reason(federation::PduIngestionStatus status) noexcept -> bool
+    {
+        switch (status)
+        {
+        case federation::PduIngestionStatus::main_overloaded:
+        case federation::PduIngestionStatus::internal_error:
+            return true;
+        // Stored, or refused for good.
+        case federation::PduIngestionStatus::accepted:
+        case federation::PduIngestionStatus::soft_failed:
+        case federation::PduIngestionStatus::already_stored:
+        case federation::PduIngestionStatus::rejected_auth:
+        case federation::PduIngestionStatus::rejected_state_conflict:
+        case federation::PduIngestionStatus::rejected_invalid:
+        case federation::PduIngestionStatus::rejected_acl:
+        // Retained, or it found no place among the retained PDUs, which defer_unresolved_pdu has logged.
+        case federation::PduIngestionStatus::deferred:
+        case federation::PduIngestionStatus::missing_prev_state:
+            return false;
+        }
+        return false;
+    }
+
+    // Keeps a checked PDU for the job that retries PDUs with missing history (ADR-0165), which applies it at once when
+    // nothing is missing, and wakes the job. False when it could not be kept. One that is stored by now, by another
+    // transaction or before the fault that ended its ingestion, needs no retry and is not kept. Takes runtime.mutex.
+    [[nodiscard]] auto leave_to_deferred_retry(HomeserverRuntime& runtime,
+                                               federation::InboundPduEnvelope const& pdu) -> bool
+    {
+        auto const lock = RuntimeLock{runtime.mutex};
+        if (pdu_event_already_stored(runtime, pdu.room_id, pdu.event_id, pdu.origin))
+        {
+            return true;
+        }
+        if (!defer_unresolved_pdu(runtime, pdu, pdu.json))
+        {
+            return false;
+        }
+        if (runtime.deferred_pdu_retry_wake)
+        {
+            runtime.deferred_pdu_retry_wake();
+        }
+        return true;
     }
 
     // The room versions a join advertises to a resident: every one this server implements
@@ -6083,8 +6352,7 @@ namespace
     [[nodiscard]] auto join_through_other_resident(HomeserverRuntime& runtime, RuntimeLock& guard,
                                                    std::string_view room_id, std::string const& user_id,
                                                    std::vector<std::string> candidates,
-                                                   std::optional<http::InFlightBudget::Slot>* outbound_slot = nullptr)
-        -> OperationResult
+                                                   OutboundSlotShare const& outbound_slot) -> OperationResult
     {
         auto const our_server = runtime.config.server().server_name;
         // The room's own version is the only one offered, so a template for any other is
@@ -6376,8 +6644,9 @@ namespace
         // restores exactly what it released, on the throwing path too.
         // Read under the lock: the profile goes into the join event the released region signs.
         auto const joining_profile = database::find_profile(runtime.database.persistent_store, *user_id);
-        // Releasing the mutex frees it, not this request's thread: the exchange holds a slot until it returns.
-        auto outbound_slot = admit_client_outbound_proxy(runtime, std::string{client_key});
+        // Releasing the mutex frees it, not this request's thread: the join holds a slot until this function returns,
+        // the parked PDUs below included, and until the last make_join worker has ended (ADR-0927).
+        auto const outbound_slot = admit_membership_exchange(runtime, std::string{client_key}, *user_id);
         if (!outbound_slot.has_value())
         {
             return client_outbound_limit_result(runtime);
@@ -6392,7 +6661,7 @@ namespace
             auto const released = RuntimeLockRelease{guard};
             return perform_federated_join(runtime, room_id, *user_id, our_server, std::move(candidates),
                                           supported_versions, signing_key, key_id, std::move(secret_key),
-                                          joining_profile, FederatedJoinPurpose::enter_room, &outbound_slot);
+                                          joining_profile, FederatedJoinPurpose::enter_room, *outbound_slot);
         }();
         if (joined.failure.has_value())
         {
@@ -6438,10 +6707,9 @@ namespace
                            observability::LogEventSeverity::warning);
             return make_operation_result(false, {}, "initial join state persistence failed", 500U);
         }
-        for (auto const& m : send_join_state.joined_members)
-        {
-            append_unique_member(joined_members, m);
-        }
+        joined.verified_state = canonicaljson::Array{}; // Stored: the rest of the join reads `send_join_state`.
+        // The answer names each member once; only the joining user is in the list already.
+        std::ranges::remove_copy(send_join_state.joined_members, std::back_inserter(joined_members), *user_id);
         // Persist auth chain events for auth-rule resolution. Signatures were
         // already verified inside perform_federated_join, with runtime.mutex
         // released.
@@ -6535,6 +6803,7 @@ namespace
                 }
             }
         }
+        joined.verified_auth_chain = canonicaljson::Array{}; // `auth_chain_rows` holds what is stored of it.
         // C03 (ADR-0714): every auth-chain event goes in one transaction, written with runtime.mutex released. The rows
         // are prepared here, with the lock held, and applied here again; the commit reads no store state. The events
         // write their own rows only (no current_state, no membership), and this room is not held: the outbound join
@@ -6555,6 +6824,11 @@ namespace
         }
         database::apply_prepared_outlier_batch(runtime.database.persistent_store, *auth_chain_batch);
         reserved_orderings.clear();
+        // The last copy of what the answer held. Its share of the parse memory goes back with it, since the parked PDUs
+        // below may take `backfill.timeout`, and other large documents would be refused for as long (ADR-0910). The
+        // gate has it when the runtime mutex is next released (ADR-0944).
+        auth_chain_batch.reset();
+        joined.answer_memory = canonicaljson::ParseMemory{};
         auto const room_known = std::ranges::any_of(runtime.database.persistent_store.rooms,
                                                     [&](database::PersistentRoom const& persistent_room) {
                                                         return persistent_room.room_id == room_id;
@@ -6751,20 +7025,40 @@ namespace
             // recursion levels first, including a dispatcher's outer guard,
             // and restore them before guard/lease destruction on every path.
             auto const released = RuntimeLockRelease{guard};
+            // The room's other servers choose what history these PDUs lack, so all of them share the time one recovery
+            // may take, as the PDUs of one transaction do (ADR-0929); the client waits for its answer meanwhile.
+            auto const drain_deadline = std::chrono::steady_clock::now() +
+                                        std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds};
+            // A recovery that has started ends at that time too.
+            auto const recovery_scope =
+                PduRecoveryScope{PduRecoveryScope::Work::inbound_request, drain_deadline};
             for (auto const& pdu : pending_pdus)
             {
                 try
                 {
-                    auto const replayed = stored_policy != nullptr
-                                              ? pending_pdu_under_room_version(runtime, pdu, *stored_policy, our_server)
-                                              : std::nullopt;
+                    auto const replayed =
+                        stored_policy != nullptr
+                            ? pending_pdu_under_room_version(runtime, pdu, *stored_policy, our_server, drain_deadline)
+                            : std::nullopt;
                     if (!replayed.has_value())
                     {
                         LOG_WARNING("Dropped a PDU parked during a join: not valid under the room's version; room_id=" +
                                     std::string{room_id} + " received_as=" + pdu.event_id);
                         continue;
                     }
-                    std::ignore = runtime.federation.pdu_sink(*replayed);
+                    // Its sender has had its 200 and does not send it again, so one that this server has no time or no
+                    // room for now is left to the retry job (ADR-0929).
+                    auto const has_time = std::chrono::steady_clock::now() < drain_deadline;
+                    if (has_time && !refused_for_our_own_reason(runtime.federation.pdu_sink(*replayed).status))
+                    {
+                        continue;
+                    }
+                    if (!leave_to_deferred_retry(runtime, *replayed))
+                    {
+                        LOG_WARNING("Dropped a PDU parked during a join: it could not be applied now and there is no "
+                                    "room to retain it; room_id=" +
+                                    std::string{room_id} + " event_id=" + replayed->event_id);
+                    }
                 }
                 catch (...)
                 {
@@ -6886,14 +7180,15 @@ namespace
                             std::max(std::uint32_t{1U}, runtime.federation.config.join_max_candidates)));
                     if (!candidates.empty())
                     {
-                        auto outbound_slot = admit_client_outbound_proxy(runtime, std::string{client_key});
+                        auto const outbound_slot =
+                            admit_membership_exchange(runtime, std::string{client_key}, *user_id);
                         if (!outbound_slot.has_value())
                         {
                             return client_outbound_limit_result(runtime);
                         }
                         auto joined_elsewhere = join_through_other_resident(runtime, guard, room_id, *user_id,
-                                                                            std::move(candidates), &outbound_slot);
-                        if (joined_elsewhere.ok)
+                                                                            std::move(candidates), *outbound_slot);
+                        if (joined_elsewhere.ok || joined_elsewhere.errcode == "M_LIMIT_EXCEEDED")
                         {
                             return joined_elsewhere;
                         }
@@ -7172,7 +7467,7 @@ namespace
         // template from one. The spec defines no other route, so the invite is dropped here, as a
         // leave in this server's own records, and nothing is sent.
         auto reject_locally = false;
-        auto const outbound_slot = admit_client_outbound_proxy(runtime, std::string{client_key});
+        auto const outbound_slot = admit_leave_exchange(runtime, std::string{client_key}, *user_id);
         if (!outbound_slot.has_value())
         {
             return client_outbound_limit_result(runtime);
@@ -8733,8 +9028,9 @@ namespace
         {
             // The bounds come first, so a resident's list costs no signature check past them (ADR-0620).
             auto const bounded = bounded_knock_room_state(*knock_state, user_id, *policy);
-            auto const verified = filter_verified_send_join_events(
-                runtime, filter_send_join_events_for_room(bounded, room_id, *policy), *policy, our_server);
+            auto const verified =
+                filter_verified_send_join_events(runtime, filter_send_join_events_for_room(bounded, room_id, *policy),
+                                                 *policy, our_server, deadline.end());
             for (auto const& entry : verified)
             {
                 if (auto serialized = canonicaljson::serialize_canonical(events::without_unsigned(entry));
@@ -8797,7 +9093,7 @@ namespace
     }
     auto const secret_key = core::SecretBuffer{runtime.database.signing_secret_key.bytes()};
     auto const user = *user_id;
-    auto const outbound_slot = admit_client_outbound_proxy(runtime, std::string{client_key});
+    auto const outbound_slot = admit_membership_exchange(runtime, std::string{client_key}, user);
     if (!outbound_slot.has_value())
     {
         return client_outbound_limit_result(runtime);
@@ -8940,10 +9236,10 @@ namespace
     // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as push
     // delivery past its caps does (ADR-0028): the notification is still in GET /notifications.
     auto note_email_notification(push::EmailDigestQueue& queue, std::string const& user_id, std::string const& pushkey,
-                                 push::EmailDigestPolicy const& policy) -> void
+                                 std::uint64_t stream_ordering, push::EmailDigestPolicy const& policy) -> void
     {
-        if (queue.note_notification(push::EmailDigestKey{user_id, pushkey}, std::chrono::steady_clock::now(), policy) ==
-            push::EmailDigestAdmission::queue_full)
+        if (queue.note_notification(push::EmailDigestKey{user_id, pushkey}, stream_ordering,
+                                    std::chrono::steady_clock::now(), policy) == push::EmailDigestAdmission::queue_full)
         {
             log_diagnostic("push.email.dropped",
                            {
@@ -8986,9 +9282,9 @@ namespace
     // itself). Safe to call under runtime.mutex, which send_event() already
     // holds when it calls this. Only the Push Gateway network calls happen
     // later, off the request path — see dispatch_push_deliveries.
-    [[nodiscard]] auto build_pending_push_deliveries(HomeserverRuntime& runtime, LocalRoom const& room,
-                                                     ComposedEvent const& composed, std::string_view sender,
-                                                     std::span<std::string const> extra_recipients = {})
+    [[nodiscard]] auto build_pending_push_deliveries(
+        HomeserverRuntime& runtime, LocalRoom const& room, ComposedEvent const& composed, std::string_view sender,
+        std::span<std::string const> extra_recipients = {}, PushBadgeBudget* shared_badge_budget = nullptr)
         -> std::vector<PendingPushDelivery>
     {
         auto deliveries = std::vector<PendingPushDelivery>{};
@@ -9081,8 +9377,10 @@ namespace
 
         // The history rows of every recipient this event notifies, committed together after the loop (ADR-0440).
         auto notified = std::vector<database::PersistentNotification>{};
-        // What the badges of every recipient of this event may spend between them (ADR-0608).
-        auto badge_budget = PushBadgeBudget{};
+        // What the badges of every recipient of this event may spend between them (ADR-0608). A caller that sends
+        // several events in one hold of runtime.mutex lends one budget for all of them (ADR-0904).
+        auto own_badge_budget = PushBadgeBudget{};
+        auto& badge_budget = shared_badge_budget != nullptr ? *shared_badge_budget : own_badge_budget;
         // Built on the first recipient with a pusher (see the check below).
         auto active_users = std::optional<std::unordered_set<std::string, TransparentStringHash, std::equal_to<>>>{};
         auto recipients = room.members;
@@ -9216,7 +9514,8 @@ namespace
                 {
                     if (email_delivery_enabled)
                     {
-                        note_email_notification(*runtime.email_digest_queue_, member, pusher.pushkey, email_policy);
+                        note_email_notification(*runtime.email_digest_queue_, member, pusher.pushkey,
+                                                persisted_stream_ordering, email_policy);
                     }
                     continue;
                 }
@@ -9708,11 +10007,14 @@ namespace
     // (`authenticated_admin_user`: an administrator's own session with a live second-factor step-up, never an
     // application service's assertion; ADR-0628, ADR-0887). Only then is the administrator override of a redaction
     // applied. A path with no request token (profile propagation, delayed events) never sets it.
+    // `shared_badge_budget`, when given, is what the push badges of every event sent in this hold of runtime.mutex may
+    // spend between them (ADR-0904).
     [[nodiscard]] auto send_event_as_user(HomeserverRuntime& runtime, std::string const& user_id,
                                           std::string_view room_id, std::string_view event_json,
                                           std::optional<std::int64_t> origin_server_ts,
                                           bool sender_holds_admin_authority = false,
-                                          std::optional<StickySendOptions> sticky = std::nullopt) -> OperationResult
+                                          std::optional<StickySendOptions> sticky = std::nullopt,
+                                          PushBadgeBudget* shared_badge_budget = nullptr) -> OperationResult
     {
         if (auto refusal = unsendable_room_refusal(runtime, user_id, room_id); refusal.has_value())
         {
@@ -9890,7 +10192,9 @@ namespace
         // build_pending_push_deliveries's doc comment), and fire the Push Gateway
         // API notifications off the request path for those with push.enabled and
         // a registered pusher (see dispatch_push_deliveries above).
-        if (auto deliveries = build_pending_push_deliveries(runtime, *room, *composed, user_id); !deliveries.empty())
+        if (auto deliveries =
+                build_pending_push_deliveries(runtime, *room, *composed, user_id, {}, shared_badge_budget);
+            !deliveries.empty())
         {
             dispatch_push_deliveries(runtime, std::move(deliveries));
         }
@@ -10031,6 +10335,8 @@ namespace
         auto const profile = database::find_profile(store, user_id);
         auto const event_json = serialize_own_join_event_json(store, user_id);
         auto outcome = ProfileWalkOutcome{};
+        // One hold of the lock, one badge budget, however many rooms it sends to (ADR-0904).
+        auto badge_budget = PushBadgeBudget{};
         for (outcome.next_room = first_room; outcome.next_room < runtime.database.rooms.size(); ++outcome.next_room)
         {
             if (budget.rooms == 0U || budget.member_events == 0U || budget.sends == 0U)
@@ -10065,7 +10371,8 @@ namespace
             }
             --budget.sends;
             auto const result = event_json.has_value()
-                                    ? send_event_as_user(runtime, user_id, room_id, *event_json, std::nullopt)
+                                    ? send_event_as_user(runtime, user_id, room_id, *event_json, std::nullopt, false,
+                                                         std::nullopt, &badge_budget)
                                     : make_operation_result(false, {}, "membership serialization failed");
             if (result.ok)
             {
@@ -10265,10 +10572,7 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
                                     std::string_view room_id) -> OperationResult
 {
     // `authenticated_user` is non-const because the audit-routing helper
-    // (0.5.0) writes a row to audit_log on token rejection. The caller
-    // (the read-only fetch path) does not hold the runtime mutex; the
-    // const cast is safe because `audit_log` is an append-only log
-    // that does not race with the read-only state query.
+    // (0.5.0) writes a row to audit_log on token rejection.
     auto const user_id = authenticated_user(const_cast<HomeserverRuntime&>(runtime), access_token);
     if (!user_id.has_value())
     {
@@ -10289,32 +10593,42 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
     {
         return make_operation_result(false, {}, "not joined", 403U);
     }
-    auto const state_ids = sync::room_state_event_ids(runtime.database.persistent_store, room_id, access, std::nullopt);
-    if (!state_ids.has_value())
+    auto const& store = runtime.database.persistent_store;
+    auto const entries = sync::room_state_entries(store, room_id, access, std::nullopt);
+    if (!entries.has_value())
     {
         // The state as of the user's departure cannot be determined: fail closed.
         return make_operation_result(false, {}, "not joined", 403U);
     }
 
-    // Build a JSON array of the state events the user may read.
+    // The events are chosen while the caller holds the runtime, and written without it (ADR-0936).
     // Spec v1.19: GET /rooms/{roomId}/state returns an array of ClientEvent,
     // so each entry must carry event_id and unsigned.replaces_state.
-    auto state_array = canonicaljson::Array{};
-    for (auto const& state_event_id : *state_ids)
+    auto chosen = StateEventRefs{};
+    for (auto const& entry : *entries)
     {
-        auto const& events = runtime.database.persistent_store.events;
-        auto const event = events.find(state_event_id);
-        if (event != events.end())
+        if (auto const event = store.events.find(entry.event_id); event != store.events.end())
         {
-            state_array.push_back(client_event_with_id(runtime.database.persistent_store, *event));
+            chosen.add(store, *event, entry.event_type, entry.state_key);
         }
     }
-    auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(state_array)});
-    if (serialized.error != canonicaljson::CanonicalJsonError::none)
+    auto cost = AnswerCost{};
+    cost.add_state_events(chosen);
+    auto memory = acquire_answer_memory(*user_id, cost);
+    if (memory == nullptr)
     {
-        return make_operation_result(false, {}, "state serialization failed", 500U);
+        return make_operation_result(false, {}, "no memory for the answer", 429U);
     }
-    return make_operation_result(true, std::move(serialized.output));
+    auto const released = RuntimeLockRelease{};
+    auto events = canonicaljson::SerializedArrayWriter{static_cast<std::size_t>(cost.body_bytes())};
+    if (!append_state_events(runtime, chosen, events))
+    {
+        return make_operation_result(false, {}, "the state of the room could not be read", 500U);
+    }
+    auto result = make_operation_result(true, std::string{events.finish().text()});
+    keep_memory_of_body(memory, result.value);
+    result.memory = std::move(memory);
+    return result;
 }
 
 // Converts a stored persistent event into a client-facing event value,
@@ -10933,10 +11247,11 @@ namespace
             trust_safety::is_delivery_suppressed(ignored_senders, aggregate.root->sender_user_id, false))
         {
             auto redacted = events::redact_event(root_event, *version_policy);
-            if (redacted.error.empty())
+            if (!redacted.error.empty())
             {
-                root_event = std::move(redacted.event);
+                continue; // never deliver it as it was
             }
+            root_event = std::move(redacted.event);
         }
         // The root's m.thread (and any other) aggregation is built by the one aggregation code every
         // endpoint uses, from the relation index, not from this endpoint's walk.

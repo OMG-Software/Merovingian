@@ -6,7 +6,9 @@
 // ends, not until the caller returns. Driven on one thread, so the order is exact.
 // Tags: [join][c33].
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/homeserver/MakeJoinRaceState.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/http/InFlightBudget.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -17,12 +19,14 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace
 {
 
 using merovingian::homeserver::MakeJoinRaceState;
+using merovingian::homeserver::OutboundSlotShare;
 
 [[nodiscard]] auto names(std::size_t count) -> std::vector<std::string>
 {
@@ -142,10 +146,11 @@ SCENARIO("A make_join race keeps the request's client-outbound slot until its la
     GIVEN("a client with one slot in a budget of one, adopted by a race with two workers")
     {
         auto budget = merovingian::http::InFlightBudget{};
-        auto slot = budget.try_acquire("client", 1U, 1U);
-        REQUIRE(slot.has_value());
+        auto accounts = merovingian::http::InFlightBudget{};
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
         auto race = MakeJoinRaceState{names(2U), 2U};
-        race.adopt_slot(std::move(slot));
+        race.adopt_slot(OutboundSlotShare{std::move(slot), std::move(account)});
 
         WHEN("the caller has stopped waiting and returned, and one worker has ended")
         {
@@ -174,18 +179,77 @@ SCENARIO("A make_join race keeps the request's client-outbound slot until its la
     GIVEN("a race whose workers have all ended before the slot is adopted")
     {
         auto budget = merovingian::http::InFlightBudget{};
-        auto slot = budget.try_acquire("client", 1U, 1U);
-        REQUIRE(slot.has_value());
+        auto accounts = merovingian::http::InFlightBudget{};
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
         auto race = MakeJoinRaceState{names(1U), 1U};
         race.worker_finished();
 
         WHEN("the slot is adopted")
         {
-            race.adopt_slot(std::move(slot));
+            race.adopt_slot(OutboundSlotShare{std::move(slot), std::move(account)});
 
             THEN("it is released at once, as there is nothing left to hold it for")
             {
                 REQUIRE(budget.active("client") == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("A client-outbound slot is held until both the request and its make_join race have ended",
+         "[join][m12][adr-0927][security]")
+{
+    GIVEN("a client with one slot in a budget of one, shared by a request and a race with one worker")
+    {
+        auto budget = merovingian::http::InFlightBudget{};
+        auto accounts = merovingian::http::InFlightBudget{};
+        auto slot = merovingian::tests::require_value(budget.try_acquire("client", 1U, 1U));
+        auto account = merovingian::tests::require_value(accounts.try_acquire("@user:example.org", 1U, 1U));
+        auto request = std::optional{
+            OutboundSlotShare{std::move(slot), std::move(account)}
+        };
+        auto race = MakeJoinRaceState{names(1U), 1U};
+        race.adopt_slot(request);
+
+        WHEN("the last worker ends while the request goes on to send_join")
+        {
+            race.worker_finished();
+
+            THEN("the client's budget still reads held")
+            {
+                REQUIRE(budget.active("client") == 1U);
+                REQUIRE_FALSE(budget.try_acquire("client", 1U, 1U).has_value());
+            }
+
+            AND_WHEN("the request ends")
+            {
+                request.reset();
+
+                THEN("the slot is released")
+                {
+                    REQUIRE(budget.active("client") == 0U);
+                }
+            }
+        }
+
+        WHEN("the request ends while the worker still runs")
+        {
+            request.reset();
+
+            THEN("the client's budget still reads held")
+            {
+                REQUIRE(budget.active("client") == 1U);
+            }
+
+            AND_WHEN("the worker ends")
+            {
+                race.worker_finished();
+
+                THEN("the slot is released")
+                {
+                    REQUIRE(budget.active("client") == 0U);
+                }
             }
         }
     }

@@ -10,15 +10,18 @@
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace merovingian::homeserver;
@@ -71,6 +74,24 @@ SCENARIO("The client outbound proxy caps are derived from the main request pool 
             REQUIRE(client_outbound_proxy_policy_for_pool(4U).per_client_cap == 2U);
             REQUIRE(client_outbound_proxy_policy_for_pool(32U, 0U).per_client_cap == 1U);
             REQUIRE(client_outbound_proxy_policy_for_pool(0U, 3U).per_client_cap == 1U);
+        }
+
+        THEN("the leave reserve is an eighth of it, and from seven threads on the three limits leave a thread free")
+        {
+            REQUIRE(client_outbound_proxy_policy_for_pool(32U).leave_reserve_global_cap == 4U);
+            REQUIRE(client_outbound_proxy_policy_for_pool(16U).leave_reserve_global_cap == 2U);
+            REQUIRE(client_outbound_proxy_policy_for_pool(4U).leave_reserve_global_cap == 1U);
+            REQUIRE(client_outbound_proxy_policy_for_pool(0U).leave_reserve_global_cap == 1U);
+            REQUIRE(default_client_outbound_proxy_policy().leave_reserve_global_cap ==
+                    ClientOutboundProxyPolicy{}.leave_reserve_global_cap);
+            // The configuration accepts 4 to 256.
+            for (auto threads = 7U; threads <= 256U; ++threads)
+            {
+                auto const policy = client_outbound_proxy_policy_for_pool(threads);
+                CAPTURE(threads);
+                REQUIRE(policy.global_cap + policy.leave_reserve_global_cap + policy.policy_server_global_cap <
+                        threads);
+            }
         }
     }
 }
@@ -221,6 +242,100 @@ SCENARIO("An outbound deadline reports the time left and when it has passed", "[
         THEN("the sub-second remainder still rounds up to one second")
         {
             REQUIRE(deadline.remaining_seconds() == 1U);
+        }
+    }
+}
+
+SCENARIO("A leave takes a slot of the reserve when it finds no other",
+         "[homeserver][membership-exchange-slot][adr-0927]")
+{
+    GIVEN("a runtime in which a user has as many exchanges as one account may have")
+    {
+        auto runtime = HomeserverRuntime{};
+        auto const cap = runtime.client_outbound_proxy_policy.leave_reserve_global_cap;
+        auto joins = std::vector<OutboundSlotShare>{};
+        while (auto slots = admit_membership_exchange(runtime, "192.0.2.1", "@alice:example.org"))
+        {
+            joins.push_back(std::move(*slots));
+        }
+        REQUIRE(joins.size() == runtime.client_outbound_proxy_policy.per_client_cap);
+
+        WHEN("the user leaves two rooms at once")
+        {
+            auto first = admit_leave_exchange(runtime, "192.0.2.1", "@alice:example.org");
+            auto const second = admit_leave_exchange(runtime, "198.51.100.1", "@alice:example.org");
+
+            THEN("the first takes the user's one slot of the reserve, and the second waits for it")
+            {
+                REQUIRE(first.has_value());
+                REQUIRE_FALSE(second.has_value());
+                REQUIRE(runtime.leave_reserve_budget->active("@alice:example.org") == 1U);
+                first.reset();
+                REQUIRE(runtime.leave_reserve_budget->active() == 0U);
+                REQUIRE(admit_leave_exchange(runtime, "198.51.100.1", "@alice:example.org").has_value());
+            }
+        }
+
+        WHEN("an ordinary slot comes back")
+        {
+            joins.pop_back();
+            auto const leave = admit_leave_exchange(runtime, "192.0.2.1", "@alice:example.org");
+
+            THEN("the leave takes that one")
+            {
+                REQUIRE(leave.has_value());
+                REQUIRE(runtime.leave_reserve_budget->active() == 0U);
+                REQUIRE(runtime.membership_exchange_budget->active("@alice:example.org") == joins.size() + 1U);
+            }
+        }
+
+        WHEN("more users than the reserve has slots leave from the same address")
+        {
+            auto leaves = std::vector<std::optional<OutboundSlotShare>>{};
+            for (auto index = 0U; index <= cap; ++index)
+            {
+                leaves.push_back(
+                    admit_leave_exchange(runtime, "192.0.2.1", "@user" + std::to_string(index) + ":example.org"));
+            }
+
+            THEN("the last is refused")
+            {
+                REQUIRE(std::ranges::count_if(leaves, [](auto const& leave) {
+                            return leave.has_value();
+                        }) == cap);
+                REQUIRE_FALSE(leaves.back().has_value());
+            }
+        }
+    }
+}
+
+SCENARIO("The outbound slots survive a move of the runtime", "[homeserver][membership-exchange-slot][adr-0927]")
+{
+    GIVEN("a runtime with an exchange and a leave in flight")
+    {
+        // All before the slots: a slot must not outlive the runtime that has its budget.
+        auto source = HomeserverRuntime{};
+        auto constructed = std::optional<HomeserverRuntime>{};
+        auto assigned = HomeserverRuntime{};
+        source.client_outbound_proxy_policy.per_client_cap = 1U;
+        auto const exchange = admit_membership_exchange(source, "192.0.2.1", "@alice:example.org");
+        auto const leave = admit_leave_exchange(source, "192.0.2.1", "@alice:example.org");
+        REQUIRE(exchange.has_value());
+        REQUIRE(leave.has_value());
+        auto const all_counted = [](HomeserverRuntime const& runtime) {
+            return runtime.client_outbound_budget->active() == 1U &&
+                   runtime.membership_exchange_budget->active("@alice:example.org") == 1U &&
+                   runtime.leave_reserve_budget->active("@alice:example.org") == 1U;
+        };
+        REQUIRE(all_counted(source));
+
+        THEN("they count against the runtime constructed from it, and against one it is assigned to")
+        {
+            constructed.emplace(std::move(source));
+            REQUIRE(all_counted(*constructed));
+            assigned = *std::move(constructed);
+            REQUIRE(all_counted(assigned));
+            REQUIRE_FALSE(admit_leave_exchange(assigned, "192.0.2.1", "@alice:example.org").has_value());
         }
     }
 }

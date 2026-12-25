@@ -761,6 +761,139 @@ SCENARIO("No email is sent when the user has read everything before it is due", 
     }
 }
 
+// ADR-0904: the count behind an email stops at a byte budget. Stopping early at 0 does not mean that nothing is unread.
+SCENARIO("Large events the user is not notified of do not suppress the email about an unread message",
+         "[integration][push][email][push-badge][security]")
+{
+    GIVEN("a relay and Alice's email pusher")
+    {
+        auto const relay = MockSmtpRelay{RelayMode::implicit_tls};
+        auto started = merovingian::homeserver::start_client_server(email_test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        relay.install(runtime);
+        auto const fixture = alice_with_email_pusher(runtime);
+
+        // Events of Bob's that notify nobody: `$noise0`, `$noise1` and so on in Alice's first room.
+        auto const add_noise_to = [&runtime](std::string const& room_id, std::string const& prefix, int events,
+                                             std::size_t bytes) {
+            auto& store = runtime.homeserver.database.persistent_store;
+            for (auto number = 0; number < events; ++number)
+            {
+                auto event = merovingian::database::PersistentEvent{};
+                event.event_id = prefix + std::to_string(number);
+                event.room_id = room_id;
+                event.sender_user_id = "@bob:example.org";
+                event.json = R"({"content":{"body":")" + std::string(bytes, 'x') +
+                             R"("},"origin_server_ts":1,"room_id":")" + room_id +
+                             R"(","sender":"@bob:example.org","type":"org.example.noise"})";
+                event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(runtime.homeserver.database);
+                store.events.push_back(std::move(event));
+            }
+        };
+        // Forty events of 60,000 bytes are far more than the bytes the unread count may read in one room (ADR-0904).
+        auto const add_noise = [&add_noise_to, &fixture]() {
+            add_noise_to(fixture.room_id, "$noise", 40, 60000U);
+        };
+
+        WHEN("Bob sends a message, and three hundred events of 1.2 KB that notify nobody follow in each of eight rooms")
+        {
+            std::ignore = bob_says(runtime, fixture, "txn1", "hello");
+            for (auto number = 0; number < 8; ++number)
+            {
+                auto const create = merovingian::homeserver::handle_client_server_request(
+                    runtime, {"POST", "/_matrix/client/v3/createRoom", fixture.bob,
+                              R"({"preset":"private_chat","invite":["@alice:example.org"]})"});
+                REQUIRE(create.response.status == 200U);
+                auto const create_body = parse_object(create.response.body);
+                auto const* room_id = string_member(create_body, "room_id");
+                REQUIRE(room_id != nullptr);
+                REQUIRE(merovingian::homeserver::handle_client_server_request(
+                            runtime, {"POST", "/_matrix/client/v3/rooms/" + *room_id + "/join", fixture.alice, "{}"})
+                            .response.status == 200U);
+                add_noise_to(*room_id, "$busy" + std::to_string(number) + "_", 300, 1000U);
+            }
+            run_email_job(runtime);
+
+            THEN("the count is complete, and the email gives it")
+            {
+                auto const delivered = relay.delivered();
+                REQUIRE(delivered.size() == 1U);
+                REQUIRE(delivered.front().data.find("Subject: 1 unread notification on example.org") !=
+                        std::string::npos);
+            }
+        }
+
+        WHEN("Bob sends a message, forty events of 60,000 bytes that notify nobody follow, and the email job runs")
+        {
+            std::ignore = bob_says(runtime, fixture, "txn1", "hello");
+            add_noise();
+            run_email_job(runtime);
+
+            THEN("the email is sent, without a number")
+            {
+                auto const delivered = relay.delivered();
+                REQUIRE(delivered.size() == 1U);
+                REQUIRE(delivered.front().data.find("Subject: Unread notifications on example.org") !=
+                        std::string::npos);
+                REQUIRE(delivered.front().data.find("You may have unread notifications on example.org.") !=
+                        std::string::npos);
+                REQUIRE_FALSE(runtime.homeserver.email_digest_queue_->next_due().has_value());
+            }
+        }
+
+        // ADR-0943: the walk ends at its limit of rows, below the message that asked for the email.
+        WHEN("Alice reads that message with a receipt for the main timeline, and older events exceed the limit of rows")
+        {
+            add_noise_to("!elsewhere:example.org", "$old", 11000, 10U);
+            auto const event_id = bob_says(runtime, fixture, "txn1", "hello");
+            auto const receipt = merovingian::homeserver::handle_client_server_request(
+                runtime, {"POST", "/_matrix/client/v3/rooms/" + fixture.room_id + "/receipt/m.read/" + event_id,
+                          fixture.alice, R"({"thread_id":"main"})"});
+            REQUIRE(receipt.response.status == 200U);
+            run_email_job(runtime);
+
+            THEN("nothing since the message is unread, and no email is sent")
+            {
+                REQUIRE(relay.connections() == 0U);
+                REQUIRE_FALSE(runtime.homeserver.email_digest_queue_->next_due().has_value());
+            }
+        }
+
+        WHEN("Bob sends a message, and more events than the limit of rows follow in a room she is not in")
+        {
+            std::ignore = bob_says(runtime, fixture, "txn1", "hello");
+            add_noise_to("!elsewhere:example.org", "$new", 11000, 10U);
+            run_email_job(runtime);
+
+            THEN("the count does not reach the message, and the email is sent without a number")
+            {
+                auto const delivered = relay.delivered();
+                REQUIRE(delivered.size() == 1U);
+                REQUIRE(delivered.front().data.find("Subject: Unread notifications on example.org") !=
+                        std::string::npos);
+            }
+        }
+
+        WHEN("Alice reads the room up to the last of those events before the email job runs")
+        {
+            std::ignore = bob_says(runtime, fixture, "txn1", "hello");
+            add_noise();
+            auto const receipt = merovingian::homeserver::handle_client_server_request(
+                runtime, {"POST", "/_matrix/client/v3/rooms/" + fixture.room_id + "/receipt/m.read/$noise39",
+                          fixture.alice, "{}"});
+            REQUIRE(receipt.response.status == 200U);
+            run_email_job(runtime);
+
+            THEN("nothing is unread, and no email is sent")
+            {
+                REQUIRE(relay.connections() == 0U);
+                REQUIRE_FALSE(runtime.homeserver.email_digest_queue_->next_due().has_value());
+            }
+        }
+    }
+}
+
 SCENARIO("An email pusher whose address has left the account sends nothing and is removed",
          "[integration][push][email][security]")
 {

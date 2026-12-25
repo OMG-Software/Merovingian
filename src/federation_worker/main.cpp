@@ -9,6 +9,7 @@
 #include "merovingian/federation_worker/WorkerDatabaseConfig.hpp"
 #include "merovingian/homeserver/LibraryVersions.hpp"
 #include "merovingian/observability/SingleLog.hpp"
+#include "merovingian/platform/AllocatorThresholds.hpp"
 #include "merovingian/platform/LandlockHardening.hpp"
 #include "merovingian/platform/RuntimeHardening.hpp"
 #include "merovingian/platform/SignalHardening.hpp"
@@ -90,6 +91,7 @@ auto main(int argc, char const* const* argv) -> int
         std::cerr << "merovingian-fed-worker: " << sigpipe.reason << '\n';
         return 1;
     }
+    merovingian::platform::fix_allocator_thresholds();
 
     // ADR-0731: the worker must not share the terminal of the shell that started the server. Main spawns it in a
     // session of its own where the C library has POSIX_SPAWN_SETSID (the supervisor is built against the same

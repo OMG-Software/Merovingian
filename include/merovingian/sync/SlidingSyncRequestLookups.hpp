@@ -3,8 +3,11 @@
 #pragma once
 
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
+#include "merovingian/sync/NotificationCounts.hpp"
 #include "merovingian/sync/ReadMarkers.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
+#include "merovingian/sync/UnreadEventClassifier.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -103,6 +106,12 @@ public:
     // Where the user has read up to in `room_id` (see read_markers_for), read once per room and request.
     [[nodiscard]] auto read_markers(std::string_view room_id) -> ReadMarkers const&;
 
+    // The user's unread counts in `room_id`, summed over its threads (see count_unread_by_thread), counted once per
+    // room and request: the `by_notification_count` key of every list, and the counts the room is sent with. `unread`
+    // is the request's one classifier. Every room draws on this request's one budget, with its read markers
+    // (ADR-0904); past it a count is a lower bound.
+    [[nodiscard]] auto unread_counts(std::string_view room_id, UnreadEventClassifier& unread) -> NotificationCounts;
+
     // The stream ordering of the room's newest event whose type is in `bump_types` (any event when empty), 0 when it
     // has none: the `by_recency` key. Read from the room's own rows, newest first, at most
     // `max_recency_rows_examined` of them and `max_recency_bytes_parsed` of their JSON per room; past either the
@@ -120,6 +129,10 @@ public:
 
     // Bytes of event JSON `recency` has parsed, in total: a test proves the byte budget by count.
     [[nodiscard]] auto recency_bytes_parsed() const noexcept -> std::uint64_t;
+
+    // Bytes of event JSON the read markers and unread counts were charged, in total: a test proves the request's byte
+    // budget by count.
+    [[nodiscard]] auto unread_bytes_spent() const noexcept -> std::uint64_t;
 
     // Rows of the user's memberships looked at: a test proves the pass happens once per request by count, not by time.
     [[nodiscard]] auto membership_rows_visited() const noexcept -> std::uint64_t;
@@ -156,6 +169,9 @@ private:
     std::unordered_map<std::string, std::unordered_set<std::string>> m_space_children{};
     std::unordered_map<std::string, std::string> m_room_types{};
     std::unordered_map<std::string, ReadMarkers> m_markers{};
+    std::unordered_map<std::string, NotificationCounts> m_unread_counts{};
+    // What the markers and counts of every room of the request may read between them (ADR-0904).
+    EventReadBudget m_unread_reads{};
     std::uint64_t m_membership_rows_visited{0U};
     std::uint64_t m_room_rows_visited{0U};
     std::uint64_t m_recency_rows_visited{0U};

@@ -434,6 +434,13 @@ struct HomeserverRuntime final
     // budget has its own mutex and is never held together with `mutex`. Held
     // through a unique_ptr so the address slots refer to survives a runtime move.
     std::unique_ptr<http::InFlightBudget> client_outbound_budget{std::make_unique<http::InFlightBudget>()};
+    // ADR-0927: the remote joins, knocks and leaves in flight for one local user, whatever address they come from. Each
+    // also holds a slot of client_outbound_budget, which has the global limit; taken only by
+    // admit_membership_exchange.
+    std::unique_ptr<http::InFlightBudget> membership_exchange_budget{std::make_unique<http::InFlightBudget>()};
+    // ADR-0927: the remote leaves and invite rejections that client_outbound_budget or membership_exchange_budget
+    // refused, per local user; taken only by admit_leave_exchange.
+    std::unique_ptr<http::InFlightBudget> leave_reserve_budget{std::make_unique<http::InFlightBudget>()};
     // F-42 (ADR-0361): calls to the external policy server in flight, per surface. Its own budget, apart from
     // client_outbound_budget, so that a flood of one cannot starve the other.
     std::unique_ptr<http::InFlightBudget> policy_server_budget{std::make_unique<http::InFlightBudget>()};

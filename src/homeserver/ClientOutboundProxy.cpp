@@ -7,6 +7,8 @@
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <limits>
 #include <thread>
 #include <utility>
 
@@ -18,6 +20,37 @@ auto admit_client_outbound_proxy(HomeserverRuntime& runtime, std::string client_
 {
     auto const& policy = runtime.client_outbound_proxy_policy;
     return runtime.client_outbound_budget->try_acquire(std::move(client_key), policy.global_cap, policy.per_client_cap);
+}
+
+auto admit_membership_exchange(HomeserverRuntime& runtime, std::string client_key, std::string user_id)
+    -> std::optional<OutboundSlotShare>
+{
+    auto address_slot = admit_client_outbound_proxy(runtime, std::move(client_key));
+    if (!address_slot.has_value())
+    {
+        return std::nullopt;
+    }
+    // Counted in full by the address budget already, so this one has no global limit of its own.
+    auto constexpr no_global_cap = std::numeric_limits<std::uint32_t>::max();
+    auto account_slot = runtime.membership_exchange_budget->try_acquire(
+        std::move(user_id), no_global_cap, runtime.client_outbound_proxy_policy.per_client_cap);
+    if (!account_slot.has_value())
+    {
+        return std::nullopt;
+    }
+    return OutboundSlotShare{std::move(*address_slot), std::move(*account_slot)};
+}
+
+auto admit_leave_exchange(HomeserverRuntime& runtime, std::string client_key, std::string user_id)
+    -> std::optional<OutboundSlotShare>
+{
+    if (auto ordinary = admit_membership_exchange(runtime, std::move(client_key), user_id); ordinary.has_value())
+    {
+        return ordinary;
+    }
+    auto reserved = runtime.leave_reserve_budget->try_acquire(
+        std::move(user_id), runtime.client_outbound_proxy_policy.leave_reserve_global_cap, 1U);
+    return reserved.has_value() ? std::optional{OutboundSlotShare{std::move(*reserved)}} : std::nullopt;
 }
 
 namespace

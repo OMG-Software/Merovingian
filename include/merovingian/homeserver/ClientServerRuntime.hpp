@@ -52,6 +52,10 @@ struct ClientServerStartResult;
 inline constexpr std::size_t max_tag_name_bytes{255U};
 inline constexpr std::size_t max_tags_per_room{100U};
 inline constexpr std::size_t max_tag_value_bytes{1024U};
+// The longest `type` PUT .../account_data/{type} stores; a longer one is 400 M_INVALID_PARAM. The row's byte limit does
+// not count the type, and the type is repeated in every sync that carries the row. The spec sets no limit; 255 bytes is
+// the one it sets for an event's `type` and for a tag's name (ADR-0914).
+inline constexpr std::size_t max_account_data_type_bytes{255U};
 
 struct ClientServerRuntime final
 {
@@ -152,6 +156,10 @@ auto install_test_per_user_rate_limit_engine(ClientServerRuntime& runtime) -> vo
 // the pass and makes no network call (the EDUs are queued). Returns how long the job sleeps before the next.
 auto run_presence_idle_sweep(ClientServerRuntime& runtime) -> std::chrono::milliseconds;
 [[nodiscard]] auto set_account_data(ClientServerRuntime& runtime, database::PersistentAccountData data) -> bool;
+// set_account_data for a row the server composes from a request of the user (m.tag, m.push_rules), refused when it
+// grows the user's account data past `limits.max_account_data_bytes_per_user` (ADR-0931), as the two forms below are.
+[[nodiscard]] auto set_account_data_within_bytes(ClientServerRuntime& runtime, database::PersistentAccountData data)
+    -> database::CappedAccountDataStore;
 // set_account_data for a global row, refused past `max_global_types` distinct types (ADR-0173).
 [[nodiscard]] auto set_global_account_data_within_cap(ClientServerRuntime& runtime,
                                                       database::PersistentAccountData data,

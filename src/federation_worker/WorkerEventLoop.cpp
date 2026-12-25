@@ -33,6 +33,8 @@
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/PduRecoveryPermit.hpp"
+#include "merovingian/homeserver/PduRecoveryScope.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/WorkerIpcLimits.hpp"
@@ -170,12 +172,25 @@ namespace
         result += ipc::ipc_json_str(env.origin);
     }
 
-    // Serialize an InboundPduEnvelope for the pdu_ingest IPC call to main.
-    auto serialize_pdu_ingest(federation::InboundPduEnvelope const& env) -> std::string
+    // Milliseconds since the request on this thread began its time for fetching missing history, which is `timeout`
+    // long (ADR-0949), never negative. All of it outside a request, which no caller of the PDU sink is.
+    [[nodiscard]] auto recovery_milliseconds_used(std::chrono::seconds timeout) -> std::int64_t
+    {
+        auto const now = std::chrono::steady_clock::now();
+        auto const left = homeserver::PduRecoveryScope::current_deadline().value_or(now) - now;
+        auto const used = std::chrono::duration_cast<std::chrono::milliseconds>(timeout - left);
+        return std::max(used, std::chrono::milliseconds{0}).count();
+    }
+
+    // Serialize an InboundPduEnvelope for the pdu_ingest IPC call to main. `recovery_used_ms` is how long the
+    // transaction has been going on: each PDU is a frame of its own, so main cannot know it.
+    auto serialize_pdu_ingest(federation::InboundPduEnvelope const& env, std::int64_t recovery_used_ms) -> std::string
     {
         auto result = std::string{R"({"type":"pdu_ingest",)"};
         result.reserve(512U + env.json.size());
         append_envelope_fields(result, env);
+        result += R"(,"recovery_used_ms":)";
+        result += std::to_string(recovery_used_ms);
         result += '}';
         return result;
     }
@@ -307,6 +322,10 @@ namespace
         else if (status_str == "dropped_unknown_type")
         {
             result.status = federation::EduDispositionStatus::dropped_unknown_type;
+        }
+        else if (status_str == "memory_unavailable")
+        {
+            result.status = federation::EduDispositionStatus::memory_unavailable;
         }
         else
         {
@@ -912,8 +931,9 @@ auto WorkerEventLoop::run() -> void
 
     // Override pdu_sink: instead of writing to DB directly, call main via IPC.
     runtime.federation.pdu_sink =
-        [channel_ptr](federation::InboundPduEnvelope const& env) -> federation::PduIngestionResult {
-        auto const json_body = serialize_pdu_ingest(env);
+        [channel_ptr, recovery_time = std::chrono::seconds{runtime.federation.config.backfill_timeout_seconds}](
+            federation::InboundPduEnvelope const& env) -> federation::PduIngestionResult {
+        auto const json_body = serialize_pdu_ingest(env, recovery_milliseconds_used(recovery_time));
         auto const reply = channel_ptr->send_request(json_body, std::chrono::seconds{60});
         if (!reply.has_value())
         {
@@ -1026,7 +1046,8 @@ auto WorkerEventLoop::run() -> void
         auto const reply = channel_ptr->send_request(json_body, std::chrono::seconds{60});
         if (!reply.has_value())
         {
-            return {federation::EduDispositionStatus::rejected_invalid, "edu_ingest IPC timeout"};
+            // Main may have had no memory to read the frame (ADR-0910), so the EDU is not lost: the sender tries again.
+            return {federation::EduDispositionStatus::memory_unavailable, "edu_ingest got no answer from main"};
         }
         return deserialize_edu_ingest_result(*reply);
     };
@@ -1181,18 +1202,25 @@ auto WorkerEventLoop::run() -> void
         return deserialize_event_query_ingest_result(*reply);
     };
 
-    // Two pools, deliberately separate (see FederationWorkerConfig::relay_threads
+    // Separate pools, deliberately (see FederationWorkerConfig::relay_threads
     // and federation::federation_endpoint_requires_main_relay): local_pool handles
     // fed_requests answerable entirely from this worker's own local snapshot and
     // always completes quickly; relay_pool handles fed_requests that call back to
     // main over IPC (pdu_sink/edu_sink/membership_acceptor/invite_handler, the
-    // query-provider relays) plus outbound_http_request, both of which spend most
-    // of their time blocked on I/O rather than CPU. Sharing one small pool between
-    // these two classes let a burst of slow relay calls exhaust every thread and
-    // starve the fast local endpoints of anywhere to run — the federation worker
-    // shard hang this splits the pool to fix.
+    // query-provider relays), which spend most of their time blocked on I/O rather
+    // than CPU. Sharing one small pool between these two classes let a burst of
+    // slow relay calls exhaust every thread and starve the fast local endpoints of
+    // anywhere to run — the federation worker shard hang this splits the pool to fix.
     auto local_pool = net::ThreadPool{threads_};
     auto relay_pool = net::ThreadPool{config_.federation_worker().relay_threads};
+    // ADR-0950: main's outbound_http_request frames never run on relay_pool. A /send holds a relay thread while main
+    // recovers a PDU's missing history, and those fetches come back here: a fetch queued behind the requests that
+    // wait for it would never start. One thread for every fetch main can have in flight, so none queues: the
+    // recoveries for inbound requests, the retry job's, and the client requests that fetch an event
+    // (fetch_remote_event_into_store), which main admits under its client-outbound cap.
+    auto outbound_pool =
+        net::ThreadPool{std::size_t{homeserver::max_pdu_recoveries} + homeserver::max_pdu_retry_recoveries +
+                        runtime.client_outbound_proxy_policy.global_cap};
 
     // room_sync reloads have a thread of their own, so a burst of them cannot queue ahead of local_pool's reads, and
     // the coalescer merges them per room (ADR-0623). Its queue holds at most one entry per room.
@@ -1240,15 +1268,21 @@ auto WorkerEventLoop::run() -> void
         shutdown_cv.notify_all();
     };
 
-    dispatch_gate.open([&runtime, channel_ptr, &local_pool, &relay_pool, &reload_pool, &reload_coalescer,
-                        &run_reload_round, signal_shutdown](std::uint64_t id, std::string json) {
-        auto const type = ipc::ipc_json_get_str(json, "type");
-        if (type == "fed_request")
+    dispatch_gate.open([&runtime, channel_ptr, &local_pool, &relay_pool, &outbound_pool, &reload_pool,
+                        &reload_coalescer, &run_reload_round, signal_shutdown](std::uint64_t id, std::string json) {
+        // Deserializing here (cheap JSON parsing, no I/O) rather than inside
+        // the submitted task lets us classify the endpoint and pick a pool
+        // before committing a thread — the whole point of the split.
+        auto frame = ipc::read_worker_request(json);
+        auto const& type = frame.type;
+        if (frame.memory_refused)
         {
-            // Deserializing here (cheap JSON parsing, no I/O) rather than inside
-            // the submitted task lets us classify the endpoint and pick a pool
-            // before committing a thread — the whole point of the split.
-            auto request = ipc::deserialize_fed_request(json);
+            // The reader had the memory, and others took it since (ADR-0910). Main answers 503 for no answer.
+            channel_ptr->send_failure(id);
+        }
+        else if (type == "fed_request")
+        {
+            auto request = std::move(frame.fed_request);
             auto const route_match = federation::match_federation_route(request.method, request.target);
             auto const needs_relay =
                 route_match.matched && federation::federation_endpoint_requires_main_relay(route_match.route.endpoint);
@@ -1270,12 +1304,11 @@ auto WorkerEventLoop::run() -> void
         }
         else if (type == "outbound_http_request")
         {
-            // Outbound HTTP blocks on a remote server's response, same as a
-            // main-relay round-trip — route it to the generously-sized relay
-            // pool so it can never be starved by (or itself starve) the fast
-            // local endpoints, and the IPC reader thread is never blocked.
+            // Outbound HTTP blocks on a remote server's response, so it never runs
+            // on the IPC dispatch thread, nor on a pool whose threads may be
+            // waiting for it (ADR-0950).
             auto const outbound_enqueued =
-                relay_pool.submit([&runtime, channel_ptr, id, json = std::move(json)]() mutable {
+                outbound_pool.submit([&runtime, channel_ptr, id, json = std::move(json)]() mutable {
                     auto const request = ipc::deserialize_outbound_http_request(json);
                     auto outcome = http::OutboundResult{};
                     if (runtime.outbound_client)
@@ -1290,8 +1323,10 @@ auto WorkerEventLoop::run() -> void
                 });
             if (!outbound_enqueued)
             {
-                auto const outcome = http::OutboundResult{
-                    false, {}, http::OutboundError::network_error, "federation worker relay thread pool unavailable"};
+                auto const outcome = http::OutboundResult{false,
+                                                          {},
+                                                          http::OutboundError::network_error,
+                                                          "federation worker outbound thread pool unavailable"};
                 channel_ptr->send_response(id, ipc::serialize_outbound_http_response(outcome));
             }
         }
@@ -1371,6 +1406,8 @@ auto WorkerEventLoop::run() -> void
     // floor (issue #327). request_stop() blocks until all workers exit.
     local_pool.request_stop();
     relay_pool.request_stop();
+    // After relay_pool: a request it drains may still wait for a fetch.
+    outbound_pool.request_stop();
     reload_pool.request_stop();
 
     // Idempotent: if the shutdown handler already stopped the channel this

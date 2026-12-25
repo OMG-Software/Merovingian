@@ -184,8 +184,7 @@
       {
         "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
         "message": "cannot satisfy every hardening control",
-        "reason": "These jobs run as the runner's ordinary user without CAP_SETPCAP, so the server cannot drop the capability bounding set, and the debug, sanitizer and coverage builds also lack _FORTIFY_SOURCE; the server refuses start-up at its final self-check. The scenario skips only when every control the refusal names is one a runner or build may lack (never seccomp, no_new_privs or the core dump policy). ubuntu-hardened-listener-coverage grants CAP_SETPCAP to a hardened build and must not skip.",
-        "unverified": true
+        "reason": "These jobs run as the runner's ordinary user without CAP_SETPCAP, so the server cannot drop the capability bounding set, and the debug, sanitizer and coverage builds also lack _FORTIFY_SOURCE; the server refuses start-up at its final self-check. The scenario skips only when every control the refusal names is one a runner or build may lack (never seccomp, no_new_privs or the core dump policy). ubuntu-hardened-listener-coverage grants CAP_SETPCAP to a hardened build and must not skip."
       }
     ],
     "no-smtp": [

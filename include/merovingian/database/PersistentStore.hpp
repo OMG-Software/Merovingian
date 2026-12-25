@@ -21,6 +21,7 @@
 #include "merovingian/database/MigrationValidationResult.hpp"
 #include "merovingian/database/MissingEventReferences.hpp"
 #include "merovingian/database/OAuthTables.hpp"
+#include "merovingian/database/OneTimeKeyClaim.hpp"
 #include "merovingian/database/PersistentAccessToken.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentAdminAction.hpp"
@@ -248,10 +249,13 @@ inline constexpr auto max_statement_capture_capacity = std::size_t{65536U};
 
 // Bounds on the retained set (R03, ADR-0165). A remote server chooses what
 // reaches this table, so each limit is fixed rather than configurable and a
-// PDU that would exceed one is not retained.
-inline constexpr std::size_t max_deferred_pdus_per_room = 100U;
-inline constexpr std::size_t max_deferred_pdus_total = 1000U;
-inline constexpr std::size_t max_deferred_pdu_json_bytes = std::size_t{16U} * 1024U * 1024U;
+// PDU that would exceed one is not retained. A room has more rows than most
+// rooms have servers, because each of them can have a PDU here at the same time
+// (one event that reached us late gives every server behind it a gap) and none
+// of these may push out another (ADR-0896).
+inline constexpr std::size_t max_deferred_pdus_per_room = 500U;
+inline constexpr std::size_t max_deferred_pdus_total = 2000U;
+inline constexpr std::size_t max_deferred_pdu_json_bytes = std::size_t{32U} * 1024U * 1024U;
 // A retained PDU is dropped once it is this old, or after this many retries
 // that did not place it, whichever comes first.
 inline constexpr std::chrono::hours max_deferred_pdu_age{24};
@@ -530,6 +534,9 @@ struct PersistentStore final
     // record_device_list_changes, rebuilt after hydration. A replaced pair's row is erased by moving the last row into
     // its place, so the vector has no order.
     RowGroupIndex device_list_observer_index{};
+    // Positions of the row of each (observer, subject) pair (ADR-0898), kept beside the observer index, same trust
+    // rule: record_device_list_changes finds the row it replaces here.
+    RowGroupIndex device_list_pair_index{};
     ExaminedRows device_list_rows_examined{};
     std::vector<PersistentPresence> presence_states{};
     // Position in `presence_states` of each user's row (ADR-0659), same trust rule. Rows are only appended or edited in
@@ -1301,8 +1308,20 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 [[nodiscard]] auto find_device_key(PersistentStore const& store, std::string_view user_id, std::string_view device_id)
     -> std::optional<PersistentDeviceKey>;
 [[nodiscard]] auto store_one_time_key(PersistentStore& store, PersistentOneTimeKey key) -> bool;
+// Stores every one-time and fallback key of one `POST /keys/upload` in ONE backend transaction (ADR-0901): either all
+// are durable and mirrored in memory, or none are. A one-time key replaces the row with its key ID; a fallback key
+// replaces every fallback key of its algorithm the device holds, and of two in the batch for one algorithm the later is
+// kept. False, with nothing written, when a key has no ID or an invalid payload. Empty lists write nothing.
+[[nodiscard]] auto store_uploaded_keys(PersistentStore& store, std::vector<PersistentOneTimeKey> one_time_keys,
+                                       std::vector<PersistentFallbackKey> fallback_keys) -> bool;
 [[nodiscard]] auto claim_one_time_key(PersistentStore& store, std::string_view user_id, std::string_view device_id,
                                       std::string_view algorithm = {}) -> std::optional<PersistentOneTimeKey>;
+// Claims one one-time key for each entry of one `POST /keys/claim`, in ONE backend transaction (ADR-0901). The result
+// has one element for each claim, in order: the key, or nullopt when the device has no key of that algorithm left. Two
+// claims never get the same key. nullopt when the commit failed: every key is still stored, and nothing is known to be
+// used up, so the caller must not answer as if it were.
+[[nodiscard]] auto claim_one_time_keys(PersistentStore& store, std::vector<OneTimeKeyClaim> const& claims)
+    -> std::optional<std::vector<std::optional<PersistentOneTimeKey>>>;
 // The algorithm part of a fallback key ID: up to and including its first ':', or the whole ID when it has none. A
 // device holds one fallback key per value of this; store_fallback_key replaces by it and the upload cap counts it
 // (GHSA-3p9g-gpvx-2cx9, ADR-0594), so both must use this one function.
@@ -1352,6 +1371,10 @@ auto rebuild_key_indexes(PersistentStore& store) -> void;
                                              std::string_view version) -> std::size_t;
 [[nodiscard]] auto count_user_key_backup_sessions(PersistentStore const& store, std::string_view user_id)
     -> std::size_t;
+// The bytes a session counts for: its JSON, and its room ID and session ID as an answer writes them (ADR-0931).
+[[nodiscard]] auto key_backup_session_bytes(PersistentKeyBackupSession const& session) noexcept -> std::uint64_t;
+// The bytes of all the user's sessions, over all versions. Reads one digest for each version, not the sessions.
+[[nodiscard]] auto user_key_backup_bytes(PersistentStore const& store, std::string_view user_id) -> std::uint64_t;
 [[nodiscard]] auto find_key_backup_session(PersistentStore const& store, std::string_view user_id,
                                            std::string_view version, std::string_view room_id,
                                            std::string_view session_id) -> PersistentKeyBackupSession const*;
@@ -1520,20 +1543,28 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
                                              std::string_view room_id, std::string_view event_type)
     -> std::optional<std::string>;
 
+// The bytes a row counts for: its content, and its room ID and type as an answer writes them (ADR-0931).
+[[nodiscard]] auto account_data_row_bytes(PersistentAccountData const& row) noexcept -> std::uint64_t;
+
 // Stores a global (room_id empty) account-data row unless it would give the user more than
-// `max_global_types` distinct global types (ADR-0173). A type the user already holds is always
-// updated. One pass over the in-memory rows both counts the user's types and finds the row to
-// update, because the PUT path runs under runtime.mutex. A refusal writes nothing and allocates
-// no sync stream position.
+// `max_global_types` distinct global types (ADR-0173), or would grow the user's account data, global
+// and of every room, past `max_user_bytes` (ADR-0931). A type the user already holds never counts as
+// new, and a row that gets no larger is always stored. One pass over the user's in-memory rows counts,
+// sums and finds the row to update, because the PUT path runs under runtime.mutex. A refusal writes
+// nothing and allocates no sync stream position.
 [[nodiscard]] auto store_global_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                        std::size_t max_global_types) -> CappedAccountDataStore;
+                                                        std::size_t max_global_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore;
 // Stores a room account-data row (room_id set) unless it would give the user more than
-// `max_room_types` distinct types in that room (ADR-0197). Same contract as the global form: a
-// type the user already holds in the room is always updated, one pass under runtime.mutex, and a
-// refusal writes nothing. Rows the server writes through store_account_data (m.tag,
-// m.fully_read) are counted but never refused.
+// `max_room_types` distinct types in that room (ADR-0197). Same contract as the global form. Rows the
+// server writes itself count for both limits; the type cap never refuses them.
 [[nodiscard]] auto store_room_account_data_within_cap(PersistentStore& store, PersistentAccountData data,
-                                                      std::size_t max_room_types) -> CappedAccountDataStore;
+                                                      std::size_t max_room_types, std::uint64_t max_user_bytes)
+    -> CappedAccountDataStore;
+// Stores a row the server composes from a request of the user (m.tag, m.push_rules), global or of a room, under the
+// byte limit alone.
+[[nodiscard]] auto store_account_data_within_bytes(PersistentStore& store, PersistentAccountData data,
+                                                   std::uint64_t max_user_bytes) -> CappedAccountDataStore;
 // Sets the receipt `receipt` names by (room_id, receipt_type, user_id,
 // thread_id) to its event_id and ts, at a newly allocated sync stream
 // position written back into the stored row. The row is committed before the
@@ -1608,8 +1639,9 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
 [[nodiscard]] auto record_device_list_change(PersistentStore& store, PersistentDeviceListChange change) -> bool;
 // Records many changes as one unit: every change is validated first (any invalid
 // one rejects the whole batch), the rows share ONE newly allocated stream
-// position, and all writes go to the backend in a single transaction. An empty
-// batch succeeds without touching the sync stream.
+// position, and all writes, the position's watermark included, go to the backend
+// in a single transaction. An empty batch succeeds without touching the sync
+// stream.
 [[nodiscard]] auto record_device_list_changes(PersistentStore& store, std::vector<PersistentDeviceListChange> changes)
     -> bool;
 // Calls `visit` with every device-list change row `observer` holds, in no particular order, through the observer

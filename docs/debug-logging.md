@@ -112,7 +112,8 @@ client_server module's log level.
 It records only diagnostic metadata: whether the client used a connection ID
 (and its byte length), the requested and returned positions, request list and
 subscription counts, per-connection cursors, list-operation count, enabled
-extension names, room counts, and response byte count. It never records the
+extension names, and room counts. The byte count of the response follows in
+`sliding_sync.debug_response_body`. It never records the
 connection ID itself, request bodies, access tokens, event content, or
 encryption material.
 

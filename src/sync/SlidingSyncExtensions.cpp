@@ -24,6 +24,7 @@
 #include <iterator>
 #include <map>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -60,23 +61,17 @@ namespace
     }
 
     // Parse a JSON body into a Value; returns an empty Object on failure so
-    // callers always get a well-formed (if empty) content field.
+    // callers always get a well-formed (if empty) content field. Throws when
+    // there is no memory for the parse now: an answer with `{}` in the place of
+    // a message would acknowledge the message, and it would be deleted. The
+    // dispatcher answers 429 (ADR-0910).
     [[nodiscard]] auto parse_content(std::string_view json) -> canonicaljson::Value
     {
         auto const result = canonicaljson::parse_lossless(json);
-        if (result.error != canonicaljson::ParseError::none)
+        if (result.error == canonicaljson::ParseError::memory_unavailable)
         {
-            return canonicaljson::Value{canonicaljson::Object{}};
+            throw std::runtime_error{"no memory to read a stored message now"};
         }
-        return result.value;
-    }
-
-    // As parse_content, for account-data content: it is never signed, so it is read with the
-    // general JSON parser, which keeps fractional numbers such as m.tag's `order` (spec: "A
-    // number in a range [0,1]") instead of failing and giving an empty object.
-    [[nodiscard]] auto parse_account_data_content(std::string_view json) -> canonicaljson::Value
-    {
-        auto const result = canonicaljson::parse_json(json);
         if (result.error != canonicaljson::ParseError::none)
         {
             return canonicaljson::Value{canonicaljson::Object{}};
@@ -169,29 +164,22 @@ namespace
         {
             resp.device_one_time_keys_count.emplace("signed_curve25519", std::uint64_t{0U});
         }
-        for (auto const& key : store.one_time_keys)
-        {
-            if (key.user_id != user || key.device_id != device_id)
-            {
-                continue;
-            }
-            resp.device_one_time_keys_count[otk_algorithm(key.key_id)] += 1U;
-        }
+        // Through the (user, device) indexes, as /sync reads them: every other device's keys stay unread.
+        database::for_each_device_one_time_key(store, user, device_id,
+                                               [&resp](database::PersistentOneTimeKey const& key) {
+                                                   resp.device_one_time_keys_count[otk_algorithm(key.key_id)] += 1U;
+                                               });
 
         // Fallback key algorithms currently uploaded.
-        for (auto const& key : store.fallback_keys)
-        {
-            if (key.user_id != user || key.device_id != device_id)
-            {
-                continue;
-            }
-            auto const algo = otk_algorithm(key.key_id);
-            if (std::ranges::find(resp.device_unused_fallback_key_types, algo) ==
-                resp.device_unused_fallback_key_types.end())
-            {
-                resp.device_unused_fallback_key_types.push_back(algo);
-            }
-        }
+        database::for_each_device_fallback_key(store, user, device_id,
+                                               [&resp](database::PersistentFallbackKey const& key) {
+                                                   auto const algo = otk_algorithm(key.key_id);
+                                                   if (std::ranges::find(resp.device_unused_fallback_key_types, algo) ==
+                                                       resp.device_unused_fallback_key_types.end())
+                                                   {
+                                                       resp.device_unused_fallback_key_types.push_back(algo);
+                                                   }
+                                               });
 
         return resp;
     }
@@ -234,19 +222,9 @@ namespace
                 return;
             }
             resp.sent_on_scope_entry = resp.sent_on_scope_entry || data.stream_id <= since_sync_stream_id;
-            auto event = canonicaljson::Object{};
-            event.push_back(canonicaljson::make_member("type", jstr(data.event_type)));
-            event.push_back(canonicaljson::make_member("content", parse_account_data_content(data.content_json)));
-            auto json = jserialize(jobj(std::move(event)));
-
-            if (data.room_id.empty())
-            {
-                resp.global_json.push_back(std::move(json));
-            }
-            else
-            {
-                resp.rooms_json[data.room_id].push_back(std::move(json));
-            }
+            // Copied as text only: the caller holds runtime.mutex and makes the JSON once it has let it go (ADR-0932).
+            auto& events = data.room_id.empty() ? resp.global_events : resp.room_events[data.room_id];
+            events.push_back({data.event_type, data.content_json});
         });
         return resp;
     }

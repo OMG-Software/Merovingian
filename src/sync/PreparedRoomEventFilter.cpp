@@ -7,6 +7,7 @@
 #include "merovingian/sync/TypePattern.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <iterator>
 #include <string>
 #include <string_view>
@@ -125,6 +126,11 @@ auto PreparedRoomEventFilter::event_passes(std::string_view event_type, std::str
         return false;
     }
     return not_senders_.empty() || !not_senders_.contains(sender);
+}
+
+auto PreparedRoomEventFilter::inner_wildcard_patterns() const noexcept -> std::size_t
+{
+    return types_.globs.size() + not_types_.globs.size();
 }
 
 } // namespace merovingian::sync

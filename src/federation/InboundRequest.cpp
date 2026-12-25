@@ -7,10 +7,12 @@
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/BoundedParallel.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/core/QueryParams.hpp"
 #include "merovingian/crypto/Ed25519Provider.hpp"
 #include "merovingian/crypto/Ed25519PublicKey.hpp"
@@ -41,10 +43,12 @@
 #include "merovingian/federation/FederationTransaction.hpp"
 #include "merovingian/federation/InboundSignatureVerification.hpp"
 #include "merovingian/federation/KeyQuery.hpp"
+#include "merovingian/federation/KeyResolutionAskers.hpp"
 #include "merovingian/federation/KeyResolutionBucket.hpp"
 #include "merovingian/federation/KeyResolutionFailure.hpp"
 #include "merovingian/federation/MembershipEventTemplate.hpp"
 #include "merovingian/federation/PublicRoomsRefusal.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/federation/VerificationKeyResolution.hpp"
 #include "merovingian/federation/VerifiedFederationIdentity.hpp"
@@ -75,12 +79,14 @@
 #include <cctype>
 #include <charconv>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -129,24 +135,38 @@ namespace
         observability::log_diagnostic("federation", event, fields, severity);
     }
 
+    // The answer to a request this server has no memory for now is 503, so that the sender tries again (ADR-0910).
+    constexpr auto memory_unavailable_reason =
+        std::string_view{"the server is busy with other large requests; try again later"};
+
+    struct FederationRequestPayload final
+    {
+        std::string text{};
+        canonicaljson::ParseError error{canonicaljson::ParseError::none};
+    };
+
     // Builds the Matrix canonical-JSON object signed for an X-Matrix request:
     // {content?, destination, method, origin, uri}. `content` is the request
     // body parsed as JSON and is omitted entirely for a body-less request.
-    // Returns std::nullopt when a non-empty body is not canonical-parseable.
+    // An error is the reason why the body gives no such object. memory_unavailable
+    // is this server's own shortage, so the caller must not blame the request.
     [[nodiscard]] auto federation_request_payload(std::string_view origin, std::string_view destination,
                                                   std::string_view method, std::string_view uri, std::string_view body)
-        -> std::optional<std::string>
+        -> FederationRequestPayload
     {
+        // The numbers go back as they came: authentication is about the bytes that were signed, and whether
+        // this server can handle a number in them is decided later, PDU by PDU (ADR-0398).
+        //
+        // `parsed` is declared before `object`, which takes its tree, and so gives the tree's memory back after the
+        // tree is gone (ADR-0910).
+        auto parsed = body.empty() ? canonicaljson::ParseResult{} : canonicaljson::parse_preserving_numbers(body);
+        if (parsed.error != canonicaljson::ParseError::none)
+        {
+            return {{}, parsed.error};
+        }
         auto object = canonicaljson::Object{};
         if (!body.empty())
         {
-            // The numbers go back as they came: authentication is about the bytes that were signed, and whether
-            // this server can handle a number in them is decided later, PDU by PDU (ADR-0398).
-            auto parsed = canonicaljson::parse_preserving_numbers(body);
-            if (parsed.error != canonicaljson::ParseError::none)
-            {
-                return std::nullopt;
-            }
             object.push_back(canonicaljson::make_member("content", std::move(parsed.value)));
         }
         object.push_back(canonicaljson::make_member("destination", canonicaljson::Value{std::string{destination}}));
@@ -156,9 +176,9 @@ namespace
         auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(object)});
         if (serialized.error != canonicaljson::CanonicalJsonError::none)
         {
-            return std::nullopt;
+            return {{}, canonicaljson::ParseError::invalid_string};
         }
-        return serialized.output;
+        return {std::move(serialized.output), canonicaljson::ParseError::none};
     }
 
     [[nodiscard]] auto split_fields(std::string_view input, char separator) -> std::vector<std::string>
@@ -369,6 +389,59 @@ namespace
         return runtime.remote_key_cache_probe && runtime.remote_key_cache_probe(origin, key_id);
     }
 
+    // The key-resolution bucket of `source`, in the window that is open at `now`. Caller holds the guard.
+    [[nodiscard]] auto open_key_resolution_bucket(FederationRuntimeState& runtime, std::string_view source,
+                                                  std::chrono::steady_clock::time_point now) -> KeyResolutionBucket&
+    {
+        // An empty source (tests, and paths that never reach the network) all
+        // share one bucket rather than bypassing the budget entirely.
+        auto const key = source.empty() ? std::string_view{"<unknown>"} : source;
+        auto iterator = std::ranges::find_if(runtime.key_resolution_buckets, [key](KeyResolutionBucket const& bucket) {
+            return bucket.source == key;
+        });
+        if (iterator == runtime.key_resolution_buckets.end())
+        {
+            if (runtime.key_resolution_buckets.size() >= runtime.config.key_resolution_cache_entries)
+            {
+                runtime.key_resolution_buckets.pop_front();
+            }
+            runtime.key_resolution_buckets.push_back(KeyResolutionBucket{std::string{key}, 0U, now});
+            iterator = std::prev(runtime.key_resolution_buckets.end());
+        }
+        auto const window = std::chrono::seconds{runtime.config.key_resolution_per_ip_rate.window_seconds};
+        if (iterator->window_start == std::chrono::steady_clock::time_point{} || now - iterator->window_start >= window)
+        {
+            // A window starts with its first request, so one that began longer ago is not the one directly before.
+            auto const directly_before = now - iterator->window_start < 2 * window;
+            auto const ended = std::exchange(iterator->askers, {});
+            iterator->askers_before = directly_before ? ended : KeyResolutionAskers{};
+            iterator->resolutions_seen = 0U;
+            iterator->by_deliverer.clear();
+            iterator->window_start = now;
+        }
+        return *iterator;
+    }
+
+    // The domain that delivers the history for whose recovery this thread needs a key (ADR-0949); empty for any other
+    // lookup.
+    [[nodiscard]] auto delivering_domain_of(std::string_view source) -> std::string
+    {
+        return source.empty() ? RecoveryKeyScope::delivering_domain() : std::string{};
+    }
+
+    // Remembers that a recovery asks for a key, before anything can refuse it: a domain that finds nothing left, or a
+    // key server in its pause, is still one that the others must leave room for (ADR-0949).
+    auto note_recovery_asks_for_key(FederationRuntimeState& runtime, std::string_view source) -> void
+    {
+        auto const deliverer = delivering_domain_of(source);
+        if (deliverer.empty() || !http::rate_limit_policy_is_valid(runtime.config.key_resolution_per_ip_rate))
+        {
+            return;
+        }
+        auto guard = federation_guard(runtime);
+        open_key_resolution_bucket(runtime, source, std::chrono::steady_clock::now()).askers.add(deliverer);
+    }
+
     // Budgets a pre-authentication remote-key resolution. Reserves an in-flight
     // slot on success; the caller must release it.
     [[nodiscard]] auto admit_key_resolution(FederationRuntimeState& runtime, std::string_view source,
@@ -413,32 +486,27 @@ namespace
             return {false, "too many key resolutions in flight", KeyResolutionFailureKind::local_resource_denial};
         }
 
-        // An empty source (tests, and paths that never reach the network) all
-        // share one bucket rather than bypassing the budget entirely.
-        auto const key = source.empty() ? std::string_view{"<unknown>"} : source;
-        auto iterator = std::ranges::find_if(runtime.key_resolution_buckets, [key](KeyResolutionBucket const& bucket) {
-            return bucket.source == key;
-        });
-        if (iterator == runtime.key_resolution_buckets.end())
-        {
-            if (runtime.key_resolution_buckets.size() >= runtime.config.key_resolution_cache_entries)
-            {
-                runtime.key_resolution_buckets.pop_front();
-            }
-            runtime.key_resolution_buckets.push_back(KeyResolutionBucket{std::string{key}, 0U, now});
-            iterator = std::prev(runtime.key_resolution_buckets.end());
-        }
-        if (iterator->window_start == std::chrono::steady_clock::time_point{} ||
-            now - iterator->window_start >= std::chrono::seconds{policy.window_seconds})
-        {
-            iterator->resolutions_seen = 0U;
-            iterator->window_start = now;
-        }
-        if (iterator->resolutions_seen >= policy.max_requests)
+        auto& bucket = open_key_resolution_bucket(runtime, source, now);
+        if (bucket.resolutions_seen >= policy.max_requests)
         {
             return {false, "key resolution rate exceeded for source", KeyResolutionFailureKind::local_resource_denial};
         }
-        ++iterator->resolutions_seen;
+        // ADR-0949: all recoveries share the bucket without a source. While another domain asks for lookups too, one
+        // that delivers events of ever new names may use up half of it at most, so that the other still finds room. A
+        // domain that is alone has all of it: nobody gains from what it is refused.
+        if (auto const deliverer = delivering_domain_of(source); !deliverer.empty())
+        {
+            auto const contested = bucket.askers.other_than(deliverer) || bucket.askers_before.other_than(deliverer);
+            auto const share = std::max(policy.max_requests / 2U, 1U);
+            auto& used = bucket.by_deliverer[deliverer];
+            if (contested && used >= share)
+            {
+                return {false, "key resolution rate exceeded for the delivering domain",
+                        KeyResolutionFailureKind::local_resource_denial};
+            }
+            ++used;
+        }
+        ++bucket.resolutions_seen;
         ++runtime.key_resolutions_in_flight;
         return {true, {}};
     }
@@ -515,6 +583,14 @@ namespace
         {
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
+        note_recovery_asks_for_key(runtime, source);
+        // Before the admission, whose budget all recoveries share: one that may not wait for this server must not
+        // use up what the others need (ADR-0949).
+        auto lookup = RecoveryKeyScope::Lookup{server_name, key_id};
+        if (lookup.refused())
+        {
+            return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
+        }
         auto const admission = admit_key_resolution(runtime, source, server_name, key_id);
         if (!admission.allowed)
         {
@@ -522,9 +598,13 @@ namespace
         }
         auto const slot = KeyResolutionSlot{runtime};
         auto resolved = runtime.remote_key_resolver(server_name, key_id);
+        auto const ran_out_of_time = lookup.ended(resolved.has_value());
         if (!resolved.has_value())
         {
-            remember_key_resolution_failure(runtime, server_name, key_id, std::chrono::steady_clock::now());
+            if (!ran_out_of_time)
+            {
+                remember_key_resolution_failure(runtime, server_name, key_id, std::chrono::steady_clock::now());
+            }
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
         return {std::move(resolved->signing_key)};
@@ -876,6 +956,8 @@ namespace
     struct ParsedTransactionBody final
     {
         bool valid{false};
+        // The body was not read at all: other large documents hold the memory for it. Not the sender's fault.
+        bool memory_unavailable{false};
         std::string origin{};
         bool has_origin_server_ts{false};
         std::vector<std::string> pdus{};
@@ -951,6 +1033,13 @@ namespace
         // One PDU's or EDU's number does not decide the transaction (ADR-0398). Main and a worker both read the body
         // here, so the EDU bytes main binds a relay to and the bytes the worker relays stay identical (ADR-0395).
         auto const parsed = canonicaljson::parse_preserving_numbers(body);
+        if (parsed.error == canonicaljson::ParseError::memory_unavailable)
+        {
+            auto parsed_body = ParsedTransactionBody{};
+            parsed_body.memory_unavailable = true;
+            parsed_body.error = memory_unavailable_reason;
+            return parsed_body;
+        }
         if (parsed.error != canonicaljson::ParseError::none)
         {
             auto parsed_body = ParsedTransactionBody{};
@@ -1874,7 +1963,8 @@ namespace
         auto body = runtime.one_time_keys_claim_provider(request.body);
         if (body.empty())
         {
-            return {400U, "user/keys/claim body is malformed"};
+            // The provider judged the body or, over the worker's channel, could not say why it has no answer.
+            return {400U, "user/keys/claim body is malformed or the claim failed"};
         }
         return {200U, std::move(body)};
     }
@@ -1953,6 +2043,9 @@ namespace
             // ADR-0284: as the spec's media download answers content "too large for the server
             // to serve".
             return {502U, homeserver::matrix_error("M_TOO_LARGE", "The answer is too large for this server to serve")};
+        case RoomReadStatus::busy:
+            // The shortage is this server's own, so the answer blames nobody and invites a later try (ADR-0935).
+            return {503U, homeserver::matrix_error("M_UNAVAILABLE", "This server has no memory for the answer now")};
         case RoomReadStatus::not_found:
             break;
         }
@@ -2485,7 +2578,7 @@ auto make_federation_signature(std::string_view origin, std::string_view destina
         return {};
     }
     auto const payload = federation_request_payload(origin, destination, method, target, body);
-    if (!payload.has_value())
+    if (payload.error != canonicaljson::ParseError::none)
     {
         // Body could not be parsed as canonical JSON — signature will be empty.
         log_diagnostic("signature.payload_build_failed", {
@@ -2504,16 +2597,16 @@ auto make_federation_signature(std::string_view origin, std::string_view destina
     auto const embedded_pk = events::matrix_base64_from_bytes(
         std::string_view{reinterpret_cast<char const*>(pk_span.data()), pk_span.size()});
     log_diagnostic("signature.signing", {
-                                            {"origin",        std::string{origin},             false},
-                                            {"destination",   std::string{destination},        false},
-                                            {"method",        std::string{method},             false},
-                                            {"target",        std::string{target},             false},
-                                            {"embedded_pk",   embedded_pk,                     false},
-                                            {"payload_bytes", std::to_string(payload->size()), false}
+                                            {"origin",        std::string{origin},                 false},
+                                            {"destination",   std::string{destination},            false},
+                                            {"method",        std::string{method},                 false},
+                                            {"target",        std::string{target},                 false},
+                                            {"embedded_pk",   embedded_pk,                         false},
+                                            {"payload_bytes", std::to_string(payload.text.size()), false}
     });
     auto const signed_bytes = crypto::ed25519_sign_detached(
         std::span<unsigned char const>{reinterpret_cast<unsigned char const*>(secret_key.data()), secret_key.size()},
-        *payload);
+        payload.text);
     if (!signed_bytes.has_value())
     {
         return {};
@@ -2705,16 +2798,18 @@ auto verify_signed_federation_request(SignedFederationRequest const& request, Fe
     auto const payload =
         federation_request_payload(request.origin, request.destination, request.method, request.target, request.body);
     // A body that is not JSON gives nothing to check a signature against, so it says nothing about the signature.
-    if (!payload.has_value())
+    if (payload.error != canonicaljson::ParseError::none)
     {
+        if (payload.error == canonicaljson::ParseError::memory_unavailable)
+        {
+            return make_decision(false, 503U, std::string{memory_unavailable_reason});
+        }
         return make_decision(false, 400U, "request body is not valid JSON");
     }
     auto const signature = events::matrix_bytes_from_base64(request.signature);
-    auto const verify_result = payload.has_value() ? std::optional<crypto::VerificationResult>{crypto::ed25519_verify(
-                                                         crypto::Ed25519PublicKey{std::string{key.public_key_bytes}},
-                                                         *payload, crypto::Ed25519Signature{std::string{signature}})}
-                                                   : std::nullopt;
-    if (!verify_result.has_value() || !verify_result->valid)
+    auto const verify_result = crypto::ed25519_verify(crypto::Ed25519PublicKey{std::string{key.public_key_bytes}},
+                                                      payload.text, crypto::Ed25519Signature{std::string{signature}});
+    if (!verify_result.valid)
     {
         return make_decision(false, 403U, "request signature verification failed");
     }
@@ -3596,8 +3691,9 @@ namespace
         auto const request_signature = verify_signed_federation_request(request, remote.signing_key);
         if (!request_signature.accepted)
         {
-            // ADR-0398: only a signature that was checked and failed is a bad signature.
-            if (request_signature.status != 400U)
+            // ADR-0398, ADR-0910: only a signature that was checked and failed is a bad signature. A body that is not
+            // JSON (400) and one this server had no memory to read (503) say nothing about it.
+            if (request_signature.status != 400U && request_signature.status != 503U)
             {
                 charge_bad_signature(runtime, request.remote_addr);
             }
@@ -3860,6 +3956,17 @@ namespace
 
         auto const parsed_body = parse_transaction_body(request.body);
         auto const transaction_id = federation_send_transaction_id(request.target);
+        if (parsed_body.memory_unavailable)
+        {
+            // Nothing is charged to the sender, and the transaction is not recorded, so its retry is processed.
+            log_diagnostic("transaction.deferred", {
+                                                       {"origin",         request.origin,    false},
+                                                       {"transaction_id", transaction_id,    false},
+                                                       {"status",         "503",             false},
+                                                       {"reason",         parsed_body.error, false}
+            });
+            return refusal_response(503U, parsed_body.error);
+        }
         if (!parsed_body.valid)
         {
             record_remote_trust_failure(remote.trust);
@@ -4033,10 +4140,10 @@ namespace
                 {
                     continue;
                 }
-                // ADR-0285: a PDU already stored is answered as handled without being verified,
-                // so its sender's key is not fetched ahead either.
+                // ADR-0285: a PDU already stored and judged is answered as handled without being
+                // verified, so its sender's key is not fetched ahead either.
                 if (runtime.pdu_already_stored && !pdu.event_id.empty() && !pdu.room_id.empty() &&
-                    runtime.pdu_already_stored(pdu.room_id, pdu.event_id))
+                    runtime.pdu_already_stored(pdu.room_id, pdu.event_id, request.origin))
                 {
                     continue;
                 }
@@ -4152,8 +4259,9 @@ namespace
                 continue;
             }
 
-            // A PDU this server already stored (in any status) was handled when it first
-            // arrived, so a re-send in another transaction is answered as handled. Spec:
+            // A PDU this server already stored was handled when it first arrived, so a re-send in
+            // another transaction is answered as handled. An outlier that its own server delivers
+            // is not such a PDU: the probe says no, and it goes on to the sink (ADR-0919). Spec:
             // server-server-api.md "PDU Processing Result" -- no `error` means the PDU "can
             // be considered successfully handled". It is not verified, authorised or stored
             // again and has no side effect (ADR-0285). The probe comes after the ACL check
@@ -4161,7 +4269,7 @@ namespace
             // would otherwise cost a key lookup for an event whose verdict is already in.
             // A forged copy of a stored event ID gains nothing: nothing happens for it.
             if (runtime.pdu_already_stored && !pdu.event_id.empty() && !pdu.room_id.empty() &&
-                runtime.pdu_already_stored(pdu.room_id, pdu.event_id))
+                runtime.pdu_already_stored(pdu.room_id, pdu.event_id, request.origin))
             {
                 log_diagnostic("pdu.already_stored", {
                                                          {"origin",         request.origin,             false},
@@ -4380,9 +4488,21 @@ namespace
 
         auto edus_dispatched = std::size_t{0U};
         auto edus_dropped = std::size_t{0U};
+        // The content of an EDU is parsed again, here and by the sink, and each of these parses can be refused while
+        // other documents hold the memory (ADR-0910). The first refusal ends the loop: the sender sends them all again.
+        auto const refusals_before_edus = core::ParseMemoryGate::refusals_on_this_thread();
+        auto edu_memory_unavailable = false;
         for (auto const& [edu_type, edu_content] : parsed_body.edus)
         {
             auto envelope = parse_inbound_edu_envelope(edu_type, request.origin, edu_content);
+            auto const edu_room_id =
+                envelope.has_value() ? room_id_from_edu_content(envelope->type, edu_content) : std::nullopt;
+            // Before the ACL check: a room that could not be read must not count as an EDU without a room.
+            if (core::ParseMemoryGate::refusals_on_this_thread() != refusals_before_edus)
+            {
+                edu_memory_unavailable = true;
+                break;
+            }
             if (!envelope.has_value())
             {
                 ++edus_dropped;
@@ -4391,8 +4511,7 @@ namespace
 
             // Typing ACL enforcement (MSC4436). Receipt ACLs are applied per room
             // at the mutation boundary, so denied rooms cannot discard allowed ones.
-            if (auto const edu_room_id = room_id_from_edu_content(envelope->type, edu_content);
-                edu_room_id.has_value() && !edu_room_id->empty() && runtime.room_server_acl_provider)
+            if (edu_room_id.has_value() && !edu_room_id->empty() && runtime.room_server_acl_provider)
             {
                 if (!runtime.room_server_acl_provider(*edu_room_id, request.origin))
                 {
@@ -4416,6 +4535,12 @@ namespace
                 continue;
             }
             auto const disposition = runtime.edu_sink(*envelope);
+            if (disposition.status == EduDispositionStatus::memory_unavailable ||
+                core::ParseMemoryGate::refusals_on_this_thread() != refusals_before_edus)
+            {
+                edu_memory_unavailable = true;
+                break;
+            }
             if (disposition.status == EduDispositionStatus::accepted)
             {
                 ++edus_dispatched;
@@ -4424,6 +4549,23 @@ namespace
             {
                 ++edus_dropped;
             }
+        }
+
+        if (edu_memory_unavailable)
+        {
+            // An EDU such as a room key would be lost with a 200. The transaction is not recorded, so the retry is
+            // processed: its PDUs are stored already, and an EDU that was taken in is recognised or changes nothing.
+            if (pdu_trust_failures != 0U)
+            {
+                persist_remote_trust(runtime, remote);
+            }
+            log_diagnostic("transaction.deferred", {
+                                                       {"origin",         request.origin,                         false},
+                                                       {"transaction_id", transaction_id,                         false},
+                                                       {"status",         "503",                                  false},
+                                                       {"reason",         std::string{memory_unavailable_reason}, false}
+            });
+            return refusal_response(503U, std::string{memory_unavailable_reason});
         }
 
         // Security (audit H-04): only a transaction in which every PDU passed its
@@ -4517,6 +4659,11 @@ auto federation_send_transaction_id(std::string_view target) -> std::string
 auto extract_transaction_edus(std::string_view body) -> std::vector<std::pair<std::string, std::string>>
 {
     auto parsed_body = parse_transaction_body(body);
+    if (parsed_body.memory_unavailable)
+    {
+        // An empty list would lose the EDUs: the worker could relay none and would still answer 200 for them.
+        throw std::runtime_error{parsed_body.error};
+    }
     if (!parsed_body.valid)
     {
         return {};

@@ -12,6 +12,7 @@
 #include "merovingian/media/MediaAcceptancePolicy.hpp"
 #include "merovingian/media/MediaDeduplicationKey.hpp"
 #include "merovingian/media/MediaDisposition.hpp"
+#include "merovingian/media/MediaIdSupport.hpp"
 #include "merovingian/media/MediaPolicyDecision.hpp"
 #include "merovingian/media/MediaUploadPolicy.hpp"
 #include "merovingian/media/MediaUploadRequest.hpp"
@@ -184,15 +185,6 @@ namespace
     [[nodiscard]] auto matrix_id_is_valid(std::string_view id) noexcept -> bool
     {
         return id.size() >= 3U && id.front() == '@' && id.find(':') != std::string_view::npos;
-    }
-
-    // Mirrors LocalMediaRepository.cpp's media_id_is_safe() exactly (#443) — both gates
-    // must reject the same shapes so a caller that only reaches one of them
-    // does not get a weaker check than the storage boundary applies.
-    [[nodiscard]] auto media_id_is_valid(std::string_view media_id) noexcept -> bool
-    {
-        return !media_id.empty() && media_id.find('/') == std::string_view::npos &&
-               media_id.find("..") == std::string_view::npos && media_id.find(' ') == std::string_view::npos;
     }
 
     [[nodiscard]] auto address_is_private_or_loopback(std::string_view address) noexcept -> bool
@@ -469,7 +461,7 @@ auto remote_media_fetch_policy(RemoteMediaFetchRequest const& request) -> MediaP
         });
         return {MediaDisposition::reject, "invalid remote media origin"};
     }
-    if (!media_id_is_valid(request.media_id))
+    if (!media_id_is_safe(request.media_id))
     {
         log_diagnostic("remote_fetch.rejected", {
                                                     {"origin_server", request.origin_server,     false},
@@ -595,7 +587,8 @@ auto admin_quarantine_policy(AdminQuarantineRequest const& request) -> MediaPoli
         });
         return {MediaDisposition::reject, "invalid admin user id"};
     }
-    if (!media_id_is_valid(request.media_id))
+    // No length limit: an administrator must be able to block a stored item whatever its ID (ADR-0940).
+    if (!media_id_has_safe_characters(request.media_id))
     {
         log_diagnostic("admin_quarantine.rejected",
                        {

@@ -17,6 +17,7 @@ This module has no Matrix-specific logic — it is a transport layer only.
 | `OutboundClient.cpp` | Performs outbound HTTPS requests against a pre-resolved, pinned address |
 | `InFlightBudget.cpp` | `InFlightBudget` — admission guard bounding work in flight process-wide and per client key; `try_acquire` answers at once, never queues; RAII `Slot` and `Waiter` (ADR-0079, ADR-0310) |
 | `ResponseHead.cpp` | `format_response_head` / `format_response` / `reason_phrase`: the response head every listener writes; refuses a head it cannot write safely (ADR-0767) |
+| `ResponseWrite.cpp` | `response_write_allowance` and `write_in_pieces`: the one deadline a peer has for a whole response, by its size, and the pieces it is written in (ADR-0937) |
 | `LibraryVersions.cpp` | Reports the libcurl version (running and build-time) for the start-up log |
 
 `include/merovingian/http/Server.hpp` declares an `http::Server` class that has no

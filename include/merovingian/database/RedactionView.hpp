@@ -26,4 +26,11 @@ auto add_redaction_compat(canonicaljson::Object& client_event) -> void;
 auto attach_redacted_because(PersistentStore const& store, std::string_view event_id,
                              canonicaljson::Object& client_event) -> void;
 
+// The two halves of it, for an answer that is made without the lock of the store (ADR-0936): the redaction applied to
+// `event_id`, null when there is none or it is not stored; and the member itself, from the text of that redaction.
+[[nodiscard]] auto applied_redaction_event(PersistentStore const& store,
+                                           std::string_view event_id) -> PersistentEvent const*;
+auto attach_redacted_because(std::string_view redaction_event_id, std::string_view redaction_json,
+                             canonicaljson::Object& client_event) -> void;
+
 } // namespace merovingian::database

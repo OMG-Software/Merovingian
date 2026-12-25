@@ -44,11 +44,18 @@ peer asks about, once with a budget the operator sized for one write and once pe
 was rejected because a peer catching up asks for exactly the merge events of a forked room, and could not make
 progress. Resolving only the disagreeing keys was rejected as a second resolver to keep in step with the first.
 
+**Note, 2026-12-22 (ADR-0935, ADR-0936):** resolving is the last resort now. `/state` and `/state_ids` first take the
+state before the event from the groups recorded for it (`homeserver::recorded_state_before`), which parses nothing. Only
+when those do not tell the value that the event replaced do they resolve, under the limits above and with leave for the
+memory. Without leave the answer is 503 `M_UNAVAILABLE` and not 404, since the same request can succeed later. No
+request of a client resolves.
+
 ### Negative Consequences
 
 * A merge of forks whose conflicting auth history is longer than 10000 events cannot be asked for over
   `/state` or `/state_ids`; the asker uses `/event`, `/get_missing_events` or `/backfill`.
-* The resolution happens on each such GET; it is not cached. Its cost is bounded as above.
+* When the state was not recorded, the resolution happens on each such GET; it is not cached. Its cost is bounded as
+  above.
 
 ### Concurrency
 

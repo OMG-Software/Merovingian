@@ -9,6 +9,7 @@
 #include "merovingian/database/PersistentFederationTransaction.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
+#include "merovingian/federation/DispatchQueueEntry.hpp"
 #include "merovingian/federation/DispatchWorker.hpp"
 #include "merovingian/federation/DispatchWorkerConfig.hpp"
 #include "merovingian/federation/OutboundTransaction.hpp"
@@ -192,6 +193,41 @@ SCENARIO("a batch of destinations is queued in one durable commit", "[federation
                 CHECK(accepted[0]);
                 CHECK_FALSE(accepted[1]);
                 CHECK(opened.store.federation_transactions.size() == 1U);
+            }
+        }
+    }
+}
+
+SCENARIO("the body that a batch shares is read once", "[federation][dispatch-worker][batch][adr-0945]")
+{
+    GIVEN("the queue entry of a leave, marked so that a copy of what was read shows")
+    {
+        auto const leave = [](std::string const& user) {
+            auto transaction = batch_transaction("leave", "server.org");
+            transaction.target = "/_matrix/federation/v1/send/x";
+            transaction.body = R"({"pdus":[{"type":"m.room.member","room_id":"!r:x.org","state_key":")" + user +
+                               R"(","content":{"membership":"leave"}}]})";
+            return transaction;
+        };
+        auto first = merovingian::federation::make_dispatch_queue_entry(leave("@a:x.org"));
+        REQUIRE(first.memberships.size() == 1U);
+        first.memberships.front().user_id = "@marked:x.org";
+
+        WHEN("an entry with the same body, one with another body and an invite with the same body follow it")
+        {
+            auto const same = merovingian::federation::make_dispatch_queue_entry(leave("@a:x.org"), &first);
+            auto const other = merovingian::federation::make_dispatch_queue_entry(leave("@b:x.org"), &first);
+            auto invite = leave("@a:x.org");
+            invite.target = "/_matrix/federation/v2/invite/!r:x.org/$e";
+            auto const not_a_send = merovingian::federation::make_dispatch_queue_entry(std::move(invite), &first);
+
+            THEN("only the first takes over what was read")
+            {
+                REQUIRE(same.memberships.size() == 1U);
+                CHECK(same.memberships.front().user_id == "@marked:x.org");
+                REQUIRE(other.memberships.size() == 1U);
+                CHECK(other.memberships.front().user_id == "@b:x.org");
+                CHECK(not_a_send.memberships.empty());
             }
         }
     }

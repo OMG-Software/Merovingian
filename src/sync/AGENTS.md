@@ -23,6 +23,7 @@ Spec authority:
 | `SlidingSyncRequestLookups.cpp` | `SlidingSyncRequestLookups`: one per sliding sync request, learns the caller's joined, invited, knocked and departed rooms (own membership rows; `include_departed_rooms` decides which departed ones a list holds, ADR-0867), encryption and room type (state index), `m.direct`, favourites and read markers (the user's own receipt rows per room, through the receipt index, ADR-0737), and the `by_recency`/`by_name` keys per room (ADR-0666; `recency` reads at most 1000 rows and 128 KiB of their JSON, ADR-0655), each once; every list and `build_room_response` reads it (ADR-0665) |
 | `SlidingSyncRoomList.cpp` | Builds the ordered room list for a sliding sync response |
 | `SlidingSyncRoomBuilder.cpp` | Constructs per-room response data (timeline, state, heroes) |
+| `AccountDataEvent.cpp` | `AccountDataEvent`, a row of account data copied as text, and `account_data_event_json`, its JSON with the content as text; shared by `/sync`, sliding sync and `/initialSync` (ADR-0932) |
 | `SlidingSyncExtensions.cpp` | MSC4186 extensions (to_device, e2ee, account_data, typing, receipts) |
 | `RoomAccess.cpp` | `room_access_for()`: classifies a user's current membership of a room as joined / invited / none; `room_access_index()`: the same answer for all of a user's rooms in one pass |
 | `ReceiptVisibility.cpp` | `receipt_visible_to()`: the one rule deciding which viewers may see a stored receipt |
@@ -32,9 +33,10 @@ Spec authority:
 | `StickySelection.cpp` | `sticky_candidates_of_room` (a room's unexpired sticky rows that are accepted events of it and not withheld redactions, through the sticky table's room index) and `select_sticky_for_sync` (pure: bound, position, ignored senders, exclusions, limit; ADR-0855) |
 | `ViewerEventUnsigned.cpp` | `ViewerEventUnsigned`: adds the requesting user's `unsigned.membership` and, for the sending device, `unsigned.transaction_id` to a client event |
 | `ReadMarkers.cpp` | `ReadMarkers`, `read_markers_for()`, `event_thread_id()`: where a user has read up to, unthreaded and per thread; `event_relates_to()`: whether an event's relation chain reaches an event within 3 hops (ADR-0746) |
+| `EventReadBudget.cpp` | `EventReadBudget`: the bytes and rows the unread reads of one request, or the push badges of one lock hold, may spend, and the relation (`EventRelation`) of each thread parent they read (ADR-0904) |
 | `HistoryVisibility.cpp` | `HistoryVisibility`: the one per-request filter deciding which room events a user may see (Room History Visibility rules, state at the event, fail closed) |
-| `ResolvedState.cpp` | `resolved_state_at`, `resolved_state_changes`, `resolved_state_event_at`: a room's resolved state as of a sync position, the exact delta between two, and one key's value, rebuilt from the current state and `PersistentStore::state_change_log` (ADR-0827) |
-| `RoomReadAccess.cpp` | `room_read_access_for()` / `room_state_event_ids()`: the one predicate deciding which room state a user may read (current, as of departure, or none); the overload taking the user's own `PersistentMembership` row never walks the room's rows, and `room_state_event_id()` reads one key of that state by index |
+| `ResolvedState.cpp` | `resolved_state_at`, `resolved_state_changes`, `resolved_state_event_at`: a room's resolved state as of a sync position, the exact delta between two, and one key's value, rebuilt from the current state and `PersistentStore::state_change_log` (ADR-0827). Each entry names its event's type and state key, so nothing is parsed to learn them (ADR-0936) |
+| `RoomReadAccess.cpp` | `room_read_access_for()` / `room_state_entries()`: the one predicate deciding which room state a user may read (current, as of departure, or none); the overload taking the user's own `PersistentMembership` row never walks the room's rows, and `room_state_event_id()` reads one key of that state by index. `room_state_entries()` gives each event's type and state key with its ID: choose by those, never by parsing the events (ADR-0936) |
 | `SlidingSync.hpp` (header-only) | Core sliding-sync connection-state, request and response types shared by the files above |
 | `DeviceListDelta.cpp` | Device-list `changed` / `left` deltas for `/sync` and the e2ee extension |
 
@@ -50,6 +52,11 @@ sliding sync `to_device` extension's `since`/`next_batch` is a `ToDevicePosition
 epoch>`, `ToDevicePosition.hpp`), and one from another epoch acknowledges nothing. Any token that lets the
 server delete or skip something carries the epoch and is compared with the store's before it is trusted; a
 pagination token (`/messages`, `/relations`, `prev_batch`), which only names where to read from, does not.
+
+The next sync acknowledges the to-device messages of this answer, and the server deletes them. So never answer with a
+message as `{}`, or without one, because a parse was refused for want of memory (`ParseError::memory_unavailable`,
+ADR-0910): throw, as `to_device_content`, `parse_content` and `sliding_sync_ext_to_value` do. The dispatcher answers 429
+and the client asks again with the position it has.
 
 A sliding sync `pos` is a `SlidingSyncPos` (`SlidingSyncPos.hpp`, ADR-0862): the stream token, then `.<page>` when the
 page is not 0. A response that delivers sticky events while no stream advanced carries the request's page plus one, so
@@ -154,7 +161,9 @@ Lists also hold knocked, kicked and banned rooms, and left rooms the connection 
 ADR-0867). Their sort keys come from the membership row (`recency`), their name key is empty, a departed room counts as
 encrypted only if the encryption event predates the departure (`room_state_event_id` over the access from the user's own row, never a walk of the room's rows), and they are never passed to `build_room_response`: a
 knock is sent its stripped state, a departure `build_departed_room_response` (state as of the departure, the user's own
-membership events, never anything later, its timeline the newest `timeline_limit` of them), each once per membership
+membership events, never anything later, its timeline the newest `timeline_limit` of them; the state's types and
+keys come from `state_entries_after`, and only an event it uses is parsed, because a room's state has no byte limit),
+each once per membership
 change under `membership:<room_id>`, recorded at the membership row's own stream ordering as an invite's is; the response
 and the long-poll wake check both ask `sliding_membership_already_sent`. A knock's filters and name key read the stripped state it is sent: the invite record
 when it has one, else, for a room this server holds, the room's current state (`stripped_summary_event`). `rooms_seen`
@@ -197,7 +206,8 @@ covers a room new to the connection (ADR-0493). With no history it falls back to
 the scope through a hash set, never a scan per row. Room account data outside the scope does not wake a long poll. The
 floor a row is sent from is `account_data_floor_for` (`ExtensionScope.hpp`), which the long-poll check reads too, so
 turning the extension on or a room entering its scope answers a poll at once with what predates `pos`, and such a
-response sets `sent_on_scope_entry` and takes a `pos` page (ADR-0869).
+response sets `sent_on_scope_entry` and takes a `pos` page (ADR-0869). The extension only copies the rows
+(`AccountDataEvent`); the handler makes their JSON after it has let `runtime.mutex` go (ADR-0932).
 
 The receipts extension (MSC4551) sends a room entering its scope for the first time its initial receipts: the user's
 own and every user's on the events of its timeline in this response (`ExtensionScopeSource::timeline_event_ids`), and
@@ -255,7 +265,7 @@ sender can put anything in it (`m.relations`, `redacted_because`, `prev_content`
 `membership`). `client_event_with_id` and sliding sync's `client_event_json` drop it and build it from what the
 server computes: `replaces_state`, `redacted_because` and the viewer's values below (ADR-0402). A new client-event
 serializer does the same; a new `unsigned` field is added to what the server computes, never passed through.
-Sliding sync applies `ViewerEventUnsigned` too (`build_room_response` takes the request's `device_id`).
+Sliding sync applies `ViewerEventUnsigned` to its timelines too (`build_room_response` takes the request's `device_id`).
 
 `unsigned.membership` and `unsigned.transaction_id` depend on who asks, so they are added per
 request by `ViewerEventUnsigned`, never stored. `transaction_id` is given only to the device
@@ -285,7 +295,7 @@ redacted original gets no `m.replace`, and `latest_event` is the greatest `(dept
 
 Every unread count `/sync` and sliding sync report (`unread_notifications`, sliding
 sync's counts, the `by_notification_count` sort) is computed from
-`read_receipt_markers()` with `count_notifications()` / `count_highlights()`;
+`read_receipt_markers()` with `count_unread_by_thread()`;
 `GET /notifications` `read` asks the same markers (`ReadMarkers::covers()`). The
 push badge has a pass of its own (below). Spec: "the server is to partition the
 notification count to each thread". An unthreaded receipt covers every earlier
@@ -311,8 +321,7 @@ because a backfilled event from before the join is ordered after it. `visible()`
 false for a non-state event from a sender the user has ignored (Ignoring Users: the client
 no longer receives it; state events still count). The classifier resolves the user's
 `m.ignored_user_list` once, at construction (`trust_safety::resolve_ignored_users`), and
-`visible()` parses an event's JSON only when its sender is ignored, so this adds no per-event
-scan; /sync, sliding sync and the push badge all get it through the classifier.
+`visible()` searches an event's JSON only when its sender is ignored, and parses it only when it may be state; /sync, sliding sync and the push badge all get it through the classifier.
 
 Build one classifier per request and pass it to every count in that request
 (`/sync`, `compute_room_list`, `build_room_response`). It loads the user's rules
@@ -327,8 +336,8 @@ does not use `count_unread_by_thread()`: it runs under `runtime.mutex` for every
 recipient of every event, so it makes one walk of the events, newest first in
 stream order (`in_stream_order()`, ADR-0215), stops once every room is settled,
 visits at most 10000 rows and saturates at 1000 (ADR-0207). It applies the same
-rules through shared helpers (`member_transition`, `join_start_from`,
-`event_thread_id`, the classifier) and resolves receipt positions as
+rules through shared helpers (`thread_read_by_own_event`, `event_thread_id`, the
+classifier, its `counted_after()` included) and resolves receipt positions as
 `read_markers_for()` does; tests hold it equal to the walk whenever it is not
 capped. Change one, change both. Capped, it is a lower bound that never counts an
 event `/sync` would not. Its setup walks each table a fixed number of times
@@ -374,7 +383,7 @@ nothing else decides what a user may see** (ADR-0084; audit CSAZ-2, CSAZ-3).
 - `room_read_access_for(store, room, user)` (`RoomReadAccess.hpp`) answers "what room state
   may this user read?": `current` (joined), `as_of` (was joined and left, was kicked or banned:
   the state recorded at the event that ended the join, `boundary_event_id`), or `none` (knock,
-  invite, declined invite, never joined, forgotten). `room_state_event_ids()` returns the state
+  invite, declined invite, never joined, forgotten). `room_state_entries()` returns the state
   for it, optionally at an `at` position, never later than the boundary. The state at a position is the state
   recorded for `state_anchor_event()`, the newest accepted event at or before it, and is readable only where that
   event is: a client-chosen `at` whose anchor `can_see` rejects is `403 M_FORBIDDEN` (ADR-0414, the lower bound
@@ -428,7 +437,7 @@ themselves (spec: a server may add a user to `changed` when they share a new roo
 What a client is told is the room's **resolved** state as of a position, rebuilt from the current state and the store's
 `state_change_log` (`ResolvedState.hpp`, ADR-0827); a delta (`joined_state_changes`) is `resolved_state_changes` between
 `since` and the position, and a whole state (initial, `full_state`, a join in the window) is
-`resolved_state_event_ids_at_position`. Never measure a delta from the state recorded for an event at `since`: on a forked
+`resolved_state_entries_at_position`. Never measure a delta from the state recorded for an event at `since`: on a forked
 room that is one branch's, not what the client was told (the 1.1.1 defect). Never list the window's state events either (a
 key state resolution moved back has none). `sync_json` calls `note_served(sync_position)` before it builds anything, so a
 change recorded afterwards is filed above the position and the state told as of it never changes; a new path that serves
@@ -511,6 +520,8 @@ path records with (tests move it with `PersistentStore::test_sticky_clock_ms`), 
 - **Lazy members (MSC4480):** in a room built with `$LAZY` members, the senders of the sticky events sent are timeline
   senders: `add_sticky_sender_members` adds their member events to `required_state` once per connection
   (`lazy_members_sent`), and a room whose only change is those events is still sent.
+- **`required_state` is a list of references** (`homeserver::StateEventRefs`), written after `runtime.mutex` is let go. It
+  carries none of the viewer's `membership`, `prev_content` and `transaction_id`; `timeline` does (ADR-0936).
 
 ## Long-poll behaviour
 
@@ -574,12 +585,29 @@ through `for_each_room_membership_row` and its receipts through `receipts_in_roo
 `processed_rooms` before any per-room work and the loop stops at `max_sync_rooms`. Tests prove cost with
 `state_rows_examined`, `membership_rows_examined` and `receipt_rows_examined`.
 
-## An unread count parses a bounded number of bytes (ADR-0655)
+## Unread reads parse a bounded number of bytes (ADR-0655, ADR-0904)
 
-`count_unread_by_thread` spends each classified event's JSON size, and `event_thread_id` each parent it parses, from
-`max_unread_bytes_parsed` (512 KiB); when the next event does not fit the count stops and is a lower bound, as at
-`max_unread_rows_examined`. Any new reader that parses sender-sized events per room takes a byte budget too. In
-`sync_json` the "nothing new" check for a room runs before its counts.
+`read_markers_for`, `count_unread_by_thread`, `event_thread_id`, the push badge and every call of the
+`UnreadEventClassifier` charge an `EventReadBudget` before each parse and each text search of an event, whatever they
+read it for: the event, a thread parent, the user's member events, the state behind `visible()`, the power levels (once
+for a room). One room gets at most `max_unread_bytes_parsed` (512 KiB) for all its walks, and `max_unread_rows_examined`
+(1000) rows for each; the rooms of a request share 512 KiB for each of them, up to 12 MiB, and 4 KiB are kept back for
+each room. ADR-0904 has the measurement behind the numbers. Rules:
+
+- One budget per request (`SlidingSyncRequestLookups` owns the one of a sliding sync request), one `PushBadgeBudget` per
+  hold of `runtime.mutex` for the badges. Never build one per room, or per event of a hold that sends several.
+- When a charge is refused, stop as capped and do not count the event you were reading. Never take an event whose thread
+  is not known for one of the main timeline: the user may have read it in its thread.
+- Never count an event at or below `ReadMarkers::incomplete_up_to`.
+- Start each walk with `begin_room_walk(room_id)`: that is what adds the room's bytes. Reads outside a walk have 1 MiB.
+- Ask `refused()` after each classifier call, before you use its answer: a refused `counted_after()` is not "never
+  joined", and a refused `visible()` is not "hidden". Never cache either.
+- `HistoryVisibility::can_see` without a budget decides timelines. Nothing a refused read left behind may change it.
+- A sliding sync request counts a room once, through `SlidingSyncRequestLookups::unread_counts`, whatever the number of
+  lists that sort by it.
+- The form of `event_thread_id` without a budget is for one or two events of a request.
+
+In `sync_json` the "nothing new" check for a room runs before its counts.
 
 ## Room reads that skip rows a reader may not see take an examination budget (ADR-0656)
 
@@ -592,7 +620,11 @@ or `end` token is the last row examined. Never copy a room's events into a vecto
 Each list (`types`, `not_types`, `senders`, `not_senders`, `rooms`, `not_rooms`, `event_fields`) holds at most
 `max_filter_list_entries` (100). `filter_list_cap_problem` finds an over-cap list in an uploaded, inline or stored filter;
 `GET /sync`, `/messages`, `/context` and the upload call it and answer 400 `M_INVALID_PARAM`. The lenient parsers do
-not refuse, and a new endpoint that matches a filter's lists against rows with a plain scan calls it too.
+not refuse, and a new endpoint that matches a filter's lists against rows with a plain scan calls it too. It also refuses
+more than `max_inner_wildcard_patterns` (16) patterns with a `*` before their last character in one event filter;
+`POST /search`, whose lists have no cap, asks `PreparedRoomEventFilter::inner_wildcard_patterns` for the same (ADR-0922).
+Pass every `types` / `not_types` entry of a client through `normalised_type_pattern` where the filter is parsed: it bounds
+what one match costs, and an entry that can match nothing must stay in its list, because an empty list matches everything.
 
 
 ## Which joined rooms a classic sync serves (ADR-0658)

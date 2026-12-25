@@ -868,6 +868,7 @@ SCENARIO("The operator review route and the client review route share one implem
             {
                 REQUIRE(via_client.status == 200U);
                 REQUIRE(via_operator.status == 200U);
+                // The rule is keyed by the decoded room ID, without the query string.
                 auto const client_rule = find_rule("room:!one:example.org");
                 auto const operator_rule = find_rule("room:!two:example.org");
                 REQUIRE(client_rule != rules().end());
@@ -895,6 +896,7 @@ SCENARIO("The operator review route and the client review route share one implem
                                  world.admin)
                                 .status == 200U);
                 }
+                // `user` is no target type on either route, so neither accepts just any string.
                 REQUIRE(send(world.runtime(), "POST", "/_merovingian/admin/review/user/abc", world.admin).status ==
                         400U);
                 REQUIRE(send(world.runtime(), "POST", "/_matrix/client/v3/admin/safety/review/user/abc", world.admin)
@@ -902,8 +904,35 @@ SCENARIO("The operator review route and the client review route share one implem
             }
         }
 
+        WHEN("a room ID or server name of 255 and of 256 bytes is reviewed through the operator route")
+        {
+            auto const longest = std::string(255U, 'a');
+            auto const too_long = std::string(256U, 'b');
+
+            THEN("255 bytes are stored, and 256 are refused with nothing stored (ADR-0914)")
+            {
+                for (auto const* type : {"room", "federation", "federation_server"})
+                {
+                    INFO(type);
+                    auto const prefix = std::string{"/_merovingian/admin/review/"} + type + '/';
+                    REQUIRE(send(world.runtime(), "POST", prefix + longest, world.admin).status == 200U);
+                    auto const stored = rules().size();
+                    auto const refused = send(world.runtime(), "POST", prefix + too_long, world.admin);
+                    REQUIRE(refused.status == 400U);
+                    REQUIRE(refused.body.find("at most 255 bytes") != std::string::npos);
+                    REQUIRE(rules().size() == stored);
+                    REQUIRE(audit_rows(world.runtime(), "@admin:example.org", too_long).empty());
+                }
+                // A media ID stays limited by the request line only: an administrator must be able to block every item.
+                REQUIRE(
+                    send(world.runtime(), "POST", "/_merovingian/admin/review/media/" + too_long, world.admin).status ==
+                    200U);
+            }
+        }
+
         WHEN("a malformed body is sent through each route")
         {
+            // `[1]` is valid JSON, but not the object the routes ask for.
             auto const via_client =
                 send(world.runtime(), "POST", "/_matrix/client/v3/admin/safety/review/room/r", world.admin, "[1]");
             auto const via_operator =

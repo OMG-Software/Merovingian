@@ -22,6 +22,7 @@
 // |  concluding that a failing assertion is wrong.                           |
 // +-------------------------------------------------------------------------+
 
+#include "../support/ConsoleLogCapture.hpp"
 #include "../support/EduRelayContext.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -1582,6 +1583,103 @@ SCENARIO("Sync with timeout=0 returns immediately without long-polling", "[sync]
             {
                 REQUIRE(result.status == merovingian::homeserver::DispatchResult::Status::complete);
                 REQUIRE(result.response.status == 200U);
+            }
+        }
+    }
+}
+
+// Spec: client-server-api.md, GET /sync. A row stored before the dispatcher refused such text, or by another path, can
+// hold a type that is not UTF-8. The serialiser refuses it, and the whole answer used to become an empty body at every
+// sync of that device, so it never got another message (ADR-0913).
+SCENARIO("A stored to-device message that cannot be serialised is left out of sync and does not stop it",
+         "[sync][handler][to-device][security]")
+{
+    GIVEN("a device with a good message, one whose type is not UTF-8, and another good one")
+    {
+        auto started = merovingian::homeserver::start_client_server(sync_config());
+        REQUIRE(started.started);
+        auto& rt = started.runtime;
+        auto const [alice_id, token] = register_and_login(rt);
+        auto const device_id = first_device_id_for(rt, alice_id);
+        auto const push = [&](std::string const& type, std::string const& content) {
+            return merovingian::homeserver::push_to_device_message(
+                rt, {0U, "@bob:example.org", alice_id, device_id, type, content});
+        };
+        REQUIRE(push("org.example.first", R"({"n":1})"));
+        REQUIRE(push("org.example.bad\xFF", R"({"secret":"to-device-content-5b1e"})"));
+        REQUIRE(push("org.example.last", R"({"n":2})"));
+
+        WHEN("the device syncs, then syncs again from the token it got")
+        {
+            auto const log = merovingian::tests::ConsoleLogCapture{};
+            auto const first = merovingian::homeserver::handle_client_server_request(
+                rt, {"GET", "/_matrix/client/v3/sync", token, {}});
+            auto const logged = log.text();
+
+            THEN("both good messages arrive, the bad one is acknowledged with them, and the log does not hold it")
+            {
+                REQUIRE(first.response.status == 200U);
+                REQUIRE_FALSE(first.response.body.empty());
+                auto const body = parse_body(first.response.body);
+                auto const* to_device = as_object(*json_member(*as_object(body), "to_device"));
+                REQUIRE(to_device != nullptr);
+                auto const* events = as_array(*json_member(*to_device, "events"));
+                REQUIRE(events != nullptr);
+                REQUIRE(events->size() == 2U);
+                CHECK(first.response.body.find("org.example.first") != std::string::npos);
+                CHECK(first.response.body.find("org.example.last") != std::string::npos);
+
+                CHECK(logged.find("sync.response.events_omitted") != std::string::npos);
+                CHECK(logged.find("to-device-content-5b1e") == std::string::npos);
+                CHECK(logged.find("org.example.bad") == std::string::npos);
+
+                auto const second = merovingian::homeserver::handle_client_server_request(
+                    rt,
+                    {"GET", "/_matrix/client/v3/sync?since=" + extract(first.response.body, "next_batch"), token, {}});
+                REQUIRE(second.response.status == 200U);
+                REQUIRE_FALSE(second.response.body.empty());
+                CHECK(second.response.body.find("org.example.first") == std::string::npos);
+                CHECK(rt.homeserver.database.persistent_store.to_device_messages.empty());
+            }
+        }
+    }
+}
+
+SCENARIO("An event whose stored transaction ID is not UTF-8 is served to its sender without the ID",
+         "[sync][handler][unsigned][security]")
+{
+    GIVEN("a message whose transaction record, stored by an older version, holds the byte 0xFF")
+    {
+        auto started = merovingian::homeserver::start_client_server(sync_config());
+        REQUIRE(started.started);
+        auto& rt = started.runtime;
+        auto const [alice_id, token] = register_and_login(rt);
+        auto const device_id = first_device_id_for(rt, alice_id);
+        auto const room = merovingian::homeserver::create_room(rt.homeserver, token);
+        REQUIRE(room.ok);
+        auto const sent = merovingian::homeserver::send_event(
+            rt.homeserver, token, room.value,
+            R"({"type":"m.room.message","content":{"msgtype":"m.text","body":"kept-message-71c2"}})");
+        REQUIRE(sent.ok);
+        REQUIRE(merovingian::database::store_client_txn(
+            rt.homeserver.database.persistent_store,
+            {alice_id, room.value, "m.room.message", "old\xFF", sent.value, device_id}));
+
+        WHEN("the sending device syncs and asks for the event")
+        {
+            auto const sync = merovingian::homeserver::handle_client_server_request(
+                rt, {"GET", "/_matrix/client/v3/sync", token, {}});
+            auto const event = merovingian::homeserver::handle_client_server_request(
+                rt, {"GET", "/_matrix/client/v3/rooms/" + room.value + "/event/" + sent.value, token, {}});
+
+            THEN("both answers hold the event, and neither has a transaction ID")
+            {
+                CHECK(sync.response.status == 200U);
+                CHECK(sync.response.body.find("kept-message-71c2") != std::string::npos);
+                CHECK(sync.response.body.find("transaction_id") == std::string::npos);
+                CHECK(event.response.status == 200U);
+                CHECK(event.response.body.find("kept-message-71c2") != std::string::npos);
+                CHECK(event.response.body.find("transaction_id") == std::string::npos);
             }
         }
     }

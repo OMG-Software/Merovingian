@@ -2406,6 +2406,76 @@ SCENARIO("delete_key_backup_version removes the version from the store", "[datab
     }
 }
 
+SCENARIO("A user's key backup bytes follow every change of the sessions", "[database][key-backup][adr-0931]")
+{
+    GIVEN("alice with sessions in two versions, and bob with one")
+    {
+        namespace db = merovingian::database;
+        auto store = db::PersistentStore{};
+        auto const alice = std::string{"@alice:example.org"};
+        REQUIRE(db::store_key_backup_version(store, {alice, "1", "{}"}));
+        REQUIRE(db::store_key_backup_version(store, {alice, "2", "{}"}));
+        REQUIRE(db::store_key_backup_version(store, {"@bob:example.org", "1", "{}"}));
+        // Each row counts a room ID of 3 bytes, a session ID of 2 and its JSON.
+        REQUIRE(db::store_key_backup_session(store, {alice, "1", "!a1", "s1", std::string(95U, 'x')}));
+        REQUIRE(db::store_key_backup_session(store, {alice, "1", "!a1", "s2", std::string(195U, 'x')}));
+        REQUIRE(db::store_key_backup_session(store, {alice, "1", "!a2", "s1", std::string(395U, 'x')}));
+        REQUIRE(db::store_key_backup_session(store, {alice, "2", "!a1", "s1", std::string(795U, 'x')}));
+        REQUIRE(db::store_key_backup_session(store, {"@bob:example.org", "1", "!a1", "s1", std::string(9U, 'x')}));
+
+        WHEN("sessions are replaced and deleted one by one, by room, by version and with the version")
+        {
+            auto seen = std::vector<std::uint64_t>{db::user_key_backup_bytes(store, alice)};
+            auto const look = [&](bool changed) {
+                REQUIRE(changed);
+                seen.push_back(db::user_key_backup_bytes(store, alice));
+            };
+            look(db::store_key_backup_session(store, {alice, "1", "!a1", "s1", std::string(85U, 'x')}));
+            look(db::delete_key_backup_session(store, alice, "1", "!a1", "s1"));
+            look(db::delete_key_backup_room_sessions(store, alice, "1", "!a1"));
+            look(db::delete_key_backup_version(store, alice, "2"));
+            look(db::delete_all_key_backup_sessions(store, alice, "1"));
+
+            THEN("the total is right each time, and nobody else's rows count")
+            {
+                REQUIRE(seen == std::vector<std::uint64_t>{1500U, 1490U, 1400U, 1200U, 400U, 0U});
+                REQUIRE(db::user_key_backup_bytes(store, "@bob:example.org") == 14U);
+                REQUIRE(db::user_key_backup_bytes(store, "@carol:example.org") == 0U);
+            }
+        }
+    }
+}
+
+// ADR-0931: the limit bounds the answer, in which a control character of an ID is six bytes.
+SCENARIO("A user's rows count the bytes that an answer has to write",
+         "[database][key-backup][account-data][security][adr-0931]")
+{
+    GIVEN("a session and an account data row whose IDs and type are control characters and quotation marks")
+    {
+        namespace db = merovingian::database;
+        auto store = db::PersistentStore{};
+        auto const alice = std::string{"@alice:example.org"};
+        auto const control = std::string(10U, '\x01');
+        auto const quotes = std::string(10U, '"');
+        REQUIRE(db::store_key_backup_version(store, {alice, "1", "{}"}));
+        REQUIRE(db::store_key_backup_session(store, {alice, "1", quotes, control, R"({"k":1})"}));
+
+        WHEN("they are counted, and the session is deleted")
+        {
+            auto const session = db::user_key_backup_bytes(store, alice);
+            auto const row = db::account_data_row_bytes({alice, quotes, control, R"({"k":1})"});
+            REQUIRE(db::delete_key_backup_session(store, alice, "1", quotes, control));
+
+            THEN("a control character is six bytes and a quotation mark two, and the deletion takes them all back")
+            {
+                REQUIRE(session == 60U + 20U + 7U);
+                REQUIRE(row == 60U + 20U + 7U);
+                REQUIRE(db::user_key_backup_bytes(store, alice) == 0U);
+            }
+        }
+    }
+}
+
 SCENARIO("Key backup session helpers upsert one row per tuple and support scoped cleanup",
          "[database][persistence][key-backup][sessions]")
 {
@@ -4615,7 +4685,7 @@ SCENARIO("Global account data is stored within a per-user cap of distinct types"
         WHEN("alice stores a third global type")
         {
             auto const outcome = merovingian::database::store_global_account_data_within_cap(
-                store, {"@alice:example.org", "", "m.c", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "", "m.c", R"({})", 0U}, 2U, 1048576U);
 
             THEN("it is refused as over the cap, and nothing is stored or allocated")
             {
@@ -4628,7 +4698,7 @@ SCENARIO("Global account data is stored within a per-user cap of distinct types"
         WHEN("alice updates a global type she already holds")
         {
             auto const outcome = merovingian::database::store_global_account_data_within_cap(
-                store, {"@alice:example.org", "", "m.b", R"({"updated":true})", 0U}, 2U);
+                store, {"@alice:example.org", "", "m.b", R"({"updated":true})", 0U}, 2U, 1048576U);
 
             THEN("it is stored in place, without adding a row")
             {
@@ -4648,7 +4718,7 @@ SCENARIO("Global account data is stored within a per-user cap of distinct types"
         WHEN("bob stores a second global type")
         {
             auto const outcome = merovingian::database::store_global_account_data_within_cap(
-                store, {"@bob:example.org", "", "m.b", R"({})", 0U}, 2U);
+                store, {"@bob:example.org", "", "m.b", R"({})", 0U}, 2U, 1048576U);
 
             THEN("alice's rows do not count against him, so it is stored")
             {
@@ -4660,9 +4730,9 @@ SCENARIO("Global account data is stored within a per-user cap of distinct types"
         WHEN("the row is not a global one, or is malformed")
         {
             auto const room_row = merovingian::database::store_global_account_data_within_cap(
-                store, {"@alice:example.org", "!room:example.org", "m.tag", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "!room:example.org", "m.tag", R"({})", 0U}, 2U, 1048576U);
             auto const no_type = merovingian::database::store_global_account_data_within_cap(
-                store, {"@alice:example.org", "", "", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "", "", R"({})", 0U}, 2U, 1048576U);
 
             THEN("it fails without being stored")
             {
@@ -4697,7 +4767,7 @@ SCENARIO("Room account data is stored within a per-room cap of distinct types",
         WHEN("alice stores a third type in the full room")
         {
             auto const outcome = merovingian::database::store_room_account_data_within_cap(
-                store, {"@alice:example.org", "!a:example.org", "m.c", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "!a:example.org", "m.c", R"({})", 0U}, 2U, 1048576U);
 
             THEN("it is refused as over the cap, and nothing is stored or allocated")
             {
@@ -4710,7 +4780,7 @@ SCENARIO("Room account data is stored within a per-room cap of distinct types",
         WHEN("alice updates a type she already holds in the full room")
         {
             auto const outcome = merovingian::database::store_room_account_data_within_cap(
-                store, {"@alice:example.org", "!a:example.org", "m.b", R"({"updated":true})", 0U}, 2U);
+                store, {"@alice:example.org", "!a:example.org", "m.b", R"({"updated":true})", 0U}, 2U, 1048576U);
 
             THEN("it is stored in place, without adding a row")
             {
@@ -4728,7 +4798,7 @@ SCENARIO("Room account data is stored within a per-room cap of distinct types",
         WHEN("alice stores a second type in the other room")
         {
             auto const outcome = merovingian::database::store_room_account_data_within_cap(
-                store, {"@alice:example.org", "!b:example.org", "m.b", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "!b:example.org", "m.b", R"({})", 0U}, 2U, 1048576U);
 
             THEN("the full room and the global row do not count against it, so it is stored")
             {
@@ -4740,9 +4810,9 @@ SCENARIO("Room account data is stored within a per-room cap of distinct types",
         WHEN("the row is a global one, or is malformed")
         {
             auto const global_row = merovingian::database::store_room_account_data_within_cap(
-                store, {"@alice:example.org", "", "m.d", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "", "m.d", R"({})", 0U}, 2U, 1048576U);
             auto const no_type = merovingian::database::store_room_account_data_within_cap(
-                store, {"@alice:example.org", "!b:example.org", "", R"({})", 0U}, 2U);
+                store, {"@alice:example.org", "!b:example.org", "", R"({})", 0U}, 2U, 1048576U);
 
             THEN("it fails without being stored")
             {

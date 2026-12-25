@@ -37,6 +37,9 @@ struct ClientOutboundProxyPolicy final
     // server.http.client_outbound_max_per_client, never above global_cap
     // (ADR-0751).
     std::uint32_t per_client_cap{default_client_outbound_max_per_client};
+    // Remote leaves and invite rejections in flight that found no slot under the two caps above (ADR-0927). An eighth
+    // of the main pool: with global_cap and policy_server_global_cap that is seven eighths.
+    std::uint32_t leave_reserve_global_cap{default_main_request_pool_threads / 8U};
     // Total wall-clock budget for a directory lookup (publicRooms, alias):
     // server discovery plus the request.
     std::uint32_t directory_deadline_seconds{10U};

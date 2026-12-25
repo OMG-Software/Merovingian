@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/federation/KeyResolutionAskers.hpp"
+
 #include <chrono>
 #include <cstdint>
+#include <map>
 #include <string>
 
 namespace merovingian::federation
@@ -15,6 +18,12 @@ struct KeyResolutionBucket final
     std::string source{};
     std::uint32_t resolutions_seen{0U};
     std::chrono::steady_clock::time_point window_start{};
+    // Of the resolutions seen in this window, those made for recoveries, by the domain that delivers the history. No
+    // more entries than resolutions, because each has at least one.
+    std::map<std::string, std::uint32_t> by_deliverer{};
+    // The domains that asked in this window and in the one directly before it.
+    KeyResolutionAskers askers{};
+    KeyResolutionAskers askers_before{};
 };
 
 } // namespace merovingian::federation

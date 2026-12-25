@@ -103,3 +103,7 @@ Chosen option: "retain the PDU durably, bounded, and retry it".
 * Relies on [ADR-0071](0071-main-re-verifies-pdus-relayed-by-the-federation-worker.md) (relayed PDUs are re-verified before
   ingestion) and [ADR-0082](0082-no-thread-may-start-before-process-hardening-seccomp-is-installed-with-tsync.md)
   (the retry thread starts after hardening)
+* Refined by [ADR-0949](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md) (a PDU is
+  also retained when no recovery may start) and
+  [ADR-0896](0896-retained-pdus-are-retried-in-turns-of-the-domains-that-sent-them.md) (how the limits are shared, and the
+  order of the retries), 2026-12-22

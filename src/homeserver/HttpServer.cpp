@@ -43,6 +43,7 @@
 #include "merovingian/http/RequestHead.hpp"
 #include "merovingian/http/RequestLimits.hpp"
 #include "merovingian/http/ResponseHead.hpp"
+#include "merovingian/http/ResponseWrite.hpp"
 #include "merovingian/net/ConnectionParker.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/Observability.hpp"
@@ -701,7 +702,7 @@ namespace
         return refused_response(std::get<core::Error>(formatted).message());
     }
 
-    // The head alone, for a body of `body_length` bytes that is not in memory (ADR-0574).
+    // The head alone, for a body of `body_length` bytes that is written after it.
     [[nodiscard]] auto format_head_for_wire(std::uint16_t status, std::uint64_t body_length,
                                             std::vector<std::pair<std::string, std::string>> const& headers,
                                             http::ConnectionPreference connection,
@@ -716,19 +717,32 @@ namespace
         return refused_response(std::get<core::Error>(formatted).message());
     }
 
-    auto send_all(ConnectionStream& stream, std::string_view data) noexcept -> bool
+    // Writes all of `data`, or false: the peer is gone, or did not take it before `deadline`.
+    auto send_all(ConnectionStream& stream, std::string_view data, std::chrono::steady_clock::time_point deadline)
+        -> bool
     {
-        auto remaining = data;
-        while (!remaining.empty())
-        {
-            auto const sent = stream.write(remaining);
-            if (sent <= 0)
-            {
-                return false;
-            }
-            remaining.remove_prefix(static_cast<std::size_t>(sent));
-        }
-        return true;
+        return http::write_in_pieces(
+            data,
+            [&stream](std::string_view piece) {
+                return stream.write(piece);
+            },
+            [deadline] {
+                return std::chrono::steady_clock::now() >= deadline;
+            });
+    }
+
+    [[nodiscard]] auto write_deadline(std::uint64_t body_bytes, HttpServeTuning const& tuning)
+        -> std::chrono::steady_clock::time_point
+    {
+        return std::chrono::steady_clock::now() +
+               http::response_write_allowance(body_bytes, tuning.response_write_grace,
+                                              tuning.response_min_bytes_per_second);
+    }
+
+    // The same within the time the size of `data` allows (http::response_write_allowance).
+    auto send_all(ConnectionStream& stream, std::string_view data) -> bool
+    {
+        return send_all(stream, data, std::chrono::steady_clock::now() + http::response_write_allowance(data.size()));
     }
 
     // The size the "response_bytes" log field reports: a streamed body is not in `body`.
@@ -737,21 +751,32 @@ namespace
         return response.body_stream.has_value() ? response.body_stream->size_bytes : response.body.size();
     }
 
-    // Writes one response. A body held in memory goes out with its head in one buffer. A streamed body (ADR-0574)
+    // Writes one response. A body held in memory goes out from where it is, and a small one in one write with its head:
+    // a copy of a large one would be held for as long as the peer reads (ADR-0937). A streamed body (ADR-0574)
     // goes out as the head, then chunks read from the database one at a time with no runtime lock held: each read
     // is on a connection closed before the chunk is written, so a client that stops reading holds no database
-    // connection. The stream's write timeouts apply to each chunk. The status line is already sent when a read
+    // connection. The write deadline and timeouts apply to each chunk. The status line is already sent when a read
     // fails, so the only answer left is to report false and let the caller close the connection.
     [[nodiscard]] auto write_response(ConnectionStream& stream, LocalHttpResponse const& response,
-                                      http::ConnectionPreference connection, std::uint32_t keep_alive_timeout_seconds)
-        -> bool
+                                      http::ConnectionPreference connection, std::uint32_t keep_alive_timeout_seconds,
+                                      HttpServeTuning const& tuning) -> bool
     {
         if (!response.body_stream.has_value())
         {
-            auto const formatted = format_for_wire(response.status, response.body, response.headers, connection,
-                                                   keep_alive_timeout_seconds);
+            auto const deadline = write_deadline(response.body.size(), tuning);
+            auto head = format_head_for_wire(response.status, response.body.size(), response.headers, connection,
+                                             keep_alive_timeout_seconds);
             // A refused head was answered with a 500 that says Connection: close, so the connection is not kept.
-            return send_all(stream, formatted.text) && !formatted.refused;
+            if (head.refused)
+            {
+                std::ignore = send_all(stream, head.text, deadline);
+                return false;
+            }
+            if (response.body.size() <= http::response_write_piece_bytes)
+            {
+                return send_all(stream, head.text + response.body, deadline);
+            }
+            return send_all(stream, head.text, deadline) && send_all(stream, response.body, deadline);
         }
         auto const& source = *response.body_stream;
         auto const head = format_head_for_wire(response.status, source.size_bytes, response.headers, connection,
@@ -766,8 +791,8 @@ namespace
             [&source](std::uint64_t offset, std::size_t length) {
                 return database::read_media_blob_chunk(source.blob, source.size_bytes, offset, length);
             },
-            [&stream](std::string_view chunk) {
-                return send_all(stream, chunk);
+            [&stream, &tuning](std::string_view chunk) {
+                return send_all(stream, chunk, write_deadline(chunk.size(), tuning));
             });
         if (result == StreamedBodyResult::read_failed)
         {
@@ -1439,8 +1464,9 @@ namespace
         auto const decision = decide_connection(handoff.ctx, connection, handoff.version, handoff.connection_header);
         auto stream = make_connection_stream(connection);
         auto const written =
-            stream != nullptr && write_response(*stream, final_result.response, decision,
-                                                keep_alive_policy_for(handoff.ctx).idle_timeout_seconds);
+            stream != nullptr &&
+            write_response(*stream, final_result.response, decision,
+                           keep_alive_policy_for(handoff.ctx).idle_timeout_seconds, handoff.ctx.tuning);
         stream.reset();
         if (written && decision == http::ConnectionPreference::keep_alive && handoff.ctx.dispatcher != nullptr)
         {
@@ -1586,7 +1612,8 @@ namespace
         auto stream = make_connection_stream(connection);
         auto const written =
             stream != nullptr &&
-            write_response(*stream, result.response, decision, keep_alive_policy_for(handoff.ctx).idle_timeout_seconds);
+            write_response(*stream, result.response, decision, keep_alive_policy_for(handoff.ctx).idle_timeout_seconds,
+                           handoff.ctx.tuning);
         stream.reset();
         if (written && decision == http::ConnectionPreference::keep_alive && handoff.ctx.dispatcher != nullptr)
         {
@@ -1918,7 +1945,8 @@ namespace detail
                            {"response_bytes", std::to_string(response_body_bytes(result.response)),       false}
         });
         auto const decision = decide_connection(ctx, connection, parse.request.version, connection_header);
-        if (!write_response(*stream, result.response, decision, keep_alive_policy_for(ctx).idle_timeout_seconds))
+        if (!write_response(*stream, result.response, decision, keep_alive_policy_for(ctx).idle_timeout_seconds,
+                            ctx.tuning))
         {
             return RoundOutcome::close_connection;
         }

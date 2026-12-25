@@ -9,6 +9,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/database/OneTimeKeyClaim.hpp"
 #include "merovingian/federation/DeviceDisplayNames.hpp"
 #include "merovingian/federation/RemoteKeyClaimKeys.hpp"
 #include "merovingian/federation/RemoteKeyQueryKeys.hpp"
@@ -332,12 +333,17 @@ namespace
 
 } // namespace
 
+auto key_request_exceeds_entry_cap(canonicaljson::Object const& entries) -> bool
+{
+    return key_request_entry_count(entries) > max_key_request_entries;
+}
+
 auto key_request_exceeds_entry_cap(std::string_view request_body, std::string_view section) -> bool
 {
     auto const request = parsed_value(request_body);
     auto const* root = request.has_value() ? std::get_if<canonicaljson::Object>(&request->storage()) : nullptr;
     auto const* entries = root == nullptr ? nullptr : as_object(member_value(*root, section));
-    return entries != nullptr && key_request_entry_count(*entries) > max_key_request_entries;
+    return entries != nullptr && key_request_exceeds_entry_cap(*entries);
 }
 
 auto build_device_keys_query_response(database::PersistentStore const& store, std::string_view request_body,
@@ -368,7 +374,7 @@ auto build_device_keys_query_response(database::PersistentStore const& store, st
         return {};
     }
 
-    if (key_request_entry_count(*requested) > max_key_request_entries)
+    if (key_request_exceeds_entry_cap(*requested))
     {
         log_diagnostic("key_query.rejected", {
                                                  {"reason", "request names too many entries", false}
@@ -740,7 +746,7 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
         return {};
     }
 
-    if (key_request_entry_count(*requested) > max_key_request_entries)
+    if (key_request_exceeds_entry_cap(*requested))
     {
         log_diagnostic("otk_claim.rejected", {
                                                  {"reason", "request names too many entries", false}
@@ -748,7 +754,10 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
         return {};
     }
 
-    auto one_time_keys = canonicaljson::Object{};
+    // The whole request is judged before a key is claimed: a claim consumes the key, so a malformed entry found later
+    // would answer nothing for keys already spent. Only this server's own users are claimed from; another server's user
+    // costs no lookup.
+    auto claims = std::vector<database::OneTimeKeyClaim>{};
     for (auto const& user_member : *requested)
     {
         auto const* devices = std::get_if<canonicaljson::Object>(&user_member.value->storage());
@@ -760,13 +769,10 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
             });
             return {};
         }
-        // A key is claimed from this server's own users only; another server's user costs no lookup.
         if (!user_is_on_server(user_member.key, local_server_name))
         {
             continue;
         }
-
-        auto user_object = canonicaljson::Object{};
         for (auto const& device_member : *devices)
         {
             auto const* algorithm = std::get_if<std::string>(&device_member.value->storage());
@@ -780,43 +786,58 @@ auto build_one_time_keys_claim_response(database::PersistentStore& store, std::s
                 });
                 return {};
             }
+            claims.push_back({user_member.key, device_member.key, *algorithm});
+        }
+    }
 
-            // A claimed one-time key is consumed: it is deleted here and never handed out again.
-            auto const claimed = database::claim_one_time_key(store, user_member.key, device_member.key, *algorithm);
-            if (claimed.has_value())
+    // A claimed one-time key is consumed: it is deleted here and never handed out again. One transaction for the
+    // request, not one for each key (ADR-0901).
+    auto const claimed_keys = database::claim_one_time_keys(store, claims);
+    if (!claimed_keys.has_value())
+    {
+        // The one-time keys are all still there. The fallback keys are for a device that has none left.
+        log_diagnostic("otk_claim.rejected", {
+                                                 {"reason", "the claim could not be stored", false}
+        });
+        return {};
+    }
+
+    // The claims stand in the order of the request, so one user's devices are neighbours. JSON member names are unique.
+    auto one_time_keys = canonicaljson::Object{};
+    for (auto position = std::size_t{0U}; position < claims.size();)
+    {
+        auto const& user_id = claims[position].user_id;
+        auto user_object = canonicaljson::Object{};
+        for (; position < claims.size() && claims[position].user_id == user_id; ++position)
+        {
+            auto const& claim = claims[position];
+            auto key_id = std::string{};
+            auto value = std::optional<canonicaljson::Value>{};
+            if (auto const& claimed = (*claimed_keys)[position]; claimed.has_value())
             {
-                auto value = parsed_value(claimed->json);
-                if (!value.has_value())
-                {
-                    continue;
-                }
-                auto key_object = canonicaljson::Object{};
-                key_object.push_back(canonicaljson::make_member(claimed->key_id, std::move(*value)));
-                user_object.push_back(
-                    canonicaljson::make_member(device_member.key, canonicaljson::Value{std::move(key_object)}));
-                continue;
+                key_id = claimed->key_id;
+                value = parsed_value(claimed->json);
             }
-
             // With no one-time key left, the fallback key answers. It stays stored and can be returned again.
-            auto const fallback = database::find_fallback_key(store, user_member.key, device_member.key, *algorithm);
-            if (!fallback.has_value())
+            else if (auto const fallback =
+                         database::find_fallback_key(store, claim.user_id, claim.device_id, claim.algorithm);
+                     fallback.has_value())
             {
-                continue;
+                key_id = fallback->key_id;
+                value = parsed_value(fallback->json);
             }
-            auto value = parsed_value(fallback->json);
             if (!value.has_value())
             {
                 continue;
             }
             auto key_object = canonicaljson::Object{};
-            key_object.push_back(canonicaljson::make_member(fallback->key_id, std::move(*value)));
+            key_object.push_back(canonicaljson::make_member(std::move(key_id), std::move(*value)));
             user_object.push_back(
-                canonicaljson::make_member(device_member.key, canonicaljson::Value{std::move(key_object)}));
+                canonicaljson::make_member(claim.device_id, canonicaljson::Value{std::move(key_object)}));
         }
         if (!user_object.empty())
         {
-            one_time_keys.push_back(
-                canonicaljson::make_member(user_member.key, canonicaljson::Value{std::move(user_object)}));
+            one_time_keys.push_back(canonicaljson::make_member(user_id, canonicaljson::Value{std::move(user_object)}));
         }
     }
     // Counted before the object is moved into the response, for the log line.

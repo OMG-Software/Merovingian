@@ -17,12 +17,25 @@
 namespace merovingian::homeserver
 {
 
-// The most rooms one GET /hierarchy request looks at, whatever the size of the space and the page
-// asked for (ADR-0345). A room beyond it is not listed and the answer carries no `next_batch` for it.
+// The most rooms a GET /hierarchy walk looks at over all its pages, whatever the size of the space (ADR-0345). A room
+// beyond it is not listed and the answer carries no `next_batch` for it.
 inline constexpr std::size_t max_hierarchy_walk_visits = 4096U;
+
+// The bytes of stored events and remote answers that one hierarchy or room summary request parses, with `runtime.mutex`
+// held (ADR-0902). 1 MiB is some 300 ordinary rooms or 2,000 ordinary links, and takes about 50 ms to parse at worst.
+// One read of a request may cost more than is left, so that every page gets past the place it starts at.
+inline constexpr std::size_t max_hierarchy_state_bytes = 1024U * 1024U;
+
+// The most links read for the `children_state` of one room chunk (ADR-0902); the next page lists the space again with
+// the links after them.
+inline constexpr std::size_t max_hierarchy_links_per_chunk = 1024U;
 
 // Client-Server API: GET /_matrix/client/v1/rooms/{roomId}/hierarchy
 // Spec: Matrix v1.19 Client-Server API §Spaces / Discovering rooms within spaces
+// A page ends at its `limit` or when `max_hierarchy_state_bytes` are used up, which may leave it short or empty; its
+// `next_batch` then names the place it stopped at; so it does when the page may ask other servers for no more rooms. A
+// space with more links than a whole page can carry is listed on several pages, each with the next part of its
+// `children_state` (ADR-0902).
 [[nodiscard]] auto handle_client_space_hierarchy(HomeserverRuntime& runtime, std::string_view user_id,
                                                  SpaceHierarchyRequest const& request) -> SpaceHierarchyResult;
 
@@ -48,6 +61,16 @@ inline constexpr std::size_t max_hierarchy_walk_visits = 4096U;
                                               std::string const& client_key) -> SpaceHierarchyResult;
 
 // Server-Server API: GET /_matrix/federation/v1/hierarchy/{roomId}
+// Status 200 with the canonical-JSON response body, or 404 with an empty body when the room is unknown or `origin`
+// could not peek or join it. The endpoint has no pages, so one answer draws on one `max_hierarchy_state_bytes`
+// (ADR-0902): the room's links first, the smallest first, then its children. A child the budget does not reach is in
+// neither `children` nor `inaccessible_children`, and a child space whose links were not all read has no
+// `children_state`; the requesting server asks for those rooms themselves.
+[[nodiscard]] auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::string_view room_id,
+                                                     bool suggested_only, std::string_view origin)
+    -> SpaceHierarchyResult;
+
+// The body of answer_federation_space_hierarchy.
 // Returns the canonical-JSON response body for the requesting server `origin`,
 // or an empty string when the room is unknown or `origin` could not peek or
 // join it. A restricted room counts as joinable by `origin` only while a user

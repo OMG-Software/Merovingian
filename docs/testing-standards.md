@@ -158,6 +158,9 @@ scenario carries `[postgresql]` and skips without `MEROVINGIAN_TEST_POSTGRESQL_U
 
 ### Scenarios that need a quiet store
 
+The database behind `MEROVINGIAN_TEST_POSTGRESQL_URI` must have the encoding `UTF8`, so make its cluster with
+`initdb --encoding=UTF8`: the server refuses to open any other (ADR-0900).
+
 The live PostgreSQL scenarios share one database (`MEROVINGIAN_TEST_POSTGRESQL_URI`),
 and a runtime started on it replays the durable queues earlier scenarios left there
 (the dispatch worker's `federation_transactions`, the retry job's `deferred_pdus`). Those

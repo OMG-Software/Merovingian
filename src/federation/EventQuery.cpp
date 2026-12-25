@@ -6,8 +6,12 @@
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializedArrayWriter.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
+#include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStickyEvent.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/Limits.hpp"
@@ -26,6 +30,7 @@
 #include <cstdint>
 #include <deque>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -195,6 +200,76 @@ namespace
     [[nodiscard]] auto not_found_result() -> RoomReadResult
     {
         return {RoomReadStatus::not_found, {}};
+    }
+
+    // Room for the object around the arrays of a `/state` or `/event_auth` answer: braces, keys and brackets.
+    constexpr auto state_answer_frame_bytes = std::size_t{64U};
+
+    using StoredEvents = std::vector<database::PersistentEvent const*>;
+
+    // The stored JSON of `events` in bytes.
+    [[nodiscard]] auto stored_bytes(StoredEvents const& events) -> std::size_t
+    {
+        return std::accumulate(events.begin(), events.end(), std::size_t{0U},
+                               [](std::size_t sum, database::PersistentEvent const* event) {
+                                   return sum + event->json.size();
+                               });
+    }
+
+    // Refuses an answer whose events are over `max_state_answer_event_bytes`, before any of them is parsed.
+    [[nodiscard]] auto state_answer_too_large(std::string_view log_event, std::string_view room_id,
+                                              std::string_view event_id, std::size_t bytes) -> bool
+    {
+        if (bytes <= max_state_answer_event_bytes)
+        {
+            return false;
+        }
+        log_diagnostic(log_event,
+                       {
+                           {"room_id",     std::string{room_id},                         false},
+                           {"event_id",    std::string{event_id},                        false},
+                           {"bytes",       std::to_string(bytes),                        false},
+                           {"bound_bytes", std::to_string(max_state_answer_event_bytes), false}
+        },
+                       observability::LogEventSeverity::warning);
+        return true;
+    }
+
+    // Leave to make an answer from `bytes` of stored JSON: its events as text, and the body. Other servers ask for it,
+    // so it counts in the budget of what they send (ADR-0910) and never in the one for this server's own users
+    // (ADR-0932).
+    [[nodiscard]] auto acquire_state_answer_memory(std::string_view log_event, std::string_view room_id,
+                                                   std::size_t bytes) -> std::optional<core::ParseMemoryPermit>
+    {
+        auto memory = core::ParseMemoryGate::process_wide().try_acquire(std::uint64_t{bytes} * 2U);
+        if (!memory.has_value())
+        {
+            log_diagnostic(log_event,
+                           {
+                               {"room_id", std::string{room_id},  false},
+                               {"bytes",   std::to_string(bytes), false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        return memory;
+    }
+
+    // Adds one stored event whole. False when it does not parse. Its tree is gone on return: the trees of a whole
+    // state cost 23 to 64 times its text (ADR-0935).
+    [[nodiscard]] auto append_stored_event(canonicaljson::SerializedArrayWriter& events,
+                                           database::PersistentEvent const& event) -> bool
+    {
+        auto const value = parsed_value(event.json);
+        return value.has_value() && events.append(*value);
+    }
+
+    // The answer `response`, whose events are already text. `bytes` is about its size.
+    [[nodiscard]] auto state_answer(canonicaljson::Object response, std::size_t bytes) -> RoomReadResult
+    {
+        auto body = canonicaljson::serialize_response(canonicaljson::Value{std::move(response)}, bytes);
+        return body.error == canonicaljson::CanonicalJsonError::none
+                   ? RoomReadResult{RoomReadStatus::ok, std::move(body.output)}
+                   : not_found_result();
     }
 
     [[nodiscard]] auto malformed_result() -> RoomReadResult
@@ -434,18 +509,69 @@ namespace
         return state_entries_event_ids(store, room_id, *entries);
     }
 
-    // The room's current recorded state event IDs -- the fallback
-    // `resolve_state_event_ids_at` (client-server context) uses when no event to
+    // What the tree of an event takes for each byte of its text, at worst (ADR-0935).
+    constexpr auto tree_bytes_per_text_byte = std::uint64_t{64U};
+    // How many trees of each event a resolution holds at its peak besides one for each state that has it: the parsed
+    // one, and those in the unconflicted and in the resolved state. Measured: 5 for two states of 11 MB (ADR-0936).
+    constexpr auto trees_besides_states = std::uint64_t{3U};
+
+    // Leave to resolve the states after `prev_event_ids`. That parses every event they hold and every event of their
+    // auth chains, up to the walk's limit, and keeps the trees until it is done. Given back before the memory for the
+    // answer is asked for, so nobody holds the one while asking for the other.
+    [[nodiscard]] auto acquire_resolution_memory(database::PersistentStore const& store, std::string_view room_id,
+                                                 std::vector<std::string> const& prev_event_ids)
+        -> std::optional<core::ParseMemoryPermit>
+    {
+        auto groups = std::unordered_set<std::string>{};
+        auto held = std::unordered_set<std::string>{};
+        for (auto const& prev_event_id : prev_event_ids)
+        {
+            auto const group = database::find_event_state_group(store, prev_event_id);
+            if (!group.has_value() || !groups.insert(*group).second)
+            {
+                continue;
+            }
+            auto const state = database::read_state_group_full_state(store, *group);
+            for (auto const& entry : state.value_or(std::vector<database::PersistentStateGroupStateEntry>{}))
+            {
+                held.insert(entry.event_id);
+            }
+        }
+        auto bytes = std::uint64_t{0U};
+        for (auto const& id :
+             collect_auth_chain(store, {held.begin(), held.end()}, held.size() + max_state_read_auth_walk_events))
+        {
+            if (auto const* const event = find_event(store, id); event != nullptr)
+            {
+                bytes += event->json.size();
+            }
+        }
+        auto memory = core::ParseMemoryGate::process_wide().try_acquire(bytes * tree_bytes_per_text_byte *
+                                                                        (groups.size() + trees_besides_states));
+        if (!memory.has_value())
+        {
+            log_diagnostic("state_at_event.busy",
+                           {
+                               {"room_id", std::string{room_id},  false},
+                               {"bytes",   std::to_string(bytes), false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        return memory;
+    }
+
+    // The room's current recorded state -- the fallback
+    // `resolve_state_entries_at` (client-server context) uses when no event to
     // reconstruct against is given. The federation /state and /state_ids
     // responses never fall back to it.
-    [[nodiscard]] auto current_state_event_ids(database::PersistentStore const& store, std::string_view room_id)
-        -> std::vector<std::string>
+    [[nodiscard]] auto current_state_entries(database::PersistentStore const& store, std::string_view room_id)
+        -> std::vector<database::PersistentStateGroupStateEntry>
     {
-        auto ids = std::vector<std::string>{};
-        database::for_each_room_state_row(store, room_id, [&ids](database::PersistentStateEvent const& state_event) {
-            ids.push_back(state_event.event_id);
+        auto entries = std::vector<database::PersistentStateGroupStateEntry>{};
+        database::for_each_room_state_row(store, room_id, [&entries](database::PersistentStateEvent const& row) {
+            entries.push_back({{}, row.event_type, row.state_key, row.event_id});
         });
-        return ids;
+        return entries;
     }
 
     enum class ServerVisibility : unsigned char
@@ -811,9 +937,20 @@ auto state_before_event(database::PersistentStore const& store, std::string_view
                   : group_state_event_ids(store, room_id, *prev_group));
         return result;
     }
+    if (auto const recorded = homeserver::recorded_state_before(store, *at); recorded.has_value())
+    {
+        adopt(state_entries_event_ids(store, room_id, *recorded));
+        return result;
+    }
     auto const* policy = homeserver::stored_room_version_policy(store, room_id);
     if (policy == nullptr)
     {
+        return result;
+    }
+    auto const memory = acquire_resolution_memory(store, room_id, prev_event_ids);
+    if (!memory.has_value())
+    {
+        result.busy = true;
         return result;
     }
     result.resolved = true;
@@ -913,30 +1050,29 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
     auto const state = state_before_event(store, room_id, at_event_id);
     if (!state.known)
     {
-        return not_found_result();
+        return state.busy ? RoomReadResult{RoomReadStatus::busy, {}} : not_found_result();
     }
     // Deliberately NOT filtered by server-level history visibility (unlike /event, /backfill and
     // /get_missing_events): state events are part of the room's authorisation, and a joining or
     // catching-up server computes state and authorises events from them, so they are sent whole.
     // The origin_may_read_room gate above still applies. Filtering state would need an ADR.
-    auto pdus = canonicaljson::Array{};
+    auto state_events = StoredEvents{};
+    state_events.reserve(state.event_ids.size());
     // Seed IDs for the auth chain: every auth event named by a returned state
     // event. The transitive closure is computed once after the state is gathered.
     auto auth_seed_ids = std::vector<std::string>{};
     for (auto const& state_event_id : state.event_ids)
     {
-        // state_before_event checked that the event is held, in this room and has a body. One whose
-        // JSON does not parse makes the state unknown: a state with a hole in it is not served.
+        // state_before_event checked that the event is held, in this room and has a body.
         auto const* event = find_event(store, state_event_id);
-        auto value = event == nullptr ? std::nullopt : parsed_value(event->json);
-        if (!value.has_value())
+        if (event == nullptr)
         {
             return not_found_result();
         }
         auth_seed_ids.insert(auth_seed_ids.end(), event->auth_event_ids.begin(), event->auth_event_ids.end());
-        pdus.push_back(std::move(*value));
+        state_events.push_back(event);
     }
-    if (pdus.empty())
+    if (state_events.empty())
     {
         log_diagnostic("state_query.not_found", {
                                                     {"room_id", std::string{room_id}, false}
@@ -946,7 +1082,6 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
     // auth_chain carries the full event bodies for the transitive auth closure
     // so a receiving server can authorize the returned state. Spec: SS API
     // GET /_matrix/federation/v1/state/{roomId}.
-    auto auth_chain = canonicaljson::Array{};
     auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events);
     append_implied_create_event(store, room_id, auth_ids);
     if (auth_ids.size() > max_state_auth_chain_events)
@@ -954,32 +1089,54 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
         log_state_auth_chain_too_large("state_query.too_large", room_id, at_event_id);
         return RoomReadResult{RoomReadStatus::too_large, {}};
     }
+    auto auth_events = StoredEvents{};
+    auth_events.reserve(auth_ids.size());
     for (auto const& auth_id : auth_ids)
     {
-        auto const* event = find_event(store, auth_id);
-        if (event == nullptr || event->json.empty())
+        if (auto const* event = find_event(store, auth_id); event != nullptr && !event->json.empty())
         {
-            continue;
+            auth_events.push_back(event);
         }
-        auto value = parsed_value(event->json);
-        if (!value.has_value())
+    }
+    auto const state_bytes = stored_bytes(state_events);
+    auto const auth_bytes = stored_bytes(auth_events);
+    if (state_answer_too_large("state_query.too_large", room_id, at_event_id, state_bytes + auth_bytes))
+    {
+        return RoomReadResult{RoomReadStatus::too_large, {}};
+    }
+    auto const memory = acquire_state_answer_memory("state_query.busy", room_id, state_bytes + auth_bytes);
+    if (!memory.has_value())
+    {
+        return RoomReadResult{RoomReadStatus::busy, {}};
+    }
+    // One comma or bracket for each event, and one for the end.
+    auto pdus = canonicaljson::SerializedArrayWriter{state_bytes + state_events.size() + 1U};
+    for (auto const* event : state_events)
+    {
+        // An event that does not parse makes the state unknown: a state with a hole in it is not served.
+        if (!append_stored_event(pdus, *event))
         {
-            continue;
+            return not_found_result();
         }
-        auth_chain.push_back(std::move(*value));
+    }
+    auto auth_chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
+    for (auto const* event : auth_events)
+    {
+        // One that does not parse is left out, as one this server does not hold.
+        std::ignore = append_stored_event(auth_chain, *event);
     }
     auto const pdu_count = pdus.size();
     auto const auth_chain_count = auth_chain.size();
     auto response = canonicaljson::Object{};
-    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{std::move(auth_chain)}));
-    response.push_back(canonicaljson::make_member("pdus", canonicaljson::Value{std::move(pdus)}));
+    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{auth_chain.finish()}));
+    response.push_back(canonicaljson::make_member("pdus", canonicaljson::Value{pdus.finish()}));
     log_diagnostic("state_query.accepted", {
                                                {"room_id",    std::string{room_id},             false},
                                                {"pdus",       std::to_string(pdu_count),        false},
                                                {"auth_chain", std::to_string(auth_chain_count), false}
     });
-    auto body = serialize(std::move(response));
-    return body.empty() ? not_found_result() : RoomReadResult{RoomReadStatus::ok, std::move(body)};
+    return state_answer(std::move(response),
+                        state_bytes + auth_bytes + pdu_count + auth_chain_count + state_answer_frame_bytes);
 }
 
 auto build_event_auth_response(database::PersistentStore const& store, std::string_view room_id,
@@ -1021,29 +1178,41 @@ auto build_event_auth_response(database::PersistentStore const& store, std::stri
                        observability::LogEventSeverity::warning);
         return RoomReadResult{RoomReadStatus::too_large, {}};
     }
-    auto chain = canonicaljson::Array{};
+    auto auth_events = StoredEvents{};
+    auth_events.reserve(auth_ids.size());
     for (auto const& auth_id : auth_ids)
     {
         auto const* auth_event = find_event(store, auth_id);
-        if (auth_event == nullptr || auth_event->room_id != room_id || auth_event->json.empty())
+        if (auth_event != nullptr && auth_event->room_id == room_id && !auth_event->json.empty())
         {
-            continue;
+            auth_events.push_back(auth_event);
         }
-        if (auto value = parsed_value(auth_event->json); value.has_value())
-        {
-            chain.push_back(std::move(*value));
-        }
+    }
+    auto const auth_bytes = stored_bytes(auth_events);
+    if (state_answer_too_large("event_auth_query.too_large", room_id, event_id, auth_bytes))
+    {
+        return RoomReadResult{RoomReadStatus::too_large, {}};
+    }
+    auto const memory = acquire_state_answer_memory("event_auth_query.busy", room_id, auth_bytes);
+    if (!memory.has_value())
+    {
+        return RoomReadResult{RoomReadStatus::busy, {}};
+    }
+    auto chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
+    for (auto const* auth_event : auth_events)
+    {
+        // One that does not parse is left out, as one this server does not hold.
+        std::ignore = append_stored_event(chain, *auth_event);
     }
     auto const chain_count = chain.size();
     auto response = canonicaljson::Object{};
-    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{std::move(chain)}));
+    response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{chain.finish()}));
     log_diagnostic("event_auth_query.accepted",
                    {
                        {"room_id",    std::string{room_id},        false},
                        {"auth_chain", std::to_string(chain_count), false}
     });
-    auto body = serialize(std::move(response));
-    return body.empty() ? not_found_result() : RoomReadResult{RoomReadStatus::ok, std::move(body)};
+    return state_answer(std::move(response), auth_bytes + chain_count + state_answer_frame_bytes);
 }
 
 auto build_state_ids_response(database::PersistentStore const& store, std::string_view room_id,
@@ -1061,7 +1230,7 @@ auto build_state_ids_response(database::PersistentStore const& store, std::strin
     auto const state = state_before_event(store, room_id, at_event_id);
     if (!state.known)
     {
-        return not_found_result();
+        return state.busy ? RoomReadResult{RoomReadStatus::busy, {}} : not_found_result();
     }
     // IDs only, and unfiltered for the same reason as /state: state is the room's authorisation record.
     auto pdu_ids = canonicaljson::Array{};
@@ -1107,17 +1276,17 @@ auto build_state_ids_response(database::PersistentStore const& store, std::strin
     return body.empty() ? not_found_result() : RoomReadResult{RoomReadStatus::ok, std::move(body)};
 }
 
-auto resolve_state_event_ids_at(database::PersistentStore const& store, std::string_view room_id,
-                                std::string_view at_event_id) -> std::vector<std::string>
+auto resolve_state_entries_at(database::PersistentStore const& store, std::string_view room_id,
+                              std::string_view at_event_id) -> std::vector<database::PersistentStateGroupStateEntry>
 {
     if (at_event_id.empty())
     {
-        return current_state_event_ids(store, room_id);
+        return current_state_entries(store, room_id);
     }
     auto const* at = find_event(store, at_event_id);
     if (at == nullptr || at->room_id != room_id)
     {
-        return current_state_event_ids(store, room_id);
+        return current_state_entries(store, room_id);
     }
     // The state AFTER the event is the group recorded for it (ADR-0363): a state event's own change is
     // in it, a rejected event's is not. No group, or one that cannot be served whole, is no state.
@@ -1126,7 +1295,10 @@ auto resolve_state_event_ids_at(database::PersistentStore const& store, std::str
     {
         return {};
     }
-    return group_state_event_ids(store, room_id, *group).value_or(std::vector<std::string>{});
+    auto entries = database::read_state_group_full_state(store, *group);
+    return entries.has_value() && state_entries_event_ids(store, room_id, *entries).has_value()
+               ? *std::move(entries)
+               : std::vector<database::PersistentStateGroupStateEntry>{};
 }
 
 auto event_visible_to_server(database::PersistentStore const& store, std::string_view event_id, std::string_view origin)

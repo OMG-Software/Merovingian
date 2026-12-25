@@ -1,6 +1,8 @@
 sync_sources = files(
+  'AccountDataEvent.cpp',
   'BundledAggregations.cpp',
   'DeviceListDelta.cpp',
+  'EventReadBudget.cpp',
   'ExtensionScope.cpp',
   'HistoryVisibility.cpp',
   'LazyMemberTracker.cpp',

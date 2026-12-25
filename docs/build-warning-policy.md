@@ -27,7 +27,10 @@ local development, WSL, BSD, and CI jobs.
   `find()` result dereferenced without a check, where GCC 16 with the RPM's
   `-O2 -flto` stopped the package build. Compare a lookup with `end()` even where
   an invariant says it must succeed; a local clang build does not prove the
-  packages compile.
+  packages compile. Nor does a pull request's CI, which skips the package
+  jobs. To check on Fedora, configure a build with `CXXFLAGS` and
+  `LDFLAGS` from `rpm --eval '%{build_cxxflags}'` and `'%{build_ldflags}'` and
+  the options of `%meson` in `packaging/rpm/merovingian.spec`.
 - GCC 16 also implements C++26's removal of array comparison (P2865), so
   `std::ranges::find(strings, "literal")` fails its `equality_comparable_with`
   check there and nowhere else. Pass `"literal"sv`; `scripts/reject-unsafe.sh`

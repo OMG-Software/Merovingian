@@ -276,6 +276,9 @@ auto claim_membership_event_template(canonicaljson::Object& event, std::string_v
 // The shared implementation of perform_sync_outbound_call (bounded == nullopt)
 // and perform_bounded_outbound_call. Call it directly only when the remote's
 // status decides the answer, as a membership call refused with 403 does.
+// Server discovery and the request together take at most `timeout_seconds`, and
+// end at `bounded`'s deadline when there is one (ADR-0928). 0 seconds and no
+// deadline: the OutboundCall defaults.
 [[nodiscard]] auto perform_outbound_call(HomeserverRuntime& runtime, OutboundAnswerTrust trust,
                                          std::string_view room_id, federation::OutboundTransaction const& transaction,
                                          std::string_view key_id, core::SecretBuffer secret_key,
@@ -330,8 +333,14 @@ auto claim_membership_event_template(canonicaljson::Object& event, std::string_v
 // returned array rather than persisted or failing the join. Safe to call with
 // runtime.mutex released: the only runtime state read is the signing-key
 // snapshot, which takes its own lock.
-[[nodiscard]] auto filter_verified_send_join_events(HomeserverRuntime& runtime, canonicaljson::Array const& events,
-                                                    rooms::RoomVersionPolicy const& policy, std::string_view our_server)
+//
+// `events` is consumed: what is kept is moved, so a caller that is done with a
+// large answer passes it with std::move and never holds it twice. No key fetch
+// starts after `deadline` (none given: `join_timeout` from now); a key this
+// server already holds is still used then, and an event without one is dropped.
+[[nodiscard]] auto filter_verified_send_join_events(
+    HomeserverRuntime& runtime, canonicaljson::Array events, rooms::RoomVersionPolicy const& policy,
+    std::string_view our_server, std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt)
     -> canonicaljson::Array;
 
 [[nodiscard]] auto ensure_runtime_server_signing_key(HomeserverRuntime& runtime)
@@ -441,6 +450,9 @@ inline constexpr auto profile_propagation_idle_delay = std::chrono::hours{1};
 // dispatch_push_deliveries).
 auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
                                            std::uint64_t accepted_stream_ordering) -> void;
+// `GET /rooms/{roomId}/state`. The caller holds runtime.mutex and has published its guard (RequestLockScope): it is let
+// go while the events are written, and held again on return (ADR-0936). `memory` of the result goes with its `value`.
+// 429 when there is no memory for the answer now.
 [[nodiscard]] auto fetch_room_state(HomeserverRuntime const& runtime, std::string_view access_token,
                                     std::string_view room_id) -> OperationResult;
 // Converts a stored persistent event into a client-facing event value,

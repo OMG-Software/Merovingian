@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/TimeDirection.hpp"
 #include "merovingian/events/StateResolutionLimits.hpp"
@@ -80,6 +81,12 @@ inline constexpr auto default_missing_events_limit = std::size_t{10U};
 // so this server never serves a chain it would refuse to read.
 inline constexpr auto max_state_auth_chain_events = std::size_t{65536U};
 
+// The most stored event JSON one `/state` or `/event_auth` answer may carry, in bytes, over all its lists. A larger
+// answer is refused (`RoomReadStatus::too_large`) before any event is parsed, and never cut (ADR-0935). 64 MiB is the
+// default of `security.federation.join_response_max_size`, the cap of a `send_join` answer, which carries the same two
+// lists. `/state_ids` has no such limit: it carries IDs only.
+inline constexpr auto max_state_answer_event_bytes = std::size_t{64U * 1024U * 1024U};
+
 // The limits a read-path resolution of the state before an event runs under. Only the auth-chain
 // walk is tighter than ingestion's: the per-group and total state caps already bound the rest by the
 // size of the answer, never by the room's history.
@@ -89,9 +96,11 @@ inline constexpr auto max_state_auth_chain_events = std::size_t{65536U};
 // (the state before equals the state after), otherwise, with a single `prev_event`, its own group with
 // its own key's entry taken from the group of that `prev_event` (which is that group for any event but
 // one stored through the fallback, ADR-0373, and that group alone when it has none of its own), otherwise
-// the resolution of its several `prev_events` (`homeserver::compute_state_before` under a lowered
-// auth-walk budget). A rejected event is never in the answer; a soft-failed one is where resolution
-// admitted it. Holds no state of its own and returns owned data. Takes no lock: the caller guards `store`.
+// what was recorded for it (`homeserver::recorded_state_before`). Only when the records do not tell the one value it
+// replaced are its several `prev_events` resolved (`homeserver::compute_state_before` under a lowered auth-walk
+// budget), with leave from the budget of what other servers send, and `busy` without it. A rejected event is never in
+// the answer; a soft-failed one is where resolution admitted it. Holds no state of its own and returns owned data.
+// Takes no lock: the caller guards `store`.
 [[nodiscard]] auto state_before_event(database::PersistentStore const& store, std::string_view room_id,
                                       std::string_view at_event_id) -> StateAtEvent;
 
@@ -101,7 +110,8 @@ inline constexpr auto max_state_auth_chain_events = std::size_t{65536U};
 // learns nothing about the event). The state is `state_before_event` -- the fully resolved
 // state prior to the changes the event itself induces (SS API §GET /state/{roomId}), as this server
 // recorded it -- and comes back in `pdus` with the transitive auth-event closure of that state in
-// `auth_chain`, at most `max_state_auth_chain_events` long (a longer one is `too_large`). An
+// `auth_chain`, at most `max_state_auth_chain_events` long, and both together at most
+// `max_state_answer_event_bytes` of stored JSON (anything longer is `too_large`). An
 // `at_event_id` that is empty, unknown, not in `room_id` or without recorded state is `not_found`:
 // there is deliberately no fallback to the room's current state or to a walk of the graph.
 [[nodiscard]] auto build_state_response(database::PersistentStore const& store, std::string_view room_id,
@@ -115,8 +125,9 @@ inline constexpr auto max_event_auth_chain_events = std::size_t{10000U};
 // Builds the response for `GET /_matrix/federation/v1/event_auth/{roomId}/{eventId}` (SS API
 // "Retrieving events": "Retrieves the complete auth chain for a given event"): `{auth_chain: [PDU]}`,
 // the full PDUs of every event reachable through `auth_events`, transitively, without the event
-// itself. `origin` must pass `origin_may_read_room` (checked first, so a stranger learns nothing
-// about the event). An `event_id` that is empty, unknown or not in `room_id` is `not_found`.
+// itself, at most `max_state_answer_event_bytes` of stored JSON (more is `too_large`).
+// `origin` must pass `origin_may_read_room` (checked first, so a stranger learns nothing about the event). An
+// `event_id` that is empty, unknown or not in `room_id` is `not_found`.
 [[nodiscard]] auto build_event_auth_response(database::PersistentStore const& store, std::string_view room_id,
                                              std::string_view event_id, std::string_view origin) -> RoomReadResult;
 
@@ -136,8 +147,10 @@ inline constexpr auto max_event_auth_chain_events = std::size_t{10000U};
 // `at_event_id` (ADR-0363): a rejected event's change is not in it. Falls back to the room's
 // current recorded state when `at_event_id` is empty or does not name a stored event belonging to
 // `room_id`; an event with no group, or one that cannot be served whole, gives an empty list.
-[[nodiscard]] auto resolve_state_event_ids_at(database::PersistentStore const& store, std::string_view room_id,
-                                              std::string_view at_event_id = {}) -> std::vector<std::string>;
+// Each entry says which key its event is the value of, so a reader need not parse the event to know (ADR-0936).
+[[nodiscard]] auto resolve_state_entries_at(database::PersistentStore const& store, std::string_view room_id,
+                                            std::string_view at_event_id = {})
+    -> std::vector<database::PersistentStateGroupStateEntry>;
 
 // Builds the PDU list for `GET /_matrix/federation/v1/backfill/{roomId}` by
 // starting at each requested event ID and walking `prev_events` until `limit`

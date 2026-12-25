@@ -7,6 +7,8 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/crypto/Ed25519Provider.hpp"
 #include "merovingian/crypto/Ed25519PublicKey.hpp"
 #include "merovingian/crypto/Ed25519SecretKeyHandle.hpp"
@@ -23,11 +25,16 @@
 #include "merovingian/events/Authorization.hpp"
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/events/EventSigner.hpp"
+#include "merovingian/federation/EduDispositionResult.hpp"
+#include "merovingian/federation/EduDispositionStatus.hpp"
 #include "merovingian/federation/FederationKeyRecord.hpp"
 #include "merovingian/federation/FederationProfile.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
 #include "merovingian/federation/FederationResponse.hpp"
 #include "merovingian/federation/FederationRuntimeState.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
+#include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/RoomReadResult.hpp"
 #include "merovingian/federation/RoomReadStatus.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
@@ -4491,6 +4498,219 @@ SCENARIO("Each source IP gets its own key-resolution budget", "[federation][inbo
     }
 }
 
+SCENARIO("One domain uses at most half of what recoveries may resolve while another asks too",
+         "[federation][inbound][key-resolution][pdu_recovery][security]")
+{
+    GIVEN("a server that may resolve seven unknown keys a minute without an address")
+    {
+        using merovingian::federation::RecoveryKeyScope;
+        using merovingian::federation::RecoveryKeyServers;
+        RecoveryKeyServers::process().forget();
+        merovingian::federation::RecoveryKeyQueue::process().forget();
+        auto config = runtime_config();
+        config.key_resolution_per_ip_rate = {7U, 60U};
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        auto asked = std::vector<std::string>{};
+        runtime.remote_key_resolver = [&asked](std::string_view server_name, std::string_view) {
+            asked.emplace_back(server_name);
+            return std::optional<merovingian::federation::FederationRemoteRuntime>{};
+        };
+        auto const until = RecoveryKeyScope::Clock::now() + std::chrono::hours{1};
+        // Whether a recovery from `origin` was refused the key of `server_name` for want of room.
+        auto const denied = [&runtime, until](std::string_view origin, std::string const& server_name) {
+            auto const recovery = RecoveryKeyScope{origin, until};
+            return merovingian::federation::resolve_verification_key(runtime, {}, server_name, "ed25519:a")
+                .locally_denied;
+        };
+
+        auto next_name = 0;
+        // How many of `count` lookups of names never asked before a recovery from `origin` is given.
+        auto const given = [&](std::string_view origin, int count) {
+            auto allowed = 0;
+            for (auto number = 0; number < count; ++number)
+            {
+                allowed += denied(origin, "s" + std::to_string(next_name++) + ".example") ? 0 : 1;
+            }
+            return allowed;
+        };
+        // Lets the window of the shared budget begin `seconds` earlier.
+        auto const pass = [&runtime](int seconds) {
+            REQUIRE(runtime.key_resolution_buckets.size() == 1U);
+            runtime.key_resolution_buckets.front().window_start -= std::chrono::seconds{seconds};
+        };
+
+        WHEN("servers of one domain ask, and nobody else does")
+        {
+            auto const alone = given("m1.evil.example", 4) + given("m2.evil.example", 4);
+
+            THEN("the domain may use the whole total, in every window")
+            {
+                CHECK(alone == 7);
+                CHECK(asked.size() == 7U);
+                pass(60);
+                CHECK(given("evil.example", 8) == 7);
+            }
+
+            THEN("a domain that finds nothing left has room in the next window")
+            {
+                CHECK(given("good.example", 1) == 0);
+                pass(60);
+                CHECK(given("evil.example", 8) == 3);
+                CHECK(given("good.example", 5) == 3);
+                CHECK(given("other.example", 5) == 1);
+                CHECK(asked.size() == 14U);
+            }
+        }
+
+        WHEN("another domain asked before in the same window")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+            auto const evil = given("m1.evil.example", 2) + given("m2.evil.example", 8);
+
+            THEN("the domain has half, rounded down, and the others have the rest")
+            {
+                CHECK(evil == 3);
+                CHECK(given("good.example", 5) == 2);
+                CHECK(given("other.example", 5) == 1);
+                CHECK(asked.size() == 7U);
+            }
+
+            THEN("a refused name is neither paused nor remembered as one without the key")
+            {
+                CHECK(RecoveryKeyServers::process().try_begin("s9.example", RecoveryKeyScope::Clock::now()) ==
+                      RecoveryKeyServers::Decision::ask);
+                CHECK(std::ranges::none_of(runtime.key_resolution_failures, [](auto const& failure) {
+                    return failure.origin == "s9.example";
+                }));
+            }
+        }
+
+        WHEN("another domain comes when one has used more than half")
+        {
+            REQUIRE(given("evil.example", 5) == 5);
+            REQUIRE(given("good.example", 1) == 1);
+
+            THEN("what is left is not for that one")
+            {
+                CHECK(given("evil.example", 1) == 0);
+                CHECK(given("good.example", 2) == 1);
+            }
+        }
+
+        WHEN("another domain asked, and then only one goes on")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+            pass(60);
+
+            THEN("it has half in the next window and all in the one after that")
+            {
+                CHECK(given("evil.example", 8) == 3);
+                pass(60);
+                CHECK(given("evil.example", 8) == 7);
+            }
+        }
+
+        WHEN("another domain asked, and then nobody does for a whole window")
+        {
+            REQUIRE(given("good.example", 1) == 1);
+
+            THEN("it is forgotten, and not before")
+            {
+                auto const whole = GENERATE(false, true);
+                // After 90 seconds the window they asked in is the previous one; after 120 a whole window has had no
+                // asker.
+                pass(whole ? 120 : 90);
+                CHECK(given("evil.example", 8) == (whole ? 7 : 3));
+            }
+        }
+
+        WHEN("another domain is refused because too many lookups run, or because the key server is in its pause")
+        {
+            auto const paused = GENERATE(false, true);
+            auto const recovery = RecoveryKeyScope{"good.example", until};
+            if (paused)
+            {
+                auto const now = RecoveryKeyScope::Clock::now();
+                REQUIRE(RecoveryKeyServers::process().try_begin("mute.example", now) ==
+                        RecoveryKeyServers::Decision::ask);
+                RecoveryKeyServers::process().finish("mute.example", RecoveryKeyServers::Outcome::timed_out,
+                                                     std::chrono::seconds{3}, now);
+            }
+            // A limit of no lookups in flight stands for a server that already runs as many as it may.
+            runtime.config.key_resolution_max_in_flight = paused ? 16U : 0U;
+            REQUIRE_FALSE(
+                merovingian::federation::resolve_verification_key(runtime, {}, "mute.example", "ed25519:a").key);
+            REQUIRE(asked.empty());
+            runtime.config.key_resolution_max_in_flight = 16U;
+
+            THEN("it has asked all the same")
+            {
+                CHECK(given("evil.example", 8) == 3);
+            }
+        }
+
+        WHEN("very many domains are refused")
+        {
+            REQUIRE(given("evil.example", 7) == 7);
+            for (auto number = 0; number < 1000; ++number)
+            {
+                REQUIRE(given("m" + std::to_string(number) + ".example", 1) == 0);
+            }
+
+            THEN("none of them is remembered by name")
+            {
+                auto const& bucket = runtime.key_resolution_buckets.front();
+                CHECK(bucket.by_deliverer.size() == 1U);
+                CHECK(bucket.askers.first == "evil.example");
+                CHECK(bucket.askers.several);
+            }
+        }
+
+        WHEN("one domain delivers the same name without a key again and again")
+        {
+            auto any_denied = false;
+            for (auto count = 0; count < 10; ++count)
+            {
+                any_denied = std::invoke(denied, "honest.example", "gone.example") || any_denied;
+            }
+
+            THEN("it is asked once, and the others count for nothing")
+            {
+                CHECK(asked.size() == 1U);
+                CHECK_FALSE(any_denied);
+            }
+        }
+
+        WHEN("lookups are made outside any recovery")
+        {
+            for (auto number = 0; number < 10; ++number)
+            {
+                std::ignore = merovingian::federation::resolve_verification_key(
+                    runtime, {}, "s" + std::to_string(number) + ".example", "ed25519:a");
+            }
+
+            THEN("they have the whole total, as before")
+            {
+                CHECK(asked.size() == 7U);
+            }
+        }
+
+        WHEN("the total is one, and another domain used it in the window before")
+        {
+            runtime.config.key_resolution_per_ip_rate = {1U, 60U};
+            REQUIRE(given("other.example", 1) == 1);
+            pass(60);
+
+            THEN("one domain may still use it")
+            {
+                CHECK(given("good.example", 2) == 1);
+            }
+        }
+        RecoveryKeyServers::process().forget();
+        merovingian::federation::RecoveryKeyQueue::process().forget();
+    }
+}
+
 SCENARIO("A failed key resolution is negatively cached", "[federation][inbound][key-resolution][conformance]")
 {
     GIVEN("a runtime with negative caching enabled and a generous per-source rate")
@@ -5595,6 +5815,7 @@ SCENARIO("event_auth answers a chain at the bound whole and refuses a longer one
         auto request = signed_request(origin, key_id, token, "");
         request.method = "GET";
         request.target = "/_matrix/federation/v1/event_auth/%21long%3Aexample.org/%24over%3Aexample.org";
+        // The signature covers the method and the target, so it is made again after they change.
         request.signature = merovingian::federation::make_federation_signature(
             request.origin, request.destination, request.method, request.target, request.body,
             merovingian::federation::test::keypair_from_seed(token).secret_key);
@@ -5610,6 +5831,21 @@ SCENARIO("event_auth answers a chain at the bound whole and refuses a longer one
                 REQUIRE(response.body.find("auth_chain") == std::string::npos);
             }
         }
+        WHEN("the chain is requested and this server has no memory to answer now")
+        {
+            runtime.event_auth_query_provider = [](std::string_view, std::string_view, std::string_view) {
+                return merovingian::federation::RoomReadResult{merovingian::federation::RoomReadStatus::busy, {}};
+            };
+            auto const response = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            // ADR-0935: the shortage is this server's, so the answer invites a later try and the peer is not charged.
+            THEN("the answer is 503 and the peer's record is as before")
+            {
+                REQUIRE(response.status == 503U);
+                REQUIRE(response.body.find("M_UNAVAILABLE") != std::string::npos);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
     }
 }
 
@@ -5621,8 +5857,9 @@ SCENARIO("Room read statuses round-trip through their wire names", "[federation]
     GIVEN("every room read status")
     {
         using merovingian::federation::RoomReadStatus;
-        auto const statuses = std::array{RoomReadStatus::ok, RoomReadStatus::forbidden, RoomReadStatus::not_found,
-                                         RoomReadStatus::malformed, RoomReadStatus::too_large};
+        auto const statuses =
+            std::array{RoomReadStatus::ok,        RoomReadStatus::forbidden, RoomReadStatus::not_found,
+                       RoomReadStatus::malformed, RoomReadStatus::too_large, RoomReadStatus::busy};
 
         WHEN("each is written as its name and read back, and an unknown name is read")
         {
@@ -5777,6 +6014,122 @@ SCENARIO("A number Canonical JSON cannot represent costs one PDU, not the transa
             {
                 REQUIRE(first.status == 403U);
                 REQUIRE(second.status == 429U);
+            }
+        }
+    }
+}
+
+// ADR-0910: a request this server has no memory to read now is not the sender's fault, so it is asked to try again.
+SCENARIO("A costly transaction is put off without blame while other documents hold the memory",
+         "[federation][send-transaction][memory-gate]")
+{
+    GIVEN("a peer with a bad-signature budget of one, and other documents that hold the whole parse memory")
+    {
+        auto const origin = std::string{"remote.example.org"};
+        auto const key_id = std::string{"ed25519:auto"};
+        auto const token = std::string{"busy-token"};
+        auto config = runtime_config();
+        config.max_transaction_bytes = std::size_t{20U} * 1024U * 1024U;
+        // With room for one bad signature, any charge for a refusal would show in the requests that follow it.
+        config.bad_signature_per_ip_rate = {1U, 60U};
+        auto runtime = merovingian::federation::make_federation_runtime_state(config);
+        merovingian::federation::upsert_remote(runtime, remote_for(origin, key_id, token));
+        auto zeros = std::string{"0"};
+        // So many values cost far more to parse than what is admitted without a permit.
+        for (auto index = 0U; index < 300000U; ++index)
+        {
+            zeros += ",0";
+        }
+        auto const body = std::string{R"({"edus":[{"content":{"x":[)"} + zeros + R"(]},"edu_type":"m.x"}],"origin":")" +
+                          origin + R"(","origin_server_ts":1000,"pdus":[]})";
+        auto request = signed_request(origin, key_id, token, body);
+        request.remote_addr = "203.0.113.7";
+        auto& gate = merovingian::core::ParseMemoryGate::process_wide();
+        auto others = gate.try_acquire(merovingian::core::parse_memory_budget);
+        REQUIRE(others.has_value());
+
+        WHEN("its signature is to be checked, twice, and then again when the memory is free")
+        {
+            auto const first = merovingian::federation::handle_inbound_federation_request(runtime, request);
+            auto const second = merovingian::federation::verify_inbound_federation_signature(runtime, request);
+            others.reset();
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            THEN("it is told to try again, nothing is charged to it, and the retry is accepted")
+            {
+                REQUIRE(first.status == 503U);
+                REQUIRE(second.error.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+                REQUIRE(gate.held_bytes() == 0U);
+            }
+        }
+
+        WHEN("a worker is to read a transaction that main has verified")
+        {
+            request.signature_verified = true;
+            auto const refused = merovingian::federation::handle_inbound_federation_request(runtime, request);
+            others.reset();
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, request);
+
+            THEN("it is told to try again, with no trust failure and no record that would answer the retry")
+            {
+                REQUIRE(refused.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+                REQUIRE(runtime.accepted_transactions.size() == 1U);
+            }
+        }
+
+        WHEN("the memory is gone when an EDU of a transaction is taken in, or the main process says so")
+        {
+            others.reset();
+            auto const said_by_main = GENERATE(false, true);
+            CAPTURE(said_by_main);
+            auto to_device = signed_request(
+                origin, key_id, token,
+                std::string{R"({"edus":[{"content":{"message_id":"m1","messages":{"x":[)"} + zeros +
+                    R"(]},"sender":"@a:remote.example.org","type":"m.room_key"},"edu_type":"m.direct_to_device"}],)" +
+                    R"("origin":")" + origin + R"(","origin_server_ts":1000,"pdus":[]})");
+            to_device.remote_addr = "203.0.113.7";
+            auto refuse = true;
+            auto taken_in = 0U;
+            runtime.edu_sink = [&](merovingian::federation::InboundEduEnvelope const&)
+                -> merovingian::federation::EduDispositionResult {
+                if (!refuse)
+                {
+                    ++taken_in;
+                    return {merovingian::federation::EduDispositionStatus::accepted, {}};
+                }
+                if (said_by_main)
+                {
+                    return {merovingian::federation::EduDispositionStatus::memory_unavailable, {}};
+                }
+                // As a sink that parses the content and does not look at the reason why that failed.
+                auto const all = gate.try_acquire(merovingian::core::parse_memory_budget);
+                std::ignore = merovingian::canonicaljson::parse_lossless("[" + zeros + "]");
+                return {merovingian::federation::EduDispositionStatus::accepted, {}};
+            };
+            auto const refused = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+            refuse = false;
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+
+            THEN("the sender is told to try again, and the retry delivers the EDU")
+            {
+                REQUIRE(refused.status == 503U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(taken_in == 1U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
+
+        WHEN("main is to read the EDUs that a worker may relay for it")
+        {
+            THEN("it does not get an empty list, which would lose them")
+            {
+                REQUIRE_THROWS_AS(merovingian::federation::extract_transaction_edus(body), std::runtime_error);
+                others.reset();
+                REQUIRE(merovingian::federation::extract_transaction_edus(body).size() == 1U);
             }
         }
     }

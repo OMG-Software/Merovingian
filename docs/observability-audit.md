@@ -152,8 +152,14 @@ is full.
   is over 1024 bytes (fields `origin`, `refused`). `presence.inbound.truncated` (warning, logger
   `presence`) fires when an EDU names more than 100 entries and the rest are not looked at
   (fields `origin`, `entries`, `limit`). `presence.outbound.refused` (warning, logger
-  `client_server`) fires when the dispatch queue refuses an `m.presence` EDU for a destination
-  (fields `actor`, `destination`). None logs a status message.
+  `client_server`) fires once for a presence change when the dispatch queue refuses its EDU for some destinations
+  (fields `actor`, `refused`: how many). None logs a status message.
+- `key_backup.upload_refused` (warning, logger `client_server`; fields `user_id`, `reason`, `held_bytes`) fires once
+  for each key backup upload refused for a per-user cap. It holds nothing of the upload (ADR-0931).
+- `sync.response.events_omitted` fires when `/sync` leaves out stored rows it cannot serialise; it logs the user ID and
+  the count, never what the rows hold (ADR-0913).
+- `store.rows_repaired` fires at start for each repair statement that deletes rows, with its name and the number of
+  rows (ADR-0899).
 - `federation.edu.direct_to_device.store_incomplete` (warning severity, via
   `log_diagnostic`) fires whenever an inbound `m.direct_to_device` EDU targets
   one or more devices but fewer messages persist to `to_device_messages` than
@@ -569,7 +575,8 @@ INSERT — so it asserted a guarantee the code did not enforce. Real enforcement
 is a database trigger rejecting UPDATE and DELETE on `audit_log`, which belongs
 in a migration; until that exists, the honest statement is the one above.
 
-The opt-in client_server event=sliding_sync.debug_response diagnostic is
+The opt-in client_server event=sliding_sync.debug_response diagnostic, with its byte count in
+`sliding_sync.debug_response_body`, is
 available only when the process starts with --debug; it is not an audit event
 and is never persisted. Its connection identifier data is limited to presence
 and byte length, and it contains no request bodies, tokens, event content, or
