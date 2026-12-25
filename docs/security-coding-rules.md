@@ -1464,6 +1464,13 @@ quickly finding everything a given `AGENTS.md` file contributed.
   attacker holds the connection open.
   Source: [ADR-0054](adr/0054-tls-sockets-stay-non-blocking-for-the-life-of-the-connection.md).
 
+- **`ERR_clear_error()` stands directly before every `SSL_read_ex`, `SSL_write_ex` and `SSL_accept` whose result goes to
+  `SSL_get_error`, inside the retry loop.**
+  Why: the error queue belongs to the thread, and `SSL_get_error` reads it first (before OpenSSL 4). A client that
+  closed TCP without `close_notify` left an error there, and the next connection on that thread that only had to wait
+  was closed as failed (CWE-459; security audit run-1).
+  Source: [ADR-0971](adr/0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md).
+
 - **No worker thread may wait on a connection with nothing to read.** Waiting for a first
   byte or the next keep-alive request is the connection dispatcher's job
   (`homeserver::HttpConnectionDispatcher` over `net::ConnectionParker`); a request round

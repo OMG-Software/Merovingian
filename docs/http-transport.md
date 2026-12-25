@@ -549,6 +549,10 @@ for the full rationale and the rule this sets for future code: nothing may
 put a TLS client socket back into blocking mode, and no code below the HTTP
 layer may perform a blocking I/O call on a connection descriptor.
 
+OpenSSL's error queue belongs to the thread, and a worker serves many connections. It is emptied directly before every
+`SSL_read_ex`, `SSL_write_ex` and `SSL_accept`, so an error of one connection never ends another
+([ADR-0971](adr/0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md)).
+
 The cipher list configured with `SSL_CTX_set_cipher_list` is restricted to
 authenticated ephemeral (ECDHE/DHE) AEAD suites:
 `ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1`. The

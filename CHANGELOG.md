@@ -75,6 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A client that closes its TLS connection abruptly, or sends a broken record, no longer makes the server drop other
+  clients' connections on the same thread (ADR-0971). Builds with OpenSSL 4 were not affected.
 * An account that is both locked and suspended is refused as a locked one at every sign-in and on the account page,
   whichever flag was set last; the account page changes the password of an active account only.
 * A suspended user is refused by the join itself, not only by the path of the request, and may redact an event of their

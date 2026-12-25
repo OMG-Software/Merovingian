@@ -1931,6 +1931,10 @@ threats they represent, and the mitigations now in place:
   Suspended accounts are deliberately still served — see ADR-0058.
 - **A refresh token could resurrect a deleted device.** Mitigation: refresh
   requires the device row to still exist in the persistent store.
+- **One client's failed TLS connection ended other clients' connections (security audit run-1).** The error it left in
+  the thread's OpenSSL queue was read as the failure of the next connection that had to wait, so a client without an
+  account could break others' uploads and downloads on a direct TLS listener. Mitigation: the queue is emptied before
+  every call (ADR-0971).
 - **A slow-reading client could exhaust the worker pool over plain HTTP.**
   Accepted sockets were blocking on `send`. Mitigation: `SOCK_NONBLOCK` at
   `accept4`, and every send path waits for writability against a deadline —

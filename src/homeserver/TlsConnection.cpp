@@ -5,6 +5,7 @@
 
 #include "merovingian/homeserver/Tls.hpp"
 
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 
 #include <chrono>
@@ -76,6 +77,10 @@ auto TlsConnection::has_pending_input() const noexcept -> bool
 // OpenSSL requires that a retried call use the SAME arguments as the call that
 // returned WANT_READ/WANT_WRITE, which is why the buffer and length are hoisted
 // out of the loop rather than advanced across iterations.
+//
+// SSL_get_error also reads the thread's error queue, and an error there makes it report a failure where the socket
+// only is not ready. Errors stay there after the connection that caused them, so the queue is emptied directly before
+// every call (ADR-0971).
 auto TlsConnection::pump(bool const reading, void* const buffer, std::size_t const length,
                          std::size_t& transferred) noexcept -> std::ptrdiff_t
 {
@@ -83,6 +88,7 @@ auto TlsConnection::pump(bool const reading, void* const buffer, std::size_t con
     while (true)
     {
         transferred = 0U;
+        ERR_clear_error();
         auto const result = reading ? SSL_read_ex(m_connection, buffer, length, &transferred)
                                     : SSL_write_ex(m_connection, buffer, length, &transferred);
         if (result == 1)
