@@ -104,7 +104,7 @@ MSC4186 tracks per-connection state keyed by `conn_id`. On a no-`pos` poll, the 
 uses `conn.last_event_ordering` as the since-baseline so repeated `timeout=0` polls return
 a delta (empty rooms, same pos) rather than re-sending the full initial sync.
 
-The connections are a `SlidingSyncConnectionTable` (map plus an index by `last_used`): change them only through `touch`, `erase` and `erase_idle`, so the idle sweep pops from the index front and never walks every user's connections (ADR-0663).
+The connections are a `SlidingSyncConnectionTable` (map plus an index by `last_used`): change them only through `touch`, `retain`, `erase`, `erase_prefix` and `erase_idle`, so the idle sweep pops from the index front and never walks every user's connections (ADR-0663).
 
 ## Sliding sync timelines
 
