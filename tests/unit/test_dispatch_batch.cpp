@@ -387,4 +387,52 @@ SCENARIO("Typing, receipts and device changes leave a quarter of the queue to ev
             }
         }
     }
+
+    // ADR-0621: a destination whose backoff has ended is due a try, and only a try can show that it has recovered.
+    GIVEN("a queue of 64 places, 40 servers that failed last time and one more that is due a try")
+    {
+        auto opened = database::open_persistent_store();
+        REQUIRE(opened.ok);
+        constexpr auto never = std::uint64_t{4'000'000'000'000U};
+        for (auto index = 0; index < 40; ++index)
+        {
+            REQUIRE(database::store_federation_destination(
+                opened.store, {"failing" + std::to_string(index) + ".org", "retry", never, 1000U, 1U}));
+        }
+        REQUIRE(database::store_federation_destination(opened.store, {"due.org", "retry", 1U, 1000U, 1U}));
+        auto client = http::OutboundClient{};
+        auto config = batch_config();
+        config.max_queue_depth = 64U;
+        config.max_pending_per_destination = 16U;
+        auto worker = federation::DispatchWorker{std::move(config),
+                                                 client,
+                                                 federation::DispatchResolver{[](std::string_view) {
+                                                     return std::optional<federation::ServerDiscoveryResult>{};
+                                                 }},
+                                                 {},
+                                                 {},
+                                                 &opened.store};
+        REQUIRE(worker.replay_pending() == 0U);
+        auto taken = 0;
+        for (auto index = 0; index < 40; ++index)
+        {
+            taken +=
+                worker.enqueue(edus_for("edu-" + std::to_string(index), "failing" + std::to_string(index) + ".org"))
+                    ? 1
+                    : 0;
+        }
+        REQUIRE(taken == 24);
+
+        WHEN("EDUs are all there is to send to it")
+        {
+            auto const first = worker.enqueue(edus_for("due-1", "due.org"));
+            auto const second = worker.enqueue(edus_for("due-2", "due.org"));
+
+            THEN("one transaction of them is taken, as its try")
+            {
+                CHECK(first);
+                CHECK_FALSE(second);
+            }
+        }
+    }
 }

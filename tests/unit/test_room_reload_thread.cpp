@@ -31,7 +31,12 @@ struct Reloaded final
     Clock::time_point ended{};
 };
 
-// Notes each reload. "!large" takes as long as a reload that needs a rest.
+// How long a reload of "!large" takes. It rests for three times as long, so on a slow machine too that leaves time for
+// the small room's reloads.
+constexpr auto large_reload = milliseconds{500};
+static_assert(large_reload > RoomReloadThread::cheap_reload);
+
+// Notes each reload.
 struct Reloads final
 {
     auto reload(std::string const& room_id) -> void
@@ -39,7 +44,7 @@ struct Reloads final
         auto entry = Reloaded{room_id, Clock::now(), {}};
         if (room_id == "!large")
         {
-            std::this_thread::sleep_for(RoomReloadThread::cheap_reload + milliseconds{10});
+            std::this_thread::sleep_for(large_reload);
         }
         entry.ended = Clock::now();
         {

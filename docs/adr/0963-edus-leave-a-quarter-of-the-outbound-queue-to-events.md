@@ -16,6 +16,9 @@ is lost.
   queue, of a destination's share, and of the share of unproven destinations. The last quarter is for events, to-device
   messages and invites.
 * No waiting transaction is removed to make room for one past that part.
+* A destination that has answered before and whose backoff has ended is admitted for a try past the share of unproven
+  destinations (ADR-0621), with a replaceable transaction too. Only a try shows that it has recovered, and there may be
+  nothing else to send it.
 * `make_dispatch_queue_entry` decides it from the body, so rows that are read back after a restart count too. The body
   is parsed only when the text `m.direct_to_device` is in it: a client's own JSON may hold that text.
 

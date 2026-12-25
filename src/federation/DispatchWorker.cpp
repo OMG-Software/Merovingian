@@ -648,20 +648,21 @@ auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry, s
         return destination_full;
     }
     auto const limited = invite || !record.proven();
-    // The typing, receipts, presence and device changes of one user go to hundreds of servers. An event that finds no
-    // place is not sent again, so other users' events must find one whatever these take (ADR-0963). No room is made for
-    // one past this: it would take the place of an older transaction.
-    if (entry.replaceable &&
-        (record.replaceable_slots >= replaceable_share_of(destination_share) ||
-         (config_.max_queue_depth != 0U && replaceable_slots_ >= replaceable_share_of(config_.max_queue_depth)) ||
-         (limited && limited_replaceable_slots_ >= replaceable_share_of(limited_share))))
-    {
-        return replaceable_share_full;
-    }
     // Past its backoff a destination that has answered before is due a try, and only a try can show it has recovered.
     // One that has a transaction queued gets its try from that. An invite does not count: it may be waiting for this.
     auto const due_a_try =
         !invite && record.answered() && record.send_slots == 0U && now >= record.state.retry_after_ts;
+    // The typing, receipts, presence and device changes of one user go to hundreds of servers. An event that finds no
+    // place is not sent again, so other users' events must find one whatever these take (ADR-0963). No room is made for
+    // one past this: it would take the place of an older transaction. A destination due a try gets it from these too:
+    // nothing else may be sent to it for a long time.
+    if (entry.replaceable &&
+        (record.replaceable_slots >= replaceable_share_of(destination_share) ||
+         (config_.max_queue_depth != 0U && replaceable_slots_ >= replaceable_share_of(config_.max_queue_depth)) ||
+         (limited && !due_a_try && limited_replaceable_slots_ >= replaceable_share_of(limited_share))))
+    {
+        return replaceable_share_full;
+    }
     // A domain may hold as many slots as are free, so however many server names it has, the others find room; and what
     // it may hold shrinks as more domains fill the queue. The minimum lets a small queue be used at all.
     auto const domain_minimum = std::max<std::size_t>(16U, destination_share / 8U);
