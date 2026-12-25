@@ -2209,7 +2209,9 @@ until the refresh).
   **Residual risk:** the list still takes part in the resolution of the current state, so what it leaves out (members,
   encryption, history visibility, server ACL) can be lost from it, and the members concerned are then soft failed until
   their membership is current again. A former moderator can keep a ban from taking effect with a forged list (CASA gap
-  G12). States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
+  G12). In room version 12 a backdated event of theirs, listed beside the true current state, can also become current
+  itself: it can lift a ban, ban a member or replace the server ACL, but not change the power levels. In versions 10 and
+  11 it does not take effect. States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
 - **A demotion can undo an earlier kick or ban (CASA gap G10):** state resolution applies events in reverse topological
   power ordering. The demotion or removal of a moderator, sent with more power, can be applied before a kick or ban that
   the moderator made, which then fails authorisation. A remote server with a joined user of power 0 can cause this; it

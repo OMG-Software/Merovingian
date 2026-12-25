@@ -33,6 +33,10 @@ Rejected: making the store accept the duplicate. The projection would then turn 
 * A user who rejected an invite without a leave event, because the inviter's server gave none, and then forgot the room
   has no record of it. The same invite can then appear again, as a new one from that server could.
 
+* An invite that ended here to make room for another ([ADR-0965](0965-the-domain-that-holds-the-most-invites-makes-room-for-one-that-holds-little.md))
+  and then arrives again is answered 200 too, and stays ended. Its row is the same as that of an invite the user
+  rejected without a leave event, so to store it again would bring rejected invites back. The inviter can send a new one.
+
 ## Links
 
 * Refines [ADR-0285](0285-a-pdu-already-stored-is-answered-as-handled.md)

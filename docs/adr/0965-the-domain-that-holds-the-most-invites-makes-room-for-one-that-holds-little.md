@@ -65,7 +65,9 @@ it can only do so to a domain that holds more than it does itself.
 * Servers under one domain (a host's customers, a dynamic DNS provider) share 64 MiB. A customer that holds as much as
   each of the attacker's names there is refused.
 * Making room and storing the invite are two commits. If the second fails, the room is made for nobody.
-* The inviter's server does not learn of a rejection that ended here only, and may show the user as invited.
+* The inviter's server does not learn of a rejection that ended here only, and may show the user as invited. Nor does it
+  learn that an invite made room for another: the same invite sent again is answered 200 and stays ended
+  ([ADR-0964](0964-an-invite-that-arrives-again-is-answered-as-the-first-time.md)).
 
 ## Pros and Cons of the Options
 

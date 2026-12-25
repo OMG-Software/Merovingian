@@ -31,6 +31,7 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <poll.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <mutex>
 #include <optional>
@@ -177,6 +178,37 @@ SCENARIO("A server that sends little can invite when others have used up the roo
                     REQUIRE(fixture.membership(room.key) == "leave");
                     REQUIRE(merovingian::tests::object_member(invited, room.key) == nullptr);
                 }
+            }
+        }
+
+        WHEN("an invite that ended to make room arrives again")
+        {
+            auto held = std::vector<std::string>{};
+            for (auto const& invite : store.invites)
+            {
+                held.push_back(invite.room_id);
+            }
+            REQUIRE(fixture.send(invite_from("honest.org", 1000U, 4096U)).accepted);
+            auto const ended = std::ranges::find_if(held, [&fixture](std::string const& room_id) {
+                return fixture.membership(room_id) == "leave";
+            });
+            REQUIRE(ended != held.end());
+            // "!r<number>:<server>", as invite_from writes it.
+            auto const colon = ended->find(':');
+            auto const again = invite_from(ended->substr(colon + 1U), std::stoul(ended->substr(2U, colon - 2U)), 4096U);
+            REQUIRE(again.room_id == *ended);
+            auto const invites_before = store.invites.size();
+            auto const answer = fixture.send(again);
+
+            THEN("it is answered as the first time, stays ended, and pushes no other invite out")
+            {
+                CAPTURE(answer.reason);
+                REQUIRE(answer.accepted);
+                REQUIRE(answer.status == 200U);
+                REQUIRE(fixture.membership(*ended) == "leave");
+                REQUIRE(db::find_invite_row(store, *ended, alice) == nullptr);
+                REQUIRE(store.invites.size() == invites_before);
+                REQUIRE(fixture.membership("!r1000:honest.org") == "invite");
             }
         }
 

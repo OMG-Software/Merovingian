@@ -158,8 +158,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   and none when they change nothing (ADR-0962).
 * Typing, receipts, presence and device lists leave a quarter of the outbound queue to events and to-device messages
   (ADR-0963).
-* An invite that another server sends again is answered 200 and changes nothing, also after the user rejected it; it got
-  500 on every try, so the sender kept repeating it (ADR-0964).
+* An invite that another server sends again is answered 200 and changes nothing, also after the user rejected it or it
+  ended to make room; it got 500 on every try, so the sender kept repeating it (ADR-0964).
 * When stored invites from other servers fill their total, the domain that holds the most makes room for one that holds
   less; an ended invite is in `rooms.leave` of `/sync` (ADR-0965).
 * A user can always reject an invite from another server, also when that server is down or answers with errors
