@@ -31,9 +31,12 @@ Chosen option: 3.
 * `commit_local_media_moderation` writes or deletes it in the transaction of the moderation itself.
 * `remote_media_decision_refusal` is asked before the cache and before any fetch, again when a fetch ends, and after each
   release of the runtime lock. A copy that arrives after the decision is neither stored nor served.
-* An administrator's release deletes the rule. When the copy is gone, or was removed, its local media ID leads nowhere.
-  Then the administrator deletes the rule with `DELETE /_matrix/client/v3/admin/safety/policy_rules/remote_media/{entity}`.
-  A removed copy without a rule does not answer any more, so the file is fetched again at once.
+* An administrator's release deletes the rule, and records that as the admin action `trust_safety.policy_rule.delete`, as
+  a deletion through the API does. Otherwise another copy of the file that is still held, made under another spelling by
+  an earlier version, would bring the rule back at the next start. When the copy is gone, or was removed, its local
+  media ID leads nowhere. Then the administrator deletes the rule with `DELETE
+  /_matrix/client/v3/admin/safety/policy_rules/remote_media/{entity}`. A removed copy without a rule does not answer
+  any more, so the file is fetched again at once.
 * `PUT` does not accept the scope. To block a file that was never fetched, the scope `media` is there.
 * A quarantine by the media policy or the scanner writes no rule. It is a verdict on the bytes, and the next fetch is
   judged anew.

@@ -7231,10 +7231,21 @@ namespace
         {public_value(audit.category), public_value(audit.event_type), public_value(audit.actor),
          public_value(audit.target), public_value(audit.reason), public_value(std::to_string(current_epoch_ms()))}));
     auto const blocks = quarantined || removed;
+    // Recorded as an administrator's deletion of the rule, which is what keeps the next start from making the rule
+    // again from another copy of the file that is still quarantined (ADR-0974).
+    auto release = std::optional<PersistentAdminAction>{};
     if (remote_rule.has_value())
     {
         statements.push_back(blocks ? policy_rule_upsert_statement(*remote_rule)
                                     : policy_rule_delete_statement(remote_rule->rule_id));
+        if (!blocks)
+        {
+            release =
+                PersistentAdminAction{action.admin_user_id, "trust_safety.policy_rule.delete", remote_rule->rule_id};
+            statements.push_back(record_statement(
+                "moderate_media_release", "INSERT INTO admin_actions VALUES ($1, $2, $3)",
+                {public_value(release->admin_user_id), public_value(release->action), public_value(release->target)}));
+        }
     }
     if (!commit_persistent_transaction(store, statements))
     {
@@ -7268,6 +7279,10 @@ namespace
         }
     }
     store.admin_actions.push_back(std::move(action));
+    if (release.has_value())
+    {
+        store.admin_actions.push_back(std::move(*release));
+    }
     remember_audit_event(store, std::move(audit));
     return true;
 }
