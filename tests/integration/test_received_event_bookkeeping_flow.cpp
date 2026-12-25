@@ -28,7 +28,9 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/PreparedStatement.hpp"
 #include "merovingian/events/EventId.hpp"
+#include "merovingian/events/StateResolutionLimits.hpp"
 #include "merovingian/federation/FederationEndpoint.hpp"
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
@@ -37,6 +39,9 @@
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/ReceivedEvent.hpp"
+#include "merovingian/homeserver/StateBookkeeping.hpp"
+#include "merovingian/homeserver/StoredRoomVersion.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -99,13 +104,14 @@ constexpr auto mallory = std::string_view{"@mallory:evil.example.org"};
     return canonicaljson::Value{std::move(array)};
 }
 
-[[nodiscard]] auto config_for(std::string const& sqlite_path) -> config::Config
+[[nodiscard]] auto config_for(std::string const& sqlite_path, std::uint32_t max_tips_per_server) -> config::Config
 {
     auto security = config::SecurityConfig{};
     security.secrets.master_key_file = tests::shared_master_key_file();
     tests::enable_token_registration(security);
     security.federation.enabled = true;
     security.federation.default_policy = "allow";
+    security.federation.state_resolution.max_state_tips_per_server = max_tips_per_server;
     auto database = tests::in_memory_database_config();
     if (!sqlite_path.empty())
     {
@@ -121,9 +127,10 @@ constexpr auto mallory = std::string_view{"@mallory:evil.example.org"};
 class RemoteRoom final
 {
 public:
-    explicit RemoteRoom(bool on_disk)
+    explicit RemoteRoom(bool on_disk, std::uint32_t max_tips_per_server = 32U)
         : m_path{on_disk ? tests::unique_temporary_path("merovingian-received-bookkeeping", ".sqlite3").string()
                          : std::string{}}
+        , m_max_tips_per_server{max_tips_per_server}
     {
         start();
         REQUIRE(
@@ -179,6 +186,47 @@ public:
     [[nodiscard]] auto tips() -> std::vector<std::string>
     {
         return database::find_forward_extremities(store(), m_room);
+    }
+
+    [[nodiscard]] auto sorted_tips() -> std::vector<std::string>
+    {
+        auto sorted = tips();
+        std::ranges::sort(sorted);
+        return sorted;
+    }
+
+    // Stores the event, which is no state event, as one that was fetched to close a gap: an outlier whose state a peer
+    // listed (ADR-0917).
+    auto hold_with_listed_state(federation::InboundPduEnvelope const& envelope) -> void
+    {
+        auto const* const policy = homeserver::stored_room_version_policy(store(), m_room);
+        REQUIRE(policy != nullptr);
+        auto const limits = events::StateResolutionLimits{};
+        auto received = homeserver::ReceivedEvent{};
+        received.state_before =
+            homeserver::compute_state_before(store(), m_room, *policy, envelope.prev_event_ids, limits);
+        REQUIRE(received.state_before->ok);
+        received.state_before->asserted = true;
+        received.state_after = received.state_before->state;
+        received.event.event_id = envelope.event_id;
+        received.event.room_id = envelope.room_id;
+        received.event.sender_user_id = envelope.sender;
+        received.event.json = envelope.json;
+        received.event.depth = envelope.depth;
+        received.event.stream_ordering = runtime().database.next_stream_ordering++;
+        received.event.prev_event_ids = envelope.prev_event_ids;
+        received.event.auth_event_ids = envelope.auth_event_ids;
+        received.event.status = "outlier";
+        auto const ordering = received.event.stream_ordering;
+        auto const stored =
+            homeserver::store_received_event(store(), *policy, std::move(received), limits, ordering,
+                                             [this](std::vector<database::PreparedStatement> const& statements, bool) {
+                                                 return database::commit_persistent_transaction(store(), statements);
+                                             });
+        REQUIRE(stored);
+        auto const group = database::find_event_state_group(store(), envelope.event_id);
+        REQUIRE(group.has_value());
+        REQUIRE(homeserver::state_group_is_asserted(store(), group.value_or("")));
     }
 
     [[nodiscard]] auto current(std::string_view type, std::string_view state_key = {}) -> std::string
@@ -302,8 +350,8 @@ public:
 
     auto start() -> void
     {
-        m_server =
-            std::make_unique<homeserver::ClientServerStartResult>(homeserver::start_client_server(config_for(m_path)));
+        m_server = std::make_unique<homeserver::ClientServerStartResult>(
+            homeserver::start_client_server(config_for(m_path, m_max_tips_per_server)));
         INFO(m_server->reason);
         REQUIRE(m_server->started);
         homeserver::wire_federation_callbacks(runtime());
@@ -339,6 +387,7 @@ private:
     }
 
     std::string m_path;
+    std::uint32_t m_max_tips_per_server;
     std::unique_ptr<homeserver::ClientServerStartResult> m_server{};
     std::string m_token{};
     std::string m_room{};
@@ -619,6 +668,53 @@ SCENARIO("A start leaves alone what is no unfinished event",
             THEN("the tips are what they were")
             {
                 CHECK(after == tips);
+            }
+        }
+    }
+}
+
+// The limit is on what a server can make this one resolve (ADR-0602), so no later step may add what it refused.
+SCENARIO("An event that the limit of tips refused does not become one when it is sent again or at a start",
+         "[integration][pdu_ingestion][received_bookkeeping][repair][security]")
+{
+    GIVEN("a server at its limit of two tips, with two more events refused, all on an event with a listed state")
+    {
+        auto room = RemoteRoom{true, 2U};
+        auto const parent =
+            room.event("$parent", alice, "m.room.message", std::nullopt, one_member("body", text("p")), room.tips());
+        room.hold_with_listed_state(parent);
+        auto events = std::vector<federation::InboundPduEnvelope>{};
+        for (auto const* const id : {"$one", "$two", "$three", "$four"})
+        {
+            events.push_back(room.event(id, alice, "org.example.key", id, one_member("value", text(id)), {"$parent"}));
+            REQUIRE(room.ingest(events.back()).status == PduIngestionStatus::accepted);
+        }
+        // Its own delivery makes the parent a tip, in the place of the one it cites.
+        REQUIRE(room.ingest(parent).status == PduIngestionStatus::accepted);
+        auto const expected = std::vector<std::string>{"$one", "$parent", "$two"};
+        REQUIRE(room.sorted_tips() == expected);
+
+        WHEN("the server sends all of them again")
+        {
+            for (auto const& event : events)
+            {
+                CHECK(room.ingest(event).status == PduIngestionStatus::already_stored);
+            }
+
+            THEN("the tips are what they were")
+            {
+                CHECK(room.sorted_tips() == expected);
+            }
+        }
+
+        WHEN("this server starts again")
+        {
+            room.stop();
+            room.start();
+
+            THEN("the tips are what they were")
+            {
+                CHECK(room.sorted_tips() == expected);
             }
         }
     }

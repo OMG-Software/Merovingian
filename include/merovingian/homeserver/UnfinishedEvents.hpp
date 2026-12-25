@@ -28,12 +28,14 @@ namespace merovingian::homeserver
 
 // Whether the stored event `event_id` was accepted and its bookkeeping is unfinished: the state after it is not
 // recorded although the state after each of its prev_events is, or it cites a forward extremity of the room and has not
-// taken its place. A few lookups, except for an event of the second kind, for which room_builds_on is asked.
-// `runtime.mutex` must be held.
-[[nodiscard]] auto event_is_unfinished(database::PersistentStore const& store, std::string_view event_id) -> bool;
+// taken its place although the limits on the room's extremities allow it to. One they refuse is complete: it was kept
+// from being a tip on receipt, and neither a resend nor a start is a way round them (ADR-0602). A few lookups, except
+// for an event of the second kind, for which room_builds_on is asked. `runtime.mutex` must be held.
+[[nodiscard]] auto event_is_unfinished(database::PersistentStore const& store, std::string_view event_id,
+                                       events::StateResolutionLimits const& limits) -> bool;
 
-// Records what is missing of an unfinished event and recomputes the room's current state, in one transaction. Takes
-// `causing_stream_ordering` for the memberships that change. `runtime.mutex` must be held.
+// Records what is missing of an event that event_is_unfinished names, and recomputes the room's current state, in one
+// transaction. Takes `causing_stream_ordering` for the memberships that change. `runtime.mutex` must be held.
 [[nodiscard]] auto finish_event(database::PersistentStore& store, std::string_view event_id,
                                 rooms::RoomVersionPolicy const& policy, events::StateResolutionLimits const& limits,
                                 std::uint64_t causing_stream_ordering) -> StoredReceivedEvent;

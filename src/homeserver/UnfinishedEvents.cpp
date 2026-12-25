@@ -64,6 +64,27 @@ namespace
                    : has_prev_events(store, event, false);
     }
 
+    // The prev_events whose place an event with the state group `group` takes when it is made a tip here. None for a
+    // group that rests on a peer's list: the list can leave out what the event cites, so that stays a tip too.
+    [[nodiscard]] auto prev_events_it_replaces(database::PersistentStore const& store,
+                                               database::PersistentEvent const& event, std::string_view group)
+        -> std::vector<std::string>
+    {
+        return state_group_is_asserted(store, group) ? std::vector<std::string>{} : event.prev_event_ids;
+    }
+
+    // Whether the limits on the room's tips let an event that has its state group become one. An event they refused on
+    // receipt looks unfinished once what it cites has become a tip (ADR-0602, ADR-0695).
+    [[nodiscard]] auto may_still_become_a_tip(database::PersistentStore const& store,
+                                              database::PersistentEvent const& event, std::string_view group,
+                                              events::StateResolutionLimits const& limits) -> bool
+    {
+        auto const reference = make_store_event_lookup(store)(event.event_id);
+        return event_may_become_forward_extremity(store, event.room_id, event.sender_user_id,
+                                                  prev_events_it_replaces(store, event, group), reference.has_value(),
+                                                  limits);
+    }
+
 } // namespace
 
 auto room_builds_on(database::PersistentStore const& store, std::string_view room_id, std::string_view event_id,
@@ -98,15 +119,21 @@ auto room_builds_on(database::PersistentStore const& store, std::string_view roo
     return false;
 }
 
-auto event_is_unfinished(database::PersistentStore const& store, std::string_view event_id) -> bool
+auto event_is_unfinished(database::PersistentStore const& store, std::string_view event_id,
+                         events::StateResolutionLimits const& limits) -> bool
 {
     auto const event = store.events.find(event_id);
     if (event == store.events.end() || !may_be_unfinished(store, *event))
     {
         return false;
     }
-    return store.event_state_groups.contains(event_id) ? !room_builds_on(store, event->room_id, event_id, event->depth)
-                                                       : has_prev_events(store, *event, true);
+    auto const group = database::find_event_state_group(store, event_id);
+    if (!group.has_value())
+    {
+        return has_prev_events(store, *event, true);
+    }
+    return may_still_become_a_tip(store, *event, *group, limits) &&
+           !room_builds_on(store, event->room_id, event_id, event->depth);
 }
 
 auto finish_event(database::PersistentStore& store, std::string_view event_id, rooms::RoomVersionPolicy const& policy,
@@ -133,11 +160,7 @@ auto finish_event(database::PersistentStore& store, std::string_view event_id, r
         received.state_before = StateBeforeResult{true, std::move(*state), {}, group};
         received.state_before->asserted = state_group_is_asserted(store, *group);
         received.becomes_extremity = true;
-        if (received.state_before->asserted)
-        {
-            // The list its state rests on can leave out what it cites, so that stays an extremity too.
-            received.event.prev_event_ids.clear();
-        }
+        received.event.prev_event_ids = prev_events_it_replaces(store, *stored, *group);
     }
     else
     {
@@ -185,7 +208,7 @@ auto finish_unfinished_events(database::PersistentStore& store, events::StateRes
         {
             break;
         }
-        if (!event_is_unfinished(store, event_id))
+        if (!event_is_unfinished(store, event_id, limits))
         {
             continue;
         }

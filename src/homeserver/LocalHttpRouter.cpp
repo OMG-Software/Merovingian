@@ -947,7 +947,8 @@ namespace
     [[nodiscard]] auto finish_stored_event(HomeserverRuntime& runtime, std::string const& event_id) -> bool
     {
         auto& store = runtime.database.persistent_store;
-        if (!event_is_unfinished(store, event_id))
+        auto const limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
+        if (!event_is_unfinished(store, event_id, limits))
         {
             return true;
         }
@@ -957,9 +958,8 @@ namespace
         {
             return false;
         }
-        auto const finished = finish_event(
-            store, event_id, *policy, state_resolution_limits(runtime.config.security().federation.state_resolution),
-            allocate_stream_ordering(runtime.database));
+        auto const finished =
+            finish_event(store, event_id, *policy, limits, allocate_stream_ordering(runtime.database));
         if (!finished)
         {
             LOG_WARNING("The missing state of a stored event could not be recorded; event_id=" + event_id +
@@ -5975,7 +5975,8 @@ namespace
             return std::nullopt;
         case StoredCopy::in_room:
             if (awaits_its_own_delivery(runtime, envelope.room_id, envelope.event_id, envelope.origin) ||
-                event_is_unfinished(runtime.database.persistent_store, envelope.event_id))
+                event_is_unfinished(runtime.database.persistent_store, envelope.event_id,
+                                    state_resolution_limits(runtime.config.security().federation.state_resolution)))
             {
                 return std::nullopt;
             }
@@ -6413,7 +6414,8 @@ namespace
     {
         return *stored;
     }
-    if (event_is_unfinished(runtime.database.persistent_store, envelope.event_id))
+    if (event_is_unfinished(runtime.database.persistent_store, envelope.event_id,
+                            state_resolution_limits(runtime.config.security().federation.state_resolution)))
     {
         // ADR-0953: it was judged, and only what follows from that is missing.
         return finish_stored_event(runtime, envelope.event_id)
@@ -6759,7 +6761,8 @@ auto pdu_event_already_stored(HomeserverRuntime& runtime, std::string_view room_
     auto const guard = RuntimeLock{runtime.mutex};
     return stored_copy_of(runtime.database.persistent_store, room_id, event_id) == StoredCopy::in_room &&
            !awaits_its_own_delivery(runtime, room_id, event_id, origin) &&
-           !event_is_unfinished(runtime.database.persistent_store, event_id);
+           !event_is_unfinished(runtime.database.persistent_store, event_id,
+                                state_resolution_limits(runtime.config.security().federation.state_resolution));
 }
 
 auto ingest_pdu_event(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope)
