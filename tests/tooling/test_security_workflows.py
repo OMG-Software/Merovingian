@@ -405,6 +405,20 @@ class SecurityWorkflowTests(unittest.TestCase):
 
 
 class WorkflowStepReaderTests(unittest.TestCase):
+    def test_a_value_that_goes_on_to_the_next_line_is_refused(self) -> None:
+        # GIVEN a step with a value whose next lines are its text but look like keys.
+        step = "    steps:\n      - run: make\n        {value}\n        run: true\n"
+        for value in ('name: "a', "name: 'it''s", 'name: "a\\"', "env: {A: 1,", "name: !!str 'a", "? 'a", "- |"):
+            # WHEN the steps are read. THEN the workflow is refused rather than misread.
+            with self.subTest(value), self.assertRaises(ValueError):
+                workflow_steps(step.format(value=value))
+
+        # AND a value that ends on its line, or quotes inside a block or a comment, are read.
+        for value in ('name: "a: b" # it\'s', "name: it's", "env: {A: '}'}", "\"name\": 'it''s'",
+                      "with:\n          script: >\n            echo 'a", "# it's \"open"):
+            with self.subTest(value):
+                self.assertEqual([step["run"] for step in workflow_steps(step.format(value=value))], ["true"])
+
     def test_a_block_scalar_is_read_line_by_line_and_ends_with_its_step(self) -> None:
         # GIVEN a job whose steps hold a `run: |` block with a comment and a blank line, and a `with`
         # value that is a block too.

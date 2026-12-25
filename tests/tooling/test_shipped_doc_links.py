@@ -190,7 +190,10 @@ def docs_staging_problems(job_text: str) -> list[str]:
         problems.append("the job names the stager more than once")
     if re.search(r"\bcp\s.*\.md\b", text):
         problems.append("the job copies Markdown of its own")
-    steps = workflow_steps(job_text)
+    try:
+        steps = workflow_steps(job_text)
+    except ValueError as error:
+        return [*problems, str(error)]
     commands = [(index, line) for index, step in enumerate(steps) for line in str(step.get("run", "")).splitlines()]
     stager = [(index, line) for index, line in commands if "stage_release_docs.py" in line]
     stager_steps = sorted({index for index, _ in stager})
@@ -379,6 +382,10 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             "after an exit": self.job(docs="exit 0\n          " + CI_DOCS_STEP),
             "in a here-document": self.job(docs="cat <<END\n          " + CI_DOCS_STEP + "\n          END"),
             "continued from the line before": self.job(docs="echo \\\n          " + CI_DOCS_STEP),
+            "in a quoted name of several lines": (
+                "    steps:\n      - run: mkdir -p artifacts/config\n        name: \"\n        'run': |\n"
+                f"          {CI_CONFIG_STEP}\n          {CI_DOCS_STEP}\n        \"\n"),
+            "in an item that is only text": self.job().replace("- name: Stage", "- |"),
             "job shell": "    defaults:\n      run:\n        shell: bash {0}\n" + self.job(),
             "job shell after the steps": self.job() + "    defaults:\n      run:\n        shell: bash {0}\n",
             "job shell by a quoted key": '    "defaults":\n      run:\n        shell: bash {0}\n' + self.job(),
