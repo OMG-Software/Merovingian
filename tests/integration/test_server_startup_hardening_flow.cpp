@@ -711,9 +711,9 @@ SCENARIO("merovingian-server either starts under full platform hardening or refu
 #if defined(__SANITIZE_THREAD__) || (defined(__has_feature) && __has_feature(thread_sanitizer))
         // ThreadSanitizer's runtime issues syscalls the seccomp allowlist does not
         // permit (beyond personality), so the TSan-instrumented server is killed
-        // via SIGSYS before reaching the listening state. The asan-ubsan CI job
-        // exercises the same binary startup path and covers the seccomp gap
-        // regression this test guards against.
+        // via SIGSYS before reaching the listening state. No sanitizer job covers
+        // that state: the asan-ubsan server refuses start-up at its final
+        // self-check. ubuntu-hardened-listener-coverage does.
         SKIP("binary startup hardening test skipped under ThreadSanitizer");
 #endif
 

@@ -52,8 +52,9 @@ CI_JOBS = (
 )
 CI_DOCS_STEP = "python3 scripts/stage_release_docs.py artifacts"
 CI_CONFIG_STEP = "cp config/merovingian.conf.example artifacts/config/"
-# `set +e`, in a group of options (`set +eu`), after others (`set -u +e`), or by name (`set +o errexit`).
-ERREXIT_OFF = re.compile(r"\bset\s(?:[^;&|]*\s)?\+(?:[A-Za-z]*e[A-Za-z]*(?!\S)|o\s+errexit\b)")
+# One command, with no quote, expansion, redirection, separator or line continuation. A step of only these runs each
+# in turn and stops at the first that fails: nothing in it can skip the stager or hide its failure.
+PLAIN_COMMAND = re.compile(r"(?:mkdir|cp|python3|tar) [A-Za-z0-9 ./_-]+")
 
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 CODE_SPAN = re.compile(r"(`+).+?\1")
@@ -162,7 +163,8 @@ def docs_staging_problems(job_text: str) -> list[str]:
     The job sets no `defaults` (which can change the shell of every step) and no `continue-on-error`.
     Its `if` is not judged: a job that does not run ships no artifact. Exactly one step runs the
     stager. That step has no `if`, no `continue-on-error` and no `shell` (the default shell stops
-    at the first failed command), does not turn errexit off, and runs CI_CONFIG_STEP and then
+    at the first failed command). Its script is only plain commands (PLAIN_COMMAND), so no shell
+    construct can skip the stager or hide its failure, and it runs CI_CONFIG_STEP and then
     CI_DOCS_STEP, each as a line of its own.
 
     Nothing else in the job names the stager or copies Markdown. That is judged on the job's text
@@ -192,8 +194,9 @@ def docs_staging_problems(job_text: str) -> list[str]:
             if key in step:
                 problems.append(f"the stager's step sets {key}: {step[key]}")
         lines = str(step.get("run", "")).splitlines()
-        if any(ERREXIT_OFF.search(line) for line in lines):
-            problems.append("the stager's step turns off stopping at a failed command")
+        for line in lines:
+            if line and not line.startswith("#") and PLAIN_COMMAND.fullmatch(line) is None:
+                problems.append(f"the stager's step runs {line!r}, which is not one plain command")
         if CI_CONFIG_STEP not in lines:
             problems.append("the stager's step does not copy the example config first")
         elif CI_DOCS_STEP in lines and lines.index(CI_CONFIG_STEP) > lines.index(CI_DOCS_STEP):
@@ -334,9 +337,9 @@ class DocsStagingStepRuleTests(unittest.TestCase):
         # GIVEN a job whose staging step copies the config and then runs the stager.
         # WHEN its steps are judged. THEN nothing is wrong.
         self.assertEqual(docs_staging_problems(self.job()), [])
-        # AND neither a job condition nor an option that leaves errexit on is a problem.
+        # AND neither a job condition nor another plain command after the stager is a problem.
         self.assertEqual(docs_staging_problems("    if: ${{ !cancelled() }}\n" + self.job()), [])
-        self.assertEqual(docs_staging_problems(self.job(docs="set +o pipefail\n          " + CI_DOCS_STEP)), [])
+        self.assertEqual(docs_staging_problems(self.job(docs=CI_DOCS_STEP + "\n          tar -cf docs.tar .")), [])
 
     def test_a_stager_that_cannot_fail_the_job_is_refused(self) -> None:
         # GIVEN staging steps that are disabled, that may fail without failing the job, or whose
@@ -351,6 +354,12 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             "errors ignored": self.job(docs="set +e\n          " + CI_DOCS_STEP),
             "errors ignored by name": self.job(docs="set +o errexit\n          " + CI_DOCS_STEP),
             "errors ignored among options": self.job(docs="set -u +e\n          " + CI_DOCS_STEP),
+            "errors ignored before a separator": self.job(docs="set +e;\n          " + CI_DOCS_STEP),
+            "never reached": self.job(docs="if false; then\n            " + CI_DOCS_STEP + "\n          fi"),
+            "in a function nothing calls": self.job(docs="stage() {\n            " + CI_DOCS_STEP + "\n          }"),
+            "after an exit": self.job(docs="exit 0\n          " + CI_DOCS_STEP),
+            "in a here-document": self.job(docs="cat <<END\n          " + CI_DOCS_STEP + "\n          END"),
+            "continued from the line before": self.job(docs="echo \\\n          " + CI_DOCS_STEP),
             "job shell": "    defaults:\n      run:\n        shell: bash {0}\n" + self.job(),
             "job shell after the steps": self.job() + "    defaults:\n      run:\n        shell: bash {0}\n",
             "job continue-on-error": "    continue-on-error: true\n" + self.job(),

@@ -99,7 +99,7 @@
       {
         "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
         "message": "ThreadSanitizer",
-        "reason": "ThreadSanitizer's runtime makes calls the main seccomp filter does not admit, so the TSan-built server would die before listening; the scenario skips under TSan, and the asan-ubsan job covers the same start-up path."
+        "reason": "ThreadSanitizer's runtime makes calls the main seccomp filter does not admit, so the TSan-built server would die before listening; the scenario skips under TSan. No sanitizer job runs the whole path: the asan-ubsan server refuses start-up at its final self-check, so only ubuntu-hardened-listener-coverage reaches the HTTP request."
       }
     ],
     "root-container": [
