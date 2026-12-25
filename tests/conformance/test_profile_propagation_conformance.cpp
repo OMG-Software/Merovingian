@@ -17,12 +17,14 @@
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/PeriodicJob.hpp"
-#include "merovingian/homeserver/RuntimeMutex.hpp"
+#include "merovingian/homeserver/ProfileChangeWindows.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
+#include "merovingian/homeserver/RuntimeMutex.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -1097,6 +1099,140 @@ SCENARIO("a profile change reaches every room without holding the lock for all o
                 {
                     // Project policy (ADR-0182): a room already current gets no duplicate.
                     REQUIRE(timeline_membership(runtime, alice_token, room_id, alice).count == 2U);
+                }
+            }
+        }
+    }
+}
+
+// Spec: Matrix Client-Server API v1.19, "Events on Change of Profile Information"
+// URL: ../../docs/matrix-v1.19-spec/client-server-api.md#events-on-change-of-profile-information
+//
+// How soon the events are sent, and how many of the changes that follow each other quickly get events of their own, is
+// this server's own rule (security audit run-1, M-54, ADR-0980).
+SCENARIO("a profile change commits a small fixed number of times, however many rooms the user is in",
+         "[f11][adr-0980][conformance][client-server][profile][profile-propagation][security]")
+{
+    GIVEN("Alice, with a display name and an avatar, in sixteen rooms")
+    {
+        auto started = merovingian::homeserver::start_client_server(conformance_config());
+        // Fixture: the server must start before profile propagation can be tested.
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const& store = runtime.homeserver.database.persistent_store;
+        auto const alice_token = logged_in_token(runtime, "alice");
+        auto const alice = std::string{"@alice:example.org"};
+        put_profile_field(runtime, alice_token, alice, "displayname", "Alice");
+        put_profile_field(runtime, alice_token, alice, "avatar_url", "mxc://example.org/alice");
+        auto const rooms = create_rooms(runtime, alice_token, 16U);
+        run_job_until_idle(runtime);
+        runtime.homeserver.test_presence_clock_advance_ms += merovingian::homeserver::ProfileChangeWindows::window_ms;
+        auto const before = merovingian::database::committed_transaction_count(store);
+
+        WHEN("she changes or removes one of the two")
+        {
+            auto const [method, field, body] =
+                GENERATE(std::tuple{"PUT", "displayname", R"({"displayname":"Other"})"},
+                         std::tuple{"PUT", "avatar_url", R"({"avatar_url":"mxc://example.org/other"})"},
+                         std::tuple{"DELETE", "displayname", ""}, std::tuple{"DELETE", "avatar_url", ""});
+            auto const changed = merovingian::homeserver::handle_client_server_request(
+                runtime, {method, "/_matrix/client/v3/profile/" + alice + "/" + field, alice_token, std::string{body}});
+
+            THEN("the request commits at most twenty times")
+            {
+                // Spec MUST: 200 "The profile field was set" or removed.
+                REQUIRE(changed.response.status == 200U);
+                // Project rule (ADR-0980): it was 67, with the runtime lock held.
+                REQUIRE(merovingian::database::committed_transaction_count(store) - before <= 20U);
+            }
+        }
+
+        WHEN("she sets a field that no event carries")
+        {
+            auto const events_before = store.events.size();
+            auto const changed = merovingian::homeserver::handle_client_server_request(
+                runtime,
+                {"PUT", "/_matrix/client/v3/profile/" + alice + "/m.tz", alice_token, R"({"m.tz":"Europe/London"})"});
+
+            THEN("it is stored in one commit, and nothing is sent")
+            {
+                // Spec MUST: 200 "The profile field was set".
+                REQUIRE(changed.response.status == 200U);
+                // Project rule (ADR-0980).
+                REQUIRE(merovingian::database::committed_transaction_count(store) - before == 1U);
+                REQUIRE(store.events.size() == events_before);
+                REQUIRE(runtime.homeserver.profile_propagation_pending.empty());
+            }
+        }
+    }
+}
+
+// Spec: Matrix Client-Server API v1.19, "Events on Change of Profile Information"
+// URL: ../../docs/matrix-v1.19-spec/client-server-api.md#events-on-change-of-profile-information
+SCENARIO("a user who keeps changing their profile has it sent to their rooms once for each window",
+         "[f11][adr-0980][conformance][client-server][profile][profile-propagation][security]")
+{
+    GIVEN("Alice in sixteen rooms, one of them with Bob, who changed her name twice")
+    {
+        auto started = merovingian::homeserver::start_client_server(conformance_config());
+        // Fixture: the server must start before profile propagation can be tested.
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const& store = runtime.homeserver.database.persistent_store;
+        auto const alice_token = logged_in_token(runtime, "alice");
+        auto const bob_token = logged_in_token(runtime, "bob");
+        auto const alice = std::string{"@alice:example.org"};
+        auto const rooms = create_rooms(runtime, alice_token, 16U);
+        join(runtime, bob_token, rooms.front());
+        put_profile_field(runtime, alice_token, alice, "displayname", "One");
+        put_profile_field(runtime, alice_token, alice, "displayname", "Two");
+        run_job_until_idle(runtime);
+        // Fixture: the job has sent the second name to every room.
+        REQUIRE(rooms_showing_displayname(runtime, rooms, alice, "Two").size() == rooms.size());
+
+        WHEN("she changes it ten times more in the same window")
+        {
+            auto const since = next_batch_of(runtime, bob_token);
+            auto const events_before = store.events.size();
+            auto const commits_before = merovingian::database::committed_transaction_count(store);
+            for (auto change = 0; change < 10; ++change)
+            {
+                put_profile_field(runtime, alice_token, alice, "displayname", "Name" + std::to_string(change));
+            }
+            auto const commits = merovingian::database::committed_transaction_count(store) - commits_before;
+            auto const pause = merovingian::homeserver::propagate_queued_profile(runtime.homeserver);
+
+            THEN("each is stored, and nothing is sent before the window ends")
+            {
+                // Spec MUST: the field is set.
+                auto const profile = merovingian::database::find_profile(store, alice);
+                REQUIRE(profile.has_value());
+                REQUIRE(profile->displayname == "Name9");
+                // Project rule (ADR-0980): one commit for each change that waits.
+                REQUIRE(commits == 10U);
+                REQUIRE(store.events.size() == events_before);
+                // Project rule (ADR-0980): the job comes back when the window ends.
+                REQUIRE(pause <= std::chrono::milliseconds{merovingian::homeserver::ProfileChangeWindows::window_ms});
+            }
+
+            AND_WHEN("the window has ended and the job runs")
+            {
+                runtime.homeserver.test_presence_clock_advance_ms +=
+                    merovingian::homeserver::ProfileChangeWindows::window_ms;
+                std::ignore = merovingian::homeserver::propagate_queued_profile(runtime.homeserver);
+                run_job_until_idle(runtime);
+
+                THEN("every room is sent the last name, once, and her presence carries it")
+                {
+                    // Spec SHOULD: the event is sent to every room the user is a member of.
+                    REQUIRE(rooms_showing_displayname(runtime, rooms, alice, "Name9").size() == rooms.size());
+                    // Project rule (ADR-0980): the names in between have no event.
+                    REQUIRE(store.events.size() == events_before + rooms.size());
+                    // Spec: "an m.presence presence status update is sent, again containing the new values".
+                    auto const presence = presence_since(runtime, bob_token, since, alice);
+                    auto const* const displayname = string_member(presence, "displayname");
+                    REQUIRE(displayname != nullptr);
+                    REQUIRE(*displayname == "Name9");
                 }
             }
         }

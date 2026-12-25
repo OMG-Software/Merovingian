@@ -10256,6 +10256,37 @@ namespace
         return outcome;
     }
 
+    // The second mechanism of a profile change: "an m.presence presence status update is sent, again containing the
+    // new values of the displayname and avatar_url keys, in addition to the required presence key
+    // containing the current presence state of the user". Storing the user's presence again gives
+    // it a new sync stream position, so every peer's next /sync carries it; /sync adds the profile.
+    // A user who has never set a presence is offline.
+    // With presence off (`presence.enabled=false`) none is tracked, so there is none to send.
+    // False when it could not be stored.
+    [[nodiscard]] auto send_profile_presence(HomeserverRuntime& runtime, std::string const& user_id) -> bool
+    {
+        if (!presence_enabled(runtime))
+        {
+            return true;
+        }
+        auto& store = runtime.database.persistent_store;
+        auto const current = std::ranges::find_if(store.presence_states, [&](auto const& state) {
+            return state.user_id == user_id;
+        });
+        auto presence = current != store.presence_states.end() ? *current : database::PersistentPresence{};
+        presence.user_id = user_id;
+        // The stored time since the user was active is as of an earlier moment; record_presence
+        // restamps the row, so bring it up to date first.
+        presence.last_active_ago = presence_last_active_ago(presence, presence_now_ms());
+        // Appservices that receive ephemeral data are sent the new profile the same way (R08).
+        auto const sent = record_presence(runtime, presence);
+        if (sent && runtime.sync_notifier != nullptr)
+        {
+            runtime.sync_notifier->publish(visible_stream_position(runtime.database), store.next_sync_stream_id);
+        }
+        return sent;
+    }
+
 } // namespace
 
 [[nodiscard]] auto propagate_profile_change(HomeserverRuntime& runtime, std::string_view access_token)
@@ -10266,6 +10297,19 @@ namespace
     if (!user_id.has_value())
     {
         return make_operation_result(false, {}, "profile propagation requires authentication", 401U);
+    }
+    if (!runtime.profile_change_windows.note_change(*user_id, presence_limit_clock_ms(runtime)))
+    {
+        // They keep changing it: the job sends whatever it is when their window ends (ADR-0980). A job with a user
+        // queued is awake already.
+        if (runtime.profile_propagation_pending.empty() && runtime.profile_propagation_wake)
+        {
+            runtime.profile_propagation_wake();
+        }
+        log_diagnostic("profile.propagation.deferred", {
+                                                           {"actor", *user_id, false}
+        });
+        return make_operation_result(true, {});
     }
     // The request's share (ADR-0353). Starting from the first room, not from any queued position: rooms already passed
     // hold the profile before this change, and the walk skips rooms already current.
@@ -10279,7 +10323,7 @@ namespace
     }
     else
     {
-        runtime.profile_propagation_pending.insert_or_assign(*user_id, walked.next_room);
+        runtime.profile_propagation_pending.insert_or_assign(*user_id, ProfilePropagation{walked.next_room, false});
         if (runtime.profile_propagation_wake)
         {
             runtime.profile_propagation_wake();
@@ -10287,32 +10331,7 @@ namespace
     }
     auto const sent = walked.sent;
     auto const failed = walked.failed;
-    // The second mechanism: "an m.presence presence status update is sent, again containing the
-    // new values of the displayname and avatar_url keys, in addition to the required presence key
-    // containing the current presence state of the user". Storing the user's presence again gives
-    // it a new sync stream position, so every peer's next /sync carries it; /sync adds the profile.
-    // A user who has never set a presence is offline.
-    // With presence off (`presence.enabled=false`) none is tracked, so there is none to send.
-    auto& mutable_store = runtime.database.persistent_store;
-    auto presence_sent = true;
-    if (presence_enabled(runtime))
-    {
-        auto const current = std::ranges::find_if(mutable_store.presence_states, [&](auto const& state) {
-            return state.user_id == *user_id;
-        });
-        auto presence = current != mutable_store.presence_states.end() ? *current : database::PersistentPresence{};
-        presence.user_id = *user_id;
-        // The stored time since the user was active is as of an earlier moment; record_presence
-        // restamps the row, so bring it up to date first.
-        presence.last_active_ago = presence_last_active_ago(presence, presence_now_ms());
-        // Appservices that receive ephemeral data are sent the new profile the same way (R08).
-        presence_sent = record_presence(runtime, presence);
-        if (presence_sent && runtime.sync_notifier != nullptr)
-        {
-            runtime.sync_notifier->publish(visible_stream_position(runtime.database),
-                                           mutable_store.next_sync_stream_id);
-        }
-    }
+    auto const presence_sent = send_profile_presence(runtime, *user_id);
     // The profile is already stored, so the change has happened whatever follows: the request
     // succeeds (ADR-0182). A room or presence update that failed is left for the next profile
     // change, which sends to every room whose membership does not yet carry the profile.
@@ -10332,10 +10351,23 @@ namespace
 auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::milliseconds
 {
     auto const guard = RuntimeLock{runtime.mutex};
+    auto const held_since = std::chrono::steady_clock::now();
     auto& pending = runtime.profile_propagation_pending;
+    auto const now_ms = presence_limit_clock_ms(runtime);
+    for (auto& due : runtime.profile_change_windows.take_due(now_ms))
+    {
+        // From the first room: a room already passed holds the profile from before the change that waited.
+        pending.insert_or_assign(std::move(due), ProfilePropagation{0U, true});
+    }
+    auto const idle_delay = [&runtime, now_ms]() -> std::chrono::milliseconds {
+        auto const next = runtime.profile_change_windows.next_due_ms();
+        return next.has_value() ? std::min(std::chrono::milliseconds{profile_propagation_idle_delay},
+                                           std::chrono::milliseconds{*next - now_ms})
+                                : profile_propagation_idle_delay;
+    };
     if (pending.empty())
     {
-        return profile_propagation_idle_delay;
+        return idle_delay();
     }
     // In turn, so that one user's many rooms do not hold up another user's few.
     auto next = pending.upper_bound(runtime.profile_propagation_last_user);
@@ -10344,7 +10376,7 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
         next = pending.begin();
     }
     auto const user_id = next->first;
-    auto const first_room = next->second;
+    auto const owed = next->second;
     runtime.profile_propagation_last_user = user_id;
 
     // Spec, "Account suspension": changing profile data is among the actions recommended forbidden, and a locked
@@ -10361,8 +10393,16 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
     }
     else
     {
+        if (owed.presence_owed && !send_profile_presence(runtime, user_id))
+        {
+            log_diagnostic("profile.propagation.presence_failed",
+                           {
+                               {"actor", user_id, false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
         auto const walked = walk_rooms_for_profile(
-            runtime, user_id, first_room,
+            runtime, user_id, owed.next_room,
             {profile_propagation_rooms_walked_per_hold, profile_propagation_member_events_read_per_hold, 1U});
         if (walked.finished)
         {
@@ -10373,10 +10413,11 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
         }
         else
         {
-            pending.insert_or_assign(user_id, walked.next_room);
+            pending.insert_or_assign(user_id, ProfilePropagation{walked.next_room, false});
         }
     }
-    return pending.empty() ? std::chrono::milliseconds{profile_propagation_idle_delay} : profile_propagation_pace;
+    auto const pause = profile_propagation_pause(std::chrono::steady_clock::now() - held_since);
+    return pending.empty() ? std::max(pause, idle_delay()) : pause;
 }
 
 // See the doc comment in RoomService.hpp. Builds a ComposedEvent-shaped

@@ -1,6 +1,6 @@
 # A profile change holds the runtime lock for a fixed share of the user's rooms
 
-* Status: accepted
+* Status: accepted (the share of a request, the pace of the job and repeated changes amended by [ADR-0980](0980-a-user-s-profile-changes-are-sent-at-once-twice-in-five-seconds-and-a-request-sends-to-four-rooms.md), 2026-12-25)
 * Deciders: James Chapman
 * Date: 2026-11-03
 

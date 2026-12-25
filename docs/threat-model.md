@@ -3238,9 +3238,13 @@ nothing, all from trusting the worker's view or the hook's transport.
 - **One user could hold the runtime lock for as long as they had rooms (F-11, ADR-0353).** The join sent to each room on a
   profile change ran under one hold, one database commit per room, and alternating two names repeated it. A request now sends
   to at most `profile_propagation_sends_per_request` rooms and the `profile-propagation` job takes the lock per room for the
-  rest. The queue holds a user ID and a position, never a token. **Residual risk:** an attacker alternating names can keep the
-  job busy and delay other users' changes, though not other requests; rooms queued at a restart wait for the next change; the
+  rest. The queue holds a user ID and a position, never a token. **Residual risk:** attackers alternating names can keep the
+  job busy and delay other users' changes; rooms queued at a restart wait for the next change; the
   number of rooms a user may join stays uncapped, as the spec sets no limit. Tests: `[f11]`.
+- **Changes repeated without a limit still delayed every request (run-1 M-54, ADR-0980).** A request's 16 rooms were 67 commits
+  in one hold, and each change had them again. A request now sends to 4 rooms, a user has two changes sent at once in 5 s and
+  any other when the 5 s end, and the job leaves the lock free for four times as long as it held it. **Residual risk:** each
+  account has its own two changes, so many accounts together still add up. Tests: `[adr-0980]`.
 
 ### A slow peer holding outbound federation (0.12.70, F-20)
 

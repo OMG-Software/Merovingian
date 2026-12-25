@@ -591,6 +591,7 @@ shell = find_program('sh')
       'unit/test_policy_decision_cache.cpp',
       'unit/test_push_batch_admission.cpp',
       'unit/test_push_waiting_line.cpp',
+      'unit/test_profile_change_windows.cpp',
       'unit/test_push_recipient_rules_cache.cpp',
       'unit/test_media_upload_notifier.cpp',
       'unit/test_media_url_preview.cpp',

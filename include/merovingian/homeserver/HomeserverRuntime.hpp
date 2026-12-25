@@ -36,6 +36,8 @@
 #include "merovingian/homeserver/MediaUploadNotifier.hpp"
 #include "merovingian/homeserver/PendingAuthorisationStore.hpp"
 #include "merovingian/homeserver/PendingFederatedJoin.hpp"
+#include "merovingian/homeserver/ProfileChangeWindows.hpp"
+#include "merovingian/homeserver/ProfilePropagation.hpp"
 #include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchCoalescer.hpp"
@@ -341,11 +343,13 @@ struct HomeserverRuntime final
     // The `id`s of the last `livekit_webhook_seen_ids` authenticated LiveKit webhook events, oldest first, so a replay
     // inside a token's lifetime prompts nothing (ADR-0833). In memory only. Guarded by `mutex`.
     std::deque<std::string> livekit_webhook_seen_ids{};
-    // Users whose profile change has rooms left to reach, with the index in database.rooms to
-    // resume from (F-11, ADR-0353). No token and no event body: the job sends as the user and reads
-    // the profile when it sends. In memory only: a restart leaves those rooms for the next profile
-    // change (ADR-0182). Guarded by `mutex`.
-    std::map<std::string, std::size_t, std::less<>> profile_propagation_pending{};
+    // Users whose profile change has rooms left to reach, with where to resume from (F-11, ADR-0353). No token and no
+    // event body: the job sends as the user and reads the profile when it sends. In memory only: a restart leaves
+    // those rooms for the next profile change (ADR-0182). Guarded by `mutex`.
+    std::map<std::string, ProfilePropagation, std::less<>> profile_propagation_pending{};
+    // How often each user's profile changes are sent at once, and the users whose change waits (ADR-0980). Guarded by
+    // `mutex`. Takes its time from `presence_limit_clock_ms`.
+    ProfileChangeWindows profile_change_windows{};
     // The user the job served last, so a user with many rooms takes turns with the others. Guarded
     // by `mutex`.
     std::string profile_propagation_last_user{};

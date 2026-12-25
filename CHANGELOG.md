@@ -317,6 +317,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   user's messages to a large room made others lose most of their notifications (ADR-0978).
 * A message no longer parses again the push rules and ignore list of every member of the room, and members who stored
   much share a fixed cost for each message, so they cannot make every request wait (ADR-0979).
+* A user who keeps changing their display name or avatar no longer slows every request: a change is sent to 4 rooms at
+  once instead of 16, a third change within 5 s waits, and the job that sends the rest pauses for longer (ADR-0980).
 
 ## Bug fixes
 

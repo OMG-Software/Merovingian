@@ -1212,6 +1212,11 @@ client, sender or remote server controls, and per-user rows that requests scan m
 `walk_rooms_for_profile`, which reads the profile and the user's membership in the hold that sends. Never queue a token or
 an event body: the queue holds a user ID and a position, and the job sends through `send_event_as_user`.
 
+A user's third change within `ProfileChangeWindows::window_ms` is only stored; the job sends it when the window ends,
+with the presence update (ADR-0980). A new way to change what member events carry goes through
+`propagate_profile_change`, never around the window. The job's pause comes from `profile_propagation_pause`: never
+return a fixed one. Tests move the clock with `test_presence_clock_advance_ms`.
+
 ## A room's version comes from its create event, through one accessor (ADR-0179)
 
 Read a stored room's version only through `stored_room_version` / `stored_room_version_policy`
