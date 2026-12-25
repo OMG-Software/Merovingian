@@ -3162,6 +3162,10 @@ nothing, all from trusting the worker's view or the hook's transport.
   recorded is it resolved, with leave from the same budget for the trees, else 503. **Residual risk:** a request still
   costs the size of the room's state in CPU time; there is no per-origin concurrency share on `local_pool` reads. Tests:
   `[state-at-event]`.
+- **Hidden messages through an auth chain.** Auth chains are served without the visibility filter, and `/event_auth`
+  followed the `auth_events` of a rejected event, which its sender chooses. So a server that may read the room now got
+  the messages that it named there, in full. **Mitigation:** a rejected event has no chain to serve, and a served chain
+  neither holds nor follows a rejected event or one without a `state_key` (ADR-0960). Tests: `[adr-0960]`.
 
 ### What a joining server takes from a resident's answer (0.12.70, F-45, F-44)
 

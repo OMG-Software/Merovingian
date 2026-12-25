@@ -29,7 +29,6 @@
 #include <chrono>
 #include <cstdint>
 #include <deque>
-#include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
@@ -316,15 +315,20 @@ namespace
         return number == nullptr ? std::nullopt : std::optional<std::int64_t>{*number};
     }
 
+    [[nodiscard]] auto event_is_rejected(database::PersistentEvent const& event) noexcept -> bool
+    {
+        return event.status == "rejected";
+    }
+
     // Computes the transitive closure of auth events reachable from `seed_ids`
     // by following PersistentEvent::auth_event_ids. The traversal is breadth
     // first from the seed order so the result is deterministic, and every ID is
     // emitted at most once. Seeds (and references) that do not resolve to a
     // stored event are skipped rather than emitted, so callers never surface a
-    // dangling ID for which no PDU body exists.
+    // dangling ID for which no PDU body exists. With `to_serve`, a rejected event is skipped like one that is not
+    // held: what it names is only its sender's word (ADR-0960).
     [[nodiscard]] auto collect_auth_chain(database::PersistentStore const& store,
-                                          std::vector<std::string> const& seed_ids,
-                                          std::size_t limit = std::numeric_limits<std::size_t>::max())
+                                          std::vector<std::string> const& seed_ids, std::size_t limit, bool to_serve)
         -> std::vector<std::string>
     {
         auto ordered = std::vector<std::string>{};
@@ -342,7 +346,7 @@ namespace
             auto const id = std::move(queue.front());
             queue.pop_front();
             auto const* event = find_event(store, id);
-            if (event == nullptr)
+            if (event == nullptr || (to_serve && event_is_rejected(*event)))
             {
                 continue;
             }
@@ -396,6 +400,55 @@ namespace
         if (create_id.has_value() && *create_id != exclude && std::ranges::find(chain, *create_id) == chain.end())
         {
             chain.push_back(*create_id);
+        }
+    }
+
+    // Appends to `chain` the auth events of `room_id` that `seed_ids` lead to, whole, and the room's implied create
+    // event unless it is `exclude`. An auth chain is not filtered by history visibility, because auth events are state
+    // events. So nothing else may be in it: an event that is rejected or has no `state_key` is neither appended nor
+    // followed, whatever names it (ADR-0960). One that does not parse counts as one this server does not hold.
+    //
+    // It parses each event, so call it only for a chain that collect_auth_chain has shown to be within its bound and
+    // whose bytes have their memory permit: this walk reaches no event that that one did not.
+    auto append_auth_chain(canonicaljson::SerializedArrayWriter& chain, database::PersistentStore const& store,
+                           std::string_view room_id, std::vector<std::string> const& seed_ids,
+                           std::string_view exclude = {}) -> void
+    {
+        auto seen = std::unordered_set<std::string_view>{};
+        auto queue = std::deque<std::string_view>{};
+        auto const queue_all = [&seen, &queue](std::vector<std::string> const& ids) {
+            for (auto const& id : ids)
+            {
+                if (seen.insert(id).second)
+                {
+                    queue.push_back(id);
+                }
+            }
+        };
+        queue_all(seed_ids);
+        while (!queue.empty())
+        {
+            auto const* const event = find_event(store, queue.front());
+            queue.pop_front();
+            if (event == nullptr || event->room_id != room_id || event_is_rejected(*event))
+            {
+                continue;
+            }
+            auto const value = parsed_value(event->json);
+            auto const* const object =
+                value.has_value() ? std::get_if<canonicaljson::Object>(&value->storage()) : nullptr;
+            auto const* const state_key = object == nullptr ? nullptr : member_value(*object, "state_key");
+            if (state_key == nullptr || std::get_if<std::string>(&state_key->storage()) == nullptr)
+            {
+                continue;
+            }
+            std::ignore = chain.append(*value);
+            queue_all(event->auth_event_ids);
+        }
+        auto const create_id = implied_create_event_id(store, room_id);
+        if (create_id.has_value() && *create_id != exclude && !seen.contains(*create_id))
+        {
+            std::ignore = append_stored_event(chain, *find_event(store, *create_id));
         }
     }
 
@@ -538,8 +591,8 @@ namespace
             }
         }
         auto bytes = std::uint64_t{0U};
-        for (auto const& id :
-             collect_auth_chain(store, {held.begin(), held.end()}, held.size() + max_state_read_auth_walk_events))
+        for (auto const& id : collect_auth_chain(store, {held.begin(), held.end()},
+                                                 held.size() + max_state_read_auth_walk_events, false))
         {
             if (auto const* const event = find_event(store, id); event != nullptr)
             {
@@ -1082,7 +1135,7 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
     // auth_chain carries the full event bodies for the transitive auth closure
     // so a receiving server can authorize the returned state. Spec: SS API
     // GET /_matrix/federation/v1/state/{roomId}.
-    auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events);
+    auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events, true);
     append_implied_create_event(store, room_id, auth_ids);
     if (auth_ids.size() > max_state_auth_chain_events)
     {
@@ -1120,11 +1173,7 @@ auto build_state_response(database::PersistentStore const& store, std::string_vi
         }
     }
     auto auth_chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
-    for (auto const* event : auth_events)
-    {
-        // One that does not parse is left out, as one this server does not hold.
-        std::ignore = append_stored_event(auth_chain, *event);
-    }
+    append_auth_chain(auth_chain, store, room_id, auth_seed_ids);
     auto const pdu_count = pdus.size();
     auto const auth_chain_count = auth_chain.size();
     auto response = canonicaljson::Object{};
@@ -1151,20 +1200,21 @@ auto build_event_auth_response(database::PersistentStore const& store, std::stri
         });
         return forbidden_result();
     }
+    // A rejected event has no auth chain to serve: its `auth_events` are what its sender chose to name (ADR-0960).
     auto const* event = event_id.empty() ? nullptr : find_event(store, event_id);
-    if (event == nullptr || event->room_id != room_id)
+    if (event == nullptr || event->room_id != room_id || event_is_rejected(*event))
     {
         return not_found_result();
     }
     // Like /state, the auth chain is NOT filtered by server-level history visibility: auth events are
     // state events, part of the room's authorisation, and the receiver needs them whole to authorise
-    // the event. The origin_may_read_room gate above still applies.
+    // the event. append_auth_chain makes sure that they are. The origin_may_read_room gate above still applies.
     // The chain is the closure of the event's auth events, not the event itself.
     // The walk is bounded so one request cannot read an unbounded part of the
     // store. The spec promises "the complete auth chain", so a chain longer than
     // the bound is refused, never answered with part of it (ADR-0284). The walk
     // collects one past the bound, which is how a longer chain is told apart.
-    auto auth_ids = collect_auth_chain(store, event->auth_event_ids, max_event_auth_chain_events);
+    auto auth_ids = collect_auth_chain(store, event->auth_event_ids, max_event_auth_chain_events, true);
     // The implied create event is part of the chain, so it counts toward the bound (ADR-0286).
     append_implied_create_event(store, room_id, auth_ids, event_id);
     if (auth_ids.size() > max_event_auth_chain_events)
@@ -1199,11 +1249,7 @@ auto build_event_auth_response(database::PersistentStore const& store, std::stri
         return RoomReadResult{RoomReadStatus::busy, {}};
     }
     auto chain = canonicaljson::SerializedArrayWriter{auth_bytes + auth_events.size() + 1U};
-    for (auto const* auth_event : auth_events)
-    {
-        // One that does not parse is left out, as one this server does not hold.
-        std::ignore = append_stored_event(chain, *auth_event);
-    }
+    append_auth_chain(chain, store, room_id, event->auth_event_ids, event_id);
     auto const chain_count = chain.size();
     auto response = canonicaljson::Object{};
     response.push_back(canonicaljson::make_member("auth_chain", canonicaljson::Value{chain.finish()}));
@@ -1251,7 +1297,7 @@ auto build_state_ids_response(database::PersistentStore const& store, std::strin
         return not_found_result();
     }
     auto auth_chain_ids = canonicaljson::Array{};
-    auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events);
+    auto auth_ids = collect_auth_chain(store, auth_seed_ids, max_state_auth_chain_events, true);
     append_implied_create_event(store, room_id, auth_ids);
     if (auth_ids.size() > max_state_auth_chain_events)
     {

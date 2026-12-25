@@ -14,9 +14,9 @@
 #include "../support/MasterKey.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
@@ -26,16 +26,18 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
+#include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/events/EventId.hpp"
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
+#include "merovingian/federation/RoomReadStatus.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
-#include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -952,6 +954,173 @@ SCENARIO("Inbound PDUs cannot select rejected auth events even when their conten
                     return state.room_id == room_id && state.event_type == "m.room.topic";
                 });
                 REQUIRE((topic != store.state.end()) == (std::string{status} != "rejected"));
+            }
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+namespace
+{
+
+// A state event `type` of the admin with one content member, accepted, on top of `prev`. Returns its ID.
+[[nodiscard]] auto seed_admin_state(HomeserverRuntime& runtime, std::string const& room_id, std::string const& type,
+                                    std::string const& key, std::string const& value, std::string const& prev,
+                                    Genesis const& genesis, std::int64_t depth) -> std::string
+{
+    using namespace merovingian;
+    auto const event_id = room_id + ":" + type + "-" + value;
+    auto content = canonicaljson::Object{};
+    content.push_back(canonicaljson::make_member(key, canonicaljson::Value{value}));
+    auto const auth = std::vector<std::string>{genesis.create_id, genesis.pl_id, genesis.admin_member_id};
+    auto const json = build_event_json(room_id, type, std::string{}, "@admin:local.example.org", std::move(content),
+                                       {prev}, auth, depth, depth + 1);
+    seed_accepted_event(runtime, room_id, event_id, type, std::string{}, "@admin:local.example.org", json, {prev},
+                        static_cast<std::uint64_t>(depth));
+    return event_id;
+}
+
+// A message of the admin, accepted, on top of `prev`. Returns its ID.
+[[nodiscard]] auto seed_message(HomeserverRuntime& runtime, std::string const& room_id, std::string const& body,
+                                std::string const& prev, Genesis const& genesis, std::int64_t depth) -> std::string
+{
+    using namespace merovingian;
+    auto const event_id = room_id + ":" + body;
+    auto content = canonicaljson::Object{};
+    content.push_back(canonicaljson::make_member("body", canonicaljson::Value{body}));
+    auto const auth = std::vector<std::string>{genesis.create_id, genesis.pl_id, genesis.admin_member_id};
+    auto const json = build_event_json(room_id, "m.room.message", std::nullopt, "@admin:local.example.org",
+                                       std::move(content), {prev}, auth, depth, depth + 1);
+    seed_accepted_event(runtime, room_id, event_id, "m.room.message", std::nullopt, "@admin:local.example.org", json,
+                        {prev}, static_cast<std::uint64_t>(depth));
+    return event_id;
+}
+
+// Receives a message of `sender` that names `auth` as its auth events.
+auto receive_message(HomeserverRuntime& runtime, std::string const& room_id, std::string const& event_id,
+                     std::string const& sender, std::string const& prev, std::vector<std::string> const& auth,
+                     std::int64_t depth) -> merovingian::federation::PduIngestionStatus
+{
+    using namespace merovingian;
+    auto content = canonicaljson::Object{};
+    content.push_back(canonicaljson::make_member("body", canonicaljson::Value{std::string{"bait"}}));
+    auto const json = build_event_json(room_id, "m.room.message", std::nullopt, sender, std::move(content), {prev},
+                                       auth, depth, depth + 1);
+    return homeserver::ingest_pdu_event(runtime, make_envelope(room_id, event_id, "m.room.message", std::nullopt,
+                                                               sender, {prev}, auth, depth, json))
+        .status;
+}
+
+} // namespace
+
+// GHSA-x64q-h72c-3g2x (ADR-0960). /event_auth is not filtered by history visibility because an auth chain holds state
+// events only. The auth_events of a rejected event are its sender's words, so they must never be followed.
+//
+// Spec: docs/matrix-v1.19-spec/server-server-api.md - GET /_matrix/federation/v1/event_auth/{roomId}/{eventId}
+SCENARIO("event_auth never returns the messages that a rejected event names in its auth_events",
+         "[pdu_ingestion][auth][event_auth][security][adr-0960]")
+{
+    GIVEN("a room with hidden messages that a remote server may read now")
+    {
+        auto const by_member = GENERATE(true, false);
+        INFO((by_member ? "a remote member joined after the messages" : "world_readable now, no remote member"));
+        auto const path = unique_sqlite_path();
+        std::filesystem::remove(path);
+        auto started = merovingian::homeserver::start_runtime(config_with_sqlite(path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+
+        auto const room_id = std::string{"!hidden:local.example.org"};
+        auto const mallory = std::string{"@mallory:remote.example.org"};
+        auto const genesis = seed_room_genesis(runtime, room_id, "@admin:local.example.org");
+        auto const hidden = seed_admin_state(runtime, room_id, "m.room.history_visibility", "history_visibility",
+                                             "joined", genesis.admin_member_id, genesis, 3);
+        auto const first = seed_message(runtime, room_id, "secret-one", hidden, genesis, 4);
+        auto const second = seed_message(runtime, room_id, "secret-two", first, genesis, 5);
+        auto const tip = by_member ? seed_join(runtime, room_id, "mallory-join", mallory, second, 6, genesis)
+                                   : seed_admin_state(runtime, room_id, "m.room.history_visibility",
+                                                      "history_visibility", "world_readable", second, genesis, 6);
+        auto const ask = [&runtime, &room_id](std::string const& event_id) {
+            return runtime.federation.event_auth_query_provider(room_id, event_id, "remote.example.org");
+        };
+
+        WHEN("it sends an event that names them, another that names that event, and asks for the chain of each")
+        {
+            REQUIRE(receive_message(runtime, room_id, "$bait", mallory, tip,
+                                    {genesis.create_id, genesis.pl_id, first, second},
+                                    7) == PduIngestionStatus::rejected_auth);
+            REQUIRE(receive_message(runtime, room_id, "$chained", mallory, tip,
+                                    {genesis.create_id, genesis.pl_id, "$bait"},
+                                    8) == PduIngestionStatus::rejected_auth);
+            auto const& store = runtime.database.persistent_store;
+            REQUIRE(store.events.find("$bait") != store.events.end());
+            REQUIRE(store.events.find("$bait")->status == "rejected");
+
+            THEN("neither chain is served")
+            {
+                for (auto const* const event_id : {"$bait", "$chained"})
+                {
+                    auto const answer = ask(event_id);
+                    REQUIRE(answer.body.find(R"("body":"secret-)") == std::string::npos);
+                    REQUIRE(answer.status == merovingian::federation::RoomReadStatus::not_found);
+                }
+            }
+        }
+
+        WHEN("events that are not rejected name the messages, or a rejected event, among real auth events")
+        {
+            // Not possible through the checks of today; an earlier version may have stored such a row.
+            auto& store = runtime.database.persistent_store;
+            REQUIRE(receive_message(runtime, room_id, "$bait", mallory, tip,
+                                    {genesis.create_id, genesis.pl_id, first, second},
+                                    7) == PduIngestionStatus::rejected_auth);
+            auto const status = GENERATE(as<std::string>{}, "accepted", "outlier", "soft_failed");
+            INFO(status);
+            auto const json = store.events.find(tip)->json;
+            auto named = merovingian::database::PersistentEvent{};
+            named.event_id = "$named";
+            named.room_id = room_id;
+            named.sender_user_id = "@admin:local.example.org";
+            named.json = json;
+            named.auth_event_ids = {genesis.pl_id, first, "$bait"};
+            named.status = status;
+            auto top = named;
+            top.event_id = "$top";
+            top.auth_event_ids = {"$named"};
+            store.events.push_back(std::move(named));
+            store.events.push_back(std::move(top));
+
+            THEN("the state events of the chain are served, and nothing of the messages")
+            {
+                auto const answer = ask("$top");
+                REQUIRE(answer.status == merovingian::federation::RoomReadStatus::ok);
+                REQUIRE(answer.body.find(R"("body":"secret-)") == std::string::npos);
+                REQUIRE(answer.body.find("bait") == std::string::npos);
+                auto const parsed = merovingian::canonicaljson::parse_lossless(answer.body);
+                REQUIRE(parsed.error == merovingian::canonicaljson::ParseError::none);
+                auto const* object = std::get_if<merovingian::canonicaljson::Object>(&parsed.value.storage());
+                REQUIRE(object != nullptr);
+                auto const* chain = std::get_if<merovingian::canonicaljson::Array>(&object->front().value->storage());
+                REQUIRE(chain != nullptr);
+                REQUIRE(chain->size() == 2U); // $named and the power levels
+            }
+        }
+
+        WHEN("the chain of an accepted event is asked for")
+        {
+            // The seeded rows have no auth edges, so this one is received with its real ones.
+            REQUIRE(receive_message(runtime, room_id, "$honest", "@admin:local.example.org", tip,
+                                    {genesis.create_id, genesis.pl_id, genesis.admin_member_id},
+                                    7) == PduIngestionStatus::accepted);
+            auto const answer = ask("$honest");
+
+            THEN("it is complete")
+            {
+                REQUIRE(answer.status == merovingian::federation::RoomReadStatus::ok);
+                REQUIRE(answer.body.find("m.room.create") != std::string::npos);
+                REQUIRE(answer.body.find("m.room.power_levels") != std::string::npos);
+                REQUIRE(answer.body.find("m.room.member") != std::string::npos);
             }
         }
         std::filesystem::remove(path);

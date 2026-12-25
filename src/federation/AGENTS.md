@@ -163,7 +163,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/state`, `/state_ids` and `/event_auth` are deliberately NOT filtered: state events are part of the
    room's authorisation, and a joining or catching-up server needs the whole of them to compute state and
    authorise events. Do not add a filter there without an ADR. A new read that returns room events goes
-   through the filter.
+   through the filter. What is not filtered must be state: `append_auth_chain` writes every served auth chain and leaves
+   out, and does not follow, a rejected event or one without a `state_key`; `/event_auth` for a rejected event is a 404
+   (ADR-0960).
 
 8. **An inbound EDU's identity claims are the sending server's, so bind them to it.** A
    `m.direct_to_device` `sender` must be a user of the sending origin, and only local, active

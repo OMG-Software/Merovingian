@@ -765,7 +765,9 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `/get_missing_events` redact (never drop) an event none of the origin's users could see
   under the history visibility in the state AT that event (`ServerEventFilter`), and `shared`
   needs a user of the origin joined now or in that state (ADR-0585); `/state`,
-  `/state_ids` and `/event_auth` stay whole because state is part of the room's authorisation.
+  `/state_ids` and `/event_auth` stay whole because state is part of the room's authorisation. So only state events
+  may be in them: write a served auth chain with `append_auth_chain`, which leaves out rejected events and those without
+  a `state_key`, and never follow the `auth_events` of a rejected event, which are its sender's words (ADR-0960).
   Source: `src/federation/AGENTS.md`.
 
 - **An event builds only on events of its own room.** Every path that takes a PDU refuses a
