@@ -1,6 +1,6 @@
 # A worker's room reloads are coalesced per room, on one thread
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0967](0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)
 * Date: 2026-11-11
 
 Technical Story: release-gate audit, resource-exhaustion.federation-worker-room-sync.uncoalesced-full-room-reload-per-accepted-pdu

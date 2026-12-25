@@ -2922,6 +2922,12 @@ nothing, all from trusting the worker's view or the hook's transport.
   accepted PDU, now merged per room (ADR-0623). Every `send_join`, resent or refused for size, walked the room's state and
   auth chain under `runtime.mutex`, now cached per room and state (ADR-0624). Residual risk: an accepted join still
   builds once, and a delivered answer is still copied under the lock, up to `join_response_max_size`.
+- **A large room stopped every write on SQLite while main read it for a worker (GHSA-v27q-94w8-86hv, ADR-0967).** The read
+  held one transaction for the whole room, and in rollback-journal mode a commit waits for it. Mitigated: the read lets
+  the lock go after at most 256 rows or about 1 MiB, and reads again what was committed meanwhile, so a worker still gets
+  the room as one commit left it. The worker lets a room rest for three times as long as its reload took. Residual risk:
+  while another process keeps writing to the database file, a large room is not reloaded and main serves it. A large
+  room still costs time and memory for each reload.
 - **A client's federated join, knock or leave held a request thread with no limit (release-gate audit).** Each now holds a
   client-outbound slot (ADR-0622).
 - **Unlocked reads of the worker's store against `reload_room` (F-27, ADR-0360).** A data race on vectors and hash maps,

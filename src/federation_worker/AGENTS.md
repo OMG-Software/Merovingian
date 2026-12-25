@@ -19,6 +19,7 @@ because it is the process most exposed to hostile input, holds as little trust a
 | `main.cpp` (Landlock step) | ADR-0062 part 3. Calls `platform::apply_worker_landlock()` before the worker seccomp filter and before `WorkerEventLoop` starts — see "Rules" item 3 below |
 | `StoreReadGuard.cpp` | `StoreReadGuard`: the worker's reader-writer lock over its store (rule 6) |
 | `RoomReloadCoalescer.cpp` | `RoomReloadCoalescer`: merges a room's `room_sync` notifications into a bounded number of reloads (rule 6, ADR-0623) |
+| `RoomReloadThread.cpp` | `RoomReloadThread`: the one thread that reloads rooms; a room whose reload was expensive rests before the next one, and the others do not wait for it (rule 6, ADR-0967) |
 | `WorkerRelayFrame.cpp` | `worker_relay_frame` / `relay_to_main`: the claim and key/profile query relay frames and their send, bound to the request being served (rule 12) |
 | `WorkerDatabaseConfig.cpp` | `clear_database_location`: switches the worker's config copy to `database.backend=memory` and empties every database location (rule 2, ADR-0733) |
 | `WorkerEventLoop.cpp` / `.hpp` | `WorkerEventLoop`: owns the `IpcChannel`, fills an in-memory store from main and starts a `HomeserverRuntime` on it with `TableLoadProfile::federation_worker`, reloads rooms and refreshes keys through main, wires federation callbacks to relay over IPC, runs the two request thread pools |
@@ -99,7 +100,7 @@ one exception to the `merovingian/` include-path rule in `src/AGENTS.md`.
    committed, so slow relays cannot starve fast local reads. `outbound_pool` runs main's
    `outbound_http_request` frames and nothing that waits for them (ADR-0950): a new use of that
    frame in main must be bounded in main and added to the size of the pool.
-6. **`room_sync` notifications run on `reload_pool`, never inline on the IPC dispatch thread, go through the
+6. **`room_sync` notifications run on the `RoomReloadThread`, never inline on the IPC dispatch thread, go through the
    `RoomReloadCoalescer` (ADR-0623), and reload through the `StoreReadGuard` (F-27, ADR-0360).** A
    notification for a room already scheduled costs nothing; the coalescer's header states the invariant a change must
    keep (a reload that starts after a notification was recorded sees its change). Hold no lock across a round. The reload

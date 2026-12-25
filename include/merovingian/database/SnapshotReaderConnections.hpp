@@ -22,7 +22,7 @@ namespace merovingian::database::detail
 [[nodiscard]] auto open_sqlite_snapshot_reader(std::string const& path) -> std::optional<SqliteConnection>;
 [[nodiscard]] auto load_room_ids_from_sqlite_connection(SqliteConnection& connection)
     -> std::optional<std::vector<std::string>>;
-// One room's rows in one read transaction, which has ended when this returns.
+// One room's rows as one commit left them, read in short transactions (ADR-0967), all ended when this returns.
 [[nodiscard]] auto load_room_snapshot_from_sqlite_connection(SqliteConnection& connection, std::string_view room_id,
                                                              std::function<void(std::string_view)> const& after_table)
     -> std::optional<RoomReloadSnapshot>;

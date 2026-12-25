@@ -320,6 +320,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
 * One server can no longer use up the signing-key lookups that the events of all other servers need: each registered
   domain has a share, and a refused key is looked up later, in turns (ADR-0966).
+* On SQLite, a small event into a very large room no longer stops everyone's requests while the room is read again for
+  the federation worker: no read holds the database for longer than a few hundred rows take (ADR-0967).
 
 ## Bug fixes
 

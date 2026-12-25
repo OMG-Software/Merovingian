@@ -1,6 +1,6 @@
 # The federation worker opens no database; main sends it what it reads
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0967](0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)
 * Deciders: owner (option and both backends, 2026-11-12), workstream S8
 * Date: 2026-11-12
 

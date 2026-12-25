@@ -8,6 +8,12 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 |---|---|
 | `PersistentStore.cpp` | Abstract store interface — all other modules use this, never the backend directly |
 | `SqliteStore.cpp` | SQLite backend — used for development and single-node deployments |
+| `SqliteRoomReader.cpp` | Reads one room in short transactions, as one commit left it (rule 10, ADR-0967) |
+| `SqliteChangeFeed.cpp`, `SqliteChangeListener.cpp` | Which rows each commit of this process changed, by file change counter, for the room reads in progress (ADR-0967) |
+| `SqliteWriterWatch.cpp` | The update, commit and rollback hooks of a read-write connection, which feed `SqliteChangeFeed`; owned by the connection's deleter |
+| `SqliteReaderTurns.cpp` | Lets a room read that waits for the lock start before the next write transaction (ADR-0967) |
+| `SqliteRoomTable.cpp`, `SqliteChangedRow.hpp` | The tables of a room snapshot in read order, and a changed row's name |
+| `SqliteExecution.cpp`, `SqliteReadTransaction.cpp`, `SqliteStatementDeleter.cpp` | The statement helpers and the read transaction that the SQLite files share |
 | `PostgresqlStore.cpp` | PostgreSQL backend — used for production |
 | `Migration.cpp` | Runs numbered SQL migrations in order; idempotent on re-run |
 | `MigrationFiles.cpp` | Parses `migrations/*.sql` for `merovingian-db-migrate --migrations` and the tests; the server runs the C++ catalog |
@@ -92,8 +98,12 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
    at once, skipping the busy handler. Those helpers, and the open-time pragmas, retry that result for up to 2 s. Do
    not hold one read transaction across a whole-store load to avoid it: main's writers wait at most 5 s for it.
 
-10. **A read that combines several tables into one picture of a room runs in one read transaction** (ADR-0161):
-    `SqliteReadTransaction` on SQLite, `REPEATABLE READ READ ONLY` on PostgreSQL. `reload_room` does; separate
+10. **A read that combines several tables into one picture of a room gives them as one commit left them** (ADR-0161):
+    `REPEATABLE READ READ ONLY` on PostgreSQL, `SqliteRoomReader` on SQLite. There a commit waits for every reader, so no
+    read holds a transaction for a time that grows with what users store: the reader reads in slices and reads again what
+    `SqliteChangeFeed` says was changed (ADR-0967). A table of the snapshot is named in `SqliteRoomTable`, keeps its
+    rowid (never `WITHOUT ROWID`), and is never changed with `REPLACE` or by a `DELETE` without a `WHERE`, because SQLite
+    calls no update hook for these. `reload_room` relies on it; separate
     autocommit reads let a commit between them give the worker state naming an event its snapshot lacks. The snapshot
     carries the room's state groups, their entries and its events' group mappings too: federation reads fail closed on an
     event with no group, so a new table a worker-served read depends on must be added to the snapshot and `reload_room`.

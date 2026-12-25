@@ -1503,11 +1503,13 @@ read-write connection rolls it back (ADR-0159). A failed room snapshot logs `roo
 with its stage and extended SQLite code, and a connection whose open-time pragmas fail logs
 `connection.rejected` with the code.
 
-A room reload (`reload_room`) reads the room's twelve tables (the forward extremities since 1.0.1) in one read transaction, so its rows
-come from one committed state: `BEGIN DEFERRED` on SQLite, whose first read takes SHARED until the
-end (main's commits wait for it), and `REPEATABLE READ READ ONLY` on PostgreSQL. The worker's
-whole-store startup load stays one statement per table, so it never holds SQLite's SHARED lock for
-the whole load (ADR-0161).
+A room reload (`reload_room`) gives the room's thirteen tables as one commit left them (ADR-0161). PostgreSQL reads them in
+one `REPEATABLE READ READ ONLY` transaction, which blocks no writer. On SQLite a commit waits for every reader, so
+`SqliteRoomReader` reads in slices of at most 256 rows or about 1 MiB, each a transaction of its own ([ADR-0967](adr/0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)). A room that fits in
+the first slice is read in that one. For a larger one, `SqliteChangeFeed` names the rows that main's commits changed
+between the slices, and they are read again until a slice finds none left. A commit of another process is noticed by the
+file change counter, and the read starts again, at most three times. The worker's whole-store startup load stays one
+statement per table, so it never holds SQLite's SHARED lock for the whole load.
 
 ### Event table indexes (0.12.39)
 

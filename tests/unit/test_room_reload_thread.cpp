@@ -1,0 +1,156 @@
+// SPDX-FileCopyrightText: 2026 James Chapman
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// GHSA-v27q-94w8-86hv, ADR-0967: main reads a whole room for each reload of a federation worker, so one small event a
+// second into a large room kept it reading. A room that is expensive to reload now rests before the next time.
+
+#include "merovingian/federation_worker/RoomReloadThread.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace
+{
+
+using merovingian::federation_worker::RoomReloadThread;
+using Clock = RoomReloadThread::Clock;
+using std::chrono::milliseconds;
+using std::chrono::seconds;
+
+struct Reloaded final
+{
+    std::string room_id{};
+    Clock::time_point started{};
+    Clock::time_point ended{};
+};
+
+// Notes each reload. "!large" takes as long as a reload that needs a rest.
+struct Reloads final
+{
+    std::mutex mutex{};
+    std::condition_variable changed{};
+    std::vector<Reloaded> done{};
+
+    auto reload(std::string const& room_id) -> void
+    {
+        auto entry = Reloaded{room_id, Clock::now(), {}};
+        if (room_id == "!large")
+        {
+            std::this_thread::sleep_for(RoomReloadThread::cheap_reload + milliseconds{10});
+        }
+        entry.ended = Clock::now();
+        {
+            auto const lock = std::lock_guard{mutex};
+            done.push_back(entry);
+        }
+        changed.notify_all();
+    }
+
+    [[nodiscard]] auto wait_for(std::size_t count) -> bool
+    {
+        auto lock = std::unique_lock{mutex};
+        return changed.wait_for(lock, seconds{20}, [&] {
+            return done.size() >= count;
+        });
+    }
+};
+
+} // namespace
+
+SCENARIO("A room that is expensive to reload rests before the next reload, and the others do not wait for it",
+         "[federation-worker][room-reload][adr-0967]")
+{
+    GIVEN("a room whose reload takes long, and one whose reload does not")
+    {
+        auto reloads = Reloads{};
+        auto rounds_left = 1;
+        auto thread = RoomReloadThread{[&](std::string const& room_id) {
+            reloads.reload(room_id);
+            // The large room changed again while it was read.
+            return room_id == "!large" && rounds_left-- > 0;
+        }};
+
+        WHEN("the large one is reloaded, has changed again, and the small one changes three times meanwhile")
+        {
+            REQUIRE(thread.submit("!large"));
+            REQUIRE(reloads.wait_for(1U));
+            for (auto change = std::size_t{0U}; change < 3U; ++change)
+            {
+                REQUIRE(thread.submit("!small"));
+                REQUIRE(reloads.wait_for(2U + change));
+            }
+            REQUIRE(reloads.wait_for(5U));
+
+            THEN("the small one is reloaded at once each time, and the large one after its rest")
+            {
+                auto const lock = std::lock_guard{reloads.mutex};
+                REQUIRE(reloads.done.size() == 5U);
+                CHECK(reloads.done[1].room_id == "!small");
+                CHECK(reloads.done[4].room_id == "!large");
+                auto const& first = reloads.done[0];
+                CHECK(reloads.done[4].started - first.ended >=
+                      RoomReloadThread::rest_after(first.ended - first.started));
+            }
+        }
+    }
+
+    GIVEN("a room that rests")
+    {
+        auto reloads = Reloads{};
+        auto thread = RoomReloadThread{[&](std::string const& room_id) {
+            reloads.reload(room_id);
+            return false;
+        }};
+        REQUIRE(thread.submit("!large"));
+        REQUIRE(reloads.wait_for(1U));
+
+        WHEN("it changes anew")
+        {
+            REQUIRE(thread.submit("!large"));
+
+            THEN("it is reloaded again, once its rest is over")
+            {
+                REQUIRE(reloads.wait_for(2U));
+                CHECK(reloads.done[1].started - reloads.done[0].ended >=
+                      RoomReloadThread::rest_after(RoomReloadThread::cheap_reload));
+            }
+        }
+
+        WHEN("it changes and the worker stops")
+        {
+            REQUIRE(thread.submit("!large"));
+            thread.request_stop();
+
+            THEN("the stop does not wait for the rest, and nothing is accepted any more")
+            {
+                CHECK(reloads.done.size() == 1U);
+                CHECK_FALSE(thread.submit("!small"));
+            }
+        }
+    }
+}
+
+SCENARIO("The rest of a room grows with the time its reload took, up to a limit",
+         "[federation-worker][room-reload][adr-0967]")
+{
+    GIVEN("reloads of several lengths")
+    {
+        WHEN("their rests are computed")
+        {
+            THEN("a cheap one needs none, others three times their length, and at most a minute")
+            {
+                CHECK(RoomReloadThread::rest_after(milliseconds{49}) == Clock::duration::zero());
+                CHECK(RoomReloadThread::rest_after(milliseconds{50}) == milliseconds{150});
+                CHECK(RoomReloadThread::rest_after(seconds{5}) == seconds{15});
+                CHECK(RoomReloadThread::rest_after(seconds{500}) == seconds{60});
+            }
+        }
+    }
+}

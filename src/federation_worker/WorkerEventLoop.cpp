@@ -26,6 +26,7 @@
 #include "merovingian/federation/WorkerRelayKind.hpp"
 #include "merovingian/federation_worker/IpcKeyFd.hpp"
 #include "merovingian/federation_worker/RoomReloadCoalescer.hpp"
+#include "merovingian/federation_worker/RoomReloadThread.hpp"
 #include "merovingian/federation_worker/StoreReadGuard.hpp"
 #include "merovingian/federation_worker/WorkerDatabaseConfig.hpp"
 #include "merovingian/federation_worker/WorkerRelayFrame.hpp"
@@ -1236,13 +1237,12 @@ auto WorkerEventLoop::run() -> void
                         runtime.client_outbound_proxy_policy.global_cap};
 
     // room_sync reloads have a thread of their own, so a burst of them cannot queue ahead of local_pool's reads, and
-    // the coalescer merges them per room (ADR-0623). Its queue holds at most one entry per room.
-    auto reload_pool = net::ThreadPool{1U};
+    // the coalescer merges them per room (ADR-0623). Its queue holds at most one entry per room. A room whose reload is
+    // expensive rests before the next one (ADR-0967).
     auto reload_coalescer = RoomReloadCoalescer{};
-    auto run_reload_round = std::function<void(std::string const&)>{};
-    run_reload_round = [&runtime, &store_guard, channel_ptr, &reload_pool, &reload_coalescer,
-                        &run_reload_round](std::string const& room_id) {
-        auto const again = reload_coalescer.run_round(room_id, [&](std::uint64_t generation) {
+    auto reload_thread = RoomReloadThread{[&runtime, &store_guard, channel_ptr,
+                                           &reload_coalescer](std::string const& room_id) {
+        return reload_coalescer.run_round(room_id, [&](std::uint64_t generation) {
             // ADR-0733: main reads the room under the permit it issued with this generation's room_sync.
             auto const ok = store_guard.reload_room_from(runtime.database.persistent_store, room_id,
                                                          [channel_ptr, generation](std::string_view room) {
@@ -1258,14 +1258,7 @@ auto WorkerEventLoop::run() -> void
                 LOG_WARNING("Federation worker: room_sync result could not be sent for room_id=" + room_id);
             }
         });
-        if (again && !reload_pool.submit([&run_reload_round, room_id]() {
-                std::invoke(run_reload_round, room_id);
-            }))
-        {
-            reload_coalescer.abandon(room_id);
-            LOG_WARNING("Federation worker: room_sync dropped because the reload thread is stopped");
-        }
-    };
+    }};
 
     auto shutdown = std::atomic<bool>{false};
     auto shutdown_mu = std::mutex{};
@@ -1281,8 +1274,8 @@ auto WorkerEventLoop::run() -> void
         shutdown_cv.notify_all();
     };
 
-    dispatch_gate.open([&runtime, channel_ptr, &local_pool, &relay_pool, &outbound_pool, &reload_pool,
-                        &reload_coalescer, &run_reload_round, signal_shutdown](std::uint64_t id, std::string json) {
+    dispatch_gate.open([&runtime, channel_ptr, &local_pool, &relay_pool, &outbound_pool, &reload_thread,
+                        &reload_coalescer, signal_shutdown](std::uint64_t id, std::string json) {
         // Deserializing here (cheap JSON parsing, no I/O) rather than inside
         // the submitted task lets us classify the endpoint and pick a pool
         // before committing a thread — the whole point of the split.
@@ -1349,7 +1342,7 @@ auto WorkerEventLoop::run() -> void
             // again and swaps it into our own PersistentStore copy, which is
             // otherwise as main sent it at this worker's own startup (ADR-0733,
             // docs/architecture.md, "Federation worker room staleness"). Runs
-            // on the reload pool, NOT inline on this handler: the reload waits
+            // on the reload thread, NOT inline on this handler: the reload waits
             // on main's answer and then waits for
             // the readers of the store (StoreReadGuard) to drain, and main
             // sends this very notification (from its pdu_ingest handler's
@@ -1364,10 +1357,7 @@ auto WorkerEventLoop::run() -> void
             // whose read begins after it, so the last PDU is never lost.
             auto const room_id = ipc::ipc_json_get_str(json, "room_id");
             auto const generation = ipc::ipc_json_get_u64(json, "generation");
-            if (reload_coalescer.note_changed(room_id, generation) &&
-                !reload_pool.submit([&run_reload_round, room_id]() {
-                    std::invoke(run_reload_round, room_id);
-                }))
+            if (reload_coalescer.note_changed(room_id, generation) && !reload_thread.submit(room_id))
             {
                 reload_coalescer.abandon(room_id);
                 LOG_WARNING("Federation worker: room_sync dropped because the reload thread is stopped");
@@ -1421,7 +1411,7 @@ auto WorkerEventLoop::run() -> void
     relay_pool.request_stop();
     // After relay_pool: a request it drains may still wait for a fetch.
     outbound_pool.request_stop();
-    reload_pool.request_stop();
+    reload_thread.request_stop();
 
     // Idempotent: if the shutdown handler already stopped the channel this
     // is a no-op; otherwise it joins the reader and dispatch threads now.

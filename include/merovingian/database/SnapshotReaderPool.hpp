@@ -39,7 +39,7 @@ public:
 
     // Every room ID, from one statement. nullopt when the read fails.
     [[nodiscard]] auto room_ids() -> std::optional<std::vector<std::string>>;
-    // One room as `load_room_snapshot` reads it, in one read transaction. `after_table` is a test seam.
+    // One room as `load_room_snapshot` reads it, as one commit left it. `after_table` is a test seam.
     [[nodiscard]] auto room_snapshot(std::string_view room_id,
                                      std::function<void(std::string_view)> const& after_table = {})
         -> std::optional<RoomReloadSnapshot>;
