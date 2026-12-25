@@ -4503,6 +4503,9 @@ namespace
 
 auto rebuild_invite_indexes(PersistentStore& store) -> void
 {
+    // The indexes name a server's invites in the order of the rows, and the first is the one that gives way (ADR-0965).
+    // A database gives the rows back in an order of its own.
+    std::ranges::stable_sort(store.invites, {}, &PersistentInvite::stream_ordering);
     store.invite_key_index.clear();
     store.invite_quota_index.clear();
     store.invite_origin_index.clear();

@@ -5,6 +5,7 @@ sync_sources = files(
   'EventReadBudget.cpp',
   'ExtensionScope.cpp',
   'HistoryVisibility.cpp',
+  'InviteInRoomState.cpp',
   'LazyMemberTracker.cpp',
   'ParkedPollRegistry.cpp',
   'PreparedRoomEventFilter.cpp',

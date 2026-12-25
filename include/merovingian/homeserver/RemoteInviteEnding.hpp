@@ -11,9 +11,10 @@ namespace merovingian::homeserver
 {
 
 // Ends stored invites of other servers without asking those servers (ADR-0965): to make room for another invite, or
-// because the invited account was closed. The user has left each room afterwards, and the next /sync says so. Of an
-// invite to a room this server is in, only the stored copy goes: the room's own state still says that the user is
-// invited, and only an event could end that. False if nothing could be written. Call with `runtime.mutex` held.
+// because the invited account was closed. The user has left each room afterwards, and the next /sync says so. Where
+// this server is in the room and the room's own state says that the user is invited, by this invite or another, only
+// the stored copy goes: only an event could end that. False if nothing could be written. Call with `runtime.mutex`
+// held.
 [[nodiscard]] auto end_remote_invites(HomeserverRuntime& runtime, std::vector<database::InviteKey> const& invites)
     -> bool;
 

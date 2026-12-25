@@ -283,6 +283,37 @@ SCENARIO("What a plan reads does not grow with the stored invites", "[database][
     }
 }
 
+SCENARIO("The oldest invite gives way after a restart too, in whatever order the database gave the rows",
+         "[database][invite][security][adr-0965]")
+{
+    GIVEN("a server that holds four invites, loaded out of order")
+    {
+        auto store = shared_store();
+        for (auto const number : {3U, 1U, 4U, 2U})
+        {
+            store.invites.push_back(invite_from("big.net", number, 25U));
+        }
+        db::rebuild_invite_indexes(store);
+        store.max_remote_invite_bytes_total = 100U;
+
+        WHEN("a server that holds nothing sends two, one after the other")
+        {
+            auto const first = admit(store, invite_from("honest.org", 10U, 25U));
+            auto const second = admit(store, invite_from("honest.org", 11U, 25U));
+
+            THEN("the two that came first end, in that order")
+            {
+                REQUIRE(first == std::vector<db::InviteKey>{
+                                     {"!room1:big.net", "@user1:home.example"}
+                });
+                REQUIRE(second == std::vector<db::InviteKey>{
+                                      {"!room2:big.net", "@user2:home.example"}
+                });
+            }
+        }
+    }
+}
+
 SCENARIO("A trial of who holds how much leaves the holders as they are", "[database][invite][adr-0965]")
 {
     GIVEN("three holders")

@@ -7444,11 +7444,13 @@ namespace
     auto const* const stored_invite =
         rejecting_invite ? database::find_invite_row(runtime.database.persistent_store, room_id, *user_id) : nullptr;
     auto const ends_here = stored_invite != nullptr;
+    // Copied: the exchange below releases the lock.
+    auto const stored_invite_event_id = ends_here ? stored_invite->event_id : std::string{};
     if (composes_rejection && ends_here &&
-        database::find_current_state_event_id(runtime.database.persistent_store, room_id, "m.room.member", *user_id) !=
-            stored_invite->event_id)
+        current_state_membership(runtime.database.persistent_store, room_id, *user_id) != "invite")
     {
-        // The room's state never got the invite, so there is nothing in the room to leave (ADR-0301).
+        // The room's state has no invite of the user, so there is nothing in the room to leave (ADR-0301). An earlier
+        // invite counts: the stored one replaced its record, and the room still has to learn of the rejection.
         return end_remote_invites(runtime, {invite_key})
                    ? make_operation_result(true, std::string{room_id})
                    : make_operation_result(false, {}, "membership persistence failed", 500U);
@@ -7499,7 +7501,10 @@ namespace
             {
                 runtime.failed_invite_rejections.clear();
             }
-            reject_locally = !runtime.failed_invite_rejections.insert(invite_key).second;
+            auto const [asked, first] =
+                runtime.failed_invite_rejections.try_emplace(invite_key, stored_invite_event_id);
+            reject_locally = !first && asked->second == stored_invite_event_id;
+            asked->second = stored_invite_event_id;
             send_ok = reject_locally;
         }
 

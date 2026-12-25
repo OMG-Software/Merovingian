@@ -1048,7 +1048,8 @@ constexpr auto max_invites_ended_for_one = std::size_t{1024U};
 // and removes only the record of those in `records_only`, whose room says that the user is invited. One transaction.
 [[nodiscard]] auto end_invites(PersistentStore& store, std::vector<InviteKey> const& ended,
                                std::vector<InviteKey> const& records_only, std::uint64_t stream_ordering) -> bool;
-// Brings the `invites` indexes in step. Hydration and `apply_room_snapshot` call it; the writers keep them so.
+// Puts `invites` in the order they were stored and brings their indexes in step. Hydration and `apply_room_snapshot`
+// call it; the writers keep them so.
 auto rebuild_invite_indexes(PersistentStore& store) -> void;
 [[nodiscard]] auto store_room_with_membership(PersistentStore& store, PersistentRoom room,
                                               PersistentMembership membership) -> bool;

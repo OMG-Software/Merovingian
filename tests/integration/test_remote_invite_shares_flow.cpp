@@ -7,8 +7,10 @@
 
 #include "../support/E2eeCapsSupport.hpp"
 #include "../support/JsonTestSupport.hpp"
+#include "../support/RegistrationToken.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "../support/TlsTestCertificate.hpp"
+#include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/MembershipProjection.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
@@ -23,6 +25,7 @@
 #include "merovingian/homeserver/DeactivationAudit.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/RemoteInviteEnding.hpp"
+#include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
@@ -96,8 +99,14 @@ struct Fixture final
 
     [[nodiscard]] auto call(std::string method, std::string target, std::string body = {}) -> hs::DispatchResult
     {
+        return call_as(m_token, std::move(method), std::move(target), std::move(body));
+    }
+
+    [[nodiscard]] auto call_as(std::string const& token, std::string method, std::string target, std::string body)
+        -> hs::DispatchResult
+    {
         return hs::handle_client_server_request(m_started.runtime,
-                                                {std::move(method), std::move(target), m_token, std::move(body)});
+                                                {std::move(method), std::move(target), token, std::move(body)});
     }
 
     [[nodiscard]] auto membership(std::string_view room_id) -> std::string
@@ -129,7 +138,149 @@ private:
            R"("content":{"membership":"leave"}}})";
 }
 
+// Registers a second user, who creates a room with a name and invites alice to it. The room's ID.
+[[nodiscard]] auto room_that_invites_alice(Fixture& fixture) -> std::string
+{
+    auto const registered = fixture.call("POST", "/_matrix/client/v3/register",
+                                         merovingian::tests::registration_json("bob", "CorrectHorse7!"));
+    REQUIRE(registered.response.status == 200U);
+    auto const bobs_token = merovingian::tests::access_token_from(registered.response.body);
+    auto const created =
+        fixture.call_as(bobs_token, "POST", "/_matrix/client/v3/createRoom",
+                        R"({"preset":"private_chat","name":"Tea","invite":[")" + std::string{alice} + R"("]})");
+    REQUIRE(created.response.status == 200U);
+    auto room_id = merovingian::tests::string_field(created.response.body, "room_id");
+    REQUIRE(fixture.membership(room_id) == "invite");
+    return room_id;
+}
+
+// Another server's invite of alice to a room this server is in, as the invite endpoint stores it: the record is there,
+// and the room's state does not have the event until a transaction brings it (ADR-0301).
+auto store_second_invite(Fixture& fixture, std::string const& room_id) -> void
+{
+    auto const request = invite_from("remote.example.net", 2U, 10U);
+    auto const stored = db::store_membership_projection(
+        fixture.store(), room_id,
+        {
+            std::string{alice},
+            "invite", fixture.homeserver().database.next_stream_ordering++,
+            db::PersistentInvite{room_id, std::string{alice}, "@a:remote.example.net", request.event_id,
+                        request.invite_event_json, request.invite_room_state_json, 0U}
+    });
+    REQUIRE(stored);
+}
+
+// What the user's member event in the room's current state says.
+[[nodiscard]] auto membership_in_room_state(Fixture& fixture, std::string const& room_id) -> std::string
+{
+    return hs::current_state_membership(fixture.store(), room_id, alice);
+}
+
 } // namespace
+
+SCENARIO("A second invite does not hide that the room's state holds the first",
+         "[integration][federation][invite][reject-invite][security][adr-0965]")
+{
+    GIVEN("a user invited to a room of this server, and a second invite that has not reached the room")
+    {
+        auto fixture = Fixture{};
+        auto const room_id = room_that_invites_alice(fixture);
+        store_second_invite(fixture, room_id);
+
+        WHEN("the user rejects the invite")
+        {
+            auto const left = fixture.call("POST", "/_matrix/client/v3/rooms/" + room_id + "/leave", "{}");
+
+            THEN("the room learns of it")
+            {
+                CAPTURE(left.response.body);
+                REQUIRE(left.response.status == 200U);
+                REQUIRE(fixture.membership(room_id) == "leave");
+                REQUIRE(membership_in_room_state(fixture, room_id) == "leave");
+                REQUIRE(fixture.store().invites.empty());
+            }
+        }
+
+        WHEN("the second one gives way to another invite")
+        {
+            {
+                auto const lock = std::lock_guard{fixture.homeserver().mutex};
+                REQUIRE(hs::end_remote_invites(fixture.homeserver(), {
+                                                                         {room_id, std::string{alice}}
+                }));
+            }
+
+            THEN("the user is still invited, as the room says")
+            {
+                REQUIRE(fixture.store().invites.empty());
+                REQUIRE(fixture.membership(room_id) == "invite");
+            }
+        }
+    }
+}
+
+SCENARIO("An invite whose stored copy gave way is shown and withheld as before",
+         "[integration][federation][invite][sync][sliding-sync][security][adr-0965]")
+{
+    GIVEN("an invite that only the room's state holds")
+    {
+        auto fixture = Fixture{};
+        auto const room_id = room_that_invites_alice(fixture);
+        {
+            auto const lock = std::lock_guard{fixture.homeserver().mutex};
+            REQUIRE(hs::end_remote_invites(fixture.homeserver(), {
+                                                                     {room_id, std::string{alice}}
+            }));
+        }
+        REQUIRE(fixture.store().invites.empty());
+        auto const sliding_target =
+            std::string{"/_matrix/client/unstable/org.matrix.simplified_msc3575/sync?timeout=0"};
+        auto const sliding_body =
+            std::string{R"({"lists":{"all":{"ranges":[[0,9]],"timeline_limit":1,"required_state":[]}}})"};
+
+        WHEN("the user syncs")
+        {
+            auto const synced = fixture.call("GET", "/_matrix/client/v3/sync");
+            auto const slid = fixture.call("POST", sliding_target, sliding_body);
+
+            THEN("both forms of sync give the room's name and the invite itself")
+            {
+                REQUIRE(synced.response.status == 200U);
+                auto const invited = rooms_in(synced.response.body, "invite");
+                auto const* const room = merovingian::tests::object_member_as_object(invited, room_id);
+                REQUIRE(room != nullptr);
+                auto const shown =
+                    merovingian::canonicaljson::serialize_canonical(merovingian::canonicaljson::Value{*room}).output;
+                CAPTURE(shown);
+                CHECK(shown.contains(R"("name":"Tea")"));
+                CHECK(shown.contains(R"("membership":"invite")"));
+                CAPTURE(slid.response.body);
+                REQUIRE(slid.response.status == 200U);
+                CHECK(slid.response.body.contains(room_id));
+                CHECK(slid.response.body.contains(R"("membership":"invite")"));
+                CHECK(slid.response.body.contains(R"("name":"Tea")"));
+            }
+        }
+
+        WHEN("the user ignores the inviter and syncs")
+        {
+            REQUIRE(fixture
+                        .call("PUT", "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.ignored_user_list",
+                              R"({"ignored_users":{"@bob:example.org":{}}})")
+                        .response.status == 200U);
+            auto const synced = fixture.call("GET", "/_matrix/client/v3/sync");
+            auto const slid = fixture.call("POST", sliding_target, sliding_body);
+
+            THEN("neither shows the invite")
+            {
+                REQUIRE(synced.response.status == 200U);
+                CHECK(rooms_in(synced.response.body, "invite").empty());
+                REQUIRE(slid.response.status == 200U);
+                CHECK_FALSE(slid.response.body.contains(room_id));
+            }
+        }
+    }
+}
 
 SCENARIO("A server that sends little can invite when others have used up the room for all invites",
          "[integration][federation][invite][security][adr-0965]")
@@ -399,6 +550,47 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
                 REQUIRE(second.response.status == 200U);
                 REQUIRE(fixture.membership(request.room_id) == "leave");
                 REQUIRE(fixture.store().invites.empty());
+            }
+        }
+
+        WHEN("that happens, and another invite to the same room arrives before the user rejects again")
+        {
+            auto const refuse_once = [&] {
+                merovingian::tests::tls_mock::run_path_dispatch_tls_server(
+                    acceptor, *tls.context,
+                    {
+                        {"/make_leave/", json_http_response("200 OK", make_leave_body(request.room_id))}
+                });
+            };
+            auto first_server = std::thread{refuse_once};
+            auto const first = fixture.call("POST", leave_target, "{}");
+            first_server.join();
+            auto later = request;
+            later.event_id = "$later:" + std::string{inviter_server};
+            REQUIRE(fixture.send(later).accepted);
+            auto server = std::thread{[&] {
+                merovingian::tests::tls_mock::run_path_dispatch_tls_server(
+                    acceptor, *tls.context,
+                    {
+                        {"/make_leave/",
+                         json_http_response("200 OK", make_leave_body(request.room_id, R"("depth":8,)"))},
+                        {"/send_leave/", json_http_response("200 OK", "{}")}
+                });
+            }};
+            auto const second = fixture.call("POST", leave_target, "{}");
+            auto const authored =
+                db::find_current_state_event_id(fixture.store(), request.room_id, "m.room.member", alice);
+            server.join();
+
+            THEN("the inviter's server is asked about the later one")
+            {
+                REQUIRE(first.response.status == 502U);
+                CAPTURE(second.response.body);
+                REQUIRE(second.response.status == 200U);
+                REQUIRE(fixture.membership(request.room_id) == "leave");
+                // The leave that was authored with its template.
+                REQUIRE(authored.has_value());
+                REQUIRE(authored != later.event_id);
             }
         }
     }

@@ -42,8 +42,12 @@ Chosen option: the first, with the registered domain of
 * If not enough may be given, nothing is, and the answer is 403 as before. The limits of the invited user and of the
   sending server never make room.
 * An invite that ends is a `leave` row, as one that is rejected without a leave event, so `/sync` reports the room under
-  `rooms.leave`. If this server is in the room and the room's state holds the invite, only the stored copy goes: the
-  user is still invited, and only an event could change that.
+  `rooms.leave`. If this server is in the room and the room's state says that the user is invited, by this invite or by
+  another, only the stored copy goes: the user is still invited, and only an event could change that.
+* An invite without a stored copy is shown and judged from the room's state: `/sync` and sliding sync take its stripped
+  state from there, and withhold it when the user ignores the inviter. Rejecting it is an event in the room, also when
+  the stored copy is of a second invite that the room does not have yet.
+* "Oldest" is by the stream position of the invite, also after a restart: the database gives rows in no such order.
 * The ledger keeps servers and domains in the order of what they hold, so a plan reads only invites that it may end.
 
 A pending invite also ends without its server's help:
@@ -51,7 +55,8 @@ A pending invite also ends without its server's help:
 * A rejection ends the stored invite here when the inviter's server cannot be reached, fails, or does not take the leave.
   A leave event that was authored is kept ([ADR-0294](0294-the-leave-that-rejects-a-remote-invite-is-kept-as-an-outlier.md)).
 * When that server answers with a template that is refused, the rejection is still 502, as F-13 has it, but the next one
-  does not ask again and ends the invite.
+  of the same invite does not ask again and ends it. A later invite to the room is asked about anew: its server may have
+  recovered, and one that sends a new invite after each try gains no more than one that does so after each rejection.
 * A server that is in the room composes the rejection itself. It does not ask the server in the room's ID.
 * A deactivated account cannot be invited (404, as for an unknown user), and its pending invites end with it.
 

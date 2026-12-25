@@ -210,6 +210,7 @@
 #include "merovingian/sync/ExtensionScopeSource.hpp"
 #include "merovingian/sync/GroupLookup.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/InviteInRoomState.hpp"
 #include "merovingian/sync/LazyMemberTracker.hpp"
 #include "merovingian/sync/NotificationCounts.hpp"
 #include "merovingian/sync/PreparedRoomEventFilter.hpp"
@@ -1688,6 +1689,32 @@ namespace
         std::map<std::string, std::string, std::less<>> member_event_by_room_{};
     };
 
+    // The stripped state of a room this server holds, for a user who is invited to it or knocks on it.
+    [[nodiscard]] auto stripped_state_of_held_room(database::PersistentStore const& store, std::string_view room_id,
+                                                   std::string_view user_id) -> canonicaljson::Array
+    {
+        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state. A row says what
+        // its event is, so the few that are shown are the only ones parsed (ADR-0936).
+        auto result = canonicaljson::Array{};
+        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
+            if (!is_stripped_state_key(state.event_type, state.state_key, user_id))
+            {
+                return;
+            }
+            auto const event_json = event_json_for_id(store, state.event_id);
+            if (!event_json.has_value())
+            {
+                return;
+            }
+            auto stripped = stripped_state_event_value(*event_json, user_id);
+            if (stripped.has_value())
+            {
+                result.push_back(std::move(*stripped));
+            }
+        });
+        return result;
+    }
+
     [[nodiscard]] auto build_invite_state_events_array(database::PersistentStore const& store, std::string_view room_id,
                                                        std::string_view user_id) -> canonicaljson::Array
     {
@@ -1697,7 +1724,10 @@ namespace
         auto const* const invite = database::find_invite_row(store, room_id, user_id);
         if (invite == nullptr)
         {
-            return result;
+            // The record gave way to another invite, but the room still says that the user is invited (ADR-0965).
+            return sync::invite_in_room_state(store, room_id, user_id) != nullptr
+                       ? stripped_state_of_held_room(store, room_id, user_id)
+                       : std::move(result);
         }
 
         auto seen_state = std::vector<std::pair<std::string, std::string>>{};
@@ -1727,6 +1757,26 @@ namespace
         return result;
     }
 
+    // Whether a user whom `user_id` ignores sent the invite. `record` is the stored invite, or nullptr if it gave way
+    // to another (ADR-0965): the room's state then says who sent it. False if nothing says so.
+    [[nodiscard]] auto invite_is_from_ignored_user(database::PersistentStore const& store,
+                                                   database::PersistentInvite const* record, std::string_view room_id,
+                                                   std::string_view user_id,
+                                                   std::unordered_set<std::string> const& ignored_senders) -> bool
+    {
+        auto sender = std::string_view{};
+        if (record != nullptr)
+        {
+            sender = record->sender_user_id;
+        }
+        else if (auto const* const placed = sync::invite_in_room_state(store, room_id, user_id); placed != nullptr)
+        {
+            sender = placed->sender_user_id;
+        }
+        return trust_safety::is_delivery_suppressed(ignored_senders, sender, /*is_state_event=*/true,
+                                                    /*is_new_room_invite=*/true);
+    }
+
     [[nodiscard]] auto build_knock_state_events_array(database::PersistentStore const& store, std::string_view room_id,
                                                       std::string_view user_id) -> canonicaljson::Array
     {
@@ -1738,26 +1788,7 @@ namespace
         {
             return build_invite_state_events_array(store, room_id, user_id);
         }
-        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state. A row says what
-        // its event is, so the few that are shown are the only ones parsed (ADR-0936).
-        auto result = canonicaljson::Array{};
-        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
-            if (!is_stripped_state_key(state.event_type, state.state_key, user_id))
-            {
-                return;
-            }
-            auto const event_json = event_json_for_id(store, state.event_id);
-            if (!event_json.has_value())
-            {
-                return;
-            }
-            auto stripped = stripped_state_event_value(*event_json, user_id);
-            if (stripped.has_value())
-            {
-                result.push_back(std::move(*stripped));
-            }
-        });
-        return result;
+        return stripped_state_of_held_room(store, room_id, user_id);
     }
 
     [[nodiscard]] auto ascii_equal_case_insensitive(std::string_view left, std::string_view right) noexcept -> bool
@@ -7955,10 +7986,8 @@ namespace
                 // be resolved (no matching PersistentInvite row) is passed
                 // through unfiltered — fail safe, never drop a legitimate
                 // invite because of a lookup gap.
-                auto const invite_record = database::find_invite(store, membership.room_id, user);
-                if (invite_record.has_value() &&
-                    trust_safety::is_delivery_suppressed(ignored_senders, invite_record->sender_user_id,
-                                                         /*is_state_event=*/true, /*is_new_room_invite=*/true))
+                auto const* const invite_record = database::find_invite_row(store, membership.room_id, user);
+                if (invite_is_from_ignored_user(store, invite_record, membership.room_id, user, ignored_senders))
                 {
                     continue;
                 }
@@ -7969,7 +7998,7 @@ namespace
                 {
                     invite_room_state.emplace(store, user);
                 }
-                if (invite_record.has_value() &&
+                if (invite_record != nullptr &&
                     invite_room_state->awaits_room_state(membership.room_id, invite_record->event_id))
                 {
                     continue;
@@ -9136,15 +9165,14 @@ namespace
                                                      std::unordered_set<std::string> const& ignored_senders) -> bool
     {
         auto const* const invite = database::find_invite_row(store, room_id, user);
-        if (invite == nullptr)
-        {
-            // An invite row with no record: nothing to judge it by; it is sent with empty stripped state, as before.
-            return true;
-        }
-        if (trust_safety::is_delivery_suppressed(ignored_senders, invite->sender_user_id, /*is_state_event=*/true,
-                                                 /*is_new_room_invite=*/true))
+        if (invite_is_from_ignored_user(store, invite, room_id, user, ignored_senders))
         {
             return false;
+        }
+        if (invite == nullptr)
+        {
+            // The room's state holds the invite, or there is nothing to judge it by: sent.
+            return true;
         }
         if (!database::find_current_state_event_id(store, room_id, "m.room.create", "").has_value())
         {
