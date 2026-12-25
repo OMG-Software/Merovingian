@@ -435,8 +435,11 @@ namespace
                 continue;
             }
             auto const value = parsed_value(event->json);
-            auto const* const object =
-                value.has_value() ? std::get_if<canonicaljson::Object>(&value->storage()) : nullptr;
+            if (!value.has_value())
+            {
+                continue;
+            }
+            auto const* const object = std::get_if<canonicaljson::Object>(&value->storage());
             auto const* const state_key = object == nullptr ? nullptr : member_value(*object, "state_key");
             if (state_key == nullptr || std::get_if<std::string>(&state_key->storage()) == nullptr)
             {

@@ -176,15 +176,15 @@ namespace
 auto sqlite_transient_destructor() noexcept -> void (*)(void*)
 {
     // SQLite documents -1 as the special destructor value that copies the bound data immediately.
-    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+    // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast,performance-no-int-to-ptr)
     return reinterpret_cast<sqlite3_destructor_type>(-1);
 }
 
 auto main_database_file(sqlite3& connection) -> sqlite3_file*
 {
     auto* file = static_cast<sqlite3_file*>(nullptr);
-    if (sqlite3_file_control(&connection, "main", SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK || file == nullptr ||
-        file->pMethods == nullptr)
+    if (sqlite3_file_control(&connection, "main", SQLITE_FCNTL_FILE_POINTER, static_cast<void*>(&file)) != SQLITE_OK ||
+        file == nullptr || file->pMethods == nullptr)
     {
         return nullptr;
     }

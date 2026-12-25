@@ -16747,6 +16747,11 @@ namespace
                 }
             }
         }
+        // Both ways above need a body to get here; nothing below reads one that is not there.
+        if (!cs_body.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "the request body must be a JSON object");
+        }
         for (auto const* key_type : {"master_key", "self_signing_key", "user_signing_key"})
         {
             if (auto const* key = object_member(*cs_body, key_type); key != nullptr && key_document_too_large(*key))

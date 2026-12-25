@@ -196,7 +196,8 @@ SCENARIO("a pass of the idle sweep is one commit, however many accounts are idle
             row.user_id = "@idle" + std::to_string(index) + ":example.org";
             row.presence = "online";
             row.observed_at_ms = merovingian::homeserver::presence_now_ms() - 600'000;
-            REQUIRE(db::upsert_presence(store, std::move(row)));
+            auto const stored = db::upsert_presence(store, std::move(row));
+            REQUIRE(stored);
         }
 
         WHEN("the sweep runs")

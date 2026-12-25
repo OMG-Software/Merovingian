@@ -70,20 +70,17 @@ constexpr auto inviter_server = std::string_view{"inviter.example.net"};
 
 struct Fixture final
 {
-    hs::ClientServerStartResult started{hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))};
-    std::string token{};
-
     Fixture()
     {
-        REQUIRE(started.started);
-        token = merovingian::tests::register_and_login_alice(started.runtime);
-        hs::wire_federation_callbacks(started.runtime.homeserver);
-        REQUIRE(started.runtime.homeserver.federation.invite_handler);
+        REQUIRE(m_started.started);
+        m_token = merovingian::tests::register_and_login_alice(m_started.runtime);
+        hs::wire_federation_callbacks(m_started.runtime.homeserver);
+        REQUIRE(m_started.runtime.homeserver.federation.invite_handler);
     }
 
     [[nodiscard]] auto homeserver() -> hs::HomeserverRuntime&
     {
-        return started.runtime.homeserver;
+        return m_started.runtime.homeserver;
     }
 
     [[nodiscard]] auto store() -> db::PersistentStore&
@@ -99,8 +96,8 @@ struct Fixture final
 
     [[nodiscard]] auto call(std::string method, std::string target, std::string body = {}) -> hs::DispatchResult
     {
-        return hs::handle_client_server_request(started.runtime,
-                                                {std::move(method), std::move(target), token, std::move(body)});
+        return hs::handle_client_server_request(m_started.runtime,
+                                                {std::move(method), std::move(target), m_token, std::move(body)});
     }
 
     [[nodiscard]] auto membership(std::string_view room_id) -> std::string
@@ -108,6 +105,10 @@ struct Fixture final
         auto const* const row = db::find_membership_row(store(), room_id, alice);
         return row == nullptr ? std::string{} : row->membership;
     }
+
+private:
+    hs::ClientServerStartResult m_started{hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))};
+    std::string m_token{};
 };
 
 // The room IDs of one section of `rooms` in a /sync answer.
@@ -274,7 +275,8 @@ SCENARIO("Ending an invite to a room this server is in removes the stored copy, 
         create.sender_user_id = "@a:remote.example.net";
         create.json = R"({"content":{"room_version":"11"},"type":"m.room.create","state_key":""})";
         create.status = "accepted";
-        REQUIRE(store.events.push_back(std::move(create)));
+        auto const create_stored = store.events.push_back(std::move(create));
+        REQUIRE(create_stored);
         store.state.push_back({request.room_id, "m.room.create", "", "$create:remote.example.net"});
         REQUIRE(
             db::store_membership_projection(store, request.room_id, {"@bob:example.org", "join", 5U, std::nullopt}));
@@ -368,7 +370,7 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
                 auto const current =
                     db::find_current_state_event_id(fixture.store(), request.room_id, "m.room.member", alice);
                 REQUIRE(current.has_value());
-                REQUIRE((*current != request.event_id) == !fails_first);
+                REQUIRE((current.value_or(std::string{}) != request.event_id) == !fails_first);
             }
         }
 

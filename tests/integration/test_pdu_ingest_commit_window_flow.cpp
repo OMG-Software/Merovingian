@@ -359,10 +359,10 @@ SCENARIO("A message that is being committed does not hold the runtime mutex and 
         join_content.push_back(merovingian::canonicaljson::make_member(
             "membership", merovingian::canonicaljson::Value{std::string{"join"}}));
         auto const join_id = std::string{"$commit-window-alice-join"};
-        REQUIRE(merovingian::homeserver::ingest_pdu_event(
-                    homeserver, make_envelope(room_id, join_id, "m.room.member", alice, alice, std::move(join_content),
-                                              tips, {power_levels, join_rules}, max_depth(store, tips) + 1U, now_ms()))
-                    .status == merovingian::federation::PduIngestionStatus::accepted);
+        auto const joined = merovingian::homeserver::ingest_pdu_event(
+            homeserver, make_envelope(room_id, join_id, "m.room.member", alice, alice, std::move(join_content), tips,
+                                      {power_levels, join_rules}, max_depth(store, tips) + 1U, now_ms()));
+        REQUIRE(joined.status == merovingian::federation::PduIngestionStatus::accepted);
 
         tips = merovingian::database::find_forward_extremities(store, room_id);
         auto body = merovingian::canonicaljson::Object{};

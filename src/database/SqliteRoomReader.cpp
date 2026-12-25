@@ -333,7 +333,7 @@ auto SqliteRoomReader::ensure_slice() -> bool
         end_slice();
         return false;
     }
-    if (m_counter.has_value() && !m_listener->take(*m_counter, *counter, m_changed))
+    if (m_counter.has_value() && (!m_listener.has_value() || !m_listener->take(*m_counter, *counter, m_changed)))
     {
         m_changed_by_others = true;
         end_slice();

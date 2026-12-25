@@ -177,7 +177,8 @@ SCENARIO("a receipt EDU touches only the rows that it adds, replaces or evicts",
                 receipt.thread_id = "$t" + std::to_string(thread);
                 batch.push_back(std::move(receipt));
             }
-            REQUIRE(db::store_receipts(store, std::move(batch), 0U));
+            auto const stored = db::store_receipts(store, std::move(batch), 0U);
+            REQUIRE(stored);
         }
         auto const held = store.receipts.size();
         REQUIRE(held == users * db::max_threaded_receipt_rows_per_user_room);

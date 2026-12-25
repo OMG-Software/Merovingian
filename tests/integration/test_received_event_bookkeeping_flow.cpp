@@ -302,7 +302,8 @@ public:
 
     auto start() -> void
     {
-        m_server.emplace(homeserver::start_client_server(config_for(m_path)));
+        m_server =
+            std::make_unique<homeserver::ClientServerStartResult>(homeserver::start_client_server(config_for(m_path)));
         INFO(m_server->reason);
         REQUIRE(m_server->started);
         homeserver::wire_federation_callbacks(runtime());
@@ -313,7 +314,7 @@ public:
     // Changes the database behind a stopped server.
     auto change_on_disk(std::string const& sql) -> void
     {
-        REQUIRE_FALSE(m_server.has_value());
+        REQUIRE(m_server == nullptr);
         sqlite3* raw = nullptr;
         REQUIRE(sqlite3_open_v2(m_path.c_str(), &raw, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK);
         auto const connection = std::unique_ptr<sqlite3, tests::SqliteCloser>{raw};
@@ -338,7 +339,7 @@ private:
     }
 
     std::string m_path;
-    std::optional<homeserver::ClientServerStartResult> m_server{};
+    std::unique_ptr<homeserver::ClientServerStartResult> m_server{};
     std::string m_token{};
     std::string m_room{};
     std::int64_t m_clock{0};
@@ -643,10 +644,11 @@ SCENARIO("A ban stored without its state group is completed when its server send
         half.auth_event_ids = ban.auth_event_ids;
         half.status = "accepted";
         auto const ordering = half.stream_ordering;
-        REQUIRE(database::store_event_with_state(
+        auto const half_stored = database::store_event_with_state(
             room.store(), std::move(half),
             database::PersistentStateEvent{room.room(), "m.room.member", std::string{mallory}, "$ban"},
-            database::MembershipProjection{std::string{mallory}, "ban", ordering, std::nullopt}));
+            database::MembershipProjection{std::string{mallory}, "ban", ordering, std::nullopt});
+        REQUIRE(half_stored);
 
         WHEN("the ban is delivered again and then the banned user's server sends a message on older history")
         {

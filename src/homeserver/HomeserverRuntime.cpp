@@ -747,141 +747,146 @@ auto bootstrap_local_database(config::Config const& config) -> LocalDatabase
     return bootstrap_local_database(config, {});
 }
 
-auto hydrate_local_database(LocalDatabase& database, config::Config const& config, database::TableLoadProfile profile)
-    -> void
+namespace
 {
-    database.users.reserve(database.persistent_store.users.size());
-    for (auto const& user : database.persistent_store.users)
-    {
-        database.users.push_back(
-            {user.user_id, user.password_hash, user.locked, user.suspended, user.admin, user.deactivated});
-    }
 
-    database.sessions.reserve(database.persistent_store.access_tokens.size());
-    for (auto const& token : database.persistent_store.access_tokens)
+    auto hydrate_local_database(LocalDatabase& database, config::Config const& config,
+                                database::TableLoadProfile profile) -> void
     {
-        // Every field, including the expiry: dropping it here made every
-        // access token valid forever after a restart.
-        database.sessions.push_back({token.user_id, token.device_id, token.token_hash, token.revoked, token.expires_at,
-                                     token.predecessor_refresh_hash});
-    }
-
-    database.next_session_id = static_cast<std::uint64_t>(database.sessions.size()) + 1U;
-    database.next_event_id = static_cast<std::uint64_t>(database.persistent_store.events.size()) + 1U;
-    for (auto const& event : database.persistent_store.events)
-    {
-        if (event.stream_ordering >= database.next_stream_ordering)
+        database.users.reserve(database.persistent_store.users.size());
+        for (auto const& user : database.persistent_store.users)
         {
-            database.next_stream_ordering = event.stream_ordering + 1U;
+            database.users.push_back(
+                {user.user_id, user.password_hash, user.locked, user.suspended, user.admin, user.deactivated});
         }
-    }
-    // Some stream_ordering allocations (membership stream positions) are not
-    // backed by a persisted event row, so the counter rebuilt from events
-    // alone can lag the previous lifetime's — which would put clients'
-    // persisted pos/since tokens ahead of the live stream and invalidate
-    // them all on every restart. Merge in the persisted watermark, then
-    // persist the resulting floor so it exists even on fresh upgrades.
-    if (database.persistent_store.event_stream_watermark >= database.next_stream_ordering)
-    {
-        database.next_stream_ordering = database.persistent_store.event_stream_watermark + 1U;
-    }
 
-    // ADR-0953: an event that an earlier release stored without all of its bookkeeping, such as a ban, is finished
-    // before anything reads the memberships or the current state. Main only, as below.
-    if (profile == database::TableLoadProfile::full)
-    {
-        std::ignore = finish_unfinished_events(database.persistent_store,
-                                               state_resolution_limits(config.security().federation.state_resolution),
-                                               [&database] {
-                                                   return database.next_stream_ordering++;
-                                               });
-    }
-
-    // DB-4: the `membership` rows are what the roster below is built from, so
-    // first make them agree with each room's current m.room.member state. A
-    // store written before membership rows shared the event's transaction may
-    // hold a durable ban whose row still says join; without this the banned
-    // user would be a member again after every restart. Main only: the
-    // federation worker never writes main's records (ISO-4, ADR-0062) nor draws
-    // stream positions, and main has reconciled before it spawns the worker.
-    if (profile == database::TableLoadProfile::full)
-    {
-        auto const reconciled =
-            database::reconcile_memberships_with_current_state(database.persistent_store, [&database] {
-                return database.next_stream_ordering++;
-            });
-        if (reconciled > 0U)
+        database.sessions.reserve(database.persistent_store.access_tokens.size());
+        for (auto const& token : database.persistent_store.access_tokens)
         {
-            log_diagnostic("database.memberships.reconciled",
+            // Every field, including the expiry: dropping it here made every
+            // access token valid forever after a restart.
+            database.sessions.push_back({token.user_id, token.device_id, token.token_hash, token.revoked,
+                                         token.expires_at, token.predecessor_refresh_hash});
+        }
+
+        database.next_session_id = static_cast<std::uint64_t>(database.sessions.size()) + 1U;
+        database.next_event_id = static_cast<std::uint64_t>(database.persistent_store.events.size()) + 1U;
+        for (auto const& event : database.persistent_store.events)
+        {
+            if (event.stream_ordering >= database.next_stream_ordering)
+            {
+                database.next_stream_ordering = event.stream_ordering + 1U;
+            }
+        }
+        // Some stream_ordering allocations (membership stream positions) are not
+        // backed by a persisted event row, so the counter rebuilt from events
+        // alone can lag the previous lifetime's — which would put clients'
+        // persisted pos/since tokens ahead of the live stream and invalidate
+        // them all on every restart. Merge in the persisted watermark, then
+        // persist the resulting floor so it exists even on fresh upgrades.
+        if (database.persistent_store.event_stream_watermark >= database.next_stream_ordering)
+        {
+            database.next_stream_ordering = database.persistent_store.event_stream_watermark + 1U;
+        }
+
+        // ADR-0953: an event that an earlier release stored without all of its bookkeeping, such as a ban, is finished
+        // before anything reads the memberships or the current state. Main only, as below.
+        if (profile == database::TableLoadProfile::full)
+        {
+            std::ignore = finish_unfinished_events(
+                database.persistent_store, state_resolution_limits(config.security().federation.state_resolution),
+                [&database] {
+                    return database.next_stream_ordering++;
+                });
+        }
+
+        // DB-4: the `membership` rows are what the roster below is built from, so
+        // first make them agree with each room's current m.room.member state. A
+        // store written before membership rows shared the event's transaction may
+        // hold a durable ban whose row still says join; without this the banned
+        // user would be a member again after every restart. Main only: the
+        // federation worker never writes main's records (ISO-4, ADR-0062) nor draws
+        // stream positions, and main has reconciled before it spawns the worker.
+        if (profile == database::TableLoadProfile::full)
+        {
+            auto const reconciled =
+                database::reconcile_memberships_with_current_state(database.persistent_store, [&database] {
+                    return database.next_stream_ordering++;
+                });
+            if (reconciled > 0U)
+            {
+                log_diagnostic("database.memberships.reconciled",
+                               {
+                                   {"count", std::to_string(reconciled), false}
+                },
+                               observability::LogEventSeverity::warning);
+            }
+        }
+        std::ignore =
+            database::persist_event_stream_watermark(database.persistent_store, database.next_stream_ordering - 1U);
+
+        // The roster is built with maps local to start-up: a room by ID and each room's members as a set, so a
+        // membership costs one lookup, not a scan of every room and of the room's members so far.
+        database.rooms.reserve(database.persistent_store.rooms.size());
+        auto room_position = std::unordered_map<std::string, std::size_t>{};
+        room_position.reserve(database.persistent_store.rooms.size());
+        for (auto const& room : database.persistent_store.rooms)
+        {
+            room_position.try_emplace(room.room_id, database.rooms.size());
+            database.rooms.push_back({room.room_id, room.creator_user_id, {}, room.directory_public});
+        }
+
+        auto joined = std::unordered_set<std::string>{};
+        for (auto const& membership : database.persistent_store.memberships)
+        {
+            if (membership.membership != "join")
+            {
+                continue;
+            }
+            // A room ID names the first room that holds it, as the scan it replaces did.
+            auto const position = room_position.find(membership.room_id);
+            if (position == room_position.end())
+            {
+                continue;
+            }
+            auto key = std::string{};
+            key.reserve(membership.room_id.size() + membership.user_id.size() + 1U);
+            key.append(membership.room_id);
+            key.push_back('\0');
+            key.append(membership.user_id);
+            if (joined.insert(std::move(key)).second)
+            {
+                std::ignore = database.rooms[position->second].members.add(membership.user_id);
+            }
+        }
+
+        log_diagnostic("database.hydrated",
+                       {
+                           {"rooms_total",       std::to_string(database.rooms.size()),                         false},
+                           {"memberships_total", std::to_string(database.persistent_store.memberships.size()),  false},
+                           {"users_total",       std::to_string(database.users.size()),                         false},
+                           {"sessions_total",    std::to_string(database.sessions.size()),                      false},
+                           {"events_total",      std::to_string(database.persistent_store.events.size()),       false},
+                           {"sync_stream_id",    std::to_string(database.persistent_store.next_sync_stream_id), false}
+        },
+                       observability::LogEventSeverity::info);
+
+        // Repair state entries that older code failed to create for events with
+        // state_key="" (m.room.create, m.room.join_rules, m.room.power_levels, …).
+        // Without these entries build_pdu_auth_event_map cannot find the create event
+        // and auth step 2 rejects every inbound federated PDU for the affected rooms.
+        auto const repaired = database::repair_missing_state_entries(database.persistent_store);
+        if (repaired > 0U)
+        {
+            log_diagnostic("database.state.repaired",
                            {
-                               {"count", std::to_string(reconciled), false}
+                               {"count", std::to_string(repaired), false}
             },
                            observability::LogEventSeverity::warning);
         }
     }
-    std::ignore =
-        database::persist_event_stream_watermark(database.persistent_store, database.next_stream_ordering - 1U);
 
-    // The roster is built with maps local to start-up: a room by ID and each room's members as a set, so a
-    // membership costs one lookup, not a scan of every room and of the room's members so far.
-    database.rooms.reserve(database.persistent_store.rooms.size());
-    auto room_position = std::unordered_map<std::string, std::size_t>{};
-    room_position.reserve(database.persistent_store.rooms.size());
-    for (auto const& room : database.persistent_store.rooms)
-    {
-        room_position.try_emplace(room.room_id, database.rooms.size());
-        database.rooms.push_back({room.room_id, room.creator_user_id, {}, room.directory_public});
-    }
-
-    auto joined = std::unordered_set<std::string>{};
-    for (auto const& membership : database.persistent_store.memberships)
-    {
-        if (membership.membership != "join")
-        {
-            continue;
-        }
-        // A room ID names the first room that holds it, as the scan it replaces did.
-        auto const position = room_position.find(membership.room_id);
-        if (position == room_position.end())
-        {
-            continue;
-        }
-        auto key = std::string{};
-        key.reserve(membership.room_id.size() + membership.user_id.size() + 1U);
-        key.append(membership.room_id);
-        key.push_back('\0');
-        key.append(membership.user_id);
-        if (joined.insert(std::move(key)).second)
-        {
-            std::ignore = database.rooms[position->second].members.add(membership.user_id);
-        }
-    }
-
-    log_diagnostic("database.hydrated",
-                   {
-                       {"rooms_total",       std::to_string(database.rooms.size()),                         false},
-                       {"memberships_total", std::to_string(database.persistent_store.memberships.size()),  false},
-                       {"users_total",       std::to_string(database.users.size()),                         false},
-                       {"sessions_total",    std::to_string(database.sessions.size()),                      false},
-                       {"events_total",      std::to_string(database.persistent_store.events.size()),       false},
-                       {"sync_stream_id",    std::to_string(database.persistent_store.next_sync_stream_id), false}
-    },
-                   observability::LogEventSeverity::info);
-
-    // Repair state entries that older code failed to create for events with
-    // state_key="" (m.room.create, m.room.join_rules, m.room.power_levels, …).
-    // Without these entries build_pdu_auth_event_map cannot find the create event
-    // and auth step 2 rejects every inbound federated PDU for the affected rooms.
-    auto const repaired = database::repair_missing_state_entries(database.persistent_store);
-    if (repaired > 0U)
-    {
-        log_diagnostic("database.state.repaired",
-                       {
-                           {"count", std::to_string(repaired), false}
-        },
-                       observability::LogEventSeverity::warning);
-    }
-}
+} // namespace
 
 auto bootstrap_local_database(config::Config const& config, database::SchemaState existing_state,
                               database::TableLoadProfile profile,

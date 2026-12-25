@@ -52,34 +52,33 @@ constexpr auto room = std::string_view{"!room:remote.example.org"};
 
 struct Fixture final
 {
-    hs::ClientServerStartResult started{hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))};
-
     Fixture()
     {
-        REQUIRE(started.started);
-        std::ignore = merovingian::tests::register_and_login_alice(started.runtime);
-        hs::wire_federation_callbacks(started.runtime.homeserver);
-        REQUIRE(started.runtime.homeserver.federation.invite_handler);
+        REQUIRE(m_started.started);
+        std::ignore = merovingian::tests::register_and_login_alice(m_started.runtime);
+        hs::wire_federation_callbacks(m_started.runtime.homeserver);
+        REQUIRE(m_started.runtime.homeserver.federation.invite_handler);
     }
 
     [[nodiscard]] auto store() -> db::PersistentStore&
     {
-        return started.runtime.homeserver.database.persistent_store;
+        return m_started.runtime.homeserver.database.persistent_store;
     }
 
     [[nodiscard]] auto send(merovingian::federation::InviteRequest const& request)
         -> merovingian::federation::InviteAcceptResult
     {
-        return started.runtime.homeserver.federation.invite_handler(request);
+        return m_started.runtime.homeserver.federation.invite_handler(request);
     }
 
     // Alice's membership becomes `membership`, as a leave or a ban recorded by this server does it.
     auto record_membership(std::string membership) -> void
     {
-        REQUIRE(db::store_membership_projection(store(), room,
-                                                {std::string{alice}, std::move(membership),
-                                                 hs::allocate_stream_ordering(started.runtime.homeserver.database),
-                                                 std::nullopt}));
+        auto const stored = db::store_membership_projection(
+            store(), room,
+            {std::string{alice}, std::move(membership),
+             hs::allocate_stream_ordering(m_started.runtime.homeserver.database), std::nullopt});
+        REQUIRE(stored);
     }
 
     [[nodiscard]] auto membership() -> std::string
@@ -87,6 +86,9 @@ struct Fixture final
         auto const* const row = db::find_membership_row(store(), room, alice);
         return row == nullptr ? std::string{} : row->membership;
     }
+
+private:
+    hs::ClientServerStartResult m_started{hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))};
 };
 
 } // namespace
@@ -179,7 +181,8 @@ SCENARIO("An invite whose event this server knows from elsewhere still reaches t
         known.sender_user_id = "@a:remote.example.org";
         known.json = invite_event("invite");
         known.status = "outlier";
-        REQUIRE(fixture.store().events.push_back(std::move(known)));
+        auto const known_stored = fixture.store().events.push_back(std::move(known));
+        REQUIRE(known_stored);
 
         WHEN("the invite itself arrives")
         {
@@ -204,7 +207,8 @@ SCENARIO("An invite whose event this server knows from elsewhere still reaches t
         known.sender_user_id = "@a:remote.example.org";
         known.json = invite_event("leave");
         known.status = "outlier";
-        REQUIRE(fixture.store().events.push_back(std::move(known)));
+        auto const known_stored = fixture.store().events.push_back(std::move(known));
+        REQUIRE(known_stored);
 
         WHEN("the invite arrives")
         {

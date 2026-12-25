@@ -84,15 +84,15 @@ constexpr auto small = 5;
 struct Database final
 {
     explicit Database(int size)
-        : path{merovingian::tests::temporary_directory() /
-               ("merovingian-room-reader-" +
-                std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sqlite3")}
+        : m_path{merovingian::tests::temporary_directory() /
+                 ("merovingian-room-reader-" +
+                  std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sqlite3")}
     {
-        std::filesystem::remove(path);
-        auto opened = db::open_sqlite_persistent_store(path.string());
+        std::filesystem::remove(m_path);
+        auto opened = db::open_sqlite_persistent_store(m_path.string());
         REQUIRE(opened.ok);
-        store = std::move(opened.store);
-        REQUIRE(run_elsewhere(path, room_sql(size)));
+        m_store = std::move(opened.store);
+        REQUIRE(run_elsewhere(m_path, room_sql(size)));
     }
     Database(Database const&) = delete;
     auto operator=(Database const&) -> Database& = delete;
@@ -100,7 +100,7 @@ struct Database final
     auto operator=(Database&&) -> Database& = delete;
     ~Database()
     {
-        std::filesystem::remove(path);
+        std::filesystem::remove(m_path);
     }
 
     // One commit through the server's own write connection.
@@ -117,17 +117,23 @@ struct Database final
                 statement.parameters.push_back({value, false});
             }
         }
-        return db::detail::persist_transaction_to_backend(store, statements);
+        return db::detail::persist_transaction_to_backend(m_store, statements);
     }
 
     [[nodiscard]] auto read(db::detail::RoomSnapshotReadHook const& after_table = {}) const
         -> std::optional<db::RoomReloadSnapshot>
     {
-        return db::detail::load_room_snapshot_from_sqlite(path.string(), room_id, after_table);
+        return db::detail::load_room_snapshot_from_sqlite(m_path.string(), room_id, after_table);
     }
 
-    std::filesystem::path path;
-    db::PersistentStore store{};
+    [[nodiscard]] auto path() const -> std::filesystem::path const&
+    {
+        return m_path;
+    }
+
+private:
+    std::filesystem::path m_path;
+    db::PersistentStore m_store{};
 };
 
 // Every row of a snapshot as one line, sorted: two snapshots of one state of the room are equal.
@@ -285,7 +291,7 @@ SCENARIO("Main's commits do not wait for the read of a room for a worker",
             {
                 CHECK(committed == std::optional<bool>{true});
                 REQUIRE(snapshot.has_value());
-                CHECK(snapshot->events.size() == static_cast<std::size_t>(large));
+                CHECK(snapshot.value_or(db::RoomReloadSnapshot{}).events.size() == static_cast<std::size_t>(large));
             }
         }
     }
@@ -310,7 +316,7 @@ SCENARIO("Main's commits do not wait for the read of a room for a worker",
             {
                 CHECK(committed);
                 REQUIRE(snapshot.has_value());
-                CHECK(snapshot->events.size() == static_cast<std::size_t>(small));
+                CHECK(snapshot.value_or(db::RoomReloadSnapshot{}).events.size() == static_cast<std::size_t>(small));
             }
         }
     }
@@ -394,8 +400,10 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
                 REQUIRE(before.has_value());
                 REQUIRE(snapshot.has_value());
                 REQUIRE(after.has_value());
-                CHECK(lines(*before) != lines(*after));
-                CHECK(lines(*snapshot) == lines(*after));
+                CHECK(lines(before.value_or(db::RoomReloadSnapshot{})) !=
+                      lines(after.value_or(db::RoomReloadSnapshot{})));
+                CHECK(lines(snapshot.value_or(db::RoomReloadSnapshot{})) ==
+                      lines(after.value_or(db::RoomReloadSnapshot{})));
             }
         }
 
@@ -405,8 +413,8 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
             auto const snapshot = database.read([&](std::string_view read) {
                 if (read == table && committed == 0)
                 {
-                    committed += run_elsewhere(database.path, "UPDATE events SET json = '{\"by\":\"others\"}' WHERE "
-                                                              "event_id IN ('$e1', '$e700')")
+                    committed += run_elsewhere(database.path(), "UPDATE events SET json = '{\"by\":\"others\"}' WHERE "
+                                                                "event_id IN ('$e1', '$e700')")
                                      ? 1
                                      : 0;
                 }
@@ -418,7 +426,8 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
                 REQUIRE(committed == 1);
                 REQUIRE(snapshot.has_value());
                 REQUIRE(after.has_value());
-                CHECK(lines(*snapshot) == lines(*after));
+                CHECK(lines(snapshot.value_or(db::RoomReloadSnapshot{})) ==
+                      lines(after.value_or(db::RoomReloadSnapshot{})));
             }
         }
     }
@@ -431,8 +440,8 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
         {
             auto value = 0;
             auto const snapshot = database.read([&](std::string_view) {
-                std::ignore = run_elsewhere(database.path, "UPDATE events SET json = '" + std::to_string(++value) +
-                                                               "' WHERE event_id IN ('$e1', '$e700')");
+                std::ignore = run_elsewhere(database.path(), "UPDATE events SET json = '" + std::to_string(++value) +
+                                                                 "' WHERE event_id IN ('$e1', '$e700')");
             });
 
             THEN("the read gives up instead of giving a mixture")
@@ -490,24 +499,25 @@ SCENARIO("A room that changes all the time is still read, each time as one commi
             THEN("every read gives a room in which the tip, the state and the newest event agree")
             {
                 CHECK(failed.load() == 0);
-                for (auto const& snapshot : snapshots)
+                for (auto const& read : snapshots)
                 {
-                    REQUIRE(snapshot.has_value());
-                    auto const& newest = *std::ranges::max_element(snapshot->events, {}, [](auto const& event) {
+                    REQUIRE(read.has_value());
+                    auto const snapshot = read.value_or(db::RoomReloadSnapshot{});
+                    auto const& newest = *std::ranges::max_element(snapshot.events, {}, [](auto const& event) {
                         return event.stream_ordering;
                     });
-                    CHECK(snapshot->events.size() == newest.stream_ordering);
-                    CHECK(std::ranges::all_of(snapshot->events, [](auto const& event) {
+                    CHECK(snapshot.events.size() == newest.stream_ordering);
+                    CHECK(std::ranges::all_of(snapshot.events, [](auto const& event) {
                         return event.prev_event_ids.size() == 1U && event.signatures.size() == 1U;
                     }));
-                    auto const state = std::ranges::find(snapshot->state, std::string_view{"k1"},
-                                                         &db::PersistentStateEvent::state_key);
-                    REQUIRE(state != snapshot->state.end());
+                    auto const state =
+                        std::ranges::find(snapshot.state, std::string_view{"k1"}, &db::PersistentStateEvent::state_key);
+                    REQUIRE(state != snapshot.state.end());
                     if (newest.stream_ordering > static_cast<std::uint64_t>(large))
                     {
                         CHECK(state->event_id == newest.event_id);
-                        REQUIRE(snapshot->forward_extremities.size() == 1U);
-                        CHECK(snapshot->forward_extremities.front().event_id == newest.event_id);
+                        REQUIRE(snapshot.forward_extremities.size() == 1U);
+                        CHECK(snapshot.forward_extremities.front().event_id == newest.event_id);
                     }
                 }
             }

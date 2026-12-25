@@ -56,15 +56,12 @@ struct Cost final
 // The dispatch worker is never started, so what is queued stays in its durable table.
 struct Fixture final
 {
-    ClientServerStartResult started{};
-    std::string token{};
-
     Fixture()
-        : started{merovingian::homeserver::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))}
+        : m_started{merovingian::homeserver::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U))}
     {
-        REQUIRE(started.started);
+        REQUIRE(m_started.started);
         use_queue_of(4096U);
-        token = merovingian::tests::register_and_login_alice(runtime());
+        m_token = merovingian::tests::register_and_login_alice(runtime());
         add_room(room);
         for (auto const* const device : {"DEVICE1", "DEVICE2", "DEVICE3", "DEVICE4"})
         {
@@ -81,12 +78,12 @@ struct Fixture final
 
     [[nodiscard]] auto runtime() -> ClientServerRuntime&
     {
-        return started.runtime;
+        return m_started.runtime;
     }
 
     [[nodiscard]] auto store() -> db::PersistentStore&
     {
-        return started.runtime.homeserver.database.persistent_store;
+        return m_started.runtime.homeserver.database.persistent_store;
     }
 
     // Starts with an empty queue of `places`.
@@ -143,9 +140,10 @@ struct Fixture final
     [[nodiscard]] auto call(std::string method, std::string target, std::string body) -> Cost
     {
         return cost_of([&] {
-            return static_cast<unsigned>(merovingian::homeserver::handle_client_server_request(
-                                             runtime(), {std::move(method), std::move(target), token, std::move(body)})
-                                             .response.status);
+            return static_cast<unsigned>(
+                merovingian::homeserver::handle_client_server_request(
+                    runtime(), {std::move(method), std::move(target), m_token, std::move(body)})
+                    .response.status);
         });
     }
 
@@ -169,6 +167,15 @@ struct Fixture final
         }
         return count;
     }
+
+    [[nodiscard]] auto token() const -> std::string const&
+    {
+        return m_token;
+    }
+
+private:
+    ClientServerStartResult m_started;
+    std::string m_token{};
 };
 
 } // namespace
@@ -349,7 +356,7 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
         WHEN("she joins a room that she is in already, by both routes")
         {
             auto const created = merovingian::homeserver::handle_client_server_request(
-                fixture.runtime(), {"POST", "/_matrix/client/v3/createRoom", fixture.token, "{}"});
+                fixture.runtime(), {"POST", "/_matrix/client/v3/createRoom", fixture.token(), "{}"});
             REQUIRE(created.response.status == 200U);
             auto& joined_room = fixture.runtime().homeserver.database.rooms.back();
             std::ignore = joined_room.members.add("@bob:s0.example.net");
@@ -428,7 +435,8 @@ SCENARIO("a pass of the idle sweep takes one place in the outbound queue for eac
             row.presence = "online";
             row.observed_at_ms = merovingian::homeserver::presence_now_ms() - 600'000;
             std::ignore = members.add(row.user_id);
-            REQUIRE(db::upsert_presence(fixture.store(), std::move(row)));
+            auto const stored = db::upsert_presence(fixture.store(), std::move(row));
+            REQUIRE(stored);
         }
 
         WHEN("the sweep runs")

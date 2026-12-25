@@ -63,7 +63,8 @@ namespace db = merovingian::database;
     REQUIRE(db::end_invites(store, *plan, {}, 1000U));
     auto const room = invite.room_id;
     auto const user = invite.user_id;
-    REQUIRE(db::store_membership_projection(store, room, {user, "invite", 1U, std::move(invite)}));
+    auto const stored = db::store_membership_projection(store, room, {user, "invite", 1U, std::move(invite)});
+    REQUIRE(stored);
     return plan;
 }
 
@@ -101,7 +102,8 @@ SCENARIO("Names under one domain share what one server may store in invites", "[
             THEN("it is stored, and nobody gave way")
             {
                 REQUIRE(ended.has_value());
-                REQUIRE(ended->empty());
+                auto const keys = ended.value_or(std::vector<db::InviteKey>{});
+                REQUIRE(keys.empty());
             }
         }
 
@@ -112,8 +114,9 @@ SCENARIO("Names under one domain share what one server may store in invites", "[
             THEN("the server that holds the most there gives its oldest")
             {
                 REQUIRE(ended.has_value());
-                REQUIRE(ended->size() == 1U);
-                REQUIRE(membership_of(store, ended->front()) == "leave");
+                auto const keys = ended.value_or(std::vector<db::InviteKey>{});
+                REQUIRE(keys.size() == 1U);
+                REQUIRE(membership_of(store, keys.front()) == "leave");
                 REQUIRE(store.remote_invite_ledger.total() == 100U);
             }
         }
@@ -140,8 +143,9 @@ SCENARIO("A server that holds little gets room when others have filled the total
             THEN("it is stored, and the oldest invites of the largest holders have ended, no more than needed")
             {
                 REQUIRE(ended.has_value());
-                REQUIRE(ended->size() == 3U);
-                for (auto const& key : *ended)
+                auto const keys = ended.value_or(std::vector<db::InviteKey>{});
+                REQUIRE(keys.size() == 3U);
+                for (auto const& key : keys)
                 {
                     REQUIRE(membership_of(store, key) == "leave");
                     REQUIRE(db::find_invite_row(store, key.first, key.second) == nullptr);
@@ -192,7 +196,8 @@ SCENARIO("A server that holds little gets room when others have filled the total
             THEN("the record it replaces is not counted twice, and nothing ends")
             {
                 REQUIRE(ended.has_value());
-                REQUIRE(ended->empty());
+                auto const keys = ended.value_or(std::vector<db::InviteKey>{});
+                REQUIRE(keys.empty());
                 REQUIRE(store.invites.size() == before);
             }
         }
@@ -270,7 +275,8 @@ SCENARIO("What a plan reads does not grow with the stored invites", "[database][
             THEN("it reads the ten invites of the server that gives, and not the others")
             {
                 REQUIRE(plan.has_value());
-                REQUIRE(plan->size() == 1U);
+                auto const keys = plan.value_or(std::vector<db::InviteKey>{});
+                REQUIRE(keys.size() == 1U);
                 REQUIRE(store.invite_rows_examined.value() - examined_before <= 12U);
             }
         }

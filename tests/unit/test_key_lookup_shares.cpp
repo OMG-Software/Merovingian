@@ -214,7 +214,10 @@ SCENARIO("A lookup refused for want of room is made in its domain's turn",
                 auto const second = queue.take(now);
                 REQUIRE(first.has_value());
                 REQUIRE(second.has_value());
-                CHECK((first->server_name == "s24.example" || second->server_name == "s24.example"));
+                auto const is_good = [](auto const& lookup) {
+                    return lookup.has_value() && lookup->server_name == "s24.example";
+                };
+                CHECK((is_good(first) || is_good(second)));
             }
         }
 

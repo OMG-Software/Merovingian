@@ -34,10 +34,6 @@ struct Reloaded final
 // Notes each reload. "!large" takes as long as a reload that needs a rest.
 struct Reloads final
 {
-    std::mutex mutex{};
-    std::condition_variable changed{};
-    std::vector<Reloaded> done{};
-
     auto reload(std::string const& room_id) -> void
     {
         auto entry = Reloaded{room_id, Clock::now(), {}};
@@ -47,19 +43,30 @@ struct Reloads final
         }
         entry.ended = Clock::now();
         {
-            auto const lock = std::lock_guard{mutex};
-            done.push_back(entry);
+            auto const lock = std::lock_guard{m_mutex};
+            m_done.push_back(entry);
         }
-        changed.notify_all();
+        m_changed.notify_all();
     }
 
     [[nodiscard]] auto wait_for(std::size_t count) -> bool
     {
-        auto lock = std::unique_lock{mutex};
-        return changed.wait_for(lock, seconds{20}, [&] {
-            return done.size() >= count;
+        auto lock = std::unique_lock{m_mutex};
+        return m_changed.wait_for(lock, seconds{20}, [&] {
+            return m_done.size() >= count;
         });
     }
+
+    [[nodiscard]] auto done() const -> std::vector<Reloaded>
+    {
+        auto const lock = std::lock_guard{m_mutex};
+        return m_done;
+    }
+
+private:
+    mutable std::mutex m_mutex{};
+    std::condition_variable m_changed{};
+    std::vector<Reloaded> m_done{};
 };
 
 } // namespace
@@ -90,13 +97,12 @@ SCENARIO("A room that is expensive to reload rests before the next reload, and t
 
             THEN("the small one is reloaded at once each time, and the large one after its rest")
             {
-                auto const lock = std::lock_guard{reloads.mutex};
-                REQUIRE(reloads.done.size() == 5U);
-                CHECK(reloads.done[1].room_id == "!small");
-                CHECK(reloads.done[4].room_id == "!large");
-                auto const& first = reloads.done[0];
-                CHECK(reloads.done[4].started - first.ended >=
-                      RoomReloadThread::rest_after(first.ended - first.started));
+                auto const done = reloads.done();
+                REQUIRE(done.size() == 5U);
+                CHECK(done[1].room_id == "!small");
+                CHECK(done[4].room_id == "!large");
+                auto const& first = done[0];
+                CHECK(done[4].started - first.ended >= RoomReloadThread::rest_after(first.ended - first.started));
             }
         }
     }
@@ -118,8 +124,8 @@ SCENARIO("A room that is expensive to reload rests before the next reload, and t
             THEN("it is reloaded again, once its rest is over")
             {
                 REQUIRE(reloads.wait_for(2U));
-                CHECK(reloads.done[1].started - reloads.done[0].ended >=
-                      RoomReloadThread::rest_after(RoomReloadThread::cheap_reload));
+                auto const done = reloads.done();
+                CHECK(done[1].started - done[0].ended >= RoomReloadThread::rest_after(RoomReloadThread::cheap_reload));
             }
         }
 
@@ -130,7 +136,7 @@ SCENARIO("A room that is expensive to reload rests before the next reload, and t
 
             THEN("the stop does not wait for the rest, and nothing is accepted any more")
             {
-                CHECK(reloads.done.size() == 1U);
+                CHECK(reloads.done().size() == 1U);
                 CHECK_FALSE(thread.submit("!small"));
             }
         }

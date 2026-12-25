@@ -168,6 +168,12 @@ namespace merovingian::homeserver
 namespace
 {
 
+    // A function of its own: in the lambdas that store an event, the log line would name their call operator.
+    auto log_event_not_stored(std::string const& message) -> void
+    {
+        LOG_WARNING(message);
+    }
+
     auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
@@ -3188,8 +3194,8 @@ namespace
                 });
             if (!stored)
             {
-                LOG_WARNING("Membership PDU could not be stored; event_id=" + accepted_event_id +
-                            " room_id=" + std::string{room_id});
+                log_event_not_stored("Membership PDU could not be stored; event_id=" + accepted_event_id +
+                                     " room_id=" + std::string{room_id});
                 return {false, 500U, "event persistence failed", {}, {}};
             }
             auto const recomputed_memberships = std::move(stored.membership_changes);
@@ -3943,8 +3949,10 @@ namespace
         std::unordered_set<std::string> unsupplied_events{};
         // ADR-0956: the events of this recovery whose signature does not verify with any key this server can get, and
         // those that name one of them in their auth_events. Asking again in the same recovery gives nothing else.
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as the other members.
         std::unordered_map<std::string, UnverifiableEvent> unverifiable_events{};
         // Whether an event is not called unverifiable yet while the keys of its server are still looked up.
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as the other members.
         bool awaits_late_keys{true};
 
         [[nodiscard]] auto is_unverifiable(std::string const& event_id) const -> bool
@@ -4542,11 +4550,13 @@ namespace
     // dropped. The list is used only where the state cannot be computed here.
     // Returns true when the event was stored (or was already present), false when
     // it failed verification.
+    // NOLINTBEGIN(bugprone-easily-swappable-parameters): a room ID, a server name and a document.
     [[nodiscard]] auto verify_and_store_backfilled_event(
         HomeserverRuntime& runtime, std::string_view room_id, std::string_view origin, std::string_view event_json,
         rooms::RoomVersionPolicy const& policy, BackfillBudget& budget,
         std::optional<std::vector<database::PersistentStateGroupStateEntry>> const& listed_state_before = std::nullopt,
         bool allow_auth_events_only = false) -> bool
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     {
         if (budget.key_resolution_locally_denied || event_json.empty() || event_json.front() != '{')
         {
@@ -4917,8 +4927,8 @@ namespace
                 });
             if (!stored)
             {
-                LOG_WARNING("A fetched event or its state could not be stored; event_id=" + envelope.event_id +
-                            " room_id=" + std::string{room_id});
+                log_event_not_stored("A fetched event or its state could not be stored; event_id=" + envelope.event_id +
+                                     " room_id=" + std::string{room_id});
             }
             return static_cast<bool>(stored);
         };
@@ -4961,7 +4971,7 @@ namespace
             {
                 placed.status = "soft_failed";
             }
-            return store_fetched(std::move(placed), *state_after);
+            return store_fetched(std::move(placed), state_after);
         }
 
         [[maybe_unused]] auto const [stream_ordering, sync_stream_id] = [&]() {
@@ -6280,8 +6290,8 @@ namespace
     // Where not even that can be written the database takes nothing, and the sender is told to send the transaction
     // again. Not so while the database works: one PDU it can never take would then hold up its server for ever.
     auto const not_committed = [&]() -> federation::PduIngestionResult {
-        LOG_WARNING("The database did not commit a received event; event_id=" + envelope.event_id +
-                    " room_id=" + room_id);
+        log_event_not_stored("The database did not commit a received event; event_id=" + envelope.event_id +
+                             " room_id=" + room_id);
         switch (retain_pdu(runtime, envelope, stored_json))
         {
         case PduRetention::retained:

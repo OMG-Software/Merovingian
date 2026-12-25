@@ -130,7 +130,7 @@ auto finish_event(database::PersistentStore& store, std::string_view event_id, r
             return {ReceivedEventOutcome::refused, {}};
         }
         received.state_after = *state;
-        received.state_before = StateBeforeResult{true, std::move(*state), {}, *group};
+        received.state_before = StateBeforeResult{true, std::move(*state), {}, group};
         received.state_before->asserted = state_group_is_asserted(store, *group);
         received.becomes_extremity = true;
         if (received.state_before->asserted)
