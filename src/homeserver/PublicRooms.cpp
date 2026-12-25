@@ -14,10 +14,12 @@
 #include "merovingian/homeserver/PublicRoomsScope.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <mutex>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -121,6 +123,29 @@ namespace
         };
     }
 
+    // The state events that a directory entry is made from: everything that `room_entry_json`, `read_room_text` and the
+    // room type read. A new field of the entry is added here.
+    constexpr auto entry_event_types = std::array{
+        std::string_view{"m.room.create"},       std::string_view{"m.room.name"},
+        std::string_view{"m.room.topic"},        std::string_view{"m.room.canonical_alias"},
+        std::string_view{"m.room.join_rules"},   std::string_view{"m.room.history_visibility"},
+        std::string_view{"m.room.guest_access"}, std::string_view{"m.room.avatar"},
+    };
+
+    // What the entry of a room costs to parse (ADR-0976). Index lookups only: nothing is parsed.
+    [[nodiscard]] auto room_entry_state_bytes(database::PersistentStore const& store, std::string_view room_id)
+        -> std::uint64_t
+    {
+        auto total = std::uint64_t{0U};
+        for (auto const event_type : entry_event_types)
+        {
+            auto const event_id = database::find_current_state_event_id(store, room_id, event_type, {});
+            auto const event = event_id.has_value() ? store.events.find(*event_id) : store.events.end();
+            total += event != store.events.end() ? event->json.size() : 0U;
+        }
+        return total;
+    }
+
     // Spec, PublishedRoomsChunk: `guest_can_join`, `num_joined_members`, `room_id` and `world_readable` are
     // required; the others are present when the room has them.
     [[nodiscard]] auto room_entry_json(database::PersistentStore const& store, LocalRoom const& room,
@@ -201,7 +226,8 @@ auto public_rooms_scope(appservice::AppserviceRegistry const& registry, bool inc
 
 auto public_rooms_response_json(LocalDatabase const& database, federation::PublicRoomsFilter const& filter,
                                 std::size_t limit, std::size_t since_offset, PublicRoomsScope const& scope,
-                                std::size_t max_page_bytes, std::uint64_t max_examined_bytes) -> std::string
+                                std::size_t max_page_bytes, std::uint64_t max_examined_bytes,
+                                std::uint64_t max_page_state_bytes) -> std::string
 {
     auto const& store = database.persistent_store;
     auto const page_size = std::max(limit, std::size_t{1U});
@@ -243,6 +269,9 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
     // C24: the state a filter or search reads is bounded in bytes for the whole request; the rooms past that point are
     // counted as published but not examined.
     auto examination = ExaminationBudget{max_examined_bytes};
+    // ADR-0976: what the entries of this page are made from is bounded too, apart from its first room.
+    auto page_state = ExaminationBudget{max_page_state_bytes};
+    auto page_started = false;
     auto chunk = std::string{};
     auto taken = std::size_t{0U};
     auto page_closed = false;
@@ -270,34 +299,28 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
         }
 
         // Only what the filter or this page needs is read: past the page, an unfiltered room costs a count.
-        auto const may_be_in_page = !page_closed && selected >= since_offset;
-
         auto room_type = std::optional<std::string>{};
-        if (filtering_types || may_be_in_page)
+        if (filtering_types)
         {
-            room_type = state_content_text(store, room.room_id, "m.room.create", "type",
-                                           filtering_types ? &examination : nullptr);
-        }
-        if (filtering_types && examination.exhausted)
-        {
-            continue; // the type could not be read: the room is not examined
-        }
-        if (filtering_types && !(room_type.has_value() ? wanted_types.contains(*room_type) : wants_untyped))
-        {
-            continue;
+            room_type = state_content_text(store, room.room_id, "m.room.create", "type", &examination);
+            if (examination.exhausted)
+            {
+                continue; // the type could not be read: the room is not examined
+            }
+            if (!(room_type.has_value() ? wanted_types.contains(*room_type) : wants_untyped))
+            {
+                continue;
+            }
         }
 
         auto text = RoomText{};
-        if (searching || may_be_in_page)
-        {
-            text = read_room_text(store, room.room_id, searching ? &examination : nullptr);
-        }
-        if (searching && examination.exhausted)
-        {
-            continue; // the text could not be read in full: the room is not examined
-        }
         if (searching)
         {
+            text = read_room_text(store, room.room_id, &examination);
+            if (examination.exhausted)
+            {
+                continue; // the text could not be read in full: the room is not examined
+            }
             auto const matches = matcher.contains(room.room_id) ||
                                  (text.name.has_value() && matcher.contains(*text.name)) ||
                                  (text.topic.has_value() && matcher.contains(*text.topic)) ||
@@ -309,14 +332,25 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
         }
 
         auto const offset = selected++;
-        if (!may_be_in_page)
+        if (page_closed || offset < since_offset)
         {
             continue;
         }
-        if (taken == page_size)
+        // The page ends before a room whose state does not fit. The first room is served whatever it costs, or the
+        // next page would start at the same room again.
+        if (taken == page_size || (!page_state.charge(room_entry_state_bytes(store, room.room_id)) && page_started))
         {
             page_closed = true;
             continue;
+        }
+        page_started = true;
+        if (!filtering_types)
+        {
+            room_type = state_content_text(store, room.room_id, "m.room.create", "type");
+        }
+        if (!searching)
+        {
+            text = read_room_text(store, room.room_id);
         }
         auto entry = room_entry_json(store, room, text, room_type);
         if (!entry.has_value())

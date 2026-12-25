@@ -309,6 +309,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   cached copy and however the server name is written (ADR-0974).
 * Sliding sync state is counted whole and limited to 128 MiB for each user and 1 GiB in total: the longest unused
   connections make room. It ends with the device, and a subscription must name a room ID (ADR-0975).
+* A page of the public room list is made from at most 4 MiB of state events, for clients and for federation: before, a
+  request without an account parsed 500 KB for each padded room (ADR-0976).
 
 ## Bug fixes
 

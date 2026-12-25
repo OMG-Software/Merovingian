@@ -1,6 +1,6 @@
 # A filtered directory request parses a bounded number of bytes
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0976](0976-a-page-of-the-room-directory-is-made-from-a-bounded-number-of-state-bytes.md) (the state that a page is made from has a budget too)
 * Date: 2026-11-12
 
 Technical Story: run-3 audit finding C24 (resource-exhaustion.public-rooms-search.filtered-listing-parses-every-published-room-under-runtime-mutex)

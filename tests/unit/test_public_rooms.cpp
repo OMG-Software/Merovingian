@@ -24,8 +24,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
+#include <set>
 #include <string>
 #include <utility>
 #include <variant>
@@ -50,6 +52,27 @@ using merovingian::tests::string_member;
         database.rooms.push_back(std::move(room));
     }
     return database;
+}
+
+// Gives every room the eight state events that a directory entry is made from, each padded by `padding` bytes.
+auto add_directory_state(merovingian::homeserver::LocalDatabase& database, std::size_t padding) -> void
+{
+    auto& store = database.persistent_store;
+    for (auto const& room : database.rooms)
+    {
+        for (auto const* type :
+             {"m.room.create", "m.room.name", "m.room.topic", "m.room.canonical_alias", "m.room.join_rules",
+              "m.room.history_visibility", "m.room.guest_access", "m.room.avatar"})
+        {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = "$" + std::string{type} + room.room_id;
+            event.room_id = room.room_id;
+            event.json = R"({"type":")" + std::string{type} + R"(","state_key":"","content":{"padding":")" +
+                         std::string(padding, 'x') + R"("}})";
+            store.state.push_back({room.room_id, type, "", event.event_id});
+            store.events.push_back(std::move(event));
+        }
+    }
 }
 
 auto const remote_origin = std::string{"remote.example.org"};
@@ -504,6 +527,83 @@ SCENARIO("A search over a large directory parses a bounded number of bytes", "[p
             {
                 REQUIRE(rooms_in(body) == 1U);
             }
+        }
+    }
+}
+
+// Security audit run-1 (ADR-0976): the state of the rooms on a page was parsed without a limit, eight events of up to
+// 64 KiB for each room, for a request that needs no account.
+SCENARIO("A page of the directory parses a bounded number of bytes, and paging still lists every room",
+         "[public_rooms][security]")
+{
+    GIVEN("100 published rooms that each hold eight state events of 62 KB")
+    {
+        constexpr auto room_count = std::size_t{100U};
+        constexpr auto event_bytes = std::size_t{62'000U};
+        auto database = database_with_published_rooms(room_count);
+        add_directory_state(database, event_bytes);
+
+        WHEN("the pages are followed to the end with the default limits")
+        {
+            auto pages = std::vector<std::size_t>{};
+            auto listed = std::set<std::string>{};
+            auto since = std::size_t{0U};
+            while (pages.size() <= room_count)
+            {
+                auto const answer =
+                    parse_object(merovingian::homeserver::public_rooms_response_json(database, {}, 1'000U, since));
+                auto const* chunk = object_member_as_array(answer, "chunk");
+                REQUIRE(chunk != nullptr);
+                pages.push_back(chunk->size());
+                for (auto const& room : *chunk)
+                {
+                    auto const* entry = std::get_if<merovingian::canonicaljson::Object>(&room.storage());
+                    REQUIRE(entry != nullptr);
+                    auto const* room_id = string_member(*entry, "room_id");
+                    REQUIRE(room_id != nullptr);
+                    listed.insert(*room_id);
+                }
+                auto const* next = string_member(answer, "next_batch");
+                if (next == nullptr)
+                {
+                    break;
+                }
+                REQUIRE(std::stoul(*next) > since);
+                since = std::stoul(*next);
+            }
+
+            THEN("no page read more than the budget, and every room was listed")
+            {
+                auto const largest = std::ranges::max(pages);
+                REQUIRE(largest >= 1U);
+                REQUIRE(largest * 8U * event_bytes <= 4U * 1024U * 1024U);
+                REQUIRE(listed.size() == room_count);
+            }
+        }
+
+        WHEN("the budget does not pay for one room")
+        {
+            auto const body = merovingian::homeserver::public_rooms_response_json(
+                database, {}, 1'000U, 7U, {}, merovingian::homeserver::max_public_rooms_page_bytes,
+                merovingian::homeserver::max_public_rooms_examined_bytes, 1'000U);
+
+            THEN("the first room of the page is still served, and the next page starts after it")
+            {
+                REQUIRE(rooms_in(body) == 1U);
+                REQUIRE(body.find("!room7:example.org") != std::string::npos);
+                REQUIRE(body.find(R"("next_batch":"8")") != std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("1,000 published rooms with eight ordinary state events each")
+    {
+        auto database = database_with_published_rooms(1'000U);
+        add_directory_state(database, 350U);
+
+        THEN("one page holds them all")
+        {
+            REQUIRE(rooms_in(merovingian::homeserver::public_rooms_response_json(database, {}, 1'000U, 0U)) == 1'000U);
         }
     }
 }

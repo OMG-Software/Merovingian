@@ -1962,6 +1962,10 @@ threats they represent, and the mitigations now in place:
   Mitigation: all of it is counted, a user keeps at most 128 MiB and all users 1 GiB, the connections unused for the
   longest time go first, and a removed device's connections go with it (ADR-0975). Residual: eight or more accounts can
   reach the total, and then the connections of the users who keep the most start again with a full response.
+- **A request for the public room list parsed megabytes under the runtime lock (security audit run-1).** Each entry is made
+  from eight state events that a user can pad, and only filters and searches had a budget. Mitigation: a page is made from
+  at most 4 MiB of state and ends with a `next_batch` before a room that does not fit (ADR-0976). Residual: a user who
+  publishes many padded rooms makes the pages short, and each request can still parse 4 MiB, 8 MiB with a filter.
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any

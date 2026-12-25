@@ -818,3 +818,4 @@
 * [0973 - Strangers cannot use up the sessions, codes or mails of a password reset](0973-strangers-cannot-use-up-the-sessions-codes-or-mails-of-a-password-reset.md)
 * [0974 - An administrator's decision on a remote file is a policy rule and not the state of a copy](0974-an-administrators-decision-on-a-remote-file-is-a-policy-rule-and-not-the-state-of-a-copy.md)
 * [0975 - Everything a sliding sync connection keeps is counted, for its user and in total](0975-everything-a-sliding-sync-connection-keeps-is-counted-for-its-user-and-in-total.md)
+* [0976 - A page of the room directory is made from a bounded number of state bytes](0976-a-page-of-the-room-directory-is-made-from-a-bounded-number-of-state-bytes.md)

@@ -591,6 +591,8 @@ Client traffic has generic/media/sync/federation defaults of 600/120/3000/3000 r
 
 `server.client_api` budgets bound room timelines, paging, scan work, sliding-sync state and transient sessions. A higher timeline maximum allows a larger client-requested limit; it does not make the client request more messages automatically. Search context can multiply work by page size, so tune both together. A bounded `/sync` room list is not a capacity guarantee for a user's entire room set.
 
+A page of the public room list ends early when the state events it is made from reach 4 MiB, whatever `max_public_rooms_page_size` says; `next_batch` continues it (ADR-0976).
+
 A sliding-sync connection also keeps at most 64 KiB of its request's lists, and one device's connections 256 KiB together; a list may name at most 16 `room_types`, 16 `not_room_types` and 16 ranges, and a `conn_id` or list name is at most 255 bytes. Over any of these the request is `400 M_INVALID_PARAM`. These are fixed limits, not configuration keys (ADR-0663). All that the connections of one user keep is limited to 128 MiB, and that of all users to 1 GiB. Over a limit the connections unused for the longest time are dropped, and their clients get a full response at the next request. Signing a device out drops its connections (ADR-0975).
 
 Notification history retains the newest `max_notifications_retained_per_user` rows per user (default 1,000), including when push delivery is disabled. Raising retention preserves future rows; it cannot restore entries already pruned.
