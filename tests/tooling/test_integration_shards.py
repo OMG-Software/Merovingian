@@ -189,7 +189,7 @@ class IntegrationShardRegistrationTests(unittest.TestCase):
         )
         self.assertIn("integration_shard_filter = '~[postgresql]~[serial]'", self.active)
         self.assertIn("args: ['[postgresql]'],", self.active)
-        self.assertIn("args: ['[serial]'],", self.active)
+        self.assertIn("args: ['[serial]', '--allow-running-no-tests'],", self.active)
 
     def registration(self, name: str) -> str:
         """The text of the `test(...)` call that registers `name`, or of the foreach that registers the shards."""
@@ -211,8 +211,10 @@ class IntegrationShardRegistrationTests(unittest.TestCase):
         self.assertRegex(self.active, r"integration_shard_order_args = \[[^\]]*'--rng-seed', integration_shard_seed")
         # AND the PostgreSQL scenarios run in one process, selected by their tag.
         self.assertIn("args: ['[postgresql]'],", postgresql)
-        # AND the serial scenarios run in one process with no other test running.
-        self.assertIn("args: ['[serial]'],", serial)
+        # AND the serial scenarios run in one process with no other test running. Catch2 exits 4 when every test it
+        # selects skips, which the one serial scenario does wherever the server cannot start under full hardening, so
+        # the serial test allows a run with no test passed; the coverage check above still fails an empty [serial].
+        self.assertIn("args: ['[serial]', '--allow-running-no-tests'],", serial)
         self.assertIn("is_parallel: false,", serial)
         self.assertNotIn("is_parallel: false,", shards)
         self.assertNotIn("is_parallel: false,", postgresql)

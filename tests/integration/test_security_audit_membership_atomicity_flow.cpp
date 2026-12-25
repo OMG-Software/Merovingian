@@ -8,6 +8,7 @@
 
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -39,7 +40,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <optional>
 #include <string>
@@ -394,11 +394,7 @@ struct PgDurableMembership final
     -> merovingian::config::Config
 {
     auto const uri_file = directory / "database-uri";
-    {
-        auto output = std::ofstream{uri_file};
-        output << uri << '\n';
-    }
-    std::filesystem::permissions(uri_file, std::filesystem::perms::owner_read);
+    merovingian::tests::write_owner_read_only_file(uri_file, uri + "\n");
     auto config = sqlite_config({});
     auto database = merovingian::config::DatabaseConfig{};
     database.backend = merovingian::config::DatabaseBackend::postgresql;

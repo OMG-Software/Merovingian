@@ -812,6 +812,7 @@
 * [0948 - A destination without a place in the dispatch queue gets one from whoever holds the most](0948-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md)
 * [0949 - A recovery of missing PDU history needs a permit, and nothing waits for one](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)
 * [0950 - The worker runs main's fetches on a pool no request waits in](0950-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md)
+* [0951 - The binary start-up scenario skips only for a control the runner may lack, and reads the plan decision](0951-the-binary-start-up-scenario-skips-only-for-a-control-the-runner-may-lack-and-reads-the-plan-decision.md)
 * [0970 - A response its client does not read waits without a thread, within a budget](0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md)
 * [0971 - Every OpenSSL call on a connection starts with an empty error queue](0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md)
 * [0972 - A documented recipe never leaves a secret file readable by others, and a test runs each one](0972-a-documented-recipe-never-leaves-a-secret-file-readable-by-others-and-a-test-runs-each-one.md)

@@ -194,7 +194,7 @@ Retained as the record of what was verified and when.
   needs `CAP_SETPCAP`, unavailable in the local sandbox used to verify this
   work — the `setcap` grant itself was not re-verified end-to-end outside
   that sandbox; if it does not work as expected on a GitHub-hosted runner the
-  scenario will WARN-skip exactly as before, not silently pass).
+  scenario skips, and a skip fails that job).
 
 - ~~Require configured TLS with validated certificate and private-key files for
   public listeners; keep loopback cleartext available for reverse-proxy

@@ -26,7 +26,9 @@ This rule applies to:
 - A scratch file or directory a test creates gets a unique name from `merovingian::tests::unique_temporary_path()`
   (`tests/support/TempDirectory.hpp`), never a fixed name in the shared temporary directory, and a test that writes
   one checks the write succeeded before using it: another account's leftover file cannot be replaced, and a
-  concurrent run would overwrite it (ADR-0753).
+  concurrent run would overwrite it (ADR-0753). A test removes what it creates, even when an assertion fails: an
+  integration test holds a scratch file in `merovingian::tests::ScratchFile` (`tests/integration/ScratchFile.hpp`),
+  which removes it, and a SQLite database's `-wal`, `-shm` and `-journal` files, when it goes out of scope.
 
 ## Unit or integration
 
@@ -122,6 +124,9 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   sockets could take that port in between. Tag a scenario `[serial]` when it needs a port, or another machine-wide
   resource, to stay free between choosing it and using it. A scenario that reserves a port, closes it and expects
   connection refused is accepted: it would need a listener on that exact port to fail.
+  The test passes `--allow-running-no-tests`: Catch2 exits 4 when every test it selects skips, and the one serial
+  scenario skips wherever the server cannot start under full hardening. The skip still reaches the skip gate, and
+  `integration-shard-coverage` fails a `[serial]` filter that selects nothing (ADR-0951).
 - `integration-shard-coverage`: `scripts/check-integration-shards.sh` lists what the tests above select and fails unless
   every scenario of the binary is selected exactly once. Changing the shard count, seed or filters means changing them
   in the one place `tests/meson.build` defines them; `tests/tooling/test_integration_shards.py` checks the registration.
@@ -413,6 +418,10 @@ would pass with the test silently not run. Each CI job that runs Catch2 therefor
 - Local runs are unchanged: without the variable the binaries use the command line they are given. To check a
   change locally, run a binary with `MEROVINGIAN_CATCH_REPORT_DIR=/some/dir` and then
   `python3 scripts/check_expected_skips.py --job ubuntu --reports /some/dir`.
+
+Skip only what the host cannot do. Drop a privilege in a forked child, or test the property another way, before
+adding a skip. Ask the kernel, not the code under test, whether the host lacks a facility, and accept only the errors
+that say so; otherwise a defect in the code reads as a missing facility and skips.
 
 To add an expected skip: add an entry to the group whose runners skip it (or a new group, then name it under
 each job that needs it), with a one-line reason; add `message` when only one reason is acceptable. To add a job,

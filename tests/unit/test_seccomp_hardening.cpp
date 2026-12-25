@@ -339,12 +339,14 @@ SCENARIO("Inherited main seccomp permits only the private creation mask before w
 namespace
 {
 // ISO-8: how a forked child running the real worker profile fared when it
-// asked for one socket. Exit 0 is a descriptor, exit 1 is EAFNOSUPPORT from
-// the filter, and any other result is reported as it happened.
+// asked for one socket. Exit 0 is a descriptor, exit 1 is EAFNOSUPPORT, from
+// the filter or from a host without the family, exit 2 is EINVAL, which only
+// the kernel answers, and any other result is reported as it happened.
 enum class SocketOutcome
 {
     opened,
     refused_with_eafnosupport,
+    refused_with_einval,
     killed_by_seccomp,
     other,
 };
@@ -364,7 +366,8 @@ enum class SocketOutcome
         auto const result = pair ? ::syscall(__NR_socketpair, domain, type, protocol, descriptors.data())
                                  : ::syscall(__NR_socket, domain, type, protocol);
         auto const error = errno;
-        ::syscall(__NR_exit_group, result >= 0 ? 0 : (error == EAFNOSUPPORT ? 1 : 30 + (error % 64)));
+        ::syscall(__NR_exit_group,
+                  result >= 0 ? 0 : (error == EAFNOSUPPORT ? 1 : (error == EINVAL ? 2 : 30 + (error % 64))));
         __builtin_unreachable();
     }
     auto status = int{};
@@ -381,7 +384,18 @@ enum class SocketOutcome
     {
         return SocketOutcome::refused_with_eafnosupport;
     }
+    if (WIFEXITED(status) && WEXITSTATUS(status) == 2)
+    {
+        return SocketOutcome::refused_with_einval;
+    }
     return SocketOutcome::other;
+}
+
+// A host may have no IPv6. Only the kernel's own "no such family" counts: any other failure leaves the test to fail.
+[[nodiscard]] auto host_lacks_family(int domain) -> bool
+{
+    auto const descriptor = merovingian::core::FileDescriptor{::socket(domain, SOCK_STREAM, 0)};
+    return !descriptor.valid() && errno == EAFNOSUPPORT;
 }
 } // namespace
 
@@ -392,11 +406,20 @@ SCENARIO("The worker seccomp profile admits only the socket families federation 
     {
         WHEN("it opens the families used for federation, DNS, PostgreSQL and IPC")
         {
-            THEN("each socket is created")
+            THEN("the filter lets each family through to the kernel, which creates the socket where it has the family")
             {
+                // The kernel refuses these type flags with EINVAL before it looks the family up, so the answer shows
+                // that the filter admitted the family even on a host without IPv6.
+                constexpr auto invalid_type = SOCK_STREAM | 0x100;
                 for (auto const domain : std::array{AF_UNIX, AF_INET, AF_INET6})
                 {
                     CAPTURE(domain);
+                    REQUIRE(worker_profile_socket_outcome(false, domain, invalid_type, 0) ==
+                            SocketOutcome::refused_with_einval);
+                    if (domain == AF_INET6 && host_lacks_family(domain))
+                    {
+                        continue;
+                    }
                     REQUIRE(worker_profile_socket_outcome(false, domain, SOCK_STREAM, 0) == SocketOutcome::opened);
                     REQUIRE(worker_profile_socket_outcome(false, domain, SOCK_DGRAM, 0) == SocketOutcome::opened);
                 }

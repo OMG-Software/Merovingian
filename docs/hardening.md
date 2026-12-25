@@ -1008,8 +1008,8 @@ Hardening is exercised by automated tests:
   builds the `hardened` profile and grants `merovingian-server`
   `CAP_SETPCAP` via `sudo setcap` (GitHub-hosted runners provide passwordless
   sudo) specifically so this scenario reaches its live-serving assertions in
-  CI instead of WARN-skipping, which every other CI job still does (root
-  containers fail the privilege-drop check instead).
+  CI instead of taking the recorded `SKIP` that most other CI jobs still take
+  (root containers skip before the server starts).
 * `scripts/check-elf-hardening.sh` (0.12.1) statically inspects a built
   binary's ELF headers (PIE, `PT_GNU_RELRO`, `DT_BIND_NOW`, non-executable
   `PT_GNU_STACK`) and fails closed if any is missing — the CI-time
