@@ -245,7 +245,7 @@ struct TimedAnswer final
 class Server final
 {
 public:
-    explicit Server(hs::ClientServerRuntime& runtime, hs::HttpServeTuning tuning = {},
+    explicit Server(hs::ClientServerRuntime& runtime, hs::HttpServeTuning const& tuning = {},
                     hs::TlsServerContext* tls = nullptr)
         : m_dispatcher{runtime, m_stats, m_pool, &m_sync_pool, tuning, &m_media_pool}
     {
