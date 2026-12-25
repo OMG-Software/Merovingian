@@ -1965,8 +1965,11 @@ threats they represent, and the mitigations now in place:
   reach the total, and then the connections of the users who keep the most start again with a full response.
 - **A request for the public room list parsed megabytes under the runtime lock (security audit run-1).** Each entry is made
   from eight state events that a user can pad, and only filters and searches had a budget. Mitigation: a page is made from
-  at most 4 MiB of state and ends with a `next_batch` before a room that does not fit (ADR-0976). Residual: a user who
-  publishes many padded rooms makes the pages short, and each request can still parse 4 MiB, 8 MiB with a filter.
+  at most 4 MiB of state and ends with a `next_batch` before a room that does not fit (ADR-0976). The bytes did not bound
+  events of many small members, and each request parsed again. What was read of a room is now kept until its state
+  changes, a request parses at most 131,072 JSON values for a filter and as many for its page, and an address may send
+  120 requests a minute (ADR-0981). Residual: a user who publishes many rooms with texts of 60 KB makes each search read
+  4 MiB, about 4 ms, and another server may send 3,000 a minute; more than about 50,000 published rooms empty the cache.
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any
@@ -3346,7 +3349,7 @@ nothing, all from trusting the worker's view or the hook's transport.
   (ADR-0500).
 - **Reading the published room directory over federation (0.12.75, ADR-0460, ADR-0461).** `GET` and `POST
   /_matrix/federation/v1/publicRooms` need X-Matrix authentication and count against the per-origin request cap. Only
-  published rooms are listed. A page holds at most 8 MiB of rooms. A worker relays the request to main and answers 503
+  published rooms are listed. A page holds at most 1 MiB of rooms (ADR-0981). A worker relays the request to main and answers 503
   rather than an empty directory if main gives no listing.
 - **A banned user reading past their leave in a lazy-loaded `state` (0.12.76, ADR-0450).** A left room's `state` never
   reads past the event that ended the user's join, on every read path including the current-event fallback.

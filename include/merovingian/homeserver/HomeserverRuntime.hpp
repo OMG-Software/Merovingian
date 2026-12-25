@@ -19,8 +19,8 @@
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AccountSessionStore.hpp"
-#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
+#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/AppserviceDeliveryBackoff.hpp"
 #include "merovingian/homeserver/AppserviceEphemeralQueue.hpp"
 #include "merovingian/homeserver/AppservicePendingEphemeral.hpp"
@@ -38,6 +38,7 @@
 #include "merovingian/homeserver/PendingFederatedJoin.hpp"
 #include "merovingian/homeserver/ProfileChangeWindows.hpp"
 #include "merovingian/homeserver/ProfilePropagation.hpp"
+#include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
 #include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchCoalescer.hpp"
@@ -486,6 +487,9 @@ struct HomeserverRuntime final
     // security.media.url_preview_cache_max_entries. Guarded by `mutex`. Not
     // carried across a runtime move: it is only a cache.
     media::UrlPreviewCache url_preview_cache{};
+    // ADR-0981: what the room directory shows of each room's state. Guarded by `mutex`. Not carried across a runtime
+    // move, which empties it: it is only a cache, and it belongs to the store in `database`.
+    PublicRoomSummaryCache public_room_summaries{};
     // Bounded admission semaphore for Argon2id password and registration-token
     // verification (AUTH-4). Stored by unique_ptr so the runtime remains movable
     // while the semaphore itself is not.

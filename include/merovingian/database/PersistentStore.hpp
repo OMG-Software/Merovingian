@@ -1277,6 +1277,8 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
 // Overwrites the stored JSON of an existing event (UPDATE, then the in-memory copy). This is how
 // a redaction destroys the original content: only the redacted JSON is kept. Returns false if the
 // event is unknown or the backend refuses the write.
+// The room directory takes an event with the same ID and JSON size for the same one (ADR-0981), which holds for a
+// redaction, that only removes, and for an added signature. A caller that swaps equal lengths needs another check.
 [[nodiscard]] auto replace_event_json(PersistentStore& store, std::string_view event_id, std::string json) -> bool;
 
 // Looks up a state transition by its primary tuple. Requires the index to be

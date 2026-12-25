@@ -1,6 +1,6 @@
 # One listing and one strict request reader serve every published room directory endpoint
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0981](0981-the-room-directory-keeps-what-it-read-of-each-room-and-counts-the-values-it-parses.md) (a page is at most 1 MiB)
 * Date: 2026-11-04
 
 ## Context and Problem Statement

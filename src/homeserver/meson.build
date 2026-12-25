@@ -108,6 +108,7 @@ homeserver_sources = files(
   'SendJoinDependencies.cpp',
   'SendJoinPlanCache.cpp',
   'PublicRooms.cpp',
+  'PublicRoomSummaryCache.cpp',
   'HomeserverRuntime.cpp',
   'RoomPositionIndex.cpp',
   'RuntimeMutex.cpp',

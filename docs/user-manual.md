@@ -587,11 +587,11 @@ the per-IP rate limiter still applies to the forwarded client address.
 
 All settings below require a restart, including the federation workers. The runtime copies these policies at startup; SIGHUP does not reconstruct their consumers. Existing config files keep their explicit values after upgrade: update those values or remove the overrides to use the defaults in 0.12.19.
 
-Client traffic has generic/media/sync/federation defaults of 600/120/3000/3000 requests per minute per source address. Login and registration retain 20/minute, administrative traffic retains 30/minute, key/device refinements allow 120/minute and thumbnails 240/minute. Explicit `client_rate_limits.per_ip`, `per_user` and `tier` overrides retain precedence. Several users behind one address share its bucket; prefer narrow prefix overrides when a particular route needs more capacity.
+Client traffic has generic/media/sync/federation defaults of 600/120/3000/3000 requests per minute per source address. Login and registration retain 20/minute, administrative traffic retains 30/minute, key/device and room directory refinements allow 120/minute and thumbnails 240/minute. Explicit `client_rate_limits.per_ip`, `per_user` and `tier` overrides retain precedence. Several users behind one address share its bucket; prefer narrow prefix overrides when a particular route needs more capacity.
 
 `server.client_api` budgets bound room timelines, paging, scan work, sliding-sync state and transient sessions. A higher timeline maximum allows a larger client-requested limit; it does not make the client request more messages automatically. Search context can multiply work by page size, so tune both together. A bounded `/sync` room list is not a capacity guarantee for a user's entire room set.
 
-A page of the public room list ends early when the state events it is made from reach 4 MiB, whatever `max_public_rooms_page_size` says; `next_batch` continues it (ADR-0976).
+A page of the public room list ends early when the state events it is made from reach 4 MiB, whatever `max_public_rooms_page_size` says; `next_batch` continues it (ADR-0976). It also ends at 1 MiB of answer. In the first requests after a start a page or a search covers fewer rooms, until the server has read the state of the published rooms once (ADR-0981).
 
 A sliding-sync connection also keeps at most 64 KiB of its request's lists, and one device's connections 256 KiB together; a list may name at most 16 `room_types`, 16 `not_room_types` and 16 ranges, and a `conn_id` or list name is at most 255 bytes. Over any of these the request is `400 M_INVALID_PARAM`. These are fixed limits, not configuration keys (ADR-0663). All that the connections of one user keep is limited to 128 MiB, and that of all users to 1 GiB. Over a limit the connections unused for the longest time are dropped, and their clients get a full response at the next request. Signing a device out drops its connections (ADR-0975).
 
@@ -2240,6 +2240,7 @@ Default route-aware policies applied when no override is configured:
 | Media uploads and downloads | 120/60s per IP |
 | Media thumbnails | 240/60s per IP |
 | Search (`/_matrix/client/v3/search`) | 20/60s per IP |
+| Room directory (`/_matrix/client/v3/publicRooms`) | 120/60s per IP |
 | Classic sync (`/_matrix/client/v3/sync`) and unstable sliding-sync aliases | 3000/60s per IP |
 | Stable sliding sync (`/_matrix/client/v4/sync`) | 600/60s generic per-IP default |
 | Login token minting (`/_matrix/client/v1/login/get_token`) | 4/60s per user |

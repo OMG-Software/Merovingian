@@ -1,0 +1,27 @@
+// SPDX-FileCopyrightText: 2026 James Chapman
+// SPDX-License-Identifier: GPL-3.0-or-later
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace merovingian::homeserver
+{
+
+// The texts from a room's state that its directory entry is made from. Each is one member of the content of one state
+// event with an empty state key; PublicRoomSummaryCache.cpp says which.
+enum class PublicRoomField : std::uint8_t
+{
+    room_type,
+    name,
+    topic,
+    canonical_alias,
+    join_rule,
+    history_visibility,
+    guest_access,
+    avatar_url,
+};
+
+inline constexpr auto public_room_field_count = std::size_t{8U};
+
+} // namespace merovingian::homeserver

@@ -1,6 +1,6 @@
 # A page of the room directory is made from a bounded number of state bytes
 
-* Status: accepted; amends [ADR-0724](0724-a-filtered-directory-request-parses-a-bounded-number-of-bytes.md) (its assumption that the size of a page bounds the work for it)
+* Status: accepted; amends [ADR-0724](0724-a-filtered-directory-request-parses-a-bounded-number-of-bytes.md) (its assumption that the size of a page bounds the work for it); amended by [ADR-0981](0981-the-room-directory-keeps-what-it-read-of-each-room-and-counts-the-values-it-parses.md) (the values are counted too, and what was read is kept)
 * Deciders: James Chapman
 * Date: 2026-12-25
 

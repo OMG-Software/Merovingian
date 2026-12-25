@@ -18241,7 +18241,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return dispatch_resp(req, rt, 200U, body);
         }
         return dispatch_resp(req, rt, 200U,
-                             public_rooms_response_json(rt.homeserver.database, {}, *limit, since_offset));
+                             public_rooms_response_json(rt.homeserver.database, rt.homeserver.public_room_summaries, {},
+                                                        *limit, since_offset));
     }
     auto constexpr directory_room_prefix = std::string_view{"/_matrix/client/v3/directory/room/"};
     auto constexpr directory_list_room_prefix = std::string_view{"/_matrix/client/v3/directory/list/room/"};
@@ -20472,7 +20473,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
         auto const scope = public_rooms_scope(rt.homeserver.appservices, include_all_networks, third_party_instance_id);
         return dispatch_resp(req, rt, 200U,
-                             public_rooms_response_json(rt.homeserver.database, filter, *limit, since_offset, scope));
+                             public_rooms_response_json(rt.homeserver.database, rt.homeserver.public_room_summaries,
+                                                        filter, *limit, since_offset, scope));
     }
 
     // GET /_matrix/client/v1/media/download/{serverName}/{mediaId}

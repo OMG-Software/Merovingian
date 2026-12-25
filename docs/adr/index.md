@@ -823,4 +823,5 @@
 * [0978 - A push notification that finds no slot waits, and the senders take turns](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md)
 * [0979 - The parsed push rules of a recipient are kept, and one event has a budget for all recipients](0979-the-parsed-push-rules-of-a-recipient-are-kept-and-one-event-has-a-budget-for-all-recipients.md)
 * [0980 - A user's profile changes are sent at once twice in five seconds, and a request sends to four rooms](0980-a-user-s-profile-changes-are-sent-at-once-twice-in-five-seconds-and-a-request-sends-to-four-rooms.md)
+* [0981 - The room directory keeps what it read of each room, and counts the values it parses](0981-the-room-directory-keeps-what-it-read-of-each-room-and-counts-the-values-it-parses.md)
 * [0982 - A decision on a remote file holds for every spelling of the server it names](0982-a-decision-on-a-remote-file-holds-for-every-spelling-of-the-server-it-names.md)

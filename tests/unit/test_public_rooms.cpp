@@ -19,13 +19,16 @@
 #include "merovingian/federation/Transactions.hpp"
 #include "merovingian/homeserver/LocalDatabase.hpp"
 #include "merovingian/homeserver/LocalRoom.hpp"
+#include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
 #include "merovingian/homeserver/PublicRooms.hpp"
+#include "merovingian/homeserver/PublicRoomsScope.hpp"
 #include "merovingian/ipc/FederationIpcFrames.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
@@ -73,6 +76,20 @@ auto add_directory_state(merovingian::homeserver::LocalDatabase& database, std::
             store.events.push_back(std::move(event));
         }
     }
+}
+
+// A page of the directory for a server that has read none of its rooms yet.
+[[nodiscard]] auto page_of(
+    merovingian::homeserver::LocalDatabase const& database, merovingian::federation::PublicRoomsFilter const& filter,
+    std::size_t limit, std::size_t since_offset, merovingian::homeserver::PublicRoomsScope const& scope = {},
+    std::size_t max_page_bytes = merovingian::homeserver::max_public_rooms_page_bytes,
+    std::uint64_t max_examined_bytes = merovingian::homeserver::max_public_rooms_examined_bytes,
+    std::uint64_t max_page_state_bytes = merovingian::homeserver::max_public_rooms_page_state_bytes) -> std::string
+{
+    auto summaries = merovingian::homeserver::PublicRoomSummaryCache{};
+    return merovingian::homeserver::public_rooms_response_json(database, summaries, filter, limit, since_offset, scope,
+                                                               max_page_bytes, max_examined_bytes,
+                                                               max_page_state_bytes);
 }
 
 auto const remote_origin = std::string{"remote.example.org"};
@@ -311,7 +328,7 @@ SCENARIO("A directory page is bounded in rooms and in bytes, and paging always a
 
         WHEN("a page's byte ceiling is smaller than one room")
         {
-            auto const first = merovingian::homeserver::public_rooms_response_json(database, {}, 100U, 0U, {}, 1U);
+            auto const first = page_of(database, {}, 100U, 0U, {}, 1U);
             THEN("the page still holds one room, with next_batch reaching the next")
             {
                 REQUIRE(rooms_in(first) == 1U);
@@ -328,8 +345,7 @@ SCENARIO("A directory page is bounded in rooms and in bytes, and paging always a
             auto more = true;
             while (more && pages < 10U)
             {
-                auto const body =
-                    merovingian::homeserver::public_rooms_response_json(database, {}, 100U, since, {}, 1U);
+                auto const body = page_of(database, {}, 100U, since, {}, 1U);
                 seen += rooms_in(body);
                 ++pages;
                 auto const answer = parse_object(body);
@@ -352,12 +368,11 @@ SCENARIO("A directory page is bounded in rooms and in bytes, and paging always a
         // "if the server has an estimate". What it counts is the spec's "total number of published rooms".
         WHEN("a page is asked for with no filter, past the end, and with a filter that selects nothing")
         {
-            auto const whole = merovingian::homeserver::public_rooms_response_json(database, {}, 2U, 0U);
-            auto const past_end =
-                merovingian::homeserver::public_rooms_response_json(database, {}, 2U, std::size_t{1000U});
+            auto const whole = page_of(database, {}, 2U, 0U);
+            auto const past_end = page_of(database, {}, 2U, std::size_t{1000U});
             auto none_selected = merovingian::federation::PublicRoomsFilter{};
             none_selected.room_types = std::vector<std::optional<std::string>>{};
-            auto const filtered = merovingian::homeserver::public_rooms_response_json(database, none_selected, 2U, 0U);
+            auto const filtered = page_of(database, none_selected, 2U, 0U);
 
             THEN("each estimate counts the five published rooms and leaves the unpublished one out")
             {
@@ -374,7 +389,7 @@ SCENARIO("A directory page is bounded in rooms and in bytes, and paging always a
 
         WHEN("the limit is 0, which no caller should pass")
         {
-            auto const body = merovingian::homeserver::public_rooms_response_json(database, {}, 0U, 0U);
+            auto const body = page_of(database, {}, 0U, 0U);
             THEN("the page holds one room rather than none, so paging cannot stand still")
             {
                 REQUIRE(rooms_in(body) == 1U);
@@ -383,8 +398,7 @@ SCENARIO("A directory page is bounded in rooms and in bytes, and paging always a
 
         WHEN("since is the largest number the parser accepts")
         {
-            auto const body =
-                merovingian::homeserver::public_rooms_response_json(database, {}, 2U, static_cast<std::size_t>(-1));
+            auto const body = page_of(database, {}, 2U, static_cast<std::size_t>(-1));
             THEN("the page is empty, ends paging, and prev_batch leads back into the directory")
             {
                 REQUIRE(rooms_in(body) == 0U);
@@ -508,8 +522,8 @@ SCENARIO("A search over a large directory parses a bounded number of bytes", "[p
 
         WHEN("it is searched with a budget of 300 KB")
         {
-            auto const body = merovingian::homeserver::public_rooms_response_json(
-                database, filter, 10U, 0U, {}, merovingian::homeserver::max_public_rooms_page_bytes, 300U * 1024U);
+            auto const body = page_of(database, filter, 10U, 0U, {},
+                                      merovingian::homeserver::max_public_rooms_page_bytes, 300U * 1024U);
             auto const answer = parse_object(body);
 
             THEN("it stops examining rooms before reaching the match, and still counts every published room")
@@ -521,7 +535,7 @@ SCENARIO("A search over a large directory parses a bounded number of bytes", "[p
 
         WHEN("it is searched with the default budget")
         {
-            auto const body = merovingian::homeserver::public_rooms_response_json(database, filter, 10U, 0U);
+            auto const body = page_of(database, filter, 10U, 0U);
 
             THEN("the 2.4 MB of topics fit and the match is found")
             {
@@ -550,8 +564,7 @@ SCENARIO("A page of the directory parses a bounded number of bytes, and paging s
             auto since = std::size_t{0U};
             while (pages.size() <= room_count)
             {
-                auto const answer =
-                    parse_object(merovingian::homeserver::public_rooms_response_json(database, {}, 1'000U, since));
+                auto const answer = parse_object(page_of(database, {}, 1'000U, since));
                 auto const* chunk = object_member_as_array(answer, "chunk");
                 REQUIRE(chunk != nullptr);
                 pages.push_back(chunk->size());
@@ -583,9 +596,9 @@ SCENARIO("A page of the directory parses a bounded number of bytes, and paging s
 
         WHEN("the budget does not pay for one room")
         {
-            auto const body = merovingian::homeserver::public_rooms_response_json(
-                database, {}, 1'000U, 7U, {}, merovingian::homeserver::max_public_rooms_page_bytes,
-                merovingian::homeserver::max_public_rooms_examined_bytes, 1'000U);
+            auto const body =
+                page_of(database, {}, 1'000U, 7U, {}, merovingian::homeserver::max_public_rooms_page_bytes,
+                        merovingian::homeserver::max_public_rooms_examined_bytes, 1'000U);
 
             THEN("the first room of the page is still served, and the next page starts after it")
             {
@@ -603,7 +616,7 @@ SCENARIO("A page of the directory parses a bounded number of bytes, and paging s
 
         THEN("one page holds them all")
         {
-            REQUIRE(rooms_in(merovingian::homeserver::public_rooms_response_json(database, {}, 1'000U, 0U)) == 1'000U);
+            REQUIRE(rooms_in(page_of(database, {}, 1'000U, 0U)) == 1'000U);
         }
     }
 }

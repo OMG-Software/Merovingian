@@ -382,6 +382,13 @@ quickly finding everything a given `AGENTS.md` file contributed.
   run-1). ADR-0975.
   Source: `src/sync/AGENTS.md`.
 
+- **A budget for parsing counts JSON values, and not only bytes.** 64 KiB of small members take about 15 times as long
+  to parse as one string of that size. What a request without an account makes the server parse is kept, so that a
+  repeated request is cheap, and is checked against the state it was read from.
+  Why: a byte budget left the public room list open to requests that held the runtime lock (CWE-407, CWE-770; security
+  audit run-1). ADR-0981.
+  Source: `src/homeserver/AGENTS.md`.
+
 - **What a stranger can use up is never what the owner of an account needs.** A pool, a code or a mail budget that
   anonymous requests can reach is paced, has a share for each client, and is not refused to the next one when it is full.
   Where the answers must not tell whether an account exists, no limit that a caller can see depends on the account.

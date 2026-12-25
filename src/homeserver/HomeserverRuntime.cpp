@@ -580,6 +580,7 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     config = std::move(other.config);
     listeners = std::move(other.listeners);
     database = std::move(other.database);
+    public_room_summaries.clear();
     // `database` is now the new storage; re-seat the audit-sink
     // install on it. The old scope (which pointed at the previous
     // `database` address) is destroyed by `reset()` first; its dtor

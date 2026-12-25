@@ -313,6 +313,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   connections make room. It ends with the device, and a subscription must name a room ID (ADR-0975).
 * A page of the public room list is made from at most 4 MiB of state events, for clients and for federation: before, a
   request without an account parsed 500 KB for each padded room (ADR-0976).
+* A repeated request for the public room list parses nothing: what was read of a room is kept until its state changes.
+  The JSON values parsed are limited too, an answer is at most 1 MiB, and an address may send 120 a minute (ADR-0981).
 * A page of `/messages` or `/initialSync`, and each side of `/context`, parses at most 2 MiB of events, and a sync at
   most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
 * A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
@@ -509,12 +511,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   so a row with an empty cell could pass.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
+* A test of the push delivery line no longer changes the pushers without the runtime lock, a data race that
+  ThreadSanitizer reported.
 
 ## Release notes
 
 Version 1.1.3 is in progress: a LiveKit token service built into the server for MatrixRTC calls, with delegated leaves,
-* A test of the push delivery line no longer changes the pushers without the runtime lock, a data race that
-  ThreadSanitizer reported.
 an exact `state_after` on `/sync`, and sticky events (MSC4354) for Element Call. It adds migrations 004
 (`livekit_delegations`) and 005 (`sticky_events`). After a restart, the first `state_after` sync of each room with news
 carries its whole state once. A SQLite server no longer refuses writes under sustained write load, and

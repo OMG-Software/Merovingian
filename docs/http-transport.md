@@ -895,7 +895,7 @@ Per-IP policy resolution is most-specific-first:
 
 1. `client_rate_limits.per_ip.<target-prefix>` (longest prefix match wins),
 2. `client_rate_limits.tier.<name>` for the route's tier,
-3. the built-in per-endpoint refinement (keys/devices 120/60s, search 20/60s),
+3. the built-in per-endpoint refinement (keys/devices and `publicRooms` 120/60s, search 20/60s),
 4. the tier default; the `generic` tier resolves to
    `client_rate_limits.default_per_ip`.
 
