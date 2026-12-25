@@ -223,9 +223,9 @@ jobs:
   # The main ubuntu-build-and-test job above builds in Meson's default (debug)
   # buildtype and runs as whatever the runner defaults to, so the live
   # binary-startup scenario in test_server_startup_hardening_flow.cpp always
-  # WARN-skips there: compiler hardening (_FORTIFY_SOURCE) is absent from a
-  # debug build, so the runtime hardening self-check can never report
-  # `enabled` and the server refuses to start — see docs/hardening.md and
+  # skips there (a recorded SKIP, tests/expected_skips.json):
+  # compiler hardening (_FORTIFY_SOURCE) is absent from a debug build, so the
+  # runtime hardening self-check can never report `enabled` and the server refuses to start — see docs/hardening.md and
   # that test's own skip-detection comments. Container-based distro jobs
   # below hit the *other* skip condition (root cannot satisfy the
   # privilege-drop check). Left alone, that means no CI job ever actually
@@ -243,8 +243,8 @@ jobs:
   #      the real binary-startup scenario in
   #      test_server_startup_hardening_flow.cpp actually exercises the live
   #      "Listeners active" -> real HTTP GET -> SIGTERM -> clean exit path
-  #      instead of WARN-skipping. GitHub-hosted ubuntu-latest runners give
-  #      the `runner` user passwordless sudo, and this job runs directly on
+  #      instead of skipping, which fails this job. GitHub-hosted
+  #      ubuntu-latest runners give the `runner` user passwordless sudo, and this job runs directly on
   #      the runner (no `container:`) so it is non-root, satisfying the
   #      privilege-drop check on its own.
   ubuntu-hardened-listener-coverage:

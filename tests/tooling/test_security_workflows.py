@@ -2,8 +2,11 @@
 from __future__ import annotations
 
 import re
+import textwrap
 import unittest
 from pathlib import Path
+
+from workflow_steps import job_steps, key_problems, read_workflow, workflow_steps
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -27,77 +30,34 @@ SERVER_MAIN = REPO_ROOT / "src" / "main.cpp"
 SMOKE_TESTS = REPO_ROOT / "tests" / "smoke" / "meson.build"
 
 
-def workflow_steps(workflow: str) -> list[dict[str, object]]:
-    """Each step of every job: its top-level `key: value` pairs, a `with` dict, and `job`,
-    the index of the `steps:` list it belongs to.
-
-    A deliberately small reader for this repository's workflows (no PyYAML on
-    every CI image): steps are the `- ` items under a `steps:` key, comment
-    lines are ignored, and values keep their text with surrounding quotes removed.
-    """
-    steps: list[dict[str, object]] = []
-    steps_key_indent = None  # indentation of the `steps:` key being read, if any
-    step_indent = None  # indentation of that key's `- ` items
-    current: dict[str, object] | None = None
-    in_with = False
-    job = -1
-    for raw in workflow.splitlines():
-        if not raw.strip() or raw.lstrip().startswith("#"):
-            continue
-        indent = len(raw) - len(raw.lstrip(" "))
-        text = raw.strip()
-        if text == "steps:":
-            steps_key_indent, step_indent, current, in_with = indent, None, None, False
-            job += 1
-            continue
-        if steps_key_indent is None:
-            continue
-        if indent <= steps_key_indent:
-            # Left the steps list (a sibling of `steps:` or a parent key).
-            steps_key_indent, step_indent, current, in_with = None, None, None, False
-            continue
-        if step_indent is None and text.startswith("- "):
-            step_indent = indent
-        if step_indent is None:
-            continue
-        if indent == step_indent and text.startswith("- "):
-            current = {"with": {}, "job": job}
-            steps.append(current)
-            text, indent, in_with = text[2:], indent + 2, False
-        if current is None:
-            continue
-        key, separator, value = text.partition(":")
-        if not separator:
-            continue
-        value = value.strip().strip("'\"")
-        if indent == step_indent + 2:
-            in_with = key == "with"
-            if not in_with:
-                current[key] = value
-        elif in_with and indent == step_indent + 4:
-            current["with"][key] = value  # type: ignore[index]
-    return steps
+ADVISORY_COMMAND = 'python3 scripts/check_dependency_advisories.py --summary "$GITHUB_STEP_SUMMARY"'
+# The keys the workflow, the advisory job and its step may set. Any other, such as `if`, `continue-on-error`, `shell`,
+# `defaults` or `env`, could skip the check, replace the shell that runs it, or hide its failure.
+ADVISORY_WORKFLOW_KEYS = {"name", "on", "concurrency", "jobs"}
+ADVISORY_JOB_KEYS = {"name", "runs-on", "permissions", "steps"}
+ADVISORY_STEP_KEYS = {"name", "run"}
+# The same for the workflow and the job that filter the CodeQL report.
+CODEQL_WORKFLOW_KEYS = {"name", "on", "concurrency", "permissions", "env", "jobs"}
+CODEQL_JOB_KEYS = {"name", "runs-on", "permissions", "env", "steps"}
 
 
-ADVISORY_COMMAND = "python3 scripts/check_dependency_advisories.py"
-# A command chained, piped or followed by anything that could turn the check's failure into a pass.
-MASKED_EXIT = re.compile(r"\|\||;|&&|\|\s|\bexit\b|\btrue\b")
-
-
-def advisory_steps(job: str) -> list[dict[str, object]]:
-    """Return the steps of `job` that run the OSV advisory check."""
-    return [step for step in workflow_steps(job) if str(step.get("run", "")).startswith(ADVISORY_COMMAND)]
-
-
-def advisory_step_problems(step: dict[str, object]) -> list[str]:
-    """Return each way `step` could pass when the advisory check fails; empty when it cannot."""
-    problems = []
-    if "if" in step:
-        problems.append("a step-level if")
-    if "continue-on-error" in step:
-        problems.append("continue-on-error")
-    if MASKED_EXIT.search(str(step["run"])):
-        problems.append("a command that can mask the check's exit status")
+def advisory_problems(workflow: str) -> list[str]:
+    """Each way the library-advisories job could pass when the OSV advisory check does not run or fails."""
+    try:
+        tree = read_workflow(workflow)
+        jobs = tree.get("jobs")
+        job = jobs.get("library-advisories") if isinstance(jobs, dict) else None
+        if not isinstance(job, dict):
+            return ["the workflow has no library-advisories job"]
+        steps = job_steps(job)
+    except ValueError as error:
+        return [str(error)]
+    problems = key_problems("workflow", tree, ADVISORY_WORKFLOW_KEYS) + key_problems("job", job, ADVISORY_JOB_KEYS)
+    checks = [step for step in steps if step.get("run") == ADVISORY_COMMAND]
+    if len(checks) != 1:
+        problems.append(f"expected one step whose whole command is the check, found {len(checks)}")
+    for step in checks:
+        problems += key_problems("check's step", step, ADVISORY_STEP_KEYS)
     return problems
 
 
@@ -128,7 +88,13 @@ def apk_add_packages(job: str) -> set[str]:
 
 def codeql_upload_problems(workflow: str) -> list[str]:
     """What is wrong with how codeql.yml analyses, filters and uploads (ADR-0226)."""
-    steps = workflow_steps(workflow)
+    try:
+        steps = workflow_steps(workflow)
+        tree = read_workflow(workflow)
+    except ValueError as error:
+        return [str(error)]
+    if not isinstance(tree.get("jobs"), dict):
+        return ["the workflow has no jobs"]
 
     def find(predicate) -> list[int]:
         return [index for index, step in enumerate(steps) if predicate(step)]
@@ -155,6 +121,15 @@ def codeql_upload_problems(workflow: str) -> list[str]:
         problems.append("the analyze step does not write codeql-results")
     if upload_with.get("sarif_file") != "codeql-results":  # type: ignore[union-attr]
         problems.append("the upload step does not upload codeql-results")
+    # The upload runs only after a filter that ran and passed: with a condition or an ignored failure on the
+    # filter, another shell or interpreter for it, or a condition on the upload, the unfiltered report could be
+    # uploaded.
+    problems += key_problems("workflow", tree, CODEQL_WORKFLOW_KEYS)
+    for job in tree["jobs"].values():  # type: ignore[attr-defined]
+        problems += key_problems("job", job, CODEQL_JOB_KEYS)
+    problems += key_problems("filter step", steps[filtered[0]], {"name", "run", "with", "job"})
+    if "if" in steps[upload[0]]:
+        problems.append("the upload step has a condition of its own")
     if analyze_with.get("category") != "/language:c-cpp" or upload_with.get("category") != "/language:c-cpp":  # type: ignore[union-attr]
         problems.append("analyze and upload do not share the /language:c-cpp category")
     for index, step in enumerate(steps):
@@ -235,11 +210,9 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertIn("run: python3 scripts/check_dependency_advisories.py", job)
         self.assertNotIn("\n    if:", job)
         self.assertNotIn("continue-on-error", job)
-        # The step itself, read as a step: no condition of its own, no continue-on-error, and a command whose exit
-        # status is the check's, with nothing chained after it that could turn a failure into a pass.
-        steps = advisory_steps(job)
-        self.assertEqual(len(steps), 1, steps)
-        self.assertEqual(advisory_step_problems(steps[0]), [], steps[0])
+        # Read as YAML: nothing on the workflow, the job or the step can skip the check, and the step's whole command
+        # is the check, so its exit status is the step's.
+        self.assertEqual(advisory_problems(workflow), [])
         self.assertIn("    permissions:\n      contents: read\n\n", job)
         self.assertIn("persist-credentials: false", job)
         for trigger in ("  push:", "  pull_request:", "  merge_group:", "  schedule:"):
@@ -248,26 +221,45 @@ class SecurityWorkflowTests(unittest.TestCase):
         self.assertTrue(ADVISORY_EXCEPTIONS.is_file())
 
     def test_the_advisory_step_check_catches_a_step_that_cannot_fail(self) -> None:
-        # GIVEN copies of the library-advisories job, each changed so the check could no longer fail it.
-        job = job_block(DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8"), "library-advisories")
-        command = "run: " + ADVISORY_COMMAND
+        # GIVEN copies of the workflow, each changed so the check could no longer fail its job.
+        workflow = DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8")
+        run = f"        run: {ADVISORY_COMMAND}\n"
+        job = "  library-advisories:\n"
+        other_shell = "defaults:\n  run:\n    shell: echo {0}\n"
+        self.assertEqual(workflow.count(run), 1)
+        self.assertEqual(workflow.count(job), 1)
+        # Each with the problem it must be reported for: a copy that is not valid YAML would be refused for that.
+        not_the_check = "whole command is the check, found 0"
         weakened = {
-            "a chained || true": job.replace('--summary "$GITHUB_STEP_SUMMARY"',
-                                             '--summary "$GITHUB_STEP_SUMMARY" || true'),
-            "a step-level if: false": job.replace("        " + command, "        if: false\n        " + command),
-            "a step-level continue-on-error": job.replace(
-                "        " + command, "        continue-on-error: true\n        " + command),
+            "a chained || true": (workflow.replace(run, run[:-1] + " || true\n"), not_the_check),
+            "|| true on the next line": (
+                workflow.replace(run, run + "          || true\n"), "continues the value above it"),
+            "a pipe without a space": (workflow.replace(run, run[:-1] + " |cat\n"), not_the_check),
+            "the command in the background": (workflow.replace(run, run[:-1] + " &\n"), not_the_check),
+            "a mask after a no-break space and #": (
+                workflow.replace(run, run[:-1] + "\u00a0# || true\n"), "white space that YAML reads as text"),
+            "a step-level if: false": (workflow.replace(run, "        if: false\n" + run), "step sets 'if'"),
+            "a step-level continue-on-error": (
+                workflow.replace(run, "        continue-on-error: true\n" + run), "step sets 'continue-on-error'"),
+            "another shell on the step": (
+                workflow.replace(run, "        shell: echo {0}\n" + run), "step sets 'shell'"),
+            "another shell on the job": (
+                workflow.replace(job, job + textwrap.indent(other_shell, "    ")), "job sets 'defaults'"),
+            "another shell on the workflow": (other_shell + workflow, "workflow sets 'defaults'"),
+            "a shell start-up file": (
+                workflow.replace(job, job + "    env:\n      BASH_ENV: tools/env.sh\n"), "job sets 'env'"),
+            "a job-level if": (workflow.replace(job, job + "    if: false\n"), "job sets 'if'"),
+            "a job-level continue-on-error": (
+                workflow.replace(job, job + "    continue-on-error: true\n"), "job sets 'continue-on-error'"),
+            "no check": (workflow.replace(run, "        run: make\n"), not_the_check),
+            "no job": (workflow.replace(job, "  other:\n"), "no library-advisories job"),
         }
-        for name, text in weakened.items():
+        for name, (text, expected) in weakened.items():
             with self.subTest(change=name):
-                self.assertNotEqual(text, job, "the change did not apply")
+                self.assertNotEqual(text, workflow, "the change did not apply")
 
-                # WHEN the advisory step is read with the helpers the triage test uses.
-                steps = advisory_steps(text)
-
-                # THEN those helpers report the weakening.
-                self.assertEqual(len(steps), 1)
-                self.assertNotEqual(advisory_step_problems(steps[0]), [], steps[0])
+                # WHEN it is read with the helper the triage test uses. THEN the helper reports the weakening.
+                self.assertIn(expected, "\n".join(advisory_problems(text)))
 
     def test_dependency_triage_scan_fails_on_a_fixed_high_advisory(self) -> None:
         # GIVEN the Grype scan of the Syft inventory.
@@ -378,33 +370,72 @@ class SecurityWorkflowTests(unittest.TestCase):
     def test_codeql_upload_check_binds_each_value_to_its_step(self) -> None:
         # GIVEN workflows that keep every expected string but put one in the wrong
         # place: upload: never on another step or only in a comment, the categories
-        # swapped onto other steps, or the filter after the upload.
+        # swapped onto other steps, or the filter after the upload; and workflows whose filter may
+        # not run, or may fail, before the upload.
         workflow = CODEQL_WORKFLOW.read_text(encoding="utf-8")
         never = "          upload: never\n"
         sarif = "          sarif_file: codeql-results\n"
+        filter_run = "        run: python3 scripts/filter_codeql_sarif.py codeql-results\n"
+        category = "          category: '/language:c-cpp'"
+        job = "  analyze:\n"
+        self.assertEqual(workflow.count(job), 1)
+        # Each with the problem it must be reported for: a variant that is not valid YAML would be refused for that.
         variants = {
-            "upload: never moved to the upload step": workflow.replace(never, "", 1).replace(sarif, sarif + never, 1),
-            "upload: never only in a comment": workflow.replace(never, "          # upload: never\n", 1),
-            "upload category differs": workflow.replace(
-                sarif + "          category: '/language:c-cpp'", sarif + "          category: '/language:other'", 1
-            ),
-            "filter after upload": move_step_after(workflow, "Filter excluded results", "Upload CodeQL results"),
-            "filter and upload in another job": workflow.replace(
-                "      # Drops only what the ADRs name",
-                "  publish:\n    runs-on: ubuntu-latest\n    steps:\n      # Drops only what the ADRs name",
-                1,
-            ),
+            "upload: never moved to the upload step": (
+                workflow.replace(never, "", 1).replace(sarif, sarif + never, 1), "uploads its own results"),
+            "upload: never only in a comment": (
+                workflow.replace(never, "          # upload: never\n", 1), "uploads its own results"),
+            "upload category differs": (
+                workflow.replace(sarif + category, sarif + "          category: '/language:other'", 1),
+                "do not share the /language:c-cpp category"),
+            "filter skipped": (
+                workflow.replace(filter_run, filter_run + "        if: false\n", 1), "filter step sets 'if'"),
+            "filter skipped, as a literal script": (
+                workflow.replace(filter_run, "        if: false\n" + filter_run.replace(
+                    "run: ", "run: |\n          "), 1), "filter step sets 'if'"),
+            "filter failure ignored": (
+                workflow.replace(filter_run, filter_run + "        continue-on-error: true\n", 1),
+                "filter step sets 'continue-on-error'"),
+            "filter failure hidden on the next line": (
+                workflow.replace(filter_run, filter_run + "          || true\n", 1), "continues the value above it"),
+            "an expression in a comment of the filter's script": (
+                workflow.replace(filter_run, filter_run.replace(
+                    "run: ", "run: |\n          # ${{ github.head_ref }}\n          "), 1),
+                "expression in a script's comment"),
+            "filter run by another shell": (
+                workflow.replace(filter_run, filter_run + "        shell: echo {0}\n", 1), "filter step sets 'shell'"),
+            "every step run by another shell": (
+                "defaults:\n  run:\n    shell: echo {0}\n" + workflow, "workflow sets 'defaults'"),
+            "job run in another container": (
+                workflow.replace(job, job + "    container: other\n", 1), "job sets 'container'"),
+            "another search path for every step": (
+                "env:\n  PATH: tools\n" + workflow, "workflow's env sets 'PATH'"),
+            "a shell start-up file for the job": (
+                workflow.replace("      CC: clang\n", "      CC: clang\n      BASH_ENV: tools/env.sh\n", 1),
+                "job's env sets 'BASH_ENV'"),
+            "upload after a failed filter": (
+                workflow.replace(sarif + category, sarif + category + "\n        if: always()", 1),
+                "upload step has a condition"),
+            "filter after upload": (
+                move_step_after(workflow, "Filter excluded results", "Upload CodeQL results"),
+                "not analyze, then filter, then upload"),
+            "filter and upload in another job": (
+                workflow.replace(
+                    "      # Drops only what the ADRs name",
+                    "  publish:\n    runs-on: ubuntu-latest\n    steps:\n      # Drops only what the ADRs name", 1),
+                "not steps of one job"),
+            "no jobs": ("steps:\n" + workflow.split("    steps:\n", 1)[1], "no jobs"),
         }
 
-        for name, variant in variants.items():
+        for name, (variant, expected) in variants.items():
             with self.subTest(variant=name):
                 self.assertNotEqual(variant, workflow, "the variant did not change the workflow")
 
                 # WHEN the check reads it.
                 problems = codeql_upload_problems(variant)
 
-                # THEN it reports the misplaced value.
-                self.assertNotEqual(problems, [])
+                # THEN it reports that problem.
+                self.assertIn(expected, "\n".join(problems))
 
     def test_sanitizer_workflow_runs_threadsanitizer_with_project_suppressions(self) -> None:
         # GIVEN the repository sanitizer workflow.
@@ -452,6 +483,123 @@ class SecurityWorkflowTests(unittest.TestCase):
             "operator bootstrap must call the reviewed admin creation path",
         )
         self.assertIn("server-admin-bootstrap-help-smoke-test", smoke_tests)
+
+
+class WorkflowStepReaderTests(unittest.TestCase):
+    def test_a_value_that_goes_on_to_the_next_line_is_refused(self) -> None:
+        # GIVEN a step with a value whose next lines are its text but look like keys.
+        step = "    steps:\n      - id: make\n        {value}\n        run: true\n"
+        for value in ('name: "a', "name: 'it''s", 'name: "a\\"', "env: {A: 1,", "name: !!str 'a", "? 'a", "- |",
+                      "shell: sh\n          || true", "shell: 'sh'\n          || true", "env: {A: 1}\n          B: 2",
+                      "shell:\n          sh", "name: >-\n            a\n          run: b"):
+            # WHEN the steps are read. THEN the workflow is refused rather than misread.
+            with self.subTest(value), self.assertRaises(ValueError):
+                workflow_steps(step.format(value=value))
+
+        # AND a value that ends on its line, or quotes inside a block or a comment, are read.
+        for value in ('name: "a: b" # it\'s', "name: it's", "env: {A: '}'}", "env: {A: 1} # it's [",
+                      "name: a # it's\n          # b", "env:\n          steps: a", "\"name\": 'it''s'",
+                      "with:\n          script: >\n            echo 'a", "# it's \"open"):
+            with self.subTest(value):
+                self.assertEqual([step["run"] for step in workflow_steps(step.format(value=value))], ["true"])
+
+    def test_yaml_outside_the_part_it_reads_is_refused(self) -> None:
+        # GIVEN YAML that is valid, or that GitHub refuses, but that the reader does not know.
+        cases = {
+            "tagged key": "!!str if: false\n",
+            "anchored key": "&a if: false\n",
+            "escaped key": '"\\x69f": false\n',
+            "explicit key": "? if\n: false\n",
+            "merged keys": "<<: *a\n",
+            "alias": "env: *a\n",
+            "key set twice": "run: a\nrun: b\n",
+            "mapping as a plain value": "run: a: b\n",
+            "nested list": "steps:\n  - - run: a\n",
+            "second document": "run: a\n---\nrun: b\n",
+            "tab": "run:\ta\n",
+            "line break only YAML sees": "run: a\u2028if: false\n",
+            "no-break space before a #": "run: a\u00a0# || true\n",
+            "ideographic space in a block": "run: |\n  a\n  \u3000# b\n",
+            "text after a collection": "env: {A: 1} b\n",
+            "collection closed by the wrong bracket": "env: [1}\n",
+            "dedent out of the mapping": "  run: a\nname: b\n",
+        }
+        for name, text in cases.items():
+            # WHEN it is read. THEN it is refused rather than guessed at.
+            with self.subTest(name), self.assertRaises(ValueError):
+                read_workflow(text)
+
+        # AND steps that are not a block list of mappings are refused where steps are wanted.
+        for text in ("steps: [{run: a}]\n", "steps:\n  - a\n", "steps:\n  run: a\n"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                job_steps(read_workflow(text))
+
+    def test_text_of_a_block_outside_the_steps_is_not_a_step(self) -> None:
+        # GIVEN a job whose name is a block that looks like steps, and whose real step comes after it.
+        for header in ("|", ">-"):
+            workflow = (f"jobs:\n  a:\n    name: {header}\n      steps:\n        - run: fake\n"
+                        "    steps:\n    - run: real\n")
+
+            # WHEN its steps are read. THEN only the real one is found.
+            with self.subTest(header):
+                self.assertEqual([step["run"] for step in workflow_steps(workflow)], ["real"])
+
+    def test_a_block_scalar_is_read_line_by_line_and_ends_with_its_step(self) -> None:
+        # GIVEN a job whose steps hold a `run: |` block with a comment and a blank line, and a `with`
+        # value that is a block too.
+        workflow = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Stage\n"
+            "        run: |\n"
+            "          mkdir -p out\n"
+            "          # a comment\n"
+            "\n"
+            "          make || true\n"
+            "        shell: bash\n"
+            "      - uses: vmactions/vm@0123\n"
+            "        with:\n"
+            "          run: |-\n"
+            "            tar -czf out.tar.gz out\n"
+            "          usesh: true\n"
+            "      - run: plain\n"
+        )
+
+        # WHEN its steps are read.
+        steps = workflow_steps(workflow)
+
+        # THEN each block holds its own lines without the comment and blank line, the keys after a
+        # block are read again, and a plain value is unchanged.
+        self.assertEqual(len(steps), 3)
+        self.assertEqual(steps[0]["run"], "mkdir -p out\nmake || true")
+        self.assertEqual(steps[0]["shell"], "bash")
+        self.assertEqual(steps[1]["with"], {"run": "tar -czf out.tar.gz out", "usesh": "true"})
+        self.assertEqual(steps[2]["run"], "plain")
+
+    def test_a_folded_block_is_not_read_as_commands(self) -> None:
+        # GIVEN a step whose folded `run: >` block has a comment line above the command. YAML joins the
+        # two lines with a space, so the shell sees one comment and runs nothing.
+        workflow = (
+            "jobs:\n"
+            "  build:\n"
+            "    steps:\n"
+            "      - name: Filter\n"
+            "        run: INDICATOR\n"
+            "          # Filter excluded results\n"
+            "          python3 scripts/filter_codeql_sarif.py codeql-results\n"
+            "        shell: bash\n"
+        )
+
+        for indicator in (">", ">-", ">+", ">2-"):
+            with self.subTest(indicator=indicator):
+                # WHEN its steps are read.
+                steps = workflow_steps(workflow.replace("INDICATOR", indicator))
+
+                # THEN the step does not hold the command, and the keys after the block are read.
+                self.assertEqual(len(steps), 1)
+                self.assertEqual(steps[0]["run"], indicator)
+                self.assertEqual(steps[0]["shell"], "bash")
 
 
 if __name__ == "__main__":

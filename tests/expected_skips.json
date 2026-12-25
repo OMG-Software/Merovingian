@@ -95,6 +95,11 @@
         "test": "Logging before hardening starts no thread, so Landlock and seccomp cover every logger thread",
         "message": "ThreadSanitizer",
         "reason": "ThreadSanitizer runs a background thread and starts it again in a forked child, so the child's task count includes a thread no production process has (the test skips itself under TSan)."
+      },
+      {
+        "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
+        "message": "ThreadSanitizer",
+        "reason": "ThreadSanitizer's runtime makes calls the main seccomp filter does not admit, so the TSan-built server would die before listening; the scenario skips under TSan. No sanitizer job runs the whole path: the asan-ubsan server refuses start-up at its final self-check, so only ubuntu-hardened-listener-coverage reaches the HTTP request."
       }
     ],
     "root-container": [
@@ -102,6 +107,11 @@
         "test": "The federation worker starts and serves a request under the worker seccomp filter",
         "message": "skipped under root",
         "reason": "The CI container runs as root, and a root worker fails the seccomp filter for unrelated reasons (fchown, capability bounding set); the test skips under root."
+      },
+      {
+        "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
+        "message": "refuses to run as root",
+        "reason": "The CI container runs as root, and the server refuses to start as root by design (privilege-drop and filesystem-restriction checks); the scenario skips before starting it."
       }
     ],
     "bsd": [
@@ -157,6 +167,11 @@
         "message": "cannot be listed by name",
         "reason": "Only Linux's /proc/<pid>/fd names a process's descriptors, so the descriptor-listing branch skips; the branch that stops the worker and writes still runs (not confirmed on the CI VMs).",
         "unverified": true
+      },
+      {
+        "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
+        "message": "refuses to run as root",
+        "reason": "The BSD VM jobs run the suite as root, and the server refuses to start as root by design (privilege-drop and filesystem-restriction checks); the scenario skips before starting it."
       }
     ],
     "non-root-linux": [
@@ -165,6 +180,11 @@
         "message": "cannot be listed by name",
         "reason": "The worker clears its dumpable flag, so /proc/<pid>/fd is readable by root alone; a job that runs as an ordinary user skips the descriptor-listing branch (seen in WSL as an ordinary user). The root container jobs run it.",
         "unverified": true
+      },
+      {
+        "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
+        "message": "cannot satisfy every hardening control",
+        "reason": "These jobs run as the runner's ordinary user without CAP_SETPCAP, so the server cannot drop the capability bounding set, and the debug, sanitizer and coverage builds also lack _FORTIFY_SOURCE; the server refuses start-up at its final self-check. The scenario skips only when every control the refusal names is one a runner or build may lack (never seccomp, no_new_privs or the core dump policy). ubuntu-hardened-listener-coverage grants CAP_SETPCAP to a hardened build and must not skip."
       }
     ],
     "no-smtp": [

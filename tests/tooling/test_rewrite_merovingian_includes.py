@@ -116,5 +116,22 @@ class RewriteMerovingianIncludesTests(unittest.TestCase):
             )
 
 
+class RepositoryIncludeTests(unittest.TestCase):
+    def test_no_project_header_is_included_with_angle_brackets(self) -> None:
+        # GIVEN the repository's include, src and tests directories.
+        paths = [str(REPO_ROOT / name) for name in ("include", "src", "tests")]
+
+        # WHEN the rewrite tool checks them.
+        result = subprocess.run(
+            [sys.executable, str(SCRIPT), "--check", *paths],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+
+        # THEN no file needs rewriting: project headers are included in quotes (src/AGENTS.md).
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

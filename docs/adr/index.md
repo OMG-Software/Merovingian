@@ -812,3 +812,4 @@
 * [0948 - A destination without a place in the dispatch queue gets one from whoever holds the most](0948-a-destination-without-a-place-in-the-dispatch-queue-gets-one-from-whoever-holds-the-most.md)
 * [0949 - A recovery of missing PDU history needs a permit, and nothing waits for one](0949-a-recovery-of-missing-pdu-history-needs-a-permit-and-nothing-waits-for-one.md)
 * [0950 - The worker runs main's fetches on a pool no request waits in](0950-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md)
+* [0951 - The binary start-up scenario skips only for a control the runner may lack, and reads the plan decision](0951-the-binary-start-up-scenario-skips-only-for-a-control-the-runner-may-lack-and-reads-the-plan-decision.md)
