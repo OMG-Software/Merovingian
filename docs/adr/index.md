@@ -817,3 +817,4 @@
 * [0956 - An event that cannot be verified here does not stop the events after it](0956-an-event-that-cannot-be-verified-here-does-not-stop-the-events-after-it.md)
 * [0957 - The repair of missing state rows asks the index and skips what has a state group](0957-the-repair-of-missing-state-rows-asks-the-index-and-skips-what-has-a-state-group.md)
 * [0958 - A presence EDU or idle pass is one commit, and a repeated state is none](0958-a-presence-edu-or-idle-pass-is-one-commit-and-a-repeated-state-is-none.md)
+* [0959 - A receipt batch reads only the rows it names or evicts](0959-a-receipt-batch-reads-only-the-rows-it-names-or-evicts.md)

@@ -26,6 +26,7 @@ database_sources = files(
   'OAuthStore.cpp',
   'OAuthTables.cpp',
   'PersistentStore.cpp',
+  'ReceiptOrderIndex.cpp',
   'PersistentServerSigningKey.cpp',
   'PostgresqlConnection.cpp',
   'PostgresqlConnectionDeleter.cpp',

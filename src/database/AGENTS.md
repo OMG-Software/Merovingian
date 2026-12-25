@@ -465,6 +465,9 @@ batch, and writes it alone when the batch is refused: a client may already hold 
 must not give them out again (ADR-0315). Never change `next_sync_stream_id` in another way, and add a new batch function to
 `tests/support/RefusedSyncBatch.hpp`. `allocate_sync_stream_id` is a commit of its own; do not call it for each row.
 
+A receipt batch reads only the rows that it names or evicts, through `receipt_key_index` and `receipt_order_index`; never
+loop over the receipts of a user, a room or the table in it (ADR-0959).
+
 ## The database's encoding (ADR-0900)
 
 `open_postgresql_connection` refuses a database whose `server_encoding` is not `UTF8`. Open every connection through it.

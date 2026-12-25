@@ -74,6 +74,7 @@
 #include "merovingian/database/PreparedCurrentState.hpp"
 #include "merovingian/database/PreparedStateGroup.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
+#include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
 #include "merovingian/database/RowGroupIndex.hpp"
@@ -1019,23 +1020,36 @@ namespace
             colon == std::string::npos ? std::string_view{} : std::string_view{row.user_id}.substr(colon + 1U);
         return server != store.local_server_name;
     }
-    [[nodiscard]] auto receipt_remote_index_in_step(PersistentStore const& store) noexcept -> bool
+    // A receipt filed under a thread root, not the main timeline or no thread (ADR-0737).
+    [[nodiscard]] auto is_threaded_receipt(PersistentReceipt const& receipt) noexcept -> bool
     {
-        return store.receipt_remote_indexed_rows == store.receipts.size() &&
-               store.receipt_remote_indexed_server == store.local_server_name;
+        return !receipt.thread_id.empty() && receipt.thread_id != main_receipt_thread_id;
     }
-    auto rebuild_receipt_remote_index(PersistentStore& store) -> void
+    // The four parts that make a receipt the same one (ADR-0959).
+    [[nodiscard]] auto receipt_key_of(PersistentReceipt const& row) -> std::string
     {
-        store.receipt_remote_by_stream.clear();
+        return composite_key({row.room_id, row.receipt_type, row.user_id, row.thread_id});
+    }
+    [[nodiscard]] auto receipt_order_row_of(PersistentStore const& store, PersistentReceipt const& row)
+        -> ReceiptOrderIndex::Row
+    {
+        return {row.stream_id, receipt_user_room_group_of(row), receipt_is_remote(store, row),
+                is_threaded_receipt(row)};
+    }
+    [[nodiscard]] auto receipt_order_index_in_step(PersistentStore const& store) noexcept -> bool
+    {
+        return store.receipt_order_index.in_step(store.receipts.size(), store.local_server_name);
+    }
+    auto rebuild_receipt_order_index(PersistentStore& store) -> void
+    {
+        store.receipt_order_index.clear();
+        auto position = std::size_t{0U};
         for (auto const& row : store.receipts)
         {
-            if (receipt_is_remote(store, row))
-            {
-                store.receipt_remote_by_stream.emplace(row.stream_id, receipt_user_room_group_of(row));
-            }
+            store.receipt_order_index.add(receipt_order_row_of(store, row), position);
+            ++position;
         }
-        store.receipt_remote_indexed_rows = store.receipts.size();
-        store.receipt_remote_indexed_server = store.local_server_name;
+        store.receipt_order_index.built_for(store.receipts.size(), store.local_server_name);
     }
     auto sync_receipt_indexes(PersistentStore& store) -> void
     {
@@ -1047,9 +1061,13 @@ namespace
         {
             store.receipt_user_room_index.rebuild(store.receipts, receipt_user_room_group_of);
         }
-        if (!receipt_remote_index_in_step(store))
+        if (!store.receipt_key_index.in_step(store.receipts.size()))
         {
-            rebuild_receipt_remote_index(store);
+            store.receipt_key_index.rebuild(store.receipts, receipt_key_of);
+        }
+        if (!receipt_order_index_in_step(store))
+        {
+            rebuild_receipt_order_index(store);
         }
     }
     // Erases the receipt row at `position` by moving the last row into its place, keeping the indexes in step. The
@@ -1058,43 +1076,45 @@ namespace
     {
         auto& rows = store.receipts;
         auto const old_count = rows.size();
+        auto const last = old_count - 1U;
         auto const erased_room = receipt_room_group_of(rows[position]);
         auto const last_room = receipt_room_group_of(rows.back());
-        auto const erased_user_room = receipt_user_room_group_of(rows[position]);
-        auto const last_user_room = receipt_user_room_group_of(rows.back());
-        if (receipt_remote_index_in_step(store) && receipt_is_remote(store, rows[position]))
+        auto const erased_key = receipt_key_of(rows[position]);
+        auto const last_key = receipt_key_of(rows.back());
+        auto const erased = receipt_order_row_of(store, rows[position]);
+        auto const moved = receipt_order_row_of(store, rows.back());
+        store.receipt_order_index.remove(erased, position);
+        if (position != last)
         {
-            store.receipt_remote_by_stream.erase({rows[position].stream_id, erased_user_room});
-        }
-        auto const remote_was_in_step = receipt_remote_index_in_step(store);
-        if (position + 1U != old_count)
-        {
+            store.receipt_order_index.remove(moved, last);
+            store.receipt_order_index.add(moved, position);
             rows[position] = std::move(rows.back());
         }
         rows.pop_back();
         store.receipt_room_index.erase_swap(position, erased_room, last_room, old_count);
-        store.receipt_user_room_index.erase_swap(position, erased_user_room, last_user_room, old_count);
-        if (remote_was_in_step)
-        {
-            store.receipt_remote_indexed_rows = rows.size();
-        }
+        store.receipt_user_room_index.erase_swap(position, erased.group, moved.group, old_count);
+        store.receipt_key_index.erase_swap(position, erased_key, last_key, old_count);
+        store.receipt_order_index.built_for(rows.size(), store.local_server_name);
     }
-    // Appends `row`, keeping the indexes in step.
+    // Appends `row`, keeping the indexes in step. The indexes must be in step.
     auto append_receipt_row(PersistentStore& store, PersistentReceipt row) -> void
     {
-        auto const remote_was_in_step = receipt_remote_index_in_step(store);
         store.receipts.push_back(std::move(row));
         auto const& added = store.receipts.back();
-        store.receipt_room_index.note_appended(store.receipts.size(), receipt_room_group_of(added));
-        store.receipt_user_room_index.note_appended(store.receipts.size(), receipt_user_room_group_of(added));
-        if (remote_was_in_step)
-        {
-            if (receipt_is_remote(store, added))
-            {
-                store.receipt_remote_by_stream.emplace(added.stream_id, receipt_user_room_group_of(added));
-            }
-            store.receipt_remote_indexed_rows = store.receipts.size();
-        }
+        auto const rows = store.receipts.size();
+        store.receipt_room_index.note_appended(rows, receipt_room_group_of(added));
+        store.receipt_user_room_index.note_appended(rows, receipt_user_room_group_of(added));
+        store.receipt_key_index.note_appended(rows, receipt_key_of(added));
+        store.receipt_order_index.add(receipt_order_row_of(store, added), rows - 1U);
+        store.receipt_order_index.built_for(rows, store.local_server_name);
+    }
+    // Puts `row` in the place of the row at `position`, which has the same key: only its order changes. The indexes
+    // must be in step.
+    auto replace_receipt_row(PersistentStore& store, std::size_t position, PersistentReceipt row) -> void
+    {
+        store.receipt_order_index.remove(receipt_order_row_of(store, store.receipts[position]), position);
+        store.receipts[position] = std::move(row);
+        store.receipt_order_index.add(receipt_order_row_of(store, store.receipts[position]), position);
     }
 
     // Erases the rows at `positions` (any order), each by moving the last row into its place, so
@@ -1586,7 +1606,8 @@ auto rebuild_key_indexes(PersistentStore& store) -> void
     store.to_device_user_index.rebuild(store.to_device_messages, to_device_user_group_of);
     store.receipt_room_index.rebuild(store.receipts, receipt_room_group_of);
     store.receipt_user_room_index.rebuild(store.receipts, receipt_user_room_group_of);
-    rebuild_receipt_remote_index(store);
+    store.receipt_key_index.rebuild(store.receipts, receipt_key_of);
+    rebuild_receipt_order_index(store);
     store.device_list_observer_index.rebuild(store.device_list_changes, device_list_observer_group_of);
     store.device_list_pair_index.rebuild(store.device_list_changes, device_list_pair_group_of);
     store.filter_user_index.rebuild(store.filters, filter_user_group_of);
@@ -8073,15 +8094,22 @@ namespace
                left.user_id == right.user_id && left.thread_id == right.thread_id;
     }
 
-    // A receipt filed under a thread root, not the main timeline or no thread (ADR-0737).
-    [[nodiscard]] auto is_threaded_receipt(PersistentReceipt const& receipt) noexcept -> bool
-    {
-        return !receipt.thread_id.empty() && receipt.thread_id != main_receipt_thread_id;
-    }
-
     [[nodiscard]] auto find_receipt_position(PersistentStore const& store, PersistentReceipt const& key)
         -> std::optional<std::size_t>
     {
+        if (store.receipt_key_index.in_step(store.receipts.size()))
+        {
+            store.receipt_rows_examined.add(1U);
+            auto const position = store.receipt_key_index.find(receipt_key_of(key));
+            if (!position.has_value())
+            {
+                return std::nullopt;
+            }
+            if (*position < store.receipts.size() && same_receipt_key(store.receipts[*position], key))
+            {
+                return position;
+            }
+        }
         return find_in_group(
             store.receipt_user_room_index, store.receipts, receipt_user_room_group_of(key), receipt_user_room_group_of,
             [&key](PersistentReceipt const& current) {
@@ -8104,13 +8132,6 @@ namespace
 namespace
 {
 
-    // One (user, room)'s receipt rows as the batch leaves them, beside the rows as the store holds them.
-    struct ReceiptGroupPlan final
-    {
-        std::vector<PersistentReceipt> original{};
-        std::vector<PersistentReceipt> rows{};
-    };
-
     [[nodiscard]] auto receipt_row_is_valid(PersistentReceipt const& receipt) noexcept -> bool
     {
         // Defence in depth (F-53): an event ID, and the thread root's event ID a receipt may be filed
@@ -8130,10 +8151,209 @@ namespace
              public_value(victim.thread_id)});
     }
 
+    // What a batch of receipts does to the rows that are held: which it replaces, which it adds and which go. It reads
+    // a row only when the batch names it or evicts it, so its cost follows the batch and never the rows that the users
+    // of the batch hold besides (ADR-0959). It changes nothing in the store; `apply` does, once the batch is committed.
+    // The store's indexes must be in step from the first call to `apply`.
+    class ReceiptBatchPlan final
+    {
+    public:
+        explicit ReceiptBatchPlan(PersistentStore const& store)
+            : m_store{store}
+        {
+        }
+
+        // The held row with `key`'s identity goes, if there is one.
+        auto remove(PersistentReceipt const& key) -> void
+        {
+            auto& group = group_of(key);
+            if (auto const position = find_receipt_position(m_store, key);
+                position.has_value() && m_removed.insert(*position).second && is_threaded_receipt(key))
+            {
+                --group.threaded;
+            }
+        }
+
+        // `receipt` is stored, in the place of the held or planned one with its identity. Returns the user's own oldest
+        // threaded row in the room when the receipt takes that one's place under the limit (ADR-0737).
+        [[nodiscard]] auto put(PersistentReceipt const& receipt) -> std::optional<PersistentReceipt>
+        {
+            auto evicted = std::optional<PersistentReceipt>{};
+            auto& group = group_of(receipt);
+            auto const key = receipt_key_of(receipt);
+            if (auto const named = m_planned_by_key.find(key); named != m_planned_by_key.end())
+            {
+                auto& planned = m_planned[named->second];
+                group.added.erase({planned.row.stream_id, named->second});
+                planned.row = receipt;
+                note_threaded(group, receipt, named->second);
+                return evicted;
+            }
+            auto position = find_receipt_position(m_store, receipt);
+            if (position.has_value() && m_removed.contains(*position))
+            {
+                position.reset(); // the held one is gone already
+            }
+            if (position.has_value())
+            {
+                m_replaced.insert(*position);
+            }
+            else if (is_threaded_receipt(receipt))
+            {
+                if (group.threaded >= max_threaded_receipt_rows_per_user_room)
+                {
+                    evicted = evict_oldest_threaded(group);
+                }
+                ++group.threaded;
+            }
+            m_planned.push_back({receipt, position, false});
+            m_planned_by_key.emplace(key, m_planned.size() - 1U);
+            note_threaded(group, receipt, m_planned.size() - 1U);
+            return evicted;
+        }
+
+        // Plans the removal of the oldest remote rows until at most `max_rows` are left, and returns them. No row that
+        // the batch stores is taken, nor one of a local user: those are their unread state, and a peer must not be able
+        // to erase them.
+        [[nodiscard]] auto evict_remote_past(std::size_t max_rows) -> std::vector<PersistentReceipt>
+        {
+            auto victims = std::vector<PersistentReceipt>{};
+            auto total = m_store.receipts.size() - m_removed.size();
+            for (auto const& planned : m_planned)
+            {
+                total += !planned.dropped && !planned.position.has_value() ? 1U : 0U;
+            }
+            for (auto const& [stream_id, position] : m_store.receipt_order_index.remote())
+            {
+                if (total <= max_rows)
+                {
+                    break;
+                }
+                m_store.receipt_rows_examined.add(1U);
+                if (m_replaced.contains(position) || !m_removed.insert(position).second)
+                {
+                    continue;
+                }
+                victims.push_back(m_store.receipts[position]);
+                --total;
+            }
+            return victims;
+        }
+
+        // Makes the change in `store`, the one the plan was made for.
+        auto apply(PersistentStore& store) && -> void
+        {
+            for (auto& planned : m_planned)
+            {
+                if (!planned.dropped && planned.position.has_value())
+                {
+                    replace_receipt_row(store, *planned.position, std::move(planned.row));
+                }
+            }
+            // Highest first, so the row moved into a gap is never one still to be erased.
+            for (auto const position : m_removed)
+            {
+                erase_receipt_position(store, position);
+            }
+            for (auto& planned : m_planned)
+            {
+                if (!planned.dropped && !planned.position.has_value())
+                {
+                    append_receipt_row(store, std::move(planned.row));
+                }
+            }
+        }
+
+    private:
+        struct Planned final
+        {
+            PersistentReceipt row{};
+            // The held row it replaces.
+            std::optional<std::size_t> position{};
+            // Evicted by a later receipt of the batch.
+            bool dropped{false};
+        };
+
+        // One (room, user)'s threaded rows.
+        struct Group final
+        {
+            // How many there are, as the plan leaves them.
+            std::size_t threaded{0U};
+            // The held ones, oldest first, from the first that was not looked at yet.
+            ReceiptOrderIndex::Entries const* held{nullptr};
+            ReceiptOrderIndex::Entries::const_iterator next{};
+            // The planned ones: stream position, then place in m_planned.
+            std::set<std::pair<std::uint64_t, std::size_t>> added{};
+        };
+
+        [[nodiscard]] auto group_of(PersistentReceipt const& receipt) -> Group&
+        {
+            auto const [entry, first] = m_groups.try_emplace(receipt_user_room_group_of(receipt));
+            auto& group = entry->second;
+            if (first)
+            {
+                group.held = &m_store.receipt_order_index.threaded(entry->first);
+                group.next = group.held->begin();
+                group.threaded = group.held->size();
+            }
+            return group;
+        }
+
+        static auto note_threaded(Group& group, PersistentReceipt const& receipt, std::size_t planned) -> void
+        {
+            if (is_threaded_receipt(receipt))
+            {
+                group.added.emplace(receipt.stream_id, planned);
+            }
+        }
+
+        [[nodiscard]] auto evict_oldest_threaded(Group& group) -> std::optional<PersistentReceipt>
+        {
+            // A replaced row counts by its new place in the order, among the added ones.
+            while (group.next != group.held->end() &&
+                   (m_removed.contains(group.next->second) || m_replaced.contains(group.next->second)))
+            {
+                ++group.next;
+            }
+            auto const held_is_oldest = group.next != group.held->end() &&
+                                        (group.added.empty() || group.next->first <= group.added.begin()->first);
+            if (held_is_oldest)
+            {
+                auto const position = group.next->second;
+                m_store.receipt_rows_examined.add(1U);
+                m_removed.insert(position);
+                --group.threaded;
+                return m_store.receipts[position];
+            }
+            if (group.added.empty())
+            {
+                return std::nullopt;
+            }
+            auto& planned = m_planned[group.added.begin()->second];
+            group.added.erase(group.added.begin());
+            planned.dropped = true;
+            m_planned_by_key.erase(receipt_key_of(planned.row));
+            if (planned.position.has_value())
+            {
+                m_replaced.erase(*planned.position);
+                m_removed.insert(*planned.position);
+            }
+            --group.threaded;
+            return planned.row;
+        }
+
+        PersistentStore const& m_store;
+        std::vector<Planned> m_planned{};
+        std::unordered_map<std::string, std::size_t> m_planned_by_key{};
+        std::unordered_map<std::string, Group> m_groups{};
+        // Places of held rows.
+        std::unordered_set<std::size_t> m_replaced{};
+        std::set<std::size_t, std::greater<>> m_removed{};
+    };
+
     // Commits `incoming` (and the deletion of `evicted`, and of the oldest remote rows when the table would pass
-    // `max_rows`) as one transaction, then applies it to the mirror. Every row of one (user, room) the batch touches
-    // is planned in memory first (at most the threaded cap and a few more rows), so the work is bounded by the batch
-    // and by the eviction, never by the table (ADR-0737, ADR-0652).
+    // `max_rows`) as one transaction, then applies it to the mirror. The work is bounded by the batch and by what it
+    // evicts, never by the table nor by what the users of the batch hold (ADR-0652, ADR-0959).
     [[nodiscard]] auto commit_receipts(PersistentStore& store, std::vector<PersistentReceipt> incoming,
                                        std::optional<PersistentReceipt> evicted, std::size_t max_rows) -> bool
     {
@@ -8146,30 +8366,11 @@ namespace
             return true;
         }
         sync_receipt_indexes(store);
-        auto plans = std::map<std::string, ReceiptGroupPlan>{};
-        auto const plan_for = [&](PersistentReceipt const& key) -> ReceiptGroupPlan& {
-            auto const group = receipt_user_room_group_of(key);
-            auto const found = plans.find(group);
-            if (found != plans.end())
-            {
-                return found->second;
-            }
-            auto& plan = plans[group];
-            for (auto const position : positions_in_group(store.receipt_user_room_index, store.receipts, group,
-                                                          receipt_user_room_group_of, store.receipt_rows_examined))
-            {
-                plan.original.push_back(store.receipts[position]);
-            }
-            plan.rows = plan.original;
-            return plan;
-        };
+        auto plan = ReceiptBatchPlan{store};
         auto statements = std::vector<PreparedStatement>{};
         if (evicted.has_value())
         {
-            auto& plan = plan_for(*evicted);
-            std::erase_if(plan.rows, [&](PersistentReceipt const& row) {
-                return same_receipt_key(row, *evicted);
-            });
+            plan.remove(*evicted);
             statements.push_back(receipt_delete_statement(*evicted));
         }
         // The batch takes its sync stream positions together and persists the counter once, inside its own
@@ -8183,38 +8384,11 @@ namespace
         for (auto& receipt : incoming)
         {
             receipt.stream_id = positions.take();
-            auto& plan = plan_for(receipt);
-            auto const existing = std::ranges::find_if(plan.rows, [&](PersistentReceipt const& row) {
-                return same_receipt_key(row, receipt);
-            });
-            if (existing != plan.rows.end())
+            // A new threaded row past the limit takes the place of the user's own oldest threaded row in the room
+            // (ADR-0737), so a user cannot grow the table by naming thread after thread.
+            if (auto const oldest = plan.put(receipt); oldest.has_value())
             {
-                *existing = receipt;
-            }
-            else
-            {
-                // A new threaded row past the cap takes the place of the user's own oldest threaded row in the
-                // room (ADR-0737), so a user cannot grow the table by naming thread after thread.
-                if (is_threaded_receipt(receipt) &&
-                    static_cast<std::size_t>(std::ranges::count_if(plan.rows, is_threaded_receipt)) >=
-                        max_threaded_receipt_rows_per_user_room)
-                {
-                    auto oldest = plan.rows.end();
-                    for (auto row = plan.rows.begin(); row != plan.rows.end(); ++row)
-                    {
-                        if (is_threaded_receipt(*row) &&
-                            (oldest == plan.rows.end() || row->stream_id < oldest->stream_id))
-                        {
-                            oldest = row;
-                        }
-                    }
-                    if (oldest != plan.rows.end())
-                    {
-                        statements.push_back(receipt_delete_statement(*oldest));
-                        plan.rows.erase(oldest);
-                    }
-                }
-                plan.rows.push_back(receipt);
+                statements.push_back(receipt_delete_statement(*oldest));
             }
             statements.push_back(record_statement(
                 "upsert_receipt",
@@ -8226,60 +8400,19 @@ namespace
                  public_value(std::to_string(receipt.ts)), public_value(std::to_string(receipt.stream_id))}));
         }
         // Past `max_rows` the oldest remote rows go: read from the ordered index, so the cost is the number evicted,
-        // not the table (a local user's receipts are their unread state; a peer must not be able to erase them).
-        auto victims = std::vector<PersistentReceipt>{};
+        // not the table.
         if (max_rows != 0U)
         {
-            auto total = store.receipts.size();
-            for (auto const& [group, plan] : plans)
+            for (auto const& victim : plan.evict_remote_past(max_rows))
             {
-                total = total + plan.rows.size() - plan.original.size();
-            }
-            auto need = total > max_rows ? total - max_rows : std::size_t{0U};
-            for (auto entry = store.receipt_remote_by_stream.begin();
-                 need > 0U && entry != store.receipt_remote_by_stream.end(); ++entry)
-            {
-                if (plans.contains(entry->second))
-                {
-                    continue;
-                }
-                for (auto const position :
-                     positions_in_group(store.receipt_user_room_index, store.receipts, entry->second,
-                                        receipt_user_room_group_of, store.receipt_rows_examined))
-                {
-                    auto const& row = store.receipts[position];
-                    if (row.stream_id == entry->first && receipt_is_remote(store, row))
-                    {
-                        victims.push_back(row);
-                        statements.push_back(receipt_delete_statement(row));
-                        --need;
-                        break;
-                    }
-                }
+                statements.push_back(receipt_delete_statement(victim));
             }
         }
         if (!positions.commit(std::move(statements)))
         {
             return false;
         }
-        for (auto& [group, plan] : plans)
-        {
-            auto rows = positions_in_group(store.receipt_user_room_index, store.receipts, group,
-                                           receipt_user_room_group_of, store.receipt_rows_examined);
-            std::ranges::sort(rows, std::greater<>{});
-            for (auto const position : rows)
-            {
-                erase_receipt_position(store, position);
-            }
-            for (auto& row : plan.rows)
-            {
-                append_receipt_row(store, std::move(row));
-            }
-        }
-        for (auto const& victim : victims)
-        {
-            erase_receipt_row(store, victim);
-        }
+        std::move(plan).apply(store);
         return true;
     }
 

@@ -3404,7 +3404,9 @@ remote member could make a restart outlast its time limit; it asks an index and 
   assumption that is now checked: UTF8 only (ADR-0900).
 - **Commits under the runtime lock.** A user or a peer chose how many database commits one request made.
   **Mitigation:** key uploads, key claims, key backup uploads and the EDUs of a request are batches, and one key backup
-  upload holds at most 5,000 sessions (ADR-0901, ADR-0921). A device-list change costs one row (ADR-0898).
+  upload holds at most 5,000 sessions (ADR-0901, ADR-0921). A device-list change costs one row (ADR-0898). An
+  `m.presence` EDU and a pass of the idle sweep are one commit (ADR-0958), and an `m.receipt` EDU reads only the
+  receipts that it names or evicts, not all that its users hold (ADR-0959).
   **Residual risk:** the number of device-list rows for each observer is not bounded.
 - **Search context and notification pages.** The walks around search results had no limit, and the senders of events
   chose the size of a page of notifications. **Mitigation:** one budget of rows and bytes for the contexts of a search,

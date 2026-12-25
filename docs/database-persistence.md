@@ -703,6 +703,8 @@ value. Test fixtures that do not exercise persistence select it through
   answers from the same position lookup, and the change keeps the row's `user_id`, the key of `presence_user_index`.
   `store_receipts` commits an inbound `m.receipt`
   EDU's accepted rows in one transaction and, past `max_inbound_receipt_entries`, deletes the oldest
+  remote rows in it (ADR-0652). It finds the rows that it replaces in `receipt_key_index` and those that it evicts in
+  `receipt_order_index` (`ReceiptOrderIndex`), and reads and moves no other row (ADR-0959).
   `upsert_presence_states` stores the presence rows of one EDU or idle pass in one transaction (ADR-0958).
 - The v1 schema's media tables carry the upload names and pending uploads.
   - `media.upload_name` (`TEXT NOT NULL DEFAULT ''`, ADR-0211) is the upload's `filename`

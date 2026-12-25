@@ -83,6 +83,7 @@
 #include "merovingian/database/PreparedStateGroup.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/PreparedStatement.hpp"
+#include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
 #include "merovingian/database/RegistrationTokenTable.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
@@ -110,7 +111,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -515,13 +515,10 @@ struct PersistentStore final
     RowGroupIndex receipt_room_index{};
     RowGroupIndex receipt_user_room_index{};
     ExaminedRows receipt_rows_examined{};
-    // The remote users' rows ordered by stream position, as (stream_id, the row's (room, user) group), so the oldest
-    // remote row is the first entry (ADR-0652). "Remote" is a user on a server other than `local_server_name`.
-    // Trusted only while `receipt_remote_indexed_rows == receipts.size()` and it was built for the current
-    // `local_server_name`; a writer rebuilds it when it is not.
-    std::set<std::pair<std::uint64_t, std::string>> receipt_remote_by_stream{};
-    std::size_t receipt_remote_indexed_rows{0U};
-    std::string receipt_remote_indexed_server{};
+    // Position of each receipt by (room, type, user, thread), and the rows a limit evicts, oldest first (ADR-0959).
+    // Same trust rule; a writer rebuilds one that is not in step.
+    RowKeyIndex receipt_key_index{};
+    ReceiptOrderIndex receipt_order_index{};
     // An erase moves the last row into the gap, so the vector has no meaningful order (ADR-0618).
     std::vector<PersistentToDeviceMessage> to_device_messages{};
     // Positions in `to_device_messages` of each (user, device) queue and of each user's rows (ADR-0618), trusted as

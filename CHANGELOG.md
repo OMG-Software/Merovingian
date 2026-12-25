@@ -148,6 +148,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   long, and no longer restores state that the room has dropped (ADR-0957).
 * A presence message from another server is one database commit instead of up to 200, and none when it repeats what is
   known; setting idle accounts unavailable is one commit as well (ADR-0958).
+* A read-receipt message from another server costs as much as the receipts in it, no longer as much as all receipts
+  that its users hold (ADR-0959).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers
