@@ -75,6 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* A suspended user is refused by the join itself, not only by the path of the request, and may redact an event of their
+  own only in the room it is in.
 * The manual's PostgreSQL setup creates the password file owner-only before the password goes in (ADR-0972). If you used
   the old commands on a host with other local accounts, change that password.
 * A gap may now be filled by the retry job: at most 8 recoveries run at once, one per domain, and the PDUs of one

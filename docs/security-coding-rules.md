@@ -362,6 +362,18 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## Authentication and authorization
 
+- **A value goes into an internal or outbound request target only through `core::percent_encode_path_component`.** The
+  local router decodes the target again and finds the action by its last segment. This holds for a room ID that was
+  checked before: in room versions 1 to 11 another server chose it, and it may hold `/`, `?` and `%`.
+  Why: a decoded room ID in the target made another action, or another room, run than the one that was authorised
+  (CWE-436; security audit run-1). `tests/integration/test_room_target_encoding_flow.cpp` holds the invariant.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **A gate that reads the path of a request is not the only check.** The service that acts refuses too: `join_room`
+  refuses a suspended user, and a suspended user's redaction names an event of their own in the room of the request.
+  Why: the suspension gate lets the redaction endpoint through, and that endpoint could be made to join a room.
+  Source: `src/homeserver/AGENTS.md`.
+
 - **Always check the UIAA stage list from config before accepting an auth attempt.**
   Why: skipping a configured interactive-auth stage is a straightforward authentication
   bypass — the whole point of UIAA is that every configured stage must be satisfied before

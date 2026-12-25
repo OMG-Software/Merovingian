@@ -1003,6 +1003,7 @@ shell = find_program('sh')
       'integration/test_http_worker_fairness_flow.cpp',
       'integration/test_parked_long_poll_flow.cpp',
       'integration/test_join_room_flow.cpp',
+      'integration/test_room_target_encoding_flow.cpp',
       'integration/test_third_party_invite_flow.cpp',
       'integration/test_gate_l_auth_flow.cpp',
       'integration/test_send_join_local_member_claims_flow.cpp',

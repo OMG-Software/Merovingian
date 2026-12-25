@@ -359,6 +359,11 @@ threat it closes; the controls above are the standing defences these reinforce.
   lookup), locality, and self/other-admin guards. No proactive token revocation,
   conforming to spec.
 
+- **A room ID that looks like a path changed the action (security audit run-1).** The dispatcher put a decoded room ID
+  into the target of a second, internal request. A suspended user could join rooms through the redaction endpoint, and
+  a room of another server, named after a room of the victim, sent the victim's messages and state there. Every value
+  in such a target is percent-encoded, and the join refuses a suspended user itself.
+
 - **Password change left other devices' tokens valid (#272):** `POST /account/password`
   ignored `logout_devices` (spec default `true`), so a token stolen from another
   device stayed valid after the victim changed their password. Fixed by reading

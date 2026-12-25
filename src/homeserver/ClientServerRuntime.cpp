@@ -23511,8 +23511,9 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     return dispatch_err(req, rt, 400U, "M_BAD_JSON", "the request body must be a JSON object");
                 }
-                // Spec (account suspension): a suspended user may redact their own events only. The
-                // suspension gate lets the whole endpoint through because it cannot see the target.
+                // Spec (account suspension): a suspended user may redact their own events only, and an event counts
+                // only in its own room. The suspension gate lets the whole endpoint through because it cannot see
+                // the target.
                 auto const suspended = std::ranges::any_of(rt.homeserver.database.persistent_store.users,
                                                            [&user](database::PersistentUser const& account) {
                                                                return account.user_id == *user && account.suspended;
@@ -23521,7 +23522,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     auto const target_event = rt.homeserver.database.persistent_store.events.find(redact->event_id);
                     if (target_event == rt.homeserver.database.persistent_store.events.end() ||
-                        target_event->sender_user_id != *user)
+                        target_event->sender_user_id != *user || target_event->room_id != redact->room_id)
                     {
                         return dispatch_err(req, rt, 403U, "M_USER_SUSPENDED",
                                             "You cannot perform this action while suspended.");

@@ -138,6 +138,13 @@ Media / Auth / Sync / Room services
 is `declared_mime|sniffed_mime|scanner_clean|bytes` — the pipe-delimited wrapper is built by
 `ClientServerRuntime.cpp` before the call.
 
+## Rewritten request targets
+
+`ClientServerRuntime.cpp` answers some routes by building a second target for `LocalHttpRouter.cpp`, which decodes it
+again. Encode every value that goes into one with `core::percent_encode_path_component`, a room ID that this server
+already knows included: another server may have chosen it. `join_room` refuses a suspended user itself, so that no
+target can carry a join past the suspension gate.
+
 ## Adding a new client-server endpoint
 
 1. Add the route match in `ClientServerRuntime.cpp` (find the block matching the path prefix)

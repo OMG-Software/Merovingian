@@ -4,6 +4,7 @@
 #include "merovingian/homeserver/RoomService.hpp"
 
 #include "merovingian/appservice/MasqueradeToken.hpp"
+#include "merovingian/auth/AccountState.hpp"
 #include "merovingian/auth/Identity.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
@@ -6460,6 +6461,20 @@ namespace
                                                  {"reason",  "unauthenticated",    false}
         });
         return make_operation_result(false, {}, "unauthenticated", 401U);
+    }
+    // Spec "Account suspension": a suspended user joins no room. The dispatcher refuses the join endpoints by their
+    // path; here no path can hide a join behind another action.
+    if (account_state_for_user(runtime, *user_id) == auth::AccountState::suspended)
+    {
+        log_diagnostic("room.join.rejected", {
+                                                 {"room_id", std::string{room_id}, false},
+                                                 {"user_id", *user_id,             false},
+                                                 {"status",  "403",                false},
+                                                 {"reason",  "account suspended",  false}
+        });
+        auto refused = make_operation_result(false, {}, "You cannot perform this action while suspended.", 403U);
+        refused.errcode = "M_USER_SUSPENDED";
+        return refused;
     }
     if (auto refused = membership_exchange_refusal(runtime, room_id, *user_id); refused.has_value())
     {

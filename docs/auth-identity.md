@@ -1000,8 +1000,9 @@ The boundary establishes these guarantees:
   (participation, not verification).
 - `PUT /rooms/{roomId}/redact/{eventId}/{txnId}` is implemented and admitted by
   the suspension allowlist. The endpoint checks the target event's sender and
-  rejects a suspended user attempting to redact someone else's event with
-  `403 M_USER_SUSPENDED`. It composes an `m.room.redaction` through the local
+  room, and rejects a suspended user attempting to redact someone else's event,
+  or their own through another room, with `403 M_USER_SUSPENDED`. `join_room`
+  refuses a suspended user as well, whatever path led to it. It composes an `m.room.redaction` through the local
   event path and records the transaction ID for idempotent retries. The
   request-level suspension gate alone cannot enforce target ownership; that
   check belongs in the endpoint.
