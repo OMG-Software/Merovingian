@@ -30,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <utility>
 
 namespace
@@ -95,8 +96,8 @@ struct Reply final
     return "@" + localpart + ":example.org";
 }
 
-// Sets the admin flag and steps `token` up with the second factor (ADR-0887): administrator authority needs both.
-auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart, std::string const& token) -> void
+// Sets the account's admin flag, and enrols its second factor, without stepping any session up.
+auto set_admin_flag_and_enrol(ClientServerRuntime& rt, std::string const& localpart) -> void
 {
     for (auto& account : rt.homeserver.database.persistent_store.users)
     {
@@ -112,6 +113,13 @@ auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart, st
             account.admin = true;
         }
     }
+    std::ignore = merovingian::tests::admin_second_factor_secret(rt.homeserver, user_id(localpart));
+}
+
+// Sets the admin flag and steps `token` up with the second factor (ADR-0887): administrator authority needs both.
+auto make_server_admin(ClientServerRuntime& rt, std::string const& localpart, std::string const& token) -> void
+{
+    set_admin_flag_and_enrol(rt, localpart);
     merovingian::tests::step_up_admin_token(rt, token);
 }
 
@@ -375,6 +383,20 @@ SCENARIO("Only a user with canonical-alias power or a server administrator may c
             }
         }
 
+        WHEN("bob has the administrator flag and an enrolled second factor, but his session has not stepped up")
+        {
+            set_admin_flag_and_enrol(rt, "bob");
+            auto const reply = call(rt, "PUT", visibility_path, bob, R"({"visibility":"public"})");
+
+            THEN("the administrator override is refused: 403 M_FORBIDDEN, and the room stays private")
+            {
+                // Project rule (G3, ADR-0887; CASA 3.3.1): the admin flag alone grants no override.
+                REQUIRE(reply.status == 403U);
+                REQUIRE(errcode_of(reply) == "M_FORBIDDEN");
+                REQUIRE(call(rt, "GET", visibility_path, bob).body.find("\"private\"") != std::string::npos);
+            }
+        }
+
         WHEN("bob is a server administrator")
         {
             make_server_admin(rt, "bob", bob);
@@ -498,6 +520,21 @@ SCENARIO("A room alias may be deleted by its creator, a user with canonical-alia
             }
         }
 
+        WHEN("carol, outside the room, has the administrator flag and an enrolled second factor, but has not stepped "
+             "up, and deletes it")
+        {
+            set_admin_flag_and_enrol(rt, "carol");
+            auto const reply = call(rt, "DELETE", alias_path("#general:example.org"), carol);
+
+            THEN("the administrator override is refused: 403 M_FORBIDDEN, and the alias still resolves")
+            {
+                // Project rule (G3, ADR-0887; CASA 3.3.1): the admin flag alone grants no override.
+                REQUIRE(reply.status == 403U);
+                REQUIRE(errcode_of(reply) == "M_FORBIDDEN");
+                REQUIRE(alias_resolves(rt, bob, "#general:example.org"));
+            }
+        }
+
         WHEN("carol, a server administrator outside the room, deletes it")
         {
             make_server_admin(rt, "carol", carol);
@@ -599,6 +636,20 @@ SCENARIO("Room alias requests are refused on malformed input, unknown rooms and 
             {
                 REQUIRE(reply.status == 404U);
                 REQUIRE(errcode_of(reply) == "M_NOT_FOUND");
+            }
+        }
+        WHEN("carol, outside the room, has the administrator flag and an enrolled second factor, but has not stepped "
+             "up, and maps an alias to it")
+        {
+            set_admin_flag_and_enrol(rt, "carol");
+            auto const reply = put_alias(rt, carol, "#admins:example.org", room_id);
+
+            THEN("the administrator override is refused: 403 M_FORBIDDEN, and no alias is created")
+            {
+                // Project rule (G3, ADR-0887; CASA 3.3.1): the admin flag alone grants no override.
+                REQUIRE(reply.status == 403U);
+                REQUIRE(errcode_of(reply) == "M_FORBIDDEN");
+                REQUIRE_FALSE(alias_resolves(rt, alice, "#admins:example.org"));
             }
         }
         WHEN("carol, a server administrator outside the room, maps an alias to it")

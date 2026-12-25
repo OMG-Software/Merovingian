@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "../support/TempDirectory.hpp"
+#include "../support/UmaskScope.hpp"
 #include "merovingian/observability/LogFileSink.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 
@@ -48,27 +49,6 @@ public:
 
 private:
     std::filesystem::path m_path;
-};
-
-// Restores the process umask on scope exit.
-class UmaskScope final
-{
-public:
-    explicit UmaskScope(mode_t mask) noexcept
-        : m_previous{::umask(mask)}
-    {
-    }
-    ~UmaskScope()
-    {
-        std::ignore = ::umask(m_previous);
-    }
-    UmaskScope(UmaskScope const&) = delete;
-    auto operator=(UmaskScope const&) -> UmaskScope& = delete;
-    UmaskScope(UmaskScope&&) = delete;
-    auto operator=(UmaskScope&&) -> UmaskScope& = delete;
-
-private:
-    mode_t m_previous;
 };
 
 [[nodiscard]] auto read_text(std::filesystem::path const& path) -> std::string
@@ -121,7 +101,7 @@ SCENARIO("The log file is created owner-only and close-on-exec under a permissiv
     {
         auto const scratch = ScratchDirectory{"merovingian-log-sink-create"};
         auto const path = scratch.path() / "debug.log";
-        auto const mask = UmaskScope{0000};
+        auto const mask = merovingian::tests::UmaskScope{0000};
 
         WHEN("the sink opens it and a line is flushed")
         {

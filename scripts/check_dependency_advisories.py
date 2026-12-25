@@ -39,8 +39,13 @@ the reason, the date it was recorded (not later than the day of the run) and a r
 date at most 180 days later. An expired entry never excepts anything.
 
 Refused (exit 2), so that the check cannot pass without having looked: unreadable or
-unmapped inputs, a malformed exception list (a recorded date in the future included), a network or API failure, or OSV no
+unmapped inputs, a wrap whose directory, source URL or source file names a release other
+than the version it is read as, a malformed exception list (a recorded date in the future included), a network or API failure, or OSV no
 longer indexing a source (a version known to be affected returns no advisory).
+
+Not proven: that OSV knows the pinned release's tag. The known-affected query proves the
+repository spelling and tag form, but OSV answers a tag that no record lists (a release
+newer than every advisory's ranges) with nothing, as it answers a clean release.
 
 Usage: check_dependency_advisories.py [--apk-package NAME ...] [--summary FILE]
 
@@ -50,6 +55,7 @@ The exception list is always the repository's own: there is no option to read an
 from __future__ import annotations
 
 import argparse
+import configparser
 import http.client
 import importlib.util
 import json
@@ -109,26 +115,65 @@ class Upstream:
     repositories: every spelling of the upstream URL that OSV records use for it.
     tag_template and separator turn a wrap version (8.23.0) into a release tag
     (curl-8_23_0). known_affected is a release with advisories under every spelling,
-    queried to prove the spelling and tag form still match OSV's records.
+    queried to prove the spelling and tag form still match OSV's records. It does not
+    prove that OSV knows the pinned release's tag: OSV answers a tag that no record
+    lists with nothing, as it answers a clean release.
+
+    source_names maps each [wrap-file] key that names the release (directory,
+    source_url, source_filename) to a regular expression whose group 1 is that name;
+    decode turns it into a version. Every key must be present, match, and decode to
+    the version the wrap is read as, so the tag queried is the release the hashed
+    archive holds (see wrap_source_problems).
     """
 
     repositories: tuple[str, ...]
     tag_template: str
     separator: str
     known_affected: str
+    source_names: tuple[tuple[str, str], ...]
+    decode: Callable[[str], str | None] = lambda name: name
 
     def tag(self, version: str) -> str:
         return self.tag_template.format(version=version.replace(".", self.separator))
 
 
+def sqlite_release(number: str) -> str | None:
+    """SQLite's archive number (XYYZZWW: 3540100) as its version (3.54.1); a non-zero WW is a fourth
+    part (3.7.17.1). None for a number that is not seven digits."""
+    if not re.fullmatch(r"[0-9]{7}", number):
+        return None
+    parts = [int(number[0]), int(number[1:3]), int(number[3:5]), int(number[5:7])]
+    if parts[3] == 0:
+        parts.pop()
+    return ".".join(str(part) for part in parts)
+
+
 # Keyed by generate_sbom.py's component name. A shipped wrap with no entry here
 # stops the check, so a new vendored dependency cannot go unchecked.
+_DOTTED = r"([0-9]+(?:\.[0-9]+)+)"
 UPSTREAMS: dict[str, Upstream] = {
     "libcurl": Upstream(
-        ("https://github.com/curl/curl.git", "https://github.com/curl/curl"), "curl-{version}", "_", "8.3.0"
+        ("https://github.com/curl/curl.git", "https://github.com/curl/curl"), "curl-{version}", "_", "8.3.0",
+        (("directory", rf"curl-{_DOTTED}"),
+         # The release tag, then the archive name, in the download URL.
+         ("source_url", r"https://github\.com/curl/curl/releases/download/curl-([0-9]+(?:_[0-9]+)+)/curl-[^/]+"),
+         ("source_url", rf"https://github\.com/curl/curl/releases/download/[^/]+/curl-{_DOTTED}\.tar\.xz"),
+         ("source_filename", rf"curl-{_DOTTED}\.tar\.xz")),
+        lambda name: name.replace("_", "."),
     ),
-    "sqlite": Upstream(("https://github.com/sqlite/sqlite",), "version-{version}", ".", "3.44.0"),
-    "yyjson": Upstream(("https://github.com/ibireme/yyjson",), "{version}", ".", "0.8.0"),
+    "sqlite": Upstream(
+        ("https://github.com/sqlite/sqlite",), "version-{version}", ".", "3.44.0",
+        (("directory", r"sqlite-amalgamation-([0-9]+)"),
+         ("source_url", r"https://www\.sqlite\.org/[0-9]{4}/sqlite-amalgamation-([0-9]+)\.zip"),
+         ("source_filename", r"sqlite-amalgamation-([0-9]+)\.zip")),
+        sqlite_release,
+    ),
+    "yyjson": Upstream(
+        ("https://github.com/ibireme/yyjson",), "{version}", ".", "0.8.0",
+        (("directory", rf"yyjson-{_DOTTED}"),
+         ("source_url", rf"https://github\.com/ibireme/yyjson/archive/refs/tags/{_DOTTED}\.tar\.gz"),
+         ("source_filename", rf"yyjson-{_DOTTED}\.tar\.gz")),
+    ),
 }
 
 
@@ -435,6 +480,27 @@ def load_generate_sbom():
     return module
 
 
+def wrap_source_problems(path: Path, upstream: Upstream, version: str) -> list[str]:
+    """Each way the wrap's source names a release other than `version`: generate_sbom.read_wrap
+    takes a wrapdb version (sqlite3's 3.54.1-1) before the directory, so the version could
+    otherwise disagree with the archive the wrap's hash pins, and the check would query the
+    wrong tag. A key that is missing, or that does not have the form the component's
+    source_names expects, is a problem too: the check refuses rather than guess."""
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(path, encoding="utf-8")
+    wrap = parser["wrap-file"] if parser.has_section("wrap-file") else {}
+    problems: list[str] = []
+    for key, pattern in upstream.source_names:
+        value = wrap.get(key, "")
+        match = re.fullmatch(pattern, value)
+        named = upstream.decode(match.group(1)) if match else None
+        if named is None:
+            problems.append(f"its {key} ({value or 'missing'}) does not name a release in the form expected")
+        elif named != version:
+            problems.append(f"its {key} ({value}) names {named}")
+    return problems
+
+
 def wrap_targets(subprojects: Path | None = None) -> tuple[list[Target], list[Target]]:
     """The queries for every shipped wrap, and the known-affected queries that prove them."""
     sbom = load_generate_sbom()
@@ -453,6 +519,10 @@ def wrap_targets(subprojects: Path | None = None) -> tuple[list[Target], list[Ta
             version, _, _ = sbom.read_wrap(wrap, directory)
         except sbom.Refused as error:
             raise Refused(str(error)) from error
+        problems = wrap_source_problems(directory / wrap, upstream, version)
+        if problems:
+            raise Refused(f"subprojects/{wrap} is read as {version}, but " + "; ".join(problems) +
+                          ": the check would query a release the wrap does not build")
         for repository in upstream.repositories:
             targets.append(Target(component, version, "GIT", repository, upstream.tag(version), fixed_only=False))
             canaries.append(

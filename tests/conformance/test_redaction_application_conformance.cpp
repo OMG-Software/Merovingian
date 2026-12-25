@@ -977,11 +977,26 @@ SCENARIO("A server administrator may redact an event sent by a user on their ser
                 account.admin = true;
             }
         }
-        // Administrator authority also needs the second factor (ADR-0887).
-        merovingian::tests::step_up_admin_token(rt, bob);
+        // Administrator authority also needs the second factor (ADR-0887): enrolled here, and stepped up only
+        // in the WHEN that acts as an administrator.
+        std::ignore = merovingian::tests::admin_second_factor_secret(rt.homeserver, user_id("bob"));
 
-        WHEN("the administrator redacts alice's message")
+        WHEN("bob, whose session has not stepped up with the second factor, redacts alice's message")
         {
+            auto const reply = redact(rt, bob, room_id, alice_message, "admin-0");
+
+            THEN("the administrator override is refused, as for any user below the redact level")
+            {
+                // Project rule (G3, ADR-0887; CASA 3.3.1): the admin flag alone grants no override.
+                REQUIRE(reply.status == 403U);
+                REQUIRE(*string_member(parse_object(reply.body), "errcode") == "M_FORBIDDEN");
+                require_unredacted(parse_object(fetch_event(rt, alice, room_id, alice_message).body), "alice words");
+            }
+        }
+
+        WHEN("the administrator steps up and redacts alice's message")
+        {
+            merovingian::tests::step_up_admin_token(rt, bob);
             auto const reply = redact(rt, bob, room_id, alice_message, "admin-1");
 
             THEN("it applies although bob's power level is below the redact level")

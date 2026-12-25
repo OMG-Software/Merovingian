@@ -14,6 +14,7 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
@@ -56,7 +57,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <iterator>
 #include <map>
@@ -475,11 +475,7 @@ private:
     else
     {
         auto const uri_file = directory / "database-uri";
-        {
-            auto output = std::ofstream{uri_file};
-            output << postgresql_uri << '\n';
-        }
-        std::filesystem::permissions(uri_file, std::filesystem::perms::owner_read);
+        tests::write_owner_read_only_file(uri_file, postgresql_uri + "\n");
         database.backend = config::DatabaseBackend::postgresql;
         database.uri_file = uri_file.string();
     }

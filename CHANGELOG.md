@@ -514,6 +514,31 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A test of the push delivery line no longer changes the pushers without the runtime lock, a data race that
   ThreadSanitizer reported.
 
+* The binary start-up hardening scenario fails unless the server logs its hardening plan as applied in full, and
+  skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0951).
+* `integration-tests-serial` passes `--allow-running-no-tests`, so its one scenario's recorded skip does not fail
+  the suite: Catch2 exits 4 when every test it selects skips (ADR-0951).
+* The admin second-factor enrolment test opens the stored secret and proves it holds the secret in no encoding and
+  that another master key cannot open it; its scrape-token and SQLite files are removed after each scenario.
+* The admin TOTP secret and registration-token restart scenarios also run on PostgreSQL, so a non-empty
+  `admin_totp_secrets` and `registration_tokens` table is read back by the PostgreSQL store.
+* Conformance tests prove that an administrator who has not stepped up gets no override for directory visibility,
+  room aliases or redaction (CASA 3.3.1, ADR-0887).
+* `check_dependency_advisories.py` refuses a wrap whose version and source name different releases, so it never
+  queries OSV for a release the wrap does not build (CASA 6.1.1).
+* The test master key files are removed when the test process that wrote them exits; every run left one or more
+  0400 key files in the temporary directory.
+* The file a test writes a database URI or its generated master key to is created with mode 0600 before its
+  contents, so no other user can read the password or the key before the mode becomes 0400.
+* Project headers are included in quotes everywhere, and a test now runs `rewrite_merovingian_includes.py --check`
+  over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
+* The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
+  a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
+* The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
+  disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
+* The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
+  when the SARIF filter can be skipped, or can fail, before the upload.
+
 ## Release notes
 
 Version 1.1.3 is in progress: a LiveKit token service built into the server for MatrixRTC calls, with delegated leaves,

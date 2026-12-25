@@ -12,6 +12,7 @@
 // are opened, migrated and served at the end of the file: opening one applies
 // the v1 to v2 step, and what the manifest lists is still served afterwards.
 #include "../support/JsonTestSupport.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
@@ -475,15 +476,7 @@ struct FixtureExpectations final
     REQUIRE(sodium_hex2bin(key.data(), key.size(), hex.c_str(), hex.size(), nullptr, &length, nullptr) == 0);
     REQUIRE(length == key.size());
     auto const path = merovingian::tests::unique_temporary_path("merovingian-upgrade-fixture-master", ".key");
-    {
-        auto output = std::ofstream{path, std::ios::binary};
-        REQUIRE(output.is_open());
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        output.write(reinterpret_cast<char const*>(key.data()), static_cast<std::streamsize>(key.size()));
-        output.close();
-        REQUIRE_FALSE(output.fail());
-    }
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read);
+    merovingian::tests::write_owner_read_only_file(path, std::string{key.begin(), key.end()});
     return path;
 }
 
@@ -532,14 +525,7 @@ struct FixtureExpectations final
 [[nodiscard]] auto write_uri_file(std::string const& conninfo) -> std::filesystem::path
 {
     auto const path = merovingian::tests::unique_temporary_path("merovingian-upgrade-uri", "");
-    {
-        auto output = std::ofstream{path};
-        REQUIRE(output.is_open());
-        output << conninfo << '\n';
-        output.close();
-        REQUIRE_FALSE(output.fail());
-    }
-    std::filesystem::permissions(path, std::filesystem::perms::owner_read);
+    merovingian::tests::write_owner_read_only_file(path, conninfo + "\n");
     return path;
 }
 
