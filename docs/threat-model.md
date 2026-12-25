@@ -364,6 +364,11 @@ threat it closes; the controls above are the standing defences these reinforce.
   a room of another server, named after a room of the victim, sent the victim's messages and state there. Every value
   in such a target is percent-encoded, and the join refuses a suspended user itself.
 
+- **A suspension took the lock off the ways to sign in (security audit run-1).** With both flags set, `/login`, OAuth
+  sign-in, the token grant and the account page read the account as suspended, and a suspended account may sign in. The
+  owner of a locked account could so make new sessions and change the password. One function now gives the state, the
+  lock first, and the account page changes a password only for an active account.
+
 - **Password change left other devices' tokens valid (#272):** `POST /account/password`
   ignored `logout_devices` (spec default `true`), so a token stolen from another
   device stayed valid after the victim changed their password. Fixed by reading

@@ -1061,3 +1061,112 @@ SCENARIO("A cross-signing reset approval given for the device that asked is spen
         }
     }
 }
+
+// Spec: client-server-api.md, "Account locking" and "Account suspension". An administrator can set both flags, and the
+// lock is the stronger one: a locked account signs in nowhere, a suspended one may.
+SCENARIO("An account that is locked and suspended is refused as a locked one everywhere",
+         "[integration][oauth][oauth-account][moderation][security]")
+{
+    GIVEN("alice on the account page, with an OAuth session, a password session and another device")
+    {
+        auto fixture = make_fixture();
+        auto& rt = fixture.started.runtime;
+        auto const oauth = oauth_sign_in(rt, fixture.client_id, "alice", alice_password);
+        REQUIRE(oauth.ok);
+        auto const legacy_token = password_login(rt, "alice", alice_password, "LEGACYDEV");
+        REQUIRE_FALSE(legacy_token.empty());
+        auto const alice = account_sign_in(rt, "alice", alice_password);
+        REQUIRE_FALSE(alice.form_token.empty());
+        auto const set_state = [&rt](bool suspended, bool locked) {
+            return hs::set_local_user_moderation(rt.homeserver, bob_id, alice_id, suspended, locked, "test.moderation",
+                                                 "test")
+                .ok;
+        };
+        // One flag after the other, as the two admin endpoints set them.
+        REQUIRE(set_state(false, true));
+        REQUIRE(set_state(true, true));
+
+        WHEN("every way to sign in is tried")
+        {
+            auto const login = send(rt, "POST", "/_matrix/client/v3/login", {},
+                                    R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"alice"},)" +
+                                        std::string{R"("password":")"} + std::string{alice_password} + R"("})");
+            auto const by_id = hs::login_local_user_by_id(rt.homeserver, alice_id, "BYID");
+            auto const gate = hs::account_sign_in_gate(rt.homeserver, alice_id, {});
+            auto const page = account_sign_in(rt, "alice", alice_password);
+            auto const app = oauth_sign_in(rt, fixture.client_id, "alice", alice_password);
+
+            THEN("each is refused, and no device was made")
+            {
+                CHECK(login.status == 403U);
+                CHECK_FALSE(by_id.ok);
+                CHECK(gate != hs::PasswordLoginVerification::Outcome::verified);
+                CHECK(page.browser.cookie.empty());
+                CHECK_FALSE(app.ok);
+                CHECK_FALSE(holds_device(rt, alice_id, "BYID"));
+            }
+        }
+
+        WHEN("the open account page is used")
+        {
+            auto const password = post_account(rt,
+                                               session_form(alice, "change_password",
+                                                            {
+                                                                {"current_password",     std::string{alice_password}},
+                                                                {"new_password",         "NewAlicePass77!z"         },
+                                                                {"new_password_confirm", "NewAlicePass77!z"         },
+            }),
+                                               alice.browser);
+            auto const reset = post_account(rt, session_form(alice, "approve_cross_signing_reset"), alice.browser);
+            auto const closed = post_account(rt,
+                                             session_form(alice, "deactivate",
+                                                          {
+                                                              {"password", std::string{alice_password}}
+            }),
+                                             alice.browser);
+            auto const overview = get_account(rt, {}, alice.browser);
+
+            THEN("its session is over and nothing was changed")
+            {
+                CHECK(password.status != 200U);
+                CHECK(reset.status != 200U);
+                CHECK(closed.status != 200U);
+                CHECK(contains(overview.body, "Sign in to manage your account"));
+                CHECK_FALSE(approval_held(rt, alice_id));
+                CHECK(audit_count(rt, "auth.password_changed") == 0U);
+                CHECK(audit_count(rt, "auth.account_deactivated") == 0U);
+                CHECK(holds_device(rt, alice_id, "LEGACYDEV"));
+            }
+        }
+    }
+
+    GIVEN("alice on the account page, and then suspended only")
+    {
+        auto fixture = make_fixture();
+        auto& rt = fixture.started.runtime;
+        auto const alice = account_sign_in(rt, "alice", alice_password);
+        REQUIRE_FALSE(alice.form_token.empty());
+        REQUIRE(
+            hs::set_local_user_moderation(rt.homeserver, bob_id, alice_id, true, false, "test.moderation", "test").ok);
+
+        WHEN("she signs in, and changes her password on the page")
+        {
+            auto const token = password_login(rt, "alice", alice_password, "SUSPENDED");
+            auto const password = post_account(rt,
+                                               session_form(alice, "change_password",
+                                                            {
+                                                                {"current_password",     std::string{alice_password}},
+                                                                {"new_password",         "NewAlicePass77!z"         },
+                                                                {"new_password_confirm", "NewAlicePass77!z"         },
+            }),
+                                               alice.browser);
+
+            THEN("the sign-in is allowed, as the specification says, and the password change is not")
+            {
+                CHECK_FALSE(token.empty());
+                CHECK(password.status == 403U);
+                CHECK(audit_count(rt, "auth.password_changed") == 0U);
+            }
+        }
+    }
+}

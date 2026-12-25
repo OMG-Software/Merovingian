@@ -362,6 +362,13 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## Authentication and authorization
 
+- **What an account may do is read with `account_state_for_user`, never from its `locked` and `suspended` flags.** Both
+  may be set at once, and the lock is the stronger one. `account_state_of` in `AuthService.cpp` is the one place that
+  orders them; `account_state_refusal`, the request gate and delayed events use it.
+  Why: the sign-in gate had an order of its own with the suspension last, so a suspension took the lock off every way to
+  sign in, and a locked user could change the password on the account page (CWE-863; security audit run-1).
+  Source: `src/auth/AGENTS.md`.
+
 - **A value goes into an internal or outbound request target only through `core::percent_encode_path_component`.** The
   local router decodes the target again and finds the action by its last segment. This holds for a room ID that was
   checked before: in room versions 1 to 11 another server chose it, and it may hold `/`, `?` and `%`.

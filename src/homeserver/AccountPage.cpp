@@ -640,11 +640,18 @@ namespace
     {
         auto& runtime = context.rt.homeserver;
         auto const& user_id = signed_in.session.user_id;
-        // The client API refuses POST /account/password to a suspended account (its allowlist does not hold it).
-        if (account_state_for_user(runtime, user_id) == auth::AccountState::suspended)
-        {
+        // The client API refuses POST /account/password to a suspended account (its allowlist does not hold it). A
+        // locked one has no session here (find_signed_in); it is refused all the same, should that ever change.
+        auto const may_change = [&] {
+            return account_state_for_user(runtime, user_id) == auth::AccountState::active;
+        };
+        auto const not_changed = [&] {
             return result_page(context, signed_in, status_forbidden, oauth::HtmlText{"Password not changed"},
                                oauth::HtmlText{"This account is suspended, so its password cannot be changed."});
+        };
+        if (!may_change())
+        {
+            return not_changed();
         }
         auto const current = fields.find(oauth::account_current_password_field.view());
         auto const replacement = fields.find(oauth::account_new_password_field.view());
@@ -670,6 +677,11 @@ namespace
             auto failure = password_failure(check);
             return with_retry_after(password_page(context, signed_in, failure.status, std::move(failure.message)),
                                     failure.retry_after_seconds);
+        }
+        // An administrator may have suspended the account during the check.
+        if (!may_change())
+        {
+            return not_changed();
         }
         // The core of the password reset: no device is kept, so every session of the account ends, these pages
         // included (ADR-0798). Releases runtime.mutex around the hash.

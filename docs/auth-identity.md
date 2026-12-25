@@ -130,7 +130,8 @@ production-gated.
   locked account gets `401 M_USER_LOCKED` with `soft_logout: true` on all
   endpoints except `/logout` and `/logout/all`; a suspended account gets
   `403 M_USER_SUSPENDED` on actions outside the spec allowlist. Locked takes
-  precedence over suspended.
+  precedence over suspended, here, at every sign-in, on the account page and for
+  delayed events: all read the state from one function (`account_state_of`).
 - Login failures for unknown users, wrong passwords, and locked accounts
   collapse to the same external `invalid login` result while still recording
   the internal rejection reason in audit logs.
@@ -1300,7 +1301,8 @@ the spec's "Account management" names: `account_management_uri` and all six `org
 - **Password change (ADR-0798).** The current password is checked with `verify_password_login`, the new one twice.
   `change_password_on_account_page` shares the email reset's core, `replace_password_without_device`: every access,
   refresh and OpenID token and every pusher of the account goes, devices stay; the page also erases the user's login
-  tokens. Audited `auth.password_changed`. A suspended account cannot change its password here, as in the client API.
+  tokens. Audited `auth.password_changed`. Only an active account can change its password here: a suspended one is refused, as
+  in the client API, also when the suspension comes while the current password is checked.
 - **Deactivation.** The password again, then `deactivate_user_account` and `finish_account_deactivation`, the core of
   `POST /account/deactivate`.
 - **Ending page access.** `end_account_page_access` ends every account-page session of the user and withdraws any
