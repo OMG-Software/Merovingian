@@ -1688,6 +1688,11 @@ media-fetch-pool task.
 
 ## Media
 
+- **A moderation decision is never stored only with data that expires.** An administrator's decision on a remote file is a
+  `remote_media` policy rule, and every path that serves or stores remote media asks for it.
+  Why: a removed file was fetched and served again when its cached copy expired (CWE-672; security audit run-1). ADR-0974.
+  Source: `src/media/AGENTS.md`.
+
 - **MIME type is allow-listed** (`allowed_mime_types`) and **unknown types are quarantined
   by default** (`quarantine_unknown_mime = true`), not served directly.
   Why: default-allow on MIME type would let an attacker upload and later have served

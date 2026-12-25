@@ -2103,7 +2103,13 @@ media cannot make a local upload fail. Size the disk for both budgets together.
 Repeated requests for the same remote media
 within `remote_media_cache_ttl_seconds` are served from the stored copy without
 contacting the origin, including after a restart; remote media held in quarantine
-is answered `451` from the cache rather than fetched again. Media bytes live only in
+is answered `451` from the cache rather than fetched again. When you quarantine or
+remove a remote file yourself, it stays blocked until you end the decision, also after
+its stored copy is gone. Release it by its media ID while the copy is held. For a
+removed file, or when the copy is gone, find its rule in
+`GET /_matrix/client/v3/admin/safety/policy_rules` (scope `remote_media`) and delete it
+with `DELETE /_matrix/client/v3/admin/safety/policy_rules/remote_media/{server}%2F{mediaId}`.
+Media bytes live only in
 the database and are read for each request, so memory use does not grow with stored
 media.
 

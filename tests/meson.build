@@ -1020,6 +1020,7 @@ shell = find_program('sh')
       'integration/test_media_on_demand_flow.cpp',
       'integration/test_media_streaming_flow.cpp',
       'integration/test_remote_media_cache_flow.cpp',
+      'integration/test_remote_media_moderation_flow.cpp',
       'integration/test_media_upload_flow.cpp',
       'integration/test_media_clamd_flow.cpp',
       'integration/test_url_preview_flow.cpp',

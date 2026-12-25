@@ -22,6 +22,7 @@
 #include "merovingian/homeserver/MediaRedirectResolutionResult.hpp"
 #include "merovingian/homeserver/MediaUploadNotifier.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
+#include "merovingian/homeserver/RemoteMediaDecision.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchCoalescer.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchMode.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchScope.hpp"
@@ -83,26 +84,10 @@ namespace
         observability::log_diagnostic("media_service", event, fields, severity);
     }
 
-    // MED-5: media requests identify a server by name. The same server can be
-    // written with different case or with the default federation port, and must
-    // be recognised as local so it is not bounced through remote fetching
-    // (ADR-0115). Only the default port is dropped: example.org:8449 is a
-    // different server name from example.org, and treating it as local would
-    // serve this server's media under another server's mxc:// URI.
-    [[nodiscard]] auto canonical_media_server_name(std::string_view server_name) -> std::string
-    {
-        auto canonical = std::string{server_name};
-        std::ranges::transform(canonical, canonical.begin(), [](unsigned char c) {
-            return static_cast<char>(std::tolower(c));
-        });
-        constexpr auto default_port_suffix = std::string_view{":8448"};
-        if (canonical.size() > default_port_suffix.size() && canonical.ends_with(default_port_suffix))
-        {
-            canonical.resize(canonical.size() - default_port_suffix.size());
-        }
-        return canonical;
-    }
-
+    // MED-5: the same server can be written with different case or with the default federation port, and must be
+    // recognised as local so it is not bounced through remote fetching (ADR-0115). Only the default port is dropped:
+    // example.org:8449 is a different server name from example.org, and treating it as local would serve this server's
+    // media under another server's mxc:// URI.
     [[nodiscard]] auto is_local_media_server(HomeserverRuntime const& runtime, std::string_view server_name) -> bool
     {
         return canonical_media_server_name(server_name) ==
@@ -534,6 +519,27 @@ namespace
         return make_operation_result(false, {}, "remote media fetch deadline exceeded", 502U);
     }
 
+    // ADR-0974: the refusal for a remote file that an administrator quarantined or removed. The decision is asked
+    // before the cache and before any fetch, and again wherever the runtime mutex was released: a copy says nothing
+    // about it.
+    [[nodiscard]] auto remote_media_decision_refusal(HomeserverRuntime const& runtime, std::string_view origin_server,
+                                                     std::string_view media_id) -> std::optional<OperationResult>
+    {
+        auto const* decision = find_remote_media_decision(runtime.database.persistent_store, origin_server, media_id);
+        if (decision == nullptr)
+        {
+            return std::nullopt;
+        }
+        log_diagnostic("remote_media.blocked", {
+                                                   {"origin_server", std::string{origin_server}, false},
+                                                   {"media_id",      std::string{media_id},      false},
+                                                   {"action",        decision->action,           false}
+        });
+        return decision->action == remote_media_quarantine_action
+                   ? make_operation_result(false, {}, "media is quarantined", 451U)
+                   : make_operation_result(false, {}, "media not found", 404U);
+    }
+
     // Shared tail for both the authenticated and the deprecated fetch paths:
     // stores the fetched bytes through the media policy pipeline and records
     // the outcome in diagnostics/audit.
@@ -721,6 +727,11 @@ namespace
                 .value_or(false);
         remote_req.decoder_marked_safe = true;
 
+        // The fetch and the scan released the runtime mutex; an administrator may have decided meanwhile.
+        if (auto refusal = remote_media_decision_refusal(runtime, origin_server, media_id); refusal.has_value())
+        {
+            return std::move(*refusal);
+        }
         auto const now = media::remote_media_cache_now_ms();
         auto const fetch_result = media::fetch_remote_media(runtime.media_repository, remote_req, now);
         // ADR-0119: an admitted remote file, quarantined or not, is made durable
@@ -979,16 +990,21 @@ namespace
     }
 
     // The answer for a remote file the remote media cache already holds within
-    // its TTL, or nullopt when it must be fetched. A cached copy answers for the
-    // remote file whatever its state (ADR-0119), so quarantined or removed media
-    // is not fetched again. Runs with the runtime mutex held; it is released only
-    // for the byte read.
+    // its TTL, or nullopt when it must be fetched. An administrator's decision
+    // comes first (ADR-0974). A copy that the media policy holds is not fetched
+    // again within its lifetime (ADR-0119). A removed copy without a decision is
+    // one whose removal an administrator ended, so the file is fetched again.
+    // Runs with the runtime mutex held; it is released only for the byte read.
     [[nodiscard]] auto serve_cached_remote_media(HomeserverRuntime& runtime, std::string_view origin_server,
                                                  std::string_view media_id) -> std::optional<OperationResult>
     {
+        if (auto refusal = remote_media_decision_refusal(runtime, origin_server, media_id); refusal.has_value())
+        {
+            return refusal;
+        }
         auto const* cached = media::find_cached_remote_media(runtime.media_repository, origin_server, media_id,
                                                              media::remote_media_cache_now_ms());
-        if (cached == nullptr)
+        if (cached == nullptr || cached->state == media::LocalMediaState::removed)
         {
             return std::nullopt;
         }
@@ -996,16 +1012,16 @@ namespace
         {
             return make_operation_result(false, {}, "media is quarantined", 451U);
         }
-        if (cached->state == media::LocalMediaState::removed)
-        {
-            return make_operation_result(false, {}, "media not found", 404U);
-        }
         // Copied: the record may move while the mutex is released for the read.
         auto const local_media_id = cached->media_id;
         auto const storage_id = cached->storage_id;
         auto const content_type = cached->content_type;
         auto const upload_name = cached->upload_name;
         auto served = serve_servable_media(runtime, local_media_id, storage_id, false, content_type);
+        if (auto refusal = remote_media_decision_refusal(runtime, origin_server, media_id); refusal.has_value())
+        {
+            return refusal;
+        }
         if (!served.has_value())
         {
             return std::nullopt;
@@ -2126,8 +2142,14 @@ namespace
         {
             remote_source = LocalThumbnailSource{cached->media_id, cached->storage_id, false};
         }
-        return generate_thumbnail_for_media(runtime, media_id, content_type, bytes, width, height, method,
-                                            std::move(remote_source), thumbnail_requester(remote));
+        auto thumbnail = generate_thumbnail_for_media(runtime, media_id, content_type, bytes, width, height, method,
+                                                      std::move(remote_source), thumbnail_requester(remote));
+        // The decode released the runtime mutex.
+        if (auto refusal = remote_media_decision_refusal(runtime, server_name, media_id); refusal.has_value())
+        {
+            return std::move(*refusal);
+        }
+        return thumbnail;
     }
 
     if (!legacy_endpoint)
@@ -2186,7 +2208,9 @@ namespace
     auto const audit = database::PersistentAuditEvent{"moderation", "media.quarantined", admin_user_id,
                                                       std::string{media_id}, std::string{reason}};
     if (!database::commit_local_media_moderation(runtime.database.persistent_store, media_id, true, false,
-                                                 {admin_user_id, "media.quarantine", std::string{media_id}}, audit))
+                                                 {admin_user_id, "media.quarantine", std::string{media_id}}, audit,
+                                                 remote_media_rule_for_copy(runtime.database.persistent_store, media_id,
+                                                                            remote_media_quarantine_action, reason)))
     {
         return make_operation_result(false, {}, "media moderation persistence failed", 500U);
     }
@@ -2221,8 +2245,10 @@ namespace
 
     auto const audit = database::PersistentAuditEvent{"moderation", "media.released", admin_user_id,
                                                       std::string{media_id}, "released"};
-    if (!database::commit_local_media_moderation(runtime.database.persistent_store, media_id, false, false,
-                                                 {admin_user_id, "media.release", std::string{media_id}}, audit))
+    if (!database::commit_local_media_moderation(
+            runtime.database.persistent_store, media_id, false, false,
+            {admin_user_id, "media.release", std::string{media_id}}, audit,
+            remote_media_rule_for_copy(runtime.database.persistent_store, media_id, "allow", "released")))
     {
         return make_operation_result(false, {}, "media moderation persistence failed", 500U);
     }
@@ -2258,7 +2284,9 @@ namespace
     auto const audit = database::PersistentAuditEvent{"moderation", "media.removed", admin_user_id,
                                                       std::string{media_id}, std::string{reason}};
     if (!database::commit_local_media_moderation(runtime.database.persistent_store, media_id, false, true,
-                                                 {admin_user_id, "media.remove", std::string{media_id}}, audit))
+                                                 {admin_user_id, "media.remove", std::string{media_id}}, audit,
+                                                 remote_media_rule_for_copy(runtime.database.persistent_store, media_id,
+                                                                            remote_media_removal_action, reason)))
     {
         return make_operation_result(false, {}, "media moderation persistence failed", 500U);
     }

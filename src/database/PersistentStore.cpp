@@ -7126,9 +7126,47 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
     return true;
 }
 
+namespace
+{
+
+    [[nodiscard]] auto policy_rule_upsert_statement(PersistentPolicyRule const& rule) -> PreparedStatement
+    {
+        return record_statement("upsert_policy_rule",
+                                "INSERT INTO policy_rules VALUES ($1, $2, $3, $4, $5) ON CONFLICT (rule_id) DO UPDATE "
+                                "SET scope = $2, entity = $3, action = $4, reason = $5",
+                                {
+                                    {rule.rule_id, false},
+                                    {rule.scope,   false},
+                                    {rule.entity,  false},
+                                    {rule.action,  false},
+                                    {rule.reason,  false}
+        });
+    }
+
+    [[nodiscard]] auto policy_rule_delete_statement(std::string_view rule_id) -> PreparedStatement
+    {
+        return record_statement("delete_policy_rule", "DELETE FROM policy_rules WHERE rule_id = $1",
+                                {public_value(rule_id)});
+    }
+
+    auto mirror_policy_rule(PersistentStore& store, PersistentPolicyRule rule) -> void
+    {
+        auto existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
+            return current.rule_id == rule.rule_id;
+        });
+        if (existing != store.policy_rules.end())
+        {
+            *existing = std::move(rule);
+            return;
+        }
+        store.policy_rules.push_back(std::move(rule));
+    }
+
+} // namespace
+
 [[nodiscard]] auto commit_local_media_moderation(PersistentStore& store, std::string_view media_id, bool quarantined,
-                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit)
-    -> bool
+                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit,
+                                                 std::optional<PersistentPolicyRule> remote_rule) -> bool
 {
     ensure_media_indexes(store);
     auto const media_position =
@@ -7192,6 +7230,12 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
         "($1, $2, $3, $4, $5, $6)",
         {public_value(audit.category), public_value(audit.event_type), public_value(audit.actor),
          public_value(audit.target), public_value(audit.reason), public_value(std::to_string(current_epoch_ms()))}));
+    auto const blocks = quarantined || removed;
+    if (remote_rule.has_value())
+    {
+        statements.push_back(blocks ? policy_rule_upsert_statement(*remote_rule)
+                                    : policy_rule_delete_statement(remote_rule->rule_id));
+    }
     if (!commit_persistent_transaction(store, statements))
     {
         return false;
@@ -7208,6 +7252,19 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
         else
         {
             --blob->ref_count;
+        }
+    }
+    if (remote_rule.has_value())
+    {
+        if (blocks)
+        {
+            mirror_policy_rule(store, std::move(*remote_rule));
+        }
+        else
+        {
+            std::erase_if(store.policy_rules, [&remote_rule](PersistentPolicyRule const& rule) {
+                return rule.rule_id == remote_rule->rule_id;
+            });
         }
     }
     store.admin_actions.push_back(std::move(action));
@@ -7591,20 +7648,6 @@ auto forget_credentials(PersistentStore& store, UnusableCredentials const& delet
 namespace
 {
 
-    [[nodiscard]] auto policy_rule_upsert_statement(PersistentPolicyRule const& rule) -> PreparedStatement
-    {
-        return record_statement("upsert_policy_rule",
-                                "INSERT INTO policy_rules VALUES ($1, $2, $3, $4, $5) ON CONFLICT (rule_id) DO UPDATE "
-                                "SET scope = $2, entity = $3, action = $4, reason = $5",
-                                {
-                                    {rule.rule_id, false},
-                                    {rule.scope,   false},
-                                    {rule.entity,  false},
-                                    {rule.action,  false},
-                                    {rule.reason,  false}
-        });
-    }
-
     [[nodiscard]] auto admin_action_insert_statement(PersistentAdminAction const& action) -> PreparedStatement
     {
         return record_statement("append_admin_action", "INSERT INTO admin_actions VALUES ($1, $2, $3)",
@@ -7613,19 +7656,6 @@ namespace
                                     {action.action,        false},
                                     {action.target,        false}
         });
-    }
-
-    auto mirror_policy_rule(PersistentStore& store, PersistentPolicyRule rule) -> void
-    {
-        auto existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
-            return current.rule_id == rule.rule_id;
-        });
-        if (existing != store.policy_rules.end())
-        {
-            *existing = std::move(rule);
-            return;
-        }
-        store.policy_rules.push_back(std::move(rule));
     }
 
 } // namespace
@@ -7667,9 +7697,9 @@ namespace
         return false;
     }
     audit = stamped_audit_event(std::move(audit));
-    auto const statements = std::vector<PreparedStatement>{
-        record_statement("delete_policy_rule", "DELETE FROM policy_rules WHERE rule_id = $1", {public_value(rule_id)}),
-        admin_action_insert_statement(action), audit_insert_statement("policy_rule_audit", audit)};
+    auto const statements =
+        std::vector<PreparedStatement>{policy_rule_delete_statement(rule_id), admin_action_insert_statement(action),
+                                       audit_insert_statement("policy_rule_audit", audit)};
     if (!commit_persistent_transaction(store, statements))
     {
         return false;

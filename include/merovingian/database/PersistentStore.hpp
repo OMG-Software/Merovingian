@@ -1470,8 +1470,11 @@ inline constexpr std::size_t max_pending_media_deleted_per_commit{256U};
                                             bool removed) -> bool;
 // Commit moderation metadata, optional blob removal and both audit records
 // together. Repository projections must be changed only after this succeeds.
+// `remote_rule` names the decision on the remote file that the media is a copy
+// of (ADR-0974): a quarantine or removal writes it, a release deletes it.
 [[nodiscard]] auto commit_local_media_moderation(PersistentStore& store, std::string_view media_id, bool quarantined,
-                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit)
+                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit,
+                                                 std::optional<PersistentPolicyRule> remote_rule = std::nullopt)
     -> bool;
 [[nodiscard]] auto store_remote_media(PersistentStore& store, PersistentRemoteMedia media) -> bool;
 // ADR-0119: admits fetched remote media in one transaction. Deletes the media

@@ -32,6 +32,7 @@
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/RedactionService.hpp"
 #include "merovingian/homeserver/RegistrationTokens.hpp"
+#include "merovingian/homeserver/RemoteMediaDecision.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
@@ -1257,6 +1258,14 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     if (runtime.media_repository.config.clamd.enabled())
     {
         runtime.clamd_scanner = std::make_unique<media::ClamdScanner>(runtime.media_repository.config.clamd);
+    }
+    // ADR-0974: main only; a federation worker serves no remote media and writes no moderation.
+    if (!opts.signing_disabled && !keep_earlier_remote_media_decisions(runtime.database.persistent_store))
+    {
+        log_diagnostic("start.rejected", {
+                                             {"reason", "decisions on remote media could not be stored", false}
+        });
+        return {false, "decisions on remote media could not be stored", {}};
     }
     hydrate_media_repository(runtime.media_repository, runtime.database.persistent_store,
                              runtime.config.server().server_name);

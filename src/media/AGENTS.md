@@ -76,6 +76,10 @@ set from the upload request (only the remote fetch sets it) and rebuilt on hydra
 alone: a local account could imitate `@remote-media:` (ADR-0178), and the localpart `remote-media`
 is reserved (`auth::localpart_is_reserved`).
 
+The state of a copy never stands for an administrator's decision on the remote file: the copy expires and is evicted.
+The decision is a `remote_media` policy rule (`homeserver::find_remote_media_decision`, ADR-0974). Only the media
+policy's own verdict (`quarantined` without a rule) ends with the copy.
+
 ## Record share and cache sizes (ADR-0340, ADR-0341)
 
 - `capacity_rejection_reason` charges each owner's live local records against `max_records_per_user` from

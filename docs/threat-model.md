@@ -1953,6 +1953,10 @@ threats they represent, and the mitigations now in place:
   takes from the client that holds the most (ADR-0970). Residual: many addresses, each with as much unread as an honest
   client, can push a slow honest reader out, and a request head or TLS handshake sent slowly still holds a worker of
   its client's share (ADR-0077).
+- **A remote file came back after an administrator had blocked it (security audit run-1).** The quarantine or removal was
+  stored with the cached copy and ended with it, after a day at the latest, and another spelling of the server name was
+  never blocked. Mitigation: the decision is a policy rule for the canonical server name and the media ID, asked before the
+  cache and before any fetch (ADR-0974). Residual: the origin can offer the same bytes under a new media ID.
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any

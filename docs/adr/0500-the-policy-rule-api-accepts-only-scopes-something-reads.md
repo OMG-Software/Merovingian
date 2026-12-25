@@ -1,6 +1,6 @@
 # The policy rule API accepts only scopes something reads
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0974](0974-an-administrators-decision-on-a-remote-file-is-a-policy-rule-and-not-the-state-of-a-copy.md) (the scope `remote_media`, which only the media routes write)
 * Date: 2026-11-04
 
 ## Context and Problem Statement

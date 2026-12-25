@@ -305,6 +305,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   drops a session that its `sid` brings back (ADR-0973).
 * A password-reset code belongs to the address: a stranger's wrong codes no longer void it. The day's ten mails are
   paced, and one client causes at most three (ADR-0973).
+* An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of the
+  cached copy and however the server name is written (ADR-0974).
 
 ## Bug fixes
 

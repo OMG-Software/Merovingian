@@ -50,6 +50,7 @@ homeserver_sources = files(
   'LocalServices.cpp',
   'ClamdMediaScan.cpp',
   'MediaService.cpp',
+  'RemoteMediaDecision.cpp',
   'StreamedBody.cpp',
   'MediaUploadNotifier.cpp',
   'AccountPage.cpp',
