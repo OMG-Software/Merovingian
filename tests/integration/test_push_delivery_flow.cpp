@@ -855,7 +855,7 @@ SCENARIO("a pusher holds a limited amount of data, and a larger stored one still
 
         WHEN("an earlier version stored a pusher with a megabyte of extra data, and alice writes")
         {
-            auto cert = merovingian::tests::tls_mock::write_test_tls_certificate(gateway_host);
+            auto const cert = merovingian::tests::tls_mock::write_test_tls_certificate(gateway_host);
             auto tls_ctx =
                 merovingian::homeserver::make_tls_server_context(cert.certificate_file, cert.private_key_file);
             REQUIRE(tls_ctx.ok());
