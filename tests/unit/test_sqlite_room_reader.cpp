@@ -436,6 +436,36 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
                       lines(after.value_or(db::RoomReloadSnapshot{})));
             }
         }
+
+        // SQLite writes no page for a row that keeps its value, and gives the file no new change counter.
+        WHEN("another process does so after main committed a row that keeps its value")
+        {
+            auto committed = 0;
+            auto const snapshot = database.read([&](std::string_view read) {
+                if (read == table && committed == 0)
+                {
+                    committed += database.commit({
+                                     {"UPDATE events SET json = json WHERE event_id = $1", {"$e2"}}
+                    })
+                                     ? 1
+                                     : 0;
+                    committed += run_elsewhere(database.path(), "UPDATE events SET json = '{\"by\":\"others\"}' WHERE "
+                                                                "event_id IN ('$e1', '$e700')")
+                                     ? 1
+                                     : 0;
+                }
+            });
+            auto const after = database.read();
+
+            THEN("the other process's commit is not taken for main's")
+            {
+                REQUIRE(committed == 2);
+                REQUIRE(snapshot.has_value());
+                REQUIRE(after.has_value());
+                CHECK(lines(snapshot.value_or(db::RoomReloadSnapshot{})) ==
+                      lines(after.value_or(db::RoomReloadSnapshot{})));
+            }
+        }
     }
 
     GIVEN("a database that another process never stops changing")

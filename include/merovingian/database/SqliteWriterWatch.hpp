@@ -40,6 +40,8 @@ private:
 
     SqliteChangeFeed& m_feed;
     sqlite3_file* m_file{nullptr};
+    // SQLite's rollback journal of the database: the object is there all the time, its methods only while it is open.
+    sqlite3_file* m_journal{nullptr};
     std::vector<SqliteChangedRow> m_rows{};
     // The change counter the open transaction's commit will give the file; unset until it changes a row.
     std::optional<std::uint32_t> m_counter{};

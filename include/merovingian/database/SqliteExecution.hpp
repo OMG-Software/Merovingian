@@ -42,6 +42,9 @@ inline constexpr auto sqlite_busy_timeout_ms = 5000;
 // The database file as `connection` opened it, for as long as that connection is open. Never open the file by its path
 // for this: closing it would drop this process's locks (ADR-0157).
 [[nodiscard]] auto main_database_file(sqlite3& connection) -> sqlite3_file*;
+// SQLite's own object for the rollback journal of the database, for as long as `connection` is open. Its `pMethods` is
+// null while the journal is not open.
+[[nodiscard]] auto main_database_journal(sqlite3& connection) -> sqlite3_file*;
 // The file change counter (bytes 24 to 27 of the header). In rollback-journal mode each commit that changes the
 // database adds one, whichever process makes it. Stable while the caller's connection holds a lock.
 [[nodiscard]] auto read_file_change_counter(sqlite3_file& file) -> std::optional<std::uint32_t>;

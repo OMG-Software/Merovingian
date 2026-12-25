@@ -45,7 +45,10 @@ Chosen option: the first.
   the lock at that moment, so every row it has is the row in the database: the room as one commit left it.
 * **No commit is missed.** A commit is named by the file change counter that the database header has after it. SQLite
   calls the commit hook while the connection holds EXCLUSIVE, so a reader that can see a commit finds it published. Each
-  slice compares the counter with what was published. If one is unknown, another process wrote (an operator's `sqlite3`),
+  slice compares the counter with what was published. A transaction that wrote no page, as one that gives a row the value
+  it has, leaves the counter as it is, so it is not published: the next commit of another process would get the counter
+  that it announced, and be taken for main's. SQLite opens the journal before it writes the first page, which is how the
+  hook tells. If a counter is unknown, another process wrote (an operator's `sqlite3`),
   and the read starts again, three times at most. Then it fails, and main serves the room itself, as after any failed
   reload.
 * **Nobody starves.** A commit that waits keeps new slices out (SQLite's PENDING lock), so it waits for one slice. A

@@ -191,6 +191,15 @@ auto main_database_file(sqlite3& connection) -> sqlite3_file*
     return file;
 }
 
+auto main_database_journal(sqlite3& connection) -> sqlite3_file*
+{
+    auto* journal = static_cast<sqlite3_file*>(nullptr);
+    return sqlite3_file_control(&connection, "main", SQLITE_FCNTL_JOURNAL_POINTER, static_cast<void*>(&journal)) ==
+                   SQLITE_OK
+               ? journal
+               : nullptr;
+}
+
 auto read_file_change_counter(sqlite3_file& file) -> std::optional<std::uint32_t>
 {
     constexpr auto header_offset = sqlite3_int64{24};

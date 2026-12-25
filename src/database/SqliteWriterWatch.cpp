@@ -43,6 +43,7 @@ namespace
 SqliteWriterWatch::SqliteWriterWatch(sqlite3& connection)
     : m_feed{SqliteChangeFeed::of(connection)}
     , m_file{main_database_file(connection)}
+    , m_journal{main_database_journal(connection)}
 {
     std::ignore = sqlite3_update_hook(&connection, on_row_changed, this);
     std::ignore = sqlite3_commit_hook(&connection, on_commit, this);
@@ -86,8 +87,11 @@ auto SqliteWriterWatch::committing() noexcept -> void
     auto const counter = std::exchange(m_counter, std::nullopt);
     auto const incomplete = std::exchange(m_incomplete, false);
     auto rows = std::exchange(m_rows, {});
-    // A transaction that changed no row leaves the counter as it is.
-    if (!counter.has_value() || incomplete)
+    // A transaction that changed no row leaves the counter as it is, and so does one whose rows have the values they
+    // had before: SQLite then writes no page. The counter would be the one of the next commit, which may be another
+    // process's. In journal mode DELETE the journal is open from the first page that is written until the commit ends.
+    auto const writes_pages = m_journal == nullptr || m_journal->pMethods != nullptr;
+    if (!counter.has_value() || incomplete || !writes_pages)
     {
         return;
     }
