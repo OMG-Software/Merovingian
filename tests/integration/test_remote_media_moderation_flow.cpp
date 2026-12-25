@@ -272,6 +272,8 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
             REQUIRE(started.started);
             auto& runtime = started.runtime;
             auto const token = prepare(runtime, peer.origin(), true);
+            // Three requests reach the origin here. The cases below count the ones that come after them: a blocked file
+            // must not be asked for at all, not only be kept from the user.
             REQUIRE(fetch(runtime, token, "held") == 200U);
             REQUIRE(fetch(runtime, token, "gone") == 200U);
             REQUIRE(fetch(runtime, token, "untouched") == 200U);
@@ -298,6 +300,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
 
             WHEN("the server is asked under another spelling of the same server name")
             {
+                // All of these reach the same server, so none may get round the decision.
                 auto const spellings = std::array{
                     "PEER.example.org",  "peer.example.org:8448",  "peer.example.org:08448", "peer.example.org.",
                     "Peer.Example.org.", "peer.example.org.:8448", "peer.example.org.:08448"};
@@ -327,6 +330,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
             {
                 runtime.homeserver.media_repository.config.remote_media_cache_max_entries = 1U;
                 REQUIRE(fetch(runtime, token, "other") == 200U);
+                // No copy is left that could carry the decision, so it has to stand on its own.
                 REQUIRE(copy_of(runtime, "held").empty());
                 REQUIRE(copy_of(runtime, "gone").empty());
 
@@ -371,6 +375,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
 
         WHEN("the server restarts and the lifetime of the copies is over")
         {
+            // The first server has ended with its scope, so this one knows only what the database holds.
             auto restarted = hs::start_client_server(config);
             REQUIRE(restarted.started);
             auto& runtime = restarted.runtime;

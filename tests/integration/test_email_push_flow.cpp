@@ -1871,6 +1871,7 @@ SCENARIO("Strangers who fill the pool of reset sessions stop nobody from resetti
             {
                 auto const sid = sid_from(owner);
                 REQUIRE(submit_code_from(runtime, "203.0.113.9", sid, "owner_secret", code).response.status == 200U);
+                // The proven session must outlive the next flood too, until the new password is set.
                 REQUIRE(flood_reset_sessions(runtime, "last") > 0);
                 REQUIRE(reset_with(runtime, sid, "owner_secret", "BrandNewPass9!").response.status == 200U);
             }
@@ -1879,6 +1880,7 @@ SCENARIO("Strangers who fill the pool of reset sessions stop nobody from resetti
         WHEN("an address with an account and one without are probed while the pool is full")
         {
             REQUIRE(flood_reset_sessions(runtime, "probe") == flood_clients * flood_sessions_per_client);
+            // Each answer's status and body, or its length where the body holds a random session ID.
             auto const probe = [&runtime](std::string const& client, std::string const& address) {
                 auto answers = std::vector<std::string>{};
                 auto const requested = request_code_from(runtime, client, address, "probe_secret", 1);
@@ -1909,6 +1911,7 @@ SCENARIO("Strangers who fill the pool of reset sessions stop nobody from resetti
 
         WHEN("one client asks for more sessions than it may hold, the last for an address with an account")
         {
+            // The client's own oldest session makes room for the newest one, and it is not told.
             auto statuses = std::vector<std::uint16_t>{};
             for (auto session = 0; session < flood_sessions_per_client; ++session)
             {

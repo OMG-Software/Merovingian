@@ -1109,6 +1109,7 @@ SCENARIO("An account that is locked and suspended is refused as a locked one eve
 
         WHEN("the open account page is used")
         {
+            // The page was opened before the lock, so its cookie and form token were good until then.
             auto const password = post_account(rt,
                                                session_form(alice, "change_password",
                                                             {
@@ -1164,6 +1165,7 @@ SCENARIO("An account that is locked and suspended is refused as a locked one eve
             THEN("the sign-in is allowed, as the specification says, and the password change is not")
             {
                 CHECK_FALSE(token.empty());
+                // The client API does not let a suspended user change the password either.
                 CHECK(password.status == 403U);
                 CHECK(audit_count(rt, "auth.password_changed") == 0U);
             }

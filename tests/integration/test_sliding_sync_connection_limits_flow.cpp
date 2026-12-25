@@ -163,6 +163,7 @@ SCENARIO("The sliding sync connections of a device end with it",
         auto const other_first = sync_once(rt, other, many_lists("c", 1U));
         REQUIRE(other_first.status == 200U);
         auto const other_pos = member_of(other_first.body, "pos");
+        // Bob's device has the same ID as one of Alice's: an ID alone must not decide which connections end.
         auto const& connections = rt.homeserver.sliding_sync_connections;
         REQUIRE(connections.size() == 4U);
 
@@ -173,6 +174,7 @@ SCENARIO("The sliding sync connections of a device end with it",
             THEN("its connection is gone and the others are not")
             {
                 REQUIRE(connections.size() == 3U);
+                // The index must let go of it too, or it grows with every login.
                 REQUIRE(connections.index_size() == 3U);
             }
         }

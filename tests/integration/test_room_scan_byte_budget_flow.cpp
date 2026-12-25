@@ -152,6 +152,8 @@ SCENARIO("a page of a room's messages parses a bounded number of bytes, and pagi
                 auto found = std::size_t{0U};
                 auto from = past_newest;
                 auto more = true;
+                // The rows between two tokens are those that the page looked at: the filter passes none of them, so the
+                // answer itself would not show it.
                 while (more && rows_of_pages.size() < large_events)
                 {
                     auto const page = messages(runtime, token, room_id,
@@ -192,6 +194,7 @@ SCENARIO("a page of a room's messages parses a bounded number of bytes, and pagi
 
         WHEN("the filter names only senders, none of them in the room")
         {
+            // The sender is a column of the row, so such a filter needs no JSON and no byte of the budget.
             auto const page = messages(runtime, token, room_id, R"(filter={"senders":["@nobody:example.org"]})");
 
             THEN("no event is parsed, so one page reaches the start of the room")

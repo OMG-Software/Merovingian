@@ -347,6 +347,7 @@ SCENARIO("a message to the same members does not read again what they stored", "
 
         WHEN("she sends another")
         {
+            // The first message filled the cache, so every row looked at from here on would be a second read.
             auto const examined = store.account_data_rows_examined.value();
             send_text(runtime, alice, room_id, "second", "t2");
 
@@ -371,6 +372,7 @@ SCENARIO("a message to the same members does not read again what they stored", "
 
             THEN("each is judged by what they have stored now")
             {
+                // Bob gets both, Carol neither, and Dave, whose rule still mutes the word, only the second.
                 CHECK(count_of(runtime, "@bob:example.org") == 3U);
                 CHECK(count_of(runtime, "@carol:example.org") == 1U);
                 CHECK(count_of(runtime, "@dave:example.org") == 2U);
@@ -418,6 +420,7 @@ SCENARIO("a message to the same members does not read again what they stored", "
 
             THEN("no message parses more than two of the lists, the last ones none, and everybody is notified of each")
             {
+                // The lists that one message leaves over are read by the next ones, so their cost ends.
                 CHECK(std::ranges::max(parsed) <= merovingian::homeserver::PushFanoutBudget::shared_rule_bytes);
                 CHECK(parsed.front() >= 260000U);
                 CHECK(parsed.back() == 0U);
