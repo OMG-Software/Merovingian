@@ -92,6 +92,10 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
     default rules still run when the budget is spent. Values are views, never copied before a bound.
     Resolving a key path charges the members it scans past 64 per object (C25, ADR-0723), so a very wide event stops
     matching conditions on its keys once the budget is spent while ordinary events are unaffected.
+11a-1. **What each recipient of one event costs comes out of the event's `PushFanoutBudget`** (ADR-0979): the bytes of
+    their rules, ignore list and member event that are parsed, and their matcher steps. Read a recipient's rules in the
+    fan-out through `PushRecipientRulesCache::find`, never with `load_push_ruleset`. A new cost for each recipient gets
+    an own share and a pool there.
 12. **A user's rules are bounded before they are stored, and again when they are read**
     (ADR-0204). `UserPushRules` refuses a rule past `server.client_api.max_push_rules_per_user`
     and any rule over the per-rule bounds in `UserPushRules.hpp` (ID, pattern and string

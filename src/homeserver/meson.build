@@ -71,6 +71,7 @@ homeserver_sources = files(
   'PresenceService.cpp',
   'PushBadgeCount.cpp',
   'PushDispatch.cpp',
+  'PushRecipientRulesCache.cpp',
   'PushRetry.cpp',
   'PushRetryJob.cpp',
   'PushRoomFacts.cpp',

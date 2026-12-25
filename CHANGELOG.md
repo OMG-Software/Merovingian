@@ -315,6 +315,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
 * A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
   user's messages to a large room made others lose most of their notifications (ADR-0978).
+* A message no longer parses again the push rules and ignore list of every member of the room, and members who stored
+  much share a fixed cost for each message, so they cannot make every request wait (ADR-0979).
 
 ## Bug fixes
 

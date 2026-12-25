@@ -558,6 +558,7 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , push_gateway_breaker_(std::move(other.push_gateway_breaker_))
     , push_batch_admission_(std::move(other.push_batch_admission_))
     , push_waiting_line_(std::move(other.push_waiting_line_))
+    , push_recipient_rules_(std::move(other.push_recipient_rules_))
 {
     // G3 (ADR-0887): the scrape token's hash is read once at start-up, before `main` moves the runtime to its final
     // place, so it must move with it; so do the step-ups, the throttle and the tests' clock.
@@ -629,6 +630,7 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     push_gateway_breaker_ = std::move(other.push_gateway_breaker_);
     push_batch_admission_ = std::move(other.push_batch_admission_);
     push_waiting_line_ = std::move(other.push_waiting_line_);
+    push_recipient_rules_ = std::move(other.push_recipient_rules_);
     admin_step_ups = std::move(other.admin_step_ups);
     admin_mfa_failures = std::move(other.admin_mfa_failures);
     test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;

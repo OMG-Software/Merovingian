@@ -3,6 +3,7 @@
 #pragma once
 
 #include "merovingian/core/CopyableMutex.hpp"
+#include "merovingian/database/AccountDataRevisions.hpp"
 #include "merovingian/database/CappedAccountDataStore.hpp"
 #include "merovingian/database/CredentialTable.hpp"
 #include "merovingian/database/DeferredPduAwaits.hpp"
@@ -504,6 +505,8 @@ struct PersistentStore final
     // lookup scans the vector. Rows are only ever appended or replaced in place.
     std::unordered_map<std::string, std::vector<std::size_t>> account_data_user_index{};
     std::size_t account_data_indexed_rows{0U};
+    // Read through account_data_revision(). Moved by the writers and by rebuild_account_data_index (ADR-0979).
+    AccountDataRevisions account_data_revisions{};
     ExaminedRows account_data_rows_examined{};
     // Read receipts, local and federated. Write through store_receipt and
     // remove_receipt so the database row and this mirror stay in step.
@@ -1537,6 +1540,10 @@ inline constexpr std::size_t max_account_data_row_bytes{262144U};
 [[nodiscard]] auto store_account_data(PersistentStore& store, PersistentAccountData data) -> bool;
 // Brings `account_data_user_index` in step with `account_data`. Hydration calls it; the writers keep it so.
 auto rebuild_account_data_index(PersistentStore& store) -> void;
+// The revision of `user_id`'s global account data. What was made from the rows at the same revision is still right
+// (ADR-0979). nullopt while the index is out of step with the rows: nothing kept can be trusted then.
+[[nodiscard]] auto account_data_revision(PersistentStore const& store, std::string_view user_id)
+    -> std::optional<AccountDataRevisions::Revision>;
 // Visits the rows of `user_id` only (ADR-0440): through the index while it is in step, else by scan. Adds the rows
 // it looked at to `store.account_data_rows_examined`.
 auto for_each_user_account_data(PersistentStore const& store, std::string_view user_id,

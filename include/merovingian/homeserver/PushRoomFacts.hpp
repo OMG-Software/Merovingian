@@ -5,6 +5,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/events/PowerLevelEncoding.hpp"
+#include "merovingian/homeserver/PushFanoutBudget.hpp"
 #include "merovingian/push/PushEvaluationContext.hpp"
 
 #include <cstdint>
@@ -44,9 +45,9 @@ struct PushRoomFacts final
 
 // `member`'s display name in `room_id`: the `displayname` of their current m.room.member event,
 // else their profile's, else empty. Spec (contains_display_name): "the owner's display name in
-// that room".
+// that room". A member event that is too large for `budget`, which the member padded, is not read (ADR-0979).
 [[nodiscard]] auto room_member_display_name(database::PersistentStore const& store, std::string_view room_id,
-                                            std::string_view member) -> std::string;
+                                            std::string_view member, PushFanoutBudget& budget) -> std::string;
 
 // room_member_display_name from what it reads: the member's current m.room.member event in the room
 // (a null Value when there is none) and their profile's display name.

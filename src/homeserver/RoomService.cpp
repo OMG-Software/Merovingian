@@ -111,6 +111,8 @@
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PushBadgeCount.hpp"
 #include "merovingian/homeserver/PushDispatch.hpp"
+#include "merovingian/homeserver/PushFanoutBudget.hpp"
+#include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/PushRetry.hpp"
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
@@ -9413,6 +9415,10 @@ namespace
         // (ADR-0608). Nothing below depends on the order: each recipient's checks and caps are its own,
         // and the history rows are committed together after the loop.
         auto const draw_start = push_badge_draw_start(persisted_stream_ordering, recipients.size());
+        // What the recipients stored may cost this much between them (ADR-0979). It is drawn on from the same point.
+        auto fanout_budget = PushFanoutBudget{};
+        auto const max_push_rules =
+            static_cast<std::size_t>(runtime.config.server().client_api.max_push_rules_per_user);
         for (auto position = std::size_t{0U}; position < recipients.size(); ++position)
         {
             auto const& member = recipients[(draw_start + position) % recipients.size()];
@@ -9427,7 +9433,19 @@ namespace
             // but a room invite from an ignored sender must not be — that
             // override takes precedence over the state-event exemption even
             // though an invite is itself an m.room.member state event.
-            auto const ignored_by_recipient = trust_safety::resolve_ignored_users(store, member);
+            auto const found =
+                runtime.push_recipient_rules_->find(store, member, sender, max_push_rules, fanout_budget);
+            if (!found.own)
+            {
+                // Too much stored by too many members: this one is judged by the server's default rules.
+                log_diagnostic("push.recipient_rules.not_read",
+                               {
+                                   {"user_id",  std::string{member}, false},
+                                   {"event_id", composed.event_id,   false}
+                },
+                               observability::LogEventSeverity::warning);
+            }
+            auto const& ignored_by_recipient = found.rules.get().ignored_users;
             auto const is_new_room_invite_for_member = is_member_event && composed.state_key.has_value() &&
                                                        *composed.state_key == member && membership_value == "invite";
             if (trust_safety::is_delivery_suppressed(ignored_by_recipient, sender, is_state_event,
@@ -9442,14 +9460,15 @@ namespace
             // either way (see this function's doc comment).
             // The recipient's own rules (R19, ADR-0204): the server defaults with their stored
             // m.push_rules applied.
-            auto const ruleset = load_push_ruleset(
-                store, member, static_cast<std::size_t>(runtime.config.server().client_api.max_push_rules_per_user));
+            auto const& ruleset = found.rules.get().ruleset;
             // contains_display_name matches against the recipient's display
             // name IN THIS ROOM, not their account-wide profile — see
             // room_member_display_name's doc comment.
-            auto const context = push_evaluation_context(room_facts, member,
-                                                         room_member_display_name(store, room.room_id, member), sender);
-            auto const result = push::evaluate_push_rules(ruleset, event_parsed.value, context);
+            auto const context = push_evaluation_context(
+                room_facts, member, room_member_display_name(store, room.room_id, member, fanout_budget), sender);
+            auto evaluation_budget = fanout_budget.evaluation();
+            auto const result = push::evaluate_push_rules(ruleset, event_parsed.value, context, evaluation_budget);
+            fanout_budget.settle(evaluation_budget);
             if (result.glob_budget_exhausted)
             {
                 // The recipient's content globs met a body too costly to match in full (ADR-0343):

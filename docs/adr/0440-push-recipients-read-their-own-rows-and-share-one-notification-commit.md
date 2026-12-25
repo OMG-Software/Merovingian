@@ -1,6 +1,6 @@
 # Push recipients read their own rows and an event's notifications share one commit
 
-* Status: accepted
+* Status: accepted (the rejected cache of parsed rules superseded by [ADR-0979](0979-the-parsed-push-rules-of-a-recipient-are-kept-and-one-event-has-a-budget-for-all-recipients.md), 2026-12-25)
 * Deciders: James Chapman
 * Date: 2026-11-04
 

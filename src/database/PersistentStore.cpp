@@ -7815,8 +7815,22 @@ namespace
         }
     }
 
-    auto append_account_data_row(PersistentStore& store, PersistentAccountData data) -> void
+    // Every change of a row in memory, once the database has it: `data` replaces the row at `existing`, or is a new
+    // one. The user's revision moves with a global row, so nothing goes on using what it parsed from the old one
+    // (ADR-0979). Rows are never erased. Code that comes to erase some must rebuild the index, which moves every
+    // revision.
+    auto put_account_data_row(PersistentStore& store, std::optional<std::size_t> existing, PersistentAccountData data)
+        -> void
     {
+        if (data.room_id.empty())
+        {
+            store.account_data_revisions.written(data.user_id);
+        }
+        if (existing.has_value())
+        {
+            store.account_data[*existing] = std::move(data);
+            return;
+        }
         auto const position = store.account_data.size();
         store.account_data_user_index[data.user_id].push_back(position);
         store.account_data.push_back(std::move(data));
@@ -7883,6 +7897,13 @@ auto rebuild_account_data_index(PersistentStore& store) -> void
         store.account_data_user_index[store.account_data[position].user_id].push_back(position);
     }
     store.account_data_indexed_rows = store.account_data.size();
+    store.account_data_revisions.loaded();
+}
+
+auto account_data_revision(PersistentStore const& store, std::string_view user_id)
+    -> std::optional<AccountDataRevisions::Revision>
+{
+    return account_data_index_in_step(store) ? std::optional{store.account_data_revisions.of(user_id)} : std::nullopt;
 }
 
 auto for_each_user_account_data(PersistentStore const& store, std::string_view user_id,
@@ -7936,13 +7957,8 @@ auto account_data_row_bytes(PersistentAccountData const& row) noexcept -> std::u
         return false;
     }
     ensure_account_data_index(store);
-    if (auto const existing = find_account_data_position(store, data.user_id, data.room_id, data.event_type);
-        existing.has_value())
-    {
-        store.account_data[*existing] = std::move(data);
-        return true;
-    }
-    append_account_data_row(store, std::move(data));
+    auto const existing = find_account_data_position(store, data.user_id, data.room_id, data.event_type);
+    put_account_data_row(store, existing, std::move(data));
     return true;
 }
 
@@ -7998,14 +8014,7 @@ namespace
         {
             return CappedAccountDataStore::failed;
         }
-        if (existing.has_value())
-        {
-            store.account_data[*existing] = std::move(data);
-        }
-        else
-        {
-            append_account_data_row(store, std::move(data));
-        }
+        put_account_data_row(store, existing, std::move(data));
         return CappedAccountDataStore::stored;
     }
 

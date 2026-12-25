@@ -28,7 +28,8 @@ namespace
 
     // The current state event of (`type`, `state_key`) in `room_id`, parsed, or a null Value.
     [[nodiscard]] auto current_state_event(database::PersistentStore const& store, std::string_view room_id,
-                                           std::string_view type, std::string_view state_key) -> canonicaljson::Value
+                                           std::string_view type, std::string_view state_key,
+                                           PushFanoutBudget* budget = nullptr) -> canonicaljson::Value
     {
         auto const state_event_id = database::find_current_state_event_id(store, room_id, type, state_key);
         if (!state_event_id.has_value())
@@ -37,6 +38,10 @@ namespace
         }
         auto const event = store.events.find(*state_event_id);
         if (event == store.events.end())
+        {
+            return canonicaljson::Value{};
+        }
+        if (budget != nullptr && !budget->pay_for_member_event(event->json.size()))
         {
             return canonicaljson::Value{};
         }
@@ -86,10 +91,10 @@ auto push_room_facts_from(canonicaljson::Value power_levels, std::optional<std::
     return facts;
 }
 
-auto room_member_display_name(database::PersistentStore const& store, std::string_view room_id, std::string_view member)
-    -> std::string
+auto room_member_display_name(database::PersistentStore const& store, std::string_view room_id, std::string_view member,
+                              PushFanoutBudget& budget) -> std::string
 {
-    auto const event = current_state_event(store, room_id, "m.room.member", member);
+    auto const event = current_state_event(store, room_id, "m.room.member", member, &budget);
     if (auto name = member_display_name_from(event, {}); !name.empty())
     {
         return name;

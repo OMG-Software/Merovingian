@@ -1,4 +1,5 @@
 database_sources = files(
+  'AccountDataRevisions.cpp',
   'AdminTotpRowText.cpp',
   'Connection.cpp',
   'DelayedEventRowText.cpp',

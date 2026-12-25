@@ -179,6 +179,10 @@ has no order (rows are erased by moving the last into the gap): use `list_notifi
 notifications are written by `store_notifications` and its outbound transactions by `store_federation_transactions`,
 each in one transaction with the mirror changed after the commit. Tests prove cost with `committed_transaction_count`
 and the `*_rows_examined` counters, not time.
+
+`put_account_data_row` is the one function that changes an account data row in memory: it counts the write in
+`account_data_revisions`, and what is kept of a user's parsed rows is used only while `account_data_revision` is the same
+(ADR-0979). Never change `store.account_data` elsewhere. Code that deletes rows must call `rebuild_account_data_index`.
 ## The membership index (ADR-0437)
 
 `PersistentStore::membership_room_index` holds the positions in `memberships` of each room's rows behind

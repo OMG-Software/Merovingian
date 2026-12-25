@@ -36,6 +36,7 @@
 #include "merovingian/homeserver/MediaUploadNotifier.hpp"
 #include "merovingian/homeserver/PendingAuthorisationStore.hpp"
 #include "merovingian/homeserver/PendingFederatedJoin.hpp"
+#include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchCoalescer.hpp"
 #include "merovingian/homeserver/RoomMembers.hpp"
@@ -591,6 +592,9 @@ struct HomeserverRuntime final
     // memory only: a restart forgets the line. Behind a pointer so the runtime stays movable.
     std::mutex push_schedule_mutex_{};
     std::unique_ptr<push::PushWaitingLine> push_waiting_line_{std::make_unique<push::PushWaitingLine>()};
+    // ADR-0979: the parsed push rules and ignore lists of the users events were judged for last. Guarded by `mutex`.
+    // Behind a pointer so the runtime stays movable.
+    std::unique_ptr<PushRecipientRulesCache> push_recipient_rules_{std::make_unique<PushRecipientRulesCache>()};
     // R14, ADR-0206: notifications waiting to be sent again after a failed attempt. Internally
     // locked; delivery tasks fill it and the push retry job (main.cpp) drains it through
     // retry_due_push_deliveries. In memory only: a restart forgets pending retries. Behind a

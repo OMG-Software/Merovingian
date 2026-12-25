@@ -2859,6 +2859,12 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   a full line, or a full retry queue, takes a place from the sender with the most in it (ADR-0978). **Residual risk:**
   many accounts that send at once delay the others, because each has its own turn; a gateway that is slower than all
   notifications together still makes some of them late, and then lost.
+- **The members of a room could make each message slow for everybody (ADR-0979).** Each message parsed the push rules and
+  ignore list of every local member again, up to 512 KB for each, and gave each member 2^21 matcher steps, all under the
+  runtime lock. The parsed rows are now kept until the user's account data changes, and one event has a budget over all its
+  recipients: what a member needs beyond an ordinary share comes from a pool. **Residual risk:** the own shares still add
+  up with the number of members; members who change large rows all the time are judged by the default rules for some
+  messages, which is logged; the kept rules take up to 128 MiB. Tests: `[adr-0979]`.
 - **Remote media owner forgery.** A local account named `remote-media` escaped local media quotas.
   **Mitigation:** cache membership is recorded per record and the name is reserved (ADR-0178).
 - **Room version divergence.** A resident server could seat a local user in a room whose create
