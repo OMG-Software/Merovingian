@@ -468,6 +468,7 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
         REQUIRE(tls.ok());
         auto acceptor = merovingian::net::TcpAcceptor{};
         REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        // The inviter's server is played by this process, so each case decides what it answers and whether it is asked.
         fixture.homeserver().test_forced_outbound_resolution[std::string{inviter_server}] =
             hs::TestOnlyForcedOutboundResolution{
                 "localhost", acceptor.bound_port(), {"127.0.0.1"}, certificate.certificate_pem};
@@ -521,6 +522,8 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
                 auto const current =
                     db::find_current_state_event_id(fixture.store(), request.room_id, "m.room.member", alice);
                 REQUIRE(current.has_value());
+                // Without a make_leave answer there is no leave event, and the invite stays the last thing in the
+                // room's state.
                 REQUIRE((current.value_or(std::string{}) != request.event_id) == !fails_first);
             }
         }
@@ -538,6 +541,7 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
             server.join();
             auto const membership_after_first = fixture.membership(request.room_id);
             auto const second = fixture.call("POST", leave_target, "{}");
+            // A connection would wait in the listener's queue: nobody accepts it any more.
             auto asked_again = pollfd{acceptor.fd(), POLLIN, 0};
             auto const connections = ::poll(&asked_again, 1, 0);
 
@@ -565,6 +569,7 @@ SCENARIO("A user is rid of an invite whatever the server that sent it answers",
             auto first_server = std::thread{refuse_once};
             auto const first = fixture.call("POST", leave_target, "{}");
             first_server.join();
+            // The refusal was about the first invite's template and says nothing about a later invite.
             auto later = request;
             later.event_id = "$later:" + std::string{inviter_server};
             REQUIRE(fixture.send(later).accepted);

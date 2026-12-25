@@ -379,6 +379,7 @@ SCENARIO("A listed state is resolved with the states after the prev_events that 
         std::ignore = room.place("$old", {}, false);
         room.topic("$new", {"$old"});
         std::ignore = room.place("$new", {}, false);
+        // A list is what another server says the state was. One that is old or short must not undo what is known here.
         auto const prev = std::vector<std::string>{"$not_here", "$new"};
         auto const before_with = [&](std::vector<std::string> const& prev_event_ids,
                                      std::vector<database::PersistentStateGroupStateEntry> const& listed,
@@ -405,6 +406,7 @@ SCENARIO("A listed state is resolved with the states after the prev_events that 
                 REQUIRE(before.ok);
                 CHECK(event_ids(before.state) == state_after_new);
                 CHECK(before.asserted);
+                // Remembered, the peer's list would be used for later events on the known ones too.
                 CHECK(before.resolved_group_ids.empty());
                 CHECK_FALSE(before.state_group_id.has_value());
             }
@@ -473,6 +475,7 @@ SCENARIO("A listed state is resolved with the states after the prev_events that 
 
         WHEN("the resolution is over its limit")
         {
+            // Two groups would have to be resolved: the one after the later topic, and the list.
             auto limits = events::StateResolutionLimits{};
             limits.max_state_groups = 1U;
             auto const before = before_with(prev, room.state_after("$old"), limits);

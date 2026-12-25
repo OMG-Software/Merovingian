@@ -501,6 +501,8 @@ auto SqliteRoomReader::statement(SqliteRoomTable table, Page page) -> sqlite3_st
 auto SqliteRoomReader::store_row(SqliteRoomTable table, sqlite3_stmt& row) -> void
 {
     auto const rowid = sqlite3_column_int64(&row, 0);
+    // The columns are numbered as the table's query names them, after the rowid and the cursor. Their bytes count
+    // towards the size of the slice.
     auto const text = [this, &row, first = 1 + query_of(table).cursor_columns](int column) {
         auto value = column_text(row, first + column);
         m_slice_bytes += value.size();
@@ -517,6 +519,9 @@ auto SqliteRoomReader::store_row(SqliteRoomTable table, sqlite3_stmt& row) -> vo
             rows.erase(rowid);
         }
     };
+    // Rows go in by rowid, so a row that is read again replaces what was read of it before. The tables that call
+    // `store` name the room. The others name an event or a state group only, so a row of another room can get in there:
+    // snapshot assembly leaves out what belongs to none of the room's events or groups.
     switch (table)
     {
     case SqliteRoomTable::rooms: {
@@ -575,6 +580,7 @@ auto SqliteRoomReader::store_row(SqliteRoomTable table, sqlite3_stmt& row) -> vo
         group.state_group_id = text(0);
         group.room_id = text(1);
         auto const parent_text = text(2);
+        // An empty parent is a group that holds its whole state.
         group.parent_state_group_id = parent_text.empty() ? std::nullopt : std::optional<std::string>{parent_text};
         group.delta_depth = static_cast<std::uint32_t>(parse_u64(text(3)));
         store(m_rows.state_groups, std::move(group));

@@ -80,6 +80,8 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
 
         WHEN("an EDU names one user 100 times")
         {
+            // The states alternate, so each entry is a change from the one before it and none can be skipped as a
+            // repeat.
             auto entries = std::string{};
             for (auto index = 0; index < 100; ++index)
             {
@@ -124,6 +126,7 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
 
         WHEN("an EDU says again what is stored, while a sync waits")
         {
+            // 20 seconds of newer activity: less than the minute from which it counts as a change.
             std::ignore = deliver(runtime, entry_for_each(100U, "online", 60'000));
             REQUIRE(runtime.homeserver.sync_notifier != nullptr);
             auto const cursor = runtime.homeserver.sync_notifier->observe("@alice:example.org");
@@ -146,6 +149,7 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
         WHEN("the last activity moves on in steps of less than a minute")
         {
             constexpr auto start = std::int64_t{600'000};
+            // Two steps are 50 seconds and three are 75, so the minute passes with the third.
             constexpr auto step = std::int64_t{25'000};
             std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", start));
             auto const position = store.next_sync_stream_id;
@@ -167,6 +171,8 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
 
         WHEN("an EDU says three times that a user was active longer ago than there is time")
         {
+            // The time of the activity would be far before the start of the clock, where a subtraction must not wrap
+            // around.
             constexpr auto longest = std::numeric_limits<std::int64_t>::max();
             std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", longest));
             auto const position = store.next_sync_stream_id;
@@ -196,6 +202,7 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
 
         WHEN("one entry of three has a status with a NUL, which no database text can hold")
         {
+            // The NUL is escaped, so the EDU is valid JSON: only the database cannot hold it.
             auto const result = deliver(runtime, entry_for_each(2U, "online", 5000) + "," +
                                                      entry(remote_user_name(2U), "online", R"(a\u0000b)", 5000));
 

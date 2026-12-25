@@ -385,6 +385,7 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
     GIVEN("main's SQLite database with a large room")
     {
         auto database = Database{large};
+        // The commit comes between two slices, after each table in turn.
         auto const table = GENERATE(Catch::Generators::from_range(tables_between_slices()));
         CAPTURE(table);
 
@@ -413,6 +414,8 @@ SCENARIO("A room read in several transactions is the room as one commit left it"
             }
         }
 
+        // This process's change feed knows nothing of such a commit, so the rows it changed cannot be read again one by
+        // one.
         WHEN("another process does so once")
         {
             auto committed = 0;

@@ -308,6 +308,8 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
             }
         }
 
+        // A queue place is what other users' messages need too, so its count must follow the servers and never the
+        // devices.
         WHEN("she uploads a signature, and the same one again")
         {
             auto const first = fixture.call("POST", signatures, signature);
@@ -339,6 +341,7 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
             }
         }
 
+        // What was stored but not sent must not count as told, or the repeat would be taken for no change.
         WHEN("the queue has too few places when she uploads a signature, and she uploads it again when it has")
         {
             fixture.use_queue_of(1U);
@@ -353,6 +356,8 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
             }
         }
 
+        // Neither join changes who shares a room with her, so a client that repeats it must cost the other servers
+        // nothing.
         WHEN("she joins a room that she is in already, by both routes")
         {
             auto const created = merovingian::homeserver::handle_client_server_request(
@@ -406,6 +411,7 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
             }
         }
 
+        // Every device ends at once here, and each EDU names the one before it in its prev_id.
         WHEN("she logs out everywhere")
         {
             auto const cost = fixture.call("POST", "/_matrix/client/v3/logout/all", "{}");

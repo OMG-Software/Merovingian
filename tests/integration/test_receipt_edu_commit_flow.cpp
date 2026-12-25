@@ -182,6 +182,7 @@ SCENARIO("a receipt EDU touches only the rows that it adds, replaces or evicts",
         }
         auto const held = store.receipts.size();
         REQUIRE(held == users * db::max_threaded_receipt_rows_per_user_room);
+        // An erase moves the last row into the gap, so the places whose row changed show how many rows an EDU touched.
         auto const position_of_each = [&store] {
             auto keys = std::vector<std::string>{};
             for (auto const& row : store.receipts)
@@ -222,6 +223,7 @@ SCENARIO("a receipt EDU touches only the rows that it adds, replaces or evicts",
                 REQUIRE(store.receipts.size() == held);
                 for (auto user = std::size_t{0U}; user < users; ++user)
                 {
+                    // Only the oldest one makes room: the next oldest is still there.
                     REQUIRE(holds(user, "$t9999"));
                     REQUIRE_FALSE(holds(user, "$t0"));
                     REQUIRE(holds(user, "$t1"));

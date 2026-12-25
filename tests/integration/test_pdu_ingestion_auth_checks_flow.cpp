@@ -1034,6 +1034,8 @@ SCENARIO("event_auth never returns the messages that a rejected event names in i
         auto const room_id = std::string{"!hidden:local.example.org"};
         auto const mallory = std::string{"@mallory:remote.example.org"};
         auto const genesis = seed_room_genesis(runtime, room_id, "@admin:local.example.org");
+        // The messages are sent while the history is for joined members only, and the last event lets the server read
+        // the room from then on. So it may ask for a chain, and must not be given what came before.
         auto const hidden = seed_admin_state(runtime, room_id, "m.room.history_visibility", "history_visibility",
                                              "joined", genesis.admin_member_id, genesis, 3);
         auto const first = seed_message(runtime, room_id, "secret-one", hidden, genesis, 4);
@@ -1059,6 +1061,7 @@ SCENARIO("event_auth never returns the messages that a rejected event names in i
 
             THEN("neither chain is served")
             {
+                // The second one reaches the messages only through the first.
                 for (auto const* const event_id : {"$bait", "$chained"})
                 {
                     auto const answer = ask(event_id);
