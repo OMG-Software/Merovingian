@@ -21,7 +21,7 @@ domains for recoveries only, and only while two of them ask.
 * What one server causes must not use up what another needs.
 * Names under one domain are free, so a server name alone is no key.
 * A worker is not trusted to say who caused a lookup.
-* Main's total stays bounded, whatever the number of domains.
+* The total of these lookups stays bounded, whatever the number of domains.
 * The recovery rule of ADR-0949 was measured with one total for recoveries, and stays as it is.
 
 ## Considered Options
@@ -53,8 +53,11 @@ Chosen option: the first.
   takes turns between those domains and has its own bounds (ADR-0949). So the event is accepted when its sender repeats
   it, even while the budget is used up. A lookup without a named server is not queued.
 
-Main can so make 270 network lookups in 60 s with the default (30 for recoveries, 240 for the rest), instead of 30.
-The limit of one source is not raised, and a worker's own budget, which faces unauthenticated requests, is unchanged.
+For the lookups that servers cause and for the queue, main can so make 300 network lookups in 60 s with the default,
+where it was 60: 240 for relayed events and 30 for recoveries, which shared 30 before, and 30 for the queue, which has a
+source of its own, as before. That is not a limit on all of main's lookups. Those for a client's address and for a join
+are counted apart, as they were. The limit of one source is not raised, and a worker's own budget, which faces
+unauthenticated requests, is unchanged.
 
 ### Positive Consequences
 
@@ -77,7 +80,7 @@ The limit of one source is not raised, and a worker's own budget, which faces un
 
 ### The half rule of ADR-0949 for relayed events too
 
-* Good, because main's total stays 30.
+* Good, because the total for relayed events and recoveries stays 30.
 * Bad, because two domains then use up everything for all others.
 
 ### The client address of the verified request as the source

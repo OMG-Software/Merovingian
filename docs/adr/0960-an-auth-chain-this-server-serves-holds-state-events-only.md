@@ -15,6 +15,10 @@ and `/event_auth` for it answered with the messages in full.
 * `/event_auth` for a rejected event is `404 M_NOT_FOUND`. What it names is only its sender's word.
 * A served chain neither holds nor follows a rejected event, or one without a `state_key`, whatever names it.
   `append_auth_chain` is the one writer of events into a served chain, for `/event_auth` and `/state`.
+* The answer to a `send_join` has a chain of its own (`SendJoinAnswer.cpp`, ADR-0624), which does not repeat this check.
+  It starts from the room's current state and from the join, which was judged before. Neither is ever a rejected event, and
+  an event that cites a rejected one, or one without a `state_key`, is itself rejected at receipt. So no request can
+  choose what the chain leads to.
 * Outliers and soft-failed events stay in: they passed the check of their own auth events, and a chain without them is
   not complete.
 * The first walk counts and sums without a parse, so a request that must wait for memory is refused before one
@@ -25,9 +29,14 @@ Rejected: the visibility filter on chains. It redacts, and a redacted state even
 
 Rejected: only refusing the rejected event. A row that an older version accepted could still name a message.
 
+Rejected: the same check in the walks for `send_join`. It parses each event of the chain with `runtime.mutex` held, again
+after each change of the room's state, which is the cost that ADR-0624 removed.
+
 ## Consequences
 
 * A peer that asks for the chain of an event this server rejected learns no more than for an event it does not hold.
+* If a state event that an older version accepted names a message, and is still in the room's state or in its chain, the
+  answer to a `send_join` holds that message. Its reader is a server whose user has just joined the room.
 
 ## Links
 

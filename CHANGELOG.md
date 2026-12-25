@@ -150,8 +150,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   known; setting idle accounts unavailable is one commit as well (ADR-0958).
 * A read-receipt message from another server costs as much as the receipts in it, no longer as much as all receipts
   that its users hold (ADR-0959).
-* `/event_auth` for a rejected event is a 404, and served auth chains hold state events only: they gave hidden messages
-  to a server that named them in a rejected event's `auth_events` (ADR-0960).
+* `/event_auth` for a rejected event is a 404, and its chains and those of `/state` hold state events only: a server got
+  hidden messages by naming them in a rejected event's `auth_events` (ADR-0960).
 * To-device deliveries are charged to their sender, a user or a whole server: past about 12,000 a minute the request or
   transaction gets 429 and can be repeated (ADR-0961).
 * The typing, receipts, presence and device changes of a request take one place in the outbound queue for each server,
@@ -165,6 +165,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A user can always reject an invite from another server, also when that server is down or answers with errors
   (ADR-0965).
 * Other servers can no longer invite a deactivated account, and its pending invites end with it (ADR-0965).
+* A pending invite of which only the room's state is left is still shown with its room name, withheld when the user
+  ignores the inviter, and rejected in the room itself (ADR-0965).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers

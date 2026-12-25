@@ -19,6 +19,11 @@ server sends it again after it was answered. Which events are they, and what may
 * **with a state group, no forward extremity, and citing one that is**, while no extremity descends from it. An accepted
   event takes the place of the extremities it cites, so this one did not get to it.
 
+The second has one exception. An event on a state that a list gave retires only the extremities that the list holds (see
+below), and the limits of ADR-0602 then may keep it from becoming one itself. It looks unfinished although it was
+finished. So the limits are asked first: an event that they would keep out now is not unfinished. Otherwise each new
+delivery, and each start, would make it an extremity past the limit.
+
 `finish_event` gives it what is missing through `store_received_event`. It happens at two times:
 
 * **At start**, in the full profile, before the memberships are reconciled with the current state. The events are found
@@ -38,8 +43,9 @@ nothing stored tells these apart. Making it an extremity would undo those decisi
 * An unfinished event of that kind stays without effect until an administrator repeats the action.
 * An event finished on a state that a list gave
   ([ADR-0917](0917-a-room-state-that-one-server-listed-is-marked-in-the-id-of-its-state-group.md)) does not retire what
-  it cites, since the list may lack that. It can become an extremity again at a later start. That costs a wider
-  resolution and changes no verdict.
+  it cites, since the list may lack that. While the limits have room, it can become an extremity again at a later start.
+  That costs a wider resolution and changes no verdict.
+* An event that is unfinished and that the limits would keep out now stays unfinished until they have room.
 
 ## Links
 

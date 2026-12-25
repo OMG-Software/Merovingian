@@ -10,7 +10,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 | `SqliteStore.cpp` | SQLite backend — used for development and single-node deployments |
 | `SqliteRoomReader.cpp` | Reads one room in short transactions, as one commit left it (rule 10, ADR-0967) |
 | `SqliteChangeFeed.cpp`, `SqliteChangeListener.cpp` | Which rows each commit of this process changed, by file change counter, for the room reads in progress (ADR-0967) |
-| `SqliteWriterWatch.cpp` | The update, commit and rollback hooks of a read-write connection, which feed `SqliteChangeFeed`; owned by the connection's deleter |
+| `SqliteWriterWatch.cpp` | The update, commit and rollback hooks of a read-write connection, which feed `SqliteChangeFeed`; owned by the connection's deleter. A transaction that wrote no page is not published (ADR-0967) |
 | `SqliteReaderTurns.cpp` | Lets a room read that waits for the lock start before the next write transaction (ADR-0967) |
 | `SqliteRoomTable.cpp`, `SqliteChangedRow.hpp` | The tables of a room snapshot in read order, and a changed row's name |
 | `SqliteExecution.cpp`, `SqliteReadTransaction.cpp`, `SqliteStatementDeleter.cpp` | The statement helpers and the read transaction that the SQLite files share |
@@ -132,7 +132,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
     `prepare_store_event_with_state` and `upsert_invite` ask `invite_is_over_store_caps` before building a statement; a new
     writer of `invites` does too. Change `invites` only through `append_invite_row`, `replace_invite_row` and
     `erase_invite_row`, and look a record up with `find_invite` or `find_invite_row`. Rows are charged by
-    `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`. The same three functions keep the byte ledger of remote invites
+    `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`, which also puts the rows in stream order. The same three functions keep the byte ledger of remote invites
     (`remote_invite_ledger`) that the byte caps per origin, per registered domain and for all read (C04, ADR-0707). Past
     the shared ones the invite handler asks `plan_remote_invite` which invites end; never end one that holds no more than
     the newcomer will (ADR-0965).

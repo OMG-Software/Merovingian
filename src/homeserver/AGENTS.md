@@ -28,7 +28,7 @@ This is the largest and most complex module — read this file carefully before 
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
 | `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `HttpServer.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
 | `MediaUploadNotifier.cpp` | `MediaUploadNotifier`: wakes downloads waiting for a reserved media ID's content. Leaf mutex: never waited on with `runtime.mutex` held (ADR-0212) |
-| `UnfinishedEvents.cpp` | Accepted events an earlier version stored without their bookkeeping: `event_is_unfinished`, `finish_event` (on re-delivery) and `finish_unfinished_events` (at start, full profile) (ADR-0953); `room_builds_on` (ADR-0919) |
+| `UnfinishedEvents.cpp` | Accepted events an earlier version stored without their bookkeeping: `event_is_unfinished`, `finish_event` (on re-delivery) and `finish_unfinished_events` (at start, full profile) (ADR-0953); an event that the limits of tips would keep out is none of them; `room_builds_on` (ADR-0919) |
 | `UrlPreviewService.cpp` | `GET .../preview_url` (ADR-0213): the SSRF gate (`gated_fetch`: resolve, check, pin, follow redirects itself) and the preview cache. Every fetch of a client-named URL goes through it |
 | `RoomService.cpp` | Room operations, event persistence, signing-key lifecycle, appservice and push delivery |
 | `AppserviceDelivery.cpp` | Application Service API outbound queue (ADR-0163): `enqueue_appservice_delivery` (request path, no network) and `drain_appservice_queues` (the one drainer thread, run by a `PeriodicJob` from `main.cpp`) |
@@ -621,7 +621,8 @@ on that record, each by the inviter's server, which the spec calls a resident se
 - `leave_room` rejects it with `make_leave` / `send_leave` to `invite_sender_server` (a version 12 room ID
   names no server). If that server cannot be reached, answers with an error or does not take the leave, the invite is
   ended as a local `leave` row: it must not depend on the server that sent it (ADR-0965). A template that is refused is
-  a 502 and the invite stays, but the next rejection does not ask again (`failed_invite_rejections`).
+  a 502 and the invite stays, but the next rejection of the same invite does not ask again (`failed_invite_rejections`
+  holds its event ID).
 - `end_remote_invites` (`RemoteInviteEnding.cpp`) ends invites without an event: to make room for another
   (`database::plan_remote_invite`) and with a deactivated account. The one place that does it (ADR-0965).
 - `join_room` with no `via` uses `invite_sender_server` as the candidate, with the room ID's domain behind it.
@@ -1533,7 +1534,8 @@ without that check ignores `presence.enabled=false`. Rules:
 - `accept_inbound_presence` binds `user_id` to the sending origin, bounds the entries it looks at, and keeps
   only users who share a joined room with a local user (one pass over the memberships per EDU). A new field
   accepted from the EDU needs a bound. The last entry of a user counts, and an entry that says what is stored is not
-  written: only its last activity is kept, in memory (`presence_differs`, ADR-0958).
+  written: only its last activity is kept, in memory (`presence_differs`, ADR-0958), judged against that of the stored
+  row (`stored_active_at_ms`). It wakes the sync notifier itself, and only when it stored a row: a caller never does.
 - A local user who is `online` and has been inactive over `presence_idle_timeout_ms` (5 minutes) is set `unavailable`
   by `expire_idle_presence`, run every `presence_idle_sweep_interval` (30 s) by the `presence-idle` `PeriodicJob`
   (`run_presence_idle_sweep` in `ClientServerRuntime.cpp`: it takes `runtime.mutex` for one pass, queues the EDUs, makes no

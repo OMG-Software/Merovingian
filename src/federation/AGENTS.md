@@ -165,9 +165,10 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/state`, `/state_ids` and `/event_auth` are deliberately NOT filtered: state events are part of the
    room's authorisation, and a joining or catching-up server needs the whole of them to compute state and
    authorise events. Do not add a filter there without an ADR. A new read that returns room events goes
-   through the filter. What is not filtered must be state: `append_auth_chain` writes every served auth chain and leaves
-   out, and does not follow, a rejected event or one without a `state_key`; `/event_auth` for a rejected event is a 404
-   (ADR-0960).
+   through the filter. What is not filtered must be state: `append_auth_chain` writes the auth chains of `/event_auth`
+   and `/state` and leaves out, and does not follow, a rejected event or one without a `state_key`; `/event_auth` for a
+   rejected event is a 404. The chain of a `send_join` answer comes from `SendJoinAnswer.cpp`, which does not check this:
+   start it only from the current state and the accepted join (ADR-0960).
 
 8. **An inbound EDU's identity claims are the sending server's, so bind them to it.** A
    `m.direct_to_device` `sender` must be a user of the sending origin, and only local, active
@@ -236,7 +237,8 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    when nothing else is ready (ADR-0720). `next_ready_locked` alone decides which class goes next (`DispatchTurn`,
    ADR-0946).
    A `replaceable` entry (a `/send` of typing, receipts, presence or device lists only) may take three quarters of the
-   queue, of its destination's share and of the unproven share; the rest is for events (ADR-0963).
+   queue, of its destination's share and of the unproven share; the rest is for events (ADR-0963). The try that a
+   destination past its backoff is due may be replaceable too.
    A failing destination's transaction past `max_failing_transaction_age_ms` is deleted by `sweep_aged_locked`. An event's destinations go through `enqueue_batch` (ADR-0441): one durable commit, all or none on a failed commit. Never discard `enqueue`'s result: log a refusal. Give
    every destination its own transaction ID: it is the durable `federation_transactions` key.
    A failure's backoff runs from the end of the attempt (`finished_at`, `perform_outbound_transaction`'s

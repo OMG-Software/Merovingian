@@ -2934,8 +2934,8 @@ nothing, all from trusting the worker's view or the hook's transport.
   builds once, and a delivered answer is still copied under the lock, up to `join_response_max_size`.
 - **A large room stopped every write on SQLite while main read it for a worker (GHSA-v27q-94w8-86hv, ADR-0967).** The read
   held one transaction for the whole room, and in rollback-journal mode a commit waits for it. Mitigated: the read lets
-  the lock go after at most 256 rows or about 1 MiB, and reads again what was committed meanwhile, so a worker still gets
-  the room as one commit left it. The worker lets a room rest for three times as long as its reload took. Residual risk:
+  the lock go after at most 256 rows or about 1 MiB, and reads again what was committed meanwhile, in slices of up to
+  1,024 rows or about 4 MiB, so a worker still gets the room as one commit left it. The worker lets a room rest for three times as long as its reload took. Residual risk:
   while another process keeps writing to the database file, a large room is not reloaded and main serves it. A large
   room still costs time and memory for each reload.
 - **A client's federated join, knock or leave held a request thread with no limit (release-gate audit).** Each now holds a
@@ -3383,7 +3383,7 @@ commits. A stop or a failed commit in between left a stored ban that the next me
 since the same ban was then answered as already stored. They are one transaction now, a failed one is tried again, and
 an accepted event that an earlier version left without its bookkeeping is completed at start and when it is delivered
 again. **Residual risk:** one that has a state group and cites no current extremity cannot be told from one kept back
-on purpose, and is left as it is.
+on purpose, and is left as it is. An event whose commit fails while the retained PDUs are at their limit is lost.
 
 ### Work that grows with the state of a room (1.1.3, ADR-0952, ADR-0957)
 
