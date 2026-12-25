@@ -2463,14 +2463,21 @@ Remove or comment out the PostgreSQL keys when switching to SQLite. Only one
 ### PostgreSQL (production)
 
 Keep the default backend and store the connection URI in an owner-only secret
-file:
+file. The first command creates the file, empty, with its final owner and mode, so
+that no other local user can open it when the password goes in:
 
 ```sh
-echo "postgresql://merovingian:secret@localhost/merovingian" \
-  | sudo tee /etc/merovingian/db-uri
-sudo chmod 600 /etc/merovingian/db-uri
-sudo chown merovingian:merovingian /etc/merovingian/db-uri
+sudo install -m 0400 -o merovingian -g merovingian /dev/null /etc/merovingian/db-uri
+sudo tee /etc/merovingian/db-uri > /dev/null
 ```
+
+The second command reads the URI from the terminal, which keeps the password out of
+the shell's history. Type it on one line, such as
+`postgresql://merovingian:PASSWORD@localhost/merovingian`, then press Enter and Ctrl-D.
+
+**If you followed this section in 1.1.3 or older** and the host has other local accounts,
+change the password of the database role: the file was readable by all of them until the
+`chmod`. The old recipe also left the mode `0600`, which the server refuses; set `0400`.
 
 ```ini
 database.backend=postgresql

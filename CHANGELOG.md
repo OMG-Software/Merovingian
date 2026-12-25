@@ -75,6 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* The manual's PostgreSQL setup creates the password file owner-only before the password goes in (ADR-0972). If you used
+  the old commands on a host with other local accounts, change that password.
 * A gap may now be filled by the retry job: at most 8 recoveries run at once, one per domain, and the PDUs of one
   `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0949).
 * A key server holds a recovery at most 3 s and is then asked outside it; while others ask too, one sending domain has

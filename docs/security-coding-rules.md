@@ -1778,6 +1778,13 @@ media-fetch-pool task.
   hardening regression in the build pipeline go unnoticed indefinitely.
   Source: `src/platform/AGENTS.md`.
 
+- **A documented command never leaves a secret file readable by others, not even for a moment.** Create the file with
+  its final mode and owner first (`install -m 0400 ... /dev/null FILE`, or `umask 077`), and then write the secret.
+  `secret-file-recipes-tooling` runs every shell block of `README.md` and `docs/` that writes one (ADR-0972).
+  Why: the server checks the mode only when it starts. The manual's PostgreSQL recipe set it after the write, and a
+  local user who had opened the file by then could read the password (CWE-276; security audit run-1).
+  Source: `docs/adr/0972-a-documented-recipe-never-leaves-a-secret-file-readable-by-others-and-a-test-runs-each-one.md`.
+
 - **Every secret file is read through `platform::read_secure_secret_file` or `read_secure_secret_line`, with the
   configuration key that names it, and that reader logs each load by name and path, never content.** The reader opens
   with `O_NOFOLLOW` and requires, on the opened descriptor, a regular file owned by the effective UID with mode `0400`

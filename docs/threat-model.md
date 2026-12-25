@@ -132,6 +132,10 @@ threat it closes; the controls above are the standing defences these reinforce.
   incoming event content. Focused regression and lifecycle tests pass;
   combined full-suite verification is pending.
 
+- **A secret file readable by local users while it was made (security audit run-1).** The manual wrote the PostgreSQL
+  URI, with its password, before it restricted the file, so a local user who watched the directory could open it in
+  between. Its recipes now create each secret file owner-only and empty first, and a test runs them (ADR-0972).
+  **Residual risk:** an operator who used the old recipe has to change the password.
 - **Database credentials absent at startup (DB-3, 0.12.16):** PostgreSQL is
   the production default, so silently replacing an unavailable connection with
   an in-memory store could acknowledge security-sensitive state that disappears

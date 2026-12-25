@@ -152,6 +152,12 @@ shell = find_program('sh')
   )
 
   test(
+    'secret-file-recipes-tooling',
+    python,
+    args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_secret_file_recipes.py'],
+  )
+
+  test(
     'shipped-doc-links-tooling',
     python,
     args: [meson.project_source_root() / 'tests' / 'tooling' / 'test_shipped_doc_links.py'],
