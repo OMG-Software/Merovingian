@@ -25,7 +25,7 @@ class ScratchFile final
 public:
     // A path from `unique_temporary_path(stem, extension)`. The file is not created.
     ScratchFile(std::string_view stem, std::string_view extension)
-        : path_{unique_temporary_path(stem, extension)}
+        : m_path{unique_temporary_path(stem, extension)}
     {
     }
     ScratchFile(ScratchFile const& other) = delete;
@@ -37,22 +37,22 @@ public:
         for (auto const* suffix : {"", "-wal", "-shm", "-journal"})
         {
             auto error = std::error_code{};
-            std::ignore = std::filesystem::remove(path_.string() + suffix, error);
+            std::ignore = std::filesystem::remove(m_path.string() + suffix, error);
         }
     }
 
     [[nodiscard]] auto path() const noexcept -> std::filesystem::path const&
     {
-        return path_;
+        return m_path;
     }
 
     [[nodiscard]] auto string() const -> std::string
     {
-        return path_.string();
+        return m_path.string();
     }
 
 private:
-    std::filesystem::path path_;
+    std::filesystem::path m_path;
 };
 
 } // namespace merovingian::tests

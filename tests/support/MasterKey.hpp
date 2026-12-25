@@ -31,7 +31,7 @@ class FilesRemovedByOwner final
 {
 public:
     explicit FilesRemovedByOwner(pid_t owner) noexcept
-        : owner_{owner}
+        : m_owner{owner}
     {
     }
     FilesRemovedByOwner(FilesRemovedByOwner const& other) = delete;
@@ -40,12 +40,12 @@ public:
     auto operator=(FilesRemovedByOwner&& other) -> FilesRemovedByOwner& = delete;
     ~FilesRemovedByOwner() noexcept
     {
-        if (::getpid() != owner_)
+        if (::getpid() != m_owner)
         {
             return;
         }
-        auto const lock = std::lock_guard{mutex_};
-        for (auto const& path : paths_)
+        auto const lock = std::lock_guard{m_mutex};
+        for (auto const& path : m_paths)
         {
             auto error = std::error_code{};
             std::ignore = std::filesystem::remove(path, error);
@@ -54,20 +54,20 @@ public:
 
     auto add(std::filesystem::path path) -> void
     {
-        auto const lock = std::lock_guard{mutex_};
-        paths_.push_back(std::move(path));
+        auto const lock = std::lock_guard{m_mutex};
+        m_paths.push_back(std::move(path));
     }
 
     [[nodiscard]] auto holds(std::filesystem::path const& path) -> bool
     {
-        auto const lock = std::lock_guard{mutex_};
-        return std::ranges::find(paths_, path) != paths_.end();
+        auto const lock = std::lock_guard{m_mutex};
+        return std::ranges::find(m_paths, path) != m_paths.end();
     }
 
 private:
-    pid_t owner_;
-    std::mutex mutex_;
-    std::vector<std::filesystem::path> paths_;
+    pid_t m_owner;
+    std::mutex m_mutex;
+    std::vector<std::filesystem::path> m_paths;
 };
 
 // The master key files this process wrote, removed when it exits normally. A

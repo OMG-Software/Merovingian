@@ -44,9 +44,9 @@ inline auto create_owner_only_file(std::filesystem::path const& path) -> void
     }
 }
 
-// Writes `contents` to a new owner-only file at `path` and then sets mode 0400 on it, for a secret file a scenario hands to the server
-// (a token file, a database URI file). Throws if the file cannot be written in full or its mode cannot be set, so a
-// test never runs against another run's leftover file or a short one (ADR-0753).
+// Writes `contents` to a new owner-only file at `path` and then sets mode 0400 on it, for a secret file a scenario
+// hands to the server (a token file, a database URI file). Throws if the file cannot be written in full or its mode
+// cannot be set, so a test never runs against another run's leftover file or a short one (ADR-0753).
 inline auto write_owner_read_only_file(std::filesystem::path const& path, std::string_view contents) -> void
 {
     create_owner_only_file(path);

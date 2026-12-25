@@ -494,14 +494,16 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   queries OSV for a release the wrap does not build (CASA 6.1.1).
 * The test master key files are removed when the test process that wrote them exits; every run left one or more
   0400 key files in the temporary directory.
-* A secret file a test writes is created with mode 0600 before its contents, so no other user can read a test
-  database password or master key before the mode becomes 0400.
+* The file a test writes a database URI or its generated master key to is created with mode 0600 before its
+  contents, so no other user can read the password or the key before the mode becomes 0400.
 * Project headers are included in quotes everywhere, and a test now runs `rewrite_merovingian_includes.py --check`
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
   a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
 * The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
+* The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
+  when the SARIF filter can be skipped, or can fail, before the upload.
 
 ## Release notes
 

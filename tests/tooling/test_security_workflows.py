@@ -5,7 +5,7 @@ import re
 import unittest
 from pathlib import Path
 
-from workflow_steps import workflow_steps
+from workflow_steps import job_steps, read_workflow, workflow_steps
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -78,7 +78,10 @@ def apk_add_packages(job: str) -> set[str]:
 
 def codeql_upload_problems(workflow: str) -> list[str]:
     """What is wrong with how codeql.yml analyses, filters and uploads (ADR-0226)."""
-    steps = workflow_steps(workflow)
+    try:
+        steps = workflow_steps(workflow)
+    except ValueError as error:
+        return [str(error)]
 
     def find(predicate) -> list[int]:
         return [index for index, step in enumerate(steps) if predicate(step)]
@@ -105,6 +108,15 @@ def codeql_upload_problems(workflow: str) -> list[str]:
         problems.append("the analyze step does not write codeql-results")
     if upload_with.get("sarif_file") != "codeql-results":  # type: ignore[union-attr]
         problems.append("the upload step does not upload codeql-results")
+    # The upload runs only after a filter that ran and passed: with a condition or an ignored failure on the
+    # filter, or a condition on the upload, the unfiltered report could be uploaded.
+    for key in steps[filtered[0]].keys() - {"name", "run", "with", "job"}:
+        problems.append(f"the filter step sets {key!r}")
+    if "if" in steps[upload[0]]:
+        problems.append("the upload step has a condition of its own")
+    tree = read_workflow(workflow)
+    if any("defaults" in scope for scope in (tree, *tree["jobs"].values())):  # type: ignore[attr-defined]
+        problems.append("defaults could change the shell that runs the filter")
     if analyze_with.get("category") != "/language:c-cpp" or upload_with.get("category") != "/language:c-cpp":  # type: ignore[union-attr]
         problems.append("analyze and upload do not share the /language:c-cpp category")
     for index, step in enumerate(steps):
@@ -219,6 +231,12 @@ class SecurityWorkflowTests(unittest.TestCase):
                 self.assertEqual(len(steps), 1)
                 self.assertNotEqual(advisory_step_problems(steps[0]), [], steps[0])
 
+        # AND a mask on the line after the command, which YAML joins to it, is refused, not left out.
+        summary = '--summary "$GITHUB_STEP_SUMMARY"'
+        self.assertIn(summary + "\n", job + "\n")
+        with self.assertRaises(ValueError):
+            advisory_steps(job.replace(summary, summary + "\n          || true"))
+
     def test_dependency_triage_scan_fails_on_a_fixed_high_advisory(self) -> None:
         # GIVEN the Grype scan of the Syft inventory.
         steps = workflow_steps(DEPENDENCY_TRIAGE_WORKFLOW.read_text(encoding="utf-8"))
@@ -328,16 +346,28 @@ class SecurityWorkflowTests(unittest.TestCase):
     def test_codeql_upload_check_binds_each_value_to_its_step(self) -> None:
         # GIVEN workflows that keep every expected string but put one in the wrong
         # place: upload: never on another step or only in a comment, the categories
-        # swapped onto other steps, or the filter after the upload.
+        # swapped onto other steps, or the filter after the upload; and workflows whose filter may
+        # not run, or may fail, before the upload.
         workflow = CODEQL_WORKFLOW.read_text(encoding="utf-8")
         never = "          upload: never\n"
         sarif = "          sarif_file: codeql-results\n"
+        filter_run = "        run: python3 scripts/filter_codeql_sarif.py codeql-results\n"
         variants = {
             "upload: never moved to the upload step": workflow.replace(never, "", 1).replace(sarif, sarif + never, 1),
             "upload: never only in a comment": workflow.replace(never, "          # upload: never\n", 1),
             "upload category differs": workflow.replace(
                 sarif + "          category: '/language:c-cpp'", sarif + "          category: '/language:other'", 1
             ),
+            "filter skipped": workflow.replace(filter_run, filter_run + "        if: false\n", 1),
+            "filter skipped, as a literal script": workflow.replace(
+                filter_run, "        if: false\n" + filter_run.replace("run: ", "run: |\n          "), 1),
+            "filter failure ignored": workflow.replace(
+                filter_run, filter_run + "        continue-on-error: true\n", 1),
+            "filter failure hidden on the next line": workflow.replace(
+                filter_run, filter_run + "          || true\n", 1),
+            "filter run by another shell": workflow.replace(filter_run, filter_run + "        shell: echo {0}\n", 1),
+            "every step run by another shell": "defaults:\n  run:\n    shell: echo {0}\n" + workflow,
+            "upload after a failed filter": workflow.replace(sarif, sarif + "        if: always()\n", 1),
             "filter after upload": move_step_after(workflow, "Filter excluded results", "Upload CodeQL results"),
             "filter and upload in another job": workflow.replace(
                 "      # Drops only what the ADRs name",
@@ -407,17 +437,59 @@ class SecurityWorkflowTests(unittest.TestCase):
 class WorkflowStepReaderTests(unittest.TestCase):
     def test_a_value_that_goes_on_to_the_next_line_is_refused(self) -> None:
         # GIVEN a step with a value whose next lines are its text but look like keys.
-        step = "    steps:\n      - run: make\n        {value}\n        run: true\n"
-        for value in ('name: "a', "name: 'it''s", 'name: "a\\"', "env: {A: 1,", "name: !!str 'a", "? 'a", "- |"):
+        step = "    steps:\n      - id: make\n        {value}\n        run: true\n"
+        for value in ('name: "a', "name: 'it''s", 'name: "a\\"', "env: {A: 1,", "name: !!str 'a", "? 'a", "- |",
+                      "shell: sh\n          || true", "shell: 'sh'\n          || true", "env: {A: 1}\n          B: 2",
+                      "shell:\n          sh", "name: >-\n            a\n          run: b"):
             # WHEN the steps are read. THEN the workflow is refused rather than misread.
             with self.subTest(value), self.assertRaises(ValueError):
                 workflow_steps(step.format(value=value))
 
         # AND a value that ends on its line, or quotes inside a block or a comment, are read.
-        for value in ('name: "a: b" # it\'s', "name: it's", "env: {A: '}'}", "\"name\": 'it''s'",
+        for value in ('name: "a: b" # it\'s', "name: it's", "env: {A: '}'}", "env: {A: 1} # it's [",
+                      "name: a # it's\n          # b", "env:\n          steps: a", "\"name\": 'it''s'",
                       "with:\n          script: >\n            echo 'a", "# it's \"open"):
             with self.subTest(value):
                 self.assertEqual([step["run"] for step in workflow_steps(step.format(value=value))], ["true"])
+
+    def test_yaml_outside_the_part_it_reads_is_refused(self) -> None:
+        # GIVEN YAML that is valid, or that GitHub refuses, but that the reader does not know.
+        cases = {
+            "tagged key": "!!str if: false\n",
+            "anchored key": "&a if: false\n",
+            "escaped key": '"\\x69f": false\n',
+            "explicit key": "? if\n: false\n",
+            "merged keys": "<<: *a\n",
+            "alias": "env: *a\n",
+            "key set twice": "run: a\nrun: b\n",
+            "mapping as a plain value": "run: a: b\n",
+            "nested list": "steps:\n  - - run: a\n",
+            "second document": "run: a\n---\nrun: b\n",
+            "tab": "run:\ta\n",
+            "line break only YAML sees": "run: a\u2028if: false\n",
+            "text after a collection": "env: {A: 1} b\n",
+            "collection closed by the wrong bracket": "env: [1}\n",
+            "dedent out of the mapping": "  run: a\nname: b\n",
+        }
+        for name, text in cases.items():
+            # WHEN it is read. THEN it is refused rather than guessed at.
+            with self.subTest(name), self.assertRaises(ValueError):
+                read_workflow(text)
+
+        # AND steps that are not a block list of mappings are refused where steps are wanted.
+        for text in ("steps: [{run: a}]\n", "steps:\n  - a\n", "steps:\n  run: a\n"):
+            with self.subTest(text), self.assertRaises(ValueError):
+                job_steps(read_workflow(text))
+
+    def test_text_of_a_block_outside_the_steps_is_not_a_step(self) -> None:
+        # GIVEN a job whose name is a block that looks like steps, and whose real step comes after it.
+        for header in ("|", ">-"):
+            workflow = (f"jobs:\n  a:\n    name: {header}\n      steps:\n        - run: fake\n"
+                        "    steps:\n    - run: real\n")
+
+            # WHEN its steps are read. THEN only the real one is found.
+            with self.subTest(header):
+                self.assertEqual([step["run"] for step in workflow_steps(workflow)], ["real"])
 
     def test_a_block_scalar_is_read_line_by_line_and_ends_with_its_step(self) -> None:
         # GIVEN a job whose steps hold a `run: |` block with a comment and a blank line, and a `with`

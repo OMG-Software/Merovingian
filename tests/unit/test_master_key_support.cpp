@@ -92,14 +92,17 @@ SCENARIO("A test master key file is removed when the process that wrote it exits
         }
     }
 
-    GIVEN("a master key file written by this process")
+    GIVEN("a process that needs a master key")
     {
-        auto const path = std::filesystem::path{merovingian::tests::master_key_file()};
-
-        THEN("it is held for removal when this process exits")
+        WHEN("it writes a master key file")
         {
-            REQUIRE(std::filesystem::exists(path));
-            REQUIRE(merovingian::tests::master_key_files_removed_at_exit().holds(path));
+            auto const path = std::filesystem::path{merovingian::tests::master_key_file()};
+
+            THEN("the file is held for removal when this process exits")
+            {
+                REQUIRE(std::filesystem::exists(path));
+                REQUIRE(merovingian::tests::master_key_files_removed_at_exit().holds(path));
+            }
         }
     }
 }

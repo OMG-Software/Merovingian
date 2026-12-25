@@ -198,16 +198,16 @@ class ScrapeTokenFile final
 public:
     explicit ScrapeTokenFile(std::string_view contents)
     {
-        merovingian::tests::write_owner_read_only_file(file_.path(), contents);
+        merovingian::tests::write_owner_read_only_file(m_file.path(), contents);
     }
 
     [[nodiscard]] auto path() const noexcept -> std::filesystem::path const&
     {
-        return file_.path();
+        return m_file.path();
     }
 
 private:
-    merovingian::tests::ScratchFile file_{"merovingian-scrape-token", ".txt"};
+    merovingian::tests::ScratchFile m_file{"merovingian-scrape-token", ".txt"};
 };
 
 struct Enrolment final
