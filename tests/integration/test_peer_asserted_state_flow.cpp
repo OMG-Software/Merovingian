@@ -2116,6 +2116,50 @@ SCENARIO("A ban takes effect although the banned user built on it with a list th
     }
 }
 
+SCENARIO("A ban takes effect from its own server although the banned user's server gave it here first",
+         "[pdu_ingestion][peer_state][outlier][security]")
+{
+    auto const version = every_version();
+    GIVEN("a ban fetched only because the banned user's next message names it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100}
+        }));
+        auto const before = fixture.state();
+        auto const old_tips = fixture.tips();
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), old_tips);
+        auto const cites =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("first"), {ban.id}, before, true);
+        REQUIRE(fixture.send(hostile(), cites) == "rejected");
+        REQUIRE(fixture.status(ban.id) == "outlier");
+
+        WHEN("the administrator's server delivers it and the banned user speaks beside it")
+        {
+            auto const answered_unread_for = [&fixture, &ban](std::string const& origin) {
+                return homeserver::pdu_event_already_stored(fixture.runtime(), fixture.room(), ban.id, origin);
+            };
+            auto const skipped_from_hostile = answered_unread_for(hostile());
+            auto const skipped_from_its_own = answered_unread_for(honest());
+            auto const result = fixture.send(honest(), ban);
+            auto const spoken =
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("later"), old_tips, before, true);
+            auto const later = fixture.send(hostile(), spoken);
+
+            THEN("it is judged and in force at once")
+            {
+                CHECK(skipped_from_hostile);
+                CHECK(!skipped_from_its_own);
+                CHECK(result == "accepted");
+                CHECK(fixture.is_current(ban));
+                CHECK(fixture.is_tip(ban));
+                CHECK(later == "soft_failed");
+                fixture.check_without_effect(spoken);
+            }
+        }
+    }
+}
+
 SCENARIO("A lifted ban does not come back when its server sends it again",
          "[pdu_ingestion][peer_state][outlier][security]")
 {
