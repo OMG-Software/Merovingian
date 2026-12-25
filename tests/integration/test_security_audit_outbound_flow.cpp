@@ -10,11 +10,13 @@
 #include "merovingian/net/TcpAcceptor.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <string>
 #include <thread>
 
@@ -45,6 +47,22 @@ namespace
     }
     auto const accepted_socket = merovingian::core::SocketHandle{accepted_fd};
     return accepted_socket.valid() ? 1 : 0;
+}
+
+// Whether the host has no IPv6 loopback to bind. Asks the kernel directly, not TcpAcceptor, so a defect in the
+// acceptor's IPv6 support fails the scenario instead of skipping it.
+[[nodiscard]] auto host_lacks_ipv6_loopback() -> bool
+{
+    auto const probe = merovingian::core::SocketHandle{::socket(AF_INET6, SOCK_STREAM, 0)};
+    if (!probe.valid())
+    {
+        return errno == EAFNOSUPPORT;
+    }
+    auto address = sockaddr_in6{};
+    address.sin6_family = AF_INET6;
+    address.sin6_addr = in6addr_loopback;
+    return ::bind(probe.native_handle(), reinterpret_cast<sockaddr const*>(&address), sizeof(address)) != 0 &&
+           errno == EADDRNOTAVAIL;
 }
 
 SCENARIO("OutboundClient retains every approved address and supports IPv6 socket pins",
@@ -90,6 +108,10 @@ SCENARIO("OutboundClient retains every approved address and supports IPv6 socket
         }
         WHEN("the approved peer is an IPv6 address")
         {
+            if (host_lacks_ipv6_loopback())
+            {
+                SKIP("the host has no IPv6 loopback, so an IPv6 peer cannot be reached");
+            }
             REQUIRE(acceptor.bind("::1", 0U).ok);
             request.pinned_addresses = {"::1"};
             THEN("the actual IPv6 peer passes the binary address and port check")

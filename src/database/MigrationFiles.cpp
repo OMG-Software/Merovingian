@@ -1,9 +1,9 @@
-
-#include "merovingian/database/Migration.hpp"
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <merovingian/database/MigrationFiles.hpp>
+#include "merovingian/database/MigrationFiles.hpp"
+
+#include "merovingian/database/Migration.hpp"
 
 #include <algorithm>
 #include <cstddef>

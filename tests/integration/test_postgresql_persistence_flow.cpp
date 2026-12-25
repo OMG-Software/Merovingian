@@ -1,28 +1,29 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RemoteRoomFixture.hpp"
 #include "../support/TempDirectory.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
+#include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/config/Config.hpp"
+#include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/database/Migration.hpp"
+#include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/PostgresqlStore.hpp"
+#include "merovingian/database/Schema.hpp"
+#include "merovingian/events/EventId.hpp"
+#include "merovingian/events/EventSigner.hpp"
+#include "merovingian/federation/RemoteKeyCache.hpp"
+#include "merovingian/homeserver/HomeserverRuntime.hpp"
+#include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/homeserver/WorkerPool.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <fcntl.h>
-#include <merovingian/canonicaljson/Parser.hpp>
-#include <merovingian/canonicaljson/Serializer.hpp>
-#include <merovingian/config/Config.hpp>
-#include <merovingian/core/FileDescriptor.hpp>
-#include <merovingian/database/Migration.hpp>
-#include <merovingian/database/PersistentStore.hpp>
-#include <merovingian/database/PostgresqlStore.hpp>
-#include <merovingian/database/Schema.hpp>
-#include <merovingian/events/EventId.hpp>
-#include <merovingian/events/EventSigner.hpp>
-#include <merovingian/federation/RemoteKeyCache.hpp>
-#include <merovingian/homeserver/HomeserverRuntime.hpp>
-#include <merovingian/homeserver/LocalHttpRouter.hpp>
-#include <merovingian/homeserver/RoomService.hpp>
-#include <merovingian/homeserver/WorkerPool.hpp>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -32,7 +33,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <iterator>
 #include <optional>
 #include <stdexcept>
@@ -760,12 +760,8 @@ SCENARIO("A PostgreSQL-backed runtime reloads its own signing key after a restar
 
         auto const uri_file =
             merovingian::tests::temporary_directory() / ("merovingian-pg-uri-" + unique_test_suffix() + ".txt");
-        {
-            auto output = std::ofstream{uri_file};
-            output << uri << '\n';
-        }
         // The runtime reads its database URI only from an owner-read-only file (ISO-7).
-        std::filesystem::permissions(uri_file, std::filesystem::perms::owner_read);
+        merovingian::tests::write_owner_read_only_file(uri_file, std::string{uri} + "\n");
 
         // A fresh server name keeps this scenario independent of signing keys
         // other runs left in the shared test database, which were encrypted

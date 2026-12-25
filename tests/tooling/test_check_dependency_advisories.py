@@ -91,6 +91,17 @@ def pinned_tags() -> dict[str, str]:
     }
 
 
+def pinned_version(wrap: str) -> str:
+    """The version a wrap is pinned to in this checkout, so a test does not break when the pin moves."""
+    return advisories.load_generate_sbom().read_wrap(wrap)[0]
+
+
+def next_minor(version: str) -> str:
+    """A release after `version`, in the same form: 8.23.0 gives 8.24.0."""
+    major, minor, *_ = version.split(".")
+    return f"{major}.{int(minor) + 1}.0"
+
+
 class Workspace:
     """A temporary copy of subprojects/ and an exception list, with a run helper."""
 
@@ -106,7 +117,9 @@ class Workspace:
         wrap = self.subprojects / "curl.wrap"
         text = wrap.read_text(encoding="utf-8")
         current = advisories.load_generate_sbom().read_wrap("curl.wrap", self.subprojects)[0]
-        wrap.write_text(text.replace(f"curl-{current}", f"curl-{version}"), encoding="utf-8")
+        text = text.replace(f"curl-{current}", f"curl-{version}")
+        text = text.replace(f"curl-{current.replace('.', '_')}", f"curl-{version.replace('.', '_')}")
+        wrap.write_text(text, encoding="utf-8")
 
     def write_exceptions(self, entries: list[dict]) -> None:
         self.exceptions.write_text(json.dumps({"exceptions": entries}), encoding="utf-8")
@@ -592,6 +605,72 @@ class RefusalTests(unittest.TestCase):
         status, _, err = workspace.run(FakeOsv(known_affected()))
         self.assertEqual(status, 2)
         self.assertIn("zlib.wrap", err)
+
+    def test_a_wrap_whose_source_names_another_release_is_refused(self) -> None:
+        # GIVEN wraps whose version, as generate_sbom.py reads it, is not the release their source
+        # names: SQLite's wrapdb_version moved without its archive, curl's archive moved without its
+        # release tag, and yyjson's directory (its version, having no wrapdb_version) moved without
+        # its archive.
+        pin = pinned_version("sqlite3.wrap")
+        moved = next_minor(pin)
+        sqlite = ("sqlite3.wrap", f"wrapdb_version = {pin}-", f"wrapdb_version = {moved}-",
+                  rf"read as {re.escape(moved)}, but its directory \(sqlite-amalgamation-\d{{7}}\) names {re.escape(pin)}")
+        pin = pinned_version("curl.wrap")
+        moved = next_minor(pin)
+        curl = ("curl.wrap", f"/curl-{pin}.tar", f"/curl-{moved}.tar", f"names {re.escape(moved)}")
+        pin = pinned_version("yyjson.wrap")
+        moved = next_minor(pin)
+        yyjson = ("yyjson.wrap", f"directory = yyjson-{pin}", f"directory = yyjson-{moved}",
+                  f"read as {re.escape(moved)}, but its source_url")
+        for wrap, old, new, named in (sqlite, curl, yyjson):
+            workspace = Workspace(self)
+            path = workspace.subprojects / wrap
+            text = path.read_text(encoding="utf-8")
+            self.assertIn(old, text, wrap)
+            path.write_text(text.replace(old, new, 1), encoding="utf-8")
+            fetch = FakeOsv(known_affected())
+
+            # WHEN the check runs.
+            status, _, err = workspace.run(fetch)
+
+            # THEN it refuses before asking OSV anything, naming the wrap and the release its source names.
+            with self.subTest(wrap=wrap):
+                self.assertEqual(status, 2, err)
+                self.assertIn(f"subprojects/{wrap}", err)
+                self.assertRegex(err, named)
+                self.assertEqual(fetch.queries, [])
+
+    def test_a_wrap_whose_source_has_no_release_in_the_expected_form_is_refused(self) -> None:
+        # GIVEN a SQLite wrap with no directory, and one whose archive number is not seven digits.
+        for old, new in ((r"^directory = sqlite-amalgamation-\d{7}\n", ""),
+                         (r"^(source_filename = sqlite-amalgamation-\d{6})\d\.zip", r"\1.zip")):
+            workspace = Workspace(self)
+            path = workspace.subprojects / "sqlite3.wrap"
+            text, replaced = re.subn(old, new, path.read_text(encoding="utf-8"), flags=re.MULTILINE)
+            self.assertEqual(replaced, 1, old)
+            path.write_text(text, encoding="utf-8")
+
+            # WHEN the check runs. THEN it refuses rather than guess the release.
+            status, _, err = workspace.run(FakeOsv(known_affected()))
+            with self.subTest(new=new):
+                self.assertEqual(status, 2, err)
+                self.assertIn("in the form expected", err)
+
+    def test_the_pinned_wraps_name_one_release_each(self) -> None:
+        # GIVEN this checkout's shipped wraps.
+        sbom = advisories.load_generate_sbom()
+
+        # WHEN each is compared with the names its source gives the release.
+        # THEN they agree, and SQLite's archive number reads as its dotted version.
+        for mapping in sbom.COMPONENTS.values():
+            if mapping.wrap:
+                version = sbom.read_wrap(mapping.wrap)[0]
+                problems = advisories.wrap_source_problems(sbom.SUBPROJECTS / mapping.wrap,
+                                                           advisories.UPSTREAMS[mapping.name], version)
+                self.assertEqual(problems, [], mapping.wrap)
+        self.assertEqual(advisories.sqlite_release("3540100"), "3.54.1")
+        self.assertEqual(advisories.sqlite_release("3071701"), "3.7.17.1")
+        self.assertIsNone(advisories.sqlite_release("354010"))
 
     def test_every_shipped_wrap_has_an_advisory_source(self) -> None:
         # GIVEN generate_sbom.py's shipped wraps.

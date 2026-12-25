@@ -8,8 +8,10 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
-#include "../support/TempDirectory.hpp"
+#include "ScratchFile.hpp"
+#include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/auth/Token.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
@@ -20,6 +22,7 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/database/PersistentAuditEvent.hpp"
+#include "merovingian/database/PersistentRegistrationToken.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/RegistrationTokenStoreOutcome.hpp"
 #include "merovingian/homeserver/AuthService.hpp"
@@ -36,6 +39,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -44,6 +48,7 @@
 #include <string_view>
 #include <system_error>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -229,6 +234,61 @@ struct Minted final
                (character >= '0' && character <= '9') || character == '.' || character == '_' || character == '~' ||
                character == '-';
     });
+}
+
+// What the first run of a restart scenario leaves: the token it minted and every row the store committed.
+struct BeforeRestart final
+{
+    Minted minted;
+    std::vector<merovingian::database::PersistentRegistrationToken> rows;
+};
+
+// Starts a server on `config`, mints a token allowing two uses, registers one account with it, and stops the server.
+[[nodiscard]] auto mint_and_use_once_before_restart(merovingian::config::Config const& config) -> BeforeRestart
+{
+    auto before = BeforeRestart{};
+    auto started = merovingian::homeserver::start_client_server(config);
+    REQUIRE(started.started);
+    auto const admin = admin_login(started.runtime);
+    before.minted = mint(started.runtime, admin, R"({"uses_allowed":2})");
+    REQUIRE(register_with(started.runtime, "first", before.minted.token) == 200U);
+    before.rows = started.runtime.homeserver.database.persistent_store.registration_tokens.rows();
+    return before;
+}
+
+// The restart scenarios' WHEN and THEN: a server started again on the store `before` was left in hydrates every token
+// row as committed, and the token registers one more account and then no more.
+auto restart_and_require_the_kept_count(merovingian::config::Config const& config, BeforeRestart const& before) -> void
+{
+    WHEN("the server starts again on the same database")
+    {
+        auto started = merovingian::homeserver::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+
+        THEN("every token is read back as stored, the seed is not stored twice, and the token keeps its count, "
+             "registers one more account and then no more")
+        {
+            auto const& tokens = runtime.homeserver.database.persistent_store.registration_tokens;
+            REQUIRE(tokens.size() == before.rows.size());
+            for (auto const& row : before.rows)
+            {
+                INFO(row.token_id);
+                auto const* const read = tokens.find(row.token_id);
+                REQUIRE(read != nullptr);
+                REQUIRE(read->token_hash == row.token_hash);
+                REQUIRE(read->created_by == row.created_by);
+                REQUIRE(read->created_ms == row.created_ms);
+                REQUIRE(read->expires_ms == row.expires_ms);
+                REQUIRE(read->uses_allowed == row.uses_allowed);
+                REQUIRE(read->uses_completed == row.uses_completed);
+            }
+            REQUIRE(tokens.find(before.minted.token_id) != nullptr);
+            REQUIRE(tokens.find(before.minted.token_id)->uses_completed == 1U);
+            REQUIRE(register_with(runtime, "second", before.minted.token) == 200U);
+            REQUIRE(register_with(runtime, "third", before.minted.token) == 403U);
+        }
+    }
 }
 
 } // namespace
@@ -795,35 +855,41 @@ SCENARIO("Registration tokens and their uses survive a restart of a SQLite serve
 {
     GIVEN("a SQLite server where a token allowing two uses has registered one account")
     {
-        auto const path = merovingian::tests::unique_temporary_path("merovingian-registration-token-restart", ".db");
-        auto minted = Minted{};
-        auto tokens_before = std::size_t{0U};
-        {
-            auto started = merovingian::homeserver::start_client_server(sqlite_config(path));
-            REQUIRE(started.started);
-            auto const admin = admin_login(started.runtime);
-            minted = mint(started.runtime, admin, R"({"uses_allowed":2})");
-            REQUIRE(register_with(started.runtime, "first", minted.token) == 200U);
-            tokens_before = started.runtime.homeserver.database.persistent_store.registration_tokens.size();
-        }
+        // Removed with its -wal and -shm files when the scenario ends, however it ends.
+        auto const database_file = merovingian::tests::ScratchFile{"merovingian-registration-token-restart", ".db"};
+        auto const config = sqlite_config(database_file.path());
+        auto const before = mint_and_use_once_before_restart(config);
 
-        WHEN("the server starts again on the same database")
-        {
-            auto started = merovingian::homeserver::start_client_server(sqlite_config(path));
-            REQUIRE(started.started);
-            auto& runtime = started.runtime;
+        restart_and_require_the_kept_count(config, before);
+    }
+}
 
-            THEN("the token keeps its count, registers one more account and then no more, and the seed is not "
-                 "stored twice")
-            {
-                auto const& tokens = runtime.homeserver.database.persistent_store.registration_tokens;
-                REQUIRE(tokens.size() == tokens_before);
-                REQUIRE(tokens.find(minted.token_id) != nullptr);
-                REQUIRE(tokens.find(minted.token_id)->uses_completed == 1U);
-                REQUIRE(register_with(runtime, "second", minted.token) == 200U);
-                REQUIRE(register_with(runtime, "third", minted.token) == 403U);
-            }
+// The PostgreSQL store hydrates registration_tokens with its own code (PostgresqlStore.cpp), so the restart is proved
+// on it too, with each hydrated row compared with the one the first run committed.
+SCENARIO("Registration tokens and their uses survive a restart of a PostgreSQL server",
+         "[registration-token][postgresql][restart]")
+{
+    GIVEN("a PostgreSQL server of its own where a token allowing two uses has registered one account")
+    {
+        auto const* const server_uri = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
+        if (server_uri == nullptr || *server_uri == '\0')
+        {
+            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
+            return;
         }
-        std::filesystem::remove(path);
+        // Not the shared test database: the tokens and accounts other runs left there would be hydrated with these.
+        // Declared first, so it is dropped after every connection to it has closed.
+        auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{std::string{server_uri}};
+        REQUIRE(scratch.created());
+        // The runtime reads its database URI only from an owner-read-only file (ISO-7).
+        auto const uri_file = merovingian::tests::ScratchFile{"merovingian-registration-token-pg-uri", ".txt"};
+        merovingian::tests::write_owner_read_only_file(uri_file.path(), scratch.conninfo() + "\n");
+        auto database = merovingian::config::DatabaseConfig{};
+        database.backend = merovingian::config::DatabaseBackend::postgresql;
+        database.uri_file = uri_file.string();
+        auto const config = make_config(std::move(database));
+        auto const before = mint_and_use_once_before_restart(config);
+
+        restart_and_require_the_kept_count(config, before);
     }
 }

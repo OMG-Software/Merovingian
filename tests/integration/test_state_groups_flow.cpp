@@ -8,14 +8,14 @@
 // and tests/integration/AGENTS.md.
 
 #include "../support/SqliteInsertFault.hpp"
+#include "merovingian/database/Migration.hpp"
+#include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/PostgresqlStore.hpp"
+#include "merovingian/database/Schema.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
-#include <merovingian/database/PersistentStore.hpp>
-#include <merovingian/database/Migration.hpp>
-#include <merovingian/database/PostgresqlStore.hpp>
-#include <merovingian/database/Schema.hpp>
 #include <sqlite3.h>
 
 #include <algorithm>
