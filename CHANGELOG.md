@@ -322,6 +322,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
 * A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
   user's messages to a large room made others lose most of their notifications (ADR-0978).
+* `/relations` and `/threads` no longer parse the events of a room to find a page, and a page ends after 2 MiB of
+  events. Its `next_batch` goes on from there (ADR-0990).
+* A pusher holds at most 4 KiB of `data` beside `url` and `format`, and 2 KiB in each other text; more is refused with
+  400. One stored with more still gets its notifications, without that data (ADR-0978).
+* Room summaries and space hierarchies use what the server already read of a room, and the values that such a request
+  may parse are limited, not only the bytes (ADR-0981).
 * A message no longer parses again the push rules and ignore list of every member of the room, and members who stored
   much share a fixed cost for each message, so they cannot make every request wait (ADR-0979).
 * A user who keeps changing their display name or avatar no longer slows every request: a change is sent to 4 rooms at

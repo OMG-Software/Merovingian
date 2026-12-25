@@ -25,6 +25,9 @@
 #include "merovingian/homeserver/ClientOutboundProxy.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
+#include "merovingian/homeserver/PublicRoomField.hpp"
+#include "merovingian/homeserver/PublicRoomReadCost.hpp"
+#include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
 #include "merovingian/homeserver/RestrictedJoin.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
@@ -40,6 +43,7 @@
 #include <map>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -208,45 +212,51 @@ namespace
         return text;
     }
 
-    // The bytes one request may still read, max_hierarchy_state_bytes at the start (ADR-0902). An event or a remote
-    // answer is charged at its size before it is parsed. One read of a request, and only one, may cost more than is
-    // left: it is what lets a page get past the place it starts at, whatever stands there. `require_payment` ends that.
+    // What one request may still read, max_hierarchy_state_bytes and max_hierarchy_state_values at the start (ADR-0902,
+    // ADR-0981). An event or a remote answer is charged before it is parsed, for its size and for the values it can
+    // hold. One read of a request, and only one, may cost more than is left: it is what lets a page get past the place
+    // it starts at, whatever stands there. `require_payment` ends that.
     class ReadBudget final
     {
     public:
-        [[nodiscard]] auto charge(std::size_t bytes) noexcept -> bool
+        [[nodiscard]] auto charge(PublicRoomReadCost const& cost) noexcept -> bool
         {
-            if (bytes > m_remaining && m_may_overdraw)
+            if (!affords(cost) && m_may_overdraw)
             {
                 m_may_overdraw = false;
-                m_read += bytes;
-                m_remaining = 0U;
+                m_read += cost.bytes;
+                m_remaining.bytes -= std::min(m_remaining.bytes, cost.bytes);
+                m_remaining.values -= std::min(m_remaining.values, cost.values);
                 return true;
             }
-            return charge_within(bytes);
+            return charge_within(cost);
         }
 
         // For reads whose number another user or server decides: these never overdraw.
-        [[nodiscard]] auto charge_within(std::size_t bytes) noexcept -> bool
+        [[nodiscard]] auto charge_within(PublicRoomReadCost const& cost) noexcept -> bool
         {
-            if (bytes > m_remaining)
+            if (!affords(cost))
             {
                 m_exhausted = true;
                 return false;
             }
-            m_read += bytes;
-            m_remaining -= bytes;
+            m_read += cost.bytes;
+            m_remaining.bytes -= cost.bytes;
+            m_remaining.values -= cost.values;
             return true;
         }
 
         // For the answer of another server, which leaves `membership_reserve` of what is left. The access rule in the
         // answer still has to be checked against the user's memberships.
-        [[nodiscard]] auto charge_answer(std::size_t bytes) noexcept -> bool
+        [[nodiscard]] auto charge_answer(PublicRoomReadCost const& cost) noexcept -> bool
         {
-            auto const kept = std::min(m_remaining, membership_reserve);
-            m_remaining -= kept;
-            auto const paid = charge(bytes);
-            m_remaining += kept;
+            auto const kept = PublicRoomReadCost{std::min(m_remaining.bytes, membership_reserve.bytes),
+                                                 std::min(m_remaining.values, membership_reserve.values)};
+            m_remaining.bytes -= kept.bytes;
+            m_remaining.values -= kept.values;
+            auto const paid = charge(cost);
+            m_remaining.bytes += kept.bytes;
+            m_remaining.values += kept.values;
             return paid;
         }
 
@@ -269,10 +279,16 @@ namespace
         }
 
     private:
-        // Two member events of the largest size, or some 250 ordinary ones.
-        static constexpr auto membership_reserve = std::size_t{128U} * 1024U;
+        [[nodiscard]] auto affords(PublicRoomReadCost const& cost) const noexcept -> bool
+        {
+            return cost.bytes <= m_remaining.bytes && cost.values <= m_remaining.values;
+        }
 
-        std::size_t m_remaining{max_hierarchy_state_bytes};
+        // Two member events of the largest size, or some 250 ordinary ones.
+        static constexpr auto membership_reserve =
+            PublicRoomReadCost{std::uint64_t{128U} * 1024U, std::uint64_t{16U} * 1024U};
+
+        PublicRoomReadCost m_remaining{max_hierarchy_state_bytes, max_hierarchy_state_values};
         std::size_t m_read{0U};
         bool m_may_overdraw{true};
         bool m_exhausted{false};
@@ -308,37 +324,14 @@ namespace
         }
     }
 
-    // Charges for the room's state event of this type and calls `visit` with its content.
-    template <typename Visit>
-    auto read_state_content(database::PersistentStore const& store, ReadBudget& budget, std::string_view room_id,
-                            std::string_view event_type, std::string_view state_key, Visit const& visit) -> void
-    {
-        auto const* stored = find_state_event(store, room_id, event_type, state_key);
-        if (stored == nullptr || !budget.charge(stored->json.size()))
-        {
-            return;
-        }
-        visit_stored_event(*stored, [&visit](canonicaljson::Object const& event) {
-            if (auto const* content = object_member_as_object(event, "content"))
-            {
-                visit(*content);
-            }
-        });
-    }
-
-    [[nodiscard]] auto read_state_string(database::PersistentStore const& store, ReadBudget& budget,
-                                         std::string_view room_id, std::string_view event_type,
-                                         std::string_view state_key, std::string_view content_key)
+    // One text of the room's state, through what earlier requests kept of it (ADR-0981).
+    [[nodiscard]] auto read_room_text(database::PersistentStore const& store, PublicRoomSummaryCache& summaries,
+                                      ReadBudget& budget, std::string_view room_id, PublicRoomField field)
         -> std::optional<std::string>
     {
-        auto text = std::optional<std::string>{};
-        read_state_content(store, budget, room_id, event_type, state_key, [&](canonicaljson::Object const& content) {
-            if (auto const* value = string_member(content, content_key))
-            {
-                text = *value;
-            }
-        });
-        return text;
+        return budget.charge(summaries.cost_of(store, room_id, std::span{&field, 1U}))
+                   ? summaries.read(store, room_id, field)
+                   : std::nullopt;
     }
 
     // The user's membership as the room's current state says. The `memberships` table is not used for it: a row there
@@ -346,7 +339,21 @@ namespace
     [[nodiscard]] auto read_membership(database::PersistentStore const& store, ReadBudget& budget,
                                        std::string_view room_id, std::string_view user_id) -> std::optional<std::string>
     {
-        return read_state_string(store, budget, room_id, "m.room.member", user_id, "membership");
+        auto const* const stored = find_state_event(store, room_id, "m.room.member", user_id);
+        auto membership = std::optional<std::string>{};
+        if (stored == nullptr || !budget.charge(parse_cost_of(stored->json)))
+        {
+            return membership;
+        }
+        visit_stored_event(*stored, [&membership](canonicaljson::Object const& event) {
+            auto const* const content = object_member_as_object(event, "content");
+            auto const* const text = content == nullptr ? nullptr : string_member(*content, "membership");
+            if (text != nullptr)
+            {
+                membership = *text;
+            }
+        });
+        return membership;
     }
 
     // ---- Room metadata --------------------------------------------------------
@@ -404,54 +411,31 @@ namespace
                room.join_rule == "knock_restricted";
     }
 
-    auto read_allow_list(canonicaljson::Array const& allow, RoomAccess& access) -> void
+    [[nodiscard]] auto read_room_access(database::PersistentStore const& store, PublicRoomSummaryCache& summaries,
+                                        ReadBudget& budget, std::string_view room_id) -> RoomAccess
     {
-        auto entries = std::size_t{0U};
-        for (auto const& item : allow)
-        {
-            auto const judged = ++entries <= max_restricted_join_conditions;
-            auto const* condition = std::get_if<canonicaljson::Object>(&item.storage());
-            auto const* type = condition == nullptr ? nullptr : string_member(*condition, "type");
-            auto const* room_id = condition == nullptr ? nullptr : string_member(*condition, "room_id");
-            if (type == nullptr || *type != "m.room_membership" || room_id == nullptr)
-            {
-                continue;
-            }
-            access.allowed_room_ids.push_back(*room_id);
-            if (judged && std::ranges::find(access.conditions, *room_id) == access.conditions.end())
-            {
-                access.conditions.push_back(*room_id);
-            }
-        }
-    }
-
-    [[nodiscard]] auto read_room_access(database::PersistentStore const& store, ReadBudget& budget,
-                                        std::string_view room_id) -> RoomAccess
-    {
+        auto const text = [&](PublicRoomField field) {
+            return read_room_text(store, summaries, budget, room_id, field);
+        };
         auto access = RoomAccess{};
         access.room_id = std::string{room_id};
-        read_state_content(store, budget, room_id, "m.room.create", {}, [&](canonicaljson::Object const& content) {
-            if (auto const* type = string_member(content, "type"))
+        access.type = text(PublicRoomField::room_type);
+        access.version = text(PublicRoomField::room_version);
+        // Before the rule itself: the event that holds both is then parsed and charged once.
+        if (budget.charge(summaries.cost_of_allow_list(store, room_id)))
+        {
+            auto allowed = summaries.read_allow_list(store, room_id);
+            for (auto const& condition : allowed.room_ids | std::views::take(allowed.judged))
             {
-                access.type = *type;
+                if (std::ranges::find(access.conditions, condition) == access.conditions.end())
+                {
+                    access.conditions.push_back(condition);
+                }
             }
-            if (auto const* version = string_member(content, "room_version"))
-            {
-                access.version = *version;
-            }
-        });
-        read_state_content(store, budget, room_id, "m.room.join_rules", {}, [&](canonicaljson::Object const& content) {
-            if (auto const* rule = string_member(content, "join_rule"))
-            {
-                access.join_rule = *rule;
-            }
-            if (auto const* allow = object_member_as_array(content, "allow"))
-            {
-                read_allow_list(*allow, access);
-            }
-        });
-        access.world_readable = read_state_string(store, budget, room_id, "m.room.history_visibility", {},
-                                                  "history_visibility") == "world_readable";
+            access.allowed_room_ids = std::move(allowed.room_ids);
+        }
+        access.join_rule = text(PublicRoomField::join_rule);
+        access.world_readable = text(PublicRoomField::history_visibility) == "world_readable";
         return access;
     }
 
@@ -485,7 +469,7 @@ namespace
     [[nodiscard]] auto member_event_is_join(ReadBudget& budget, database::PersistentEvent const& stored)
         -> std::optional<bool>
     {
-        if (!budget.charge_within(stored.json.size()))
+        if (!budget.charge_within(parse_cost_of(stored.json)))
         {
             return std::nullopt;
         }
@@ -734,8 +718,8 @@ namespace
 
     // The fields of a room's summary, `children_state` apart. Incomplete when the budget ran out, which the caller
     // checks.
-    [[nodiscard]] auto room_summary_fields(database::PersistentStore const& store, ReadBudget& budget,
-                                           RoomAccess const& room) -> JsonFields
+    [[nodiscard]] auto room_summary_fields(database::PersistentStore const& store, PublicRoomSummaryCache& summaries,
+                                           ReadBudget& budget, RoomAccess const& room) -> JsonFields
     {
         auto fields = JsonFields{};
         auto const add_text = [&fields](std::string key, std::optional<std::string> const& text) {
@@ -744,22 +728,22 @@ namespace
                 add_field(fields, std::move(key), json_str(*text));
             }
         };
-        auto const state_text = [&](std::string_view event_type, std::string_view content_key) {
-            return read_state_string(store, budget, room.room_id, event_type, {}, content_key);
+        auto const state_text = [&](PublicRoomField field) {
+            return read_room_text(store, summaries, budget, room.room_id, field);
         };
 
         add_field(fields, "room_id", json_str(room.room_id));
         add_field(fields, "num_joined_members", json_int(joined_member_count(store, room.room_id)));
-        add_field(fields, "guest_can_join", json_bool(state_text("m.room.guest_access", "guest_access") == "can_join"));
+        add_field(fields, "guest_can_join", json_bool(state_text(PublicRoomField::guest_access) == "can_join"));
         add_field(fields, "world_readable", json_bool(room.world_readable));
-        add_text("name", state_text("m.room.name", "name"));
-        add_text("topic", state_text("m.room.topic", "topic"));
-        add_text("canonical_alias", state_text("m.room.canonical_alias", "alias"));
-        add_text("avatar_url", state_text("m.room.avatar", "url"));
+        add_text("name", state_text(PublicRoomField::name));
+        add_text("topic", state_text(PublicRoomField::topic));
+        add_text("canonical_alias", state_text(PublicRoomField::canonical_alias));
+        add_text("avatar_url", state_text(PublicRoomField::avatar_url));
         add_text("join_rule", room.join_rule);
         add_text("room_type", room.type);
         add_text("room_version", room.version);
-        add_text("encryption", state_text("m.room.encryption", "algorithm"));
+        add_text("encryption", state_text(PublicRoomField::encryption));
         if (!room.allowed_room_ids.empty())
         {
             auto allowed = canonicaljson::Array{};
@@ -1205,7 +1189,8 @@ namespace
                 {
                     return {};
                 }
-                if (!m_budget.charge_answer(call.body.size()))
+                // Its bytes only: it is parsed without the runtime lock, and the budget of values is for what holds it.
+                if (!m_budget.charge_answer({call.body.size(), 0U}))
                 {
                     return {std::nullopt, true, false};
                 }
@@ -1516,6 +1501,7 @@ namespace
         HierarchyWalk(HomeserverRuntime& runtime, std::string_view user_id, std::string client_key,
                       PaginationToken from, std::size_t limit)
             : m_store{runtime.database.persistent_store}
+            , m_summaries{runtime.public_room_summaries}
             , m_our_server{runtime.config.server().server_name}
             , m_user_id{user_id}
             , m_token{std::move(from)}
@@ -1595,7 +1581,7 @@ namespace
             {
                 return true; // the root is the room to look at
             }
-            auto const root = read_room_access(m_store, m_budget, m_token.room_id);
+            auto const root = read_room_access(m_store, m_summaries, m_budget, m_token.room_id);
             if (!can_view_room_client(m_store, m_budget, m_user_id, root, m_answers))
             {
                 return false;
@@ -1661,7 +1647,7 @@ namespace
                 }
                 else if (auto const* stored = find_event(m_store, link.event_id); stored != nullptr)
                 {
-                    if (m_budget.charge(stored->json.size()))
+                    if (m_budget.charge(parse_cost_of(stored->json)))
                     {
                         if (auto read = parse_child_link(m_our_server, link.room_id, *stored);
                             read.has_value() && wanted(*read))
@@ -1692,12 +1678,12 @@ namespace
             {
                 if (!frame.judged)
                 {
-                    auto const room = read_room_access(m_store, m_budget, frame.room_id);
+                    auto const room = read_room_access(m_store, m_summaries, m_budget, frame.room_id);
                     frame.judged =
                         is_space(room) && can_view_room_client(m_store, m_budget, m_user_id, room, m_answers);
                 }
                 auto rows = frame.judged ? link_rows(m_store, frame.room_id, from, LinkKeys::room_ids) : LinkRows{};
-                std::ignore = m_budget.charge(rows.examined);
+                std::ignore = m_budget.charge({rows.examined, 0U});
                 if (out_of_budget())
                 {
                     return WalkStep::closed;
@@ -1775,7 +1761,7 @@ namespace
 
         [[nodiscard]] auto look_at_local(Place& place) -> WalkStep
         {
-            auto const room = read_room_access(m_store, m_budget, place.room_id);
+            auto const room = read_room_access(m_store, m_summaries, m_budget, place.room_id);
             auto const visible = can_view_room_client(m_store, m_budget, m_user_id, room, m_answers);
             if (out_of_budget())
             {
@@ -1789,11 +1775,11 @@ namespace
             {
                 return WalkStep::closed;
             }
-            auto fields = room_summary_fields(m_store, m_budget, room);
+            auto fields = room_summary_fields(m_store, m_summaries, m_budget, room);
             auto const goes_on = place.link.has_value();
             auto const rows =
                 is_space(room) ? link_rows(m_store, place.room_id, place.link.value_or(0U), LinkKeys::any) : LinkRows{};
-            std::ignore = m_budget.charge(rows.examined);
+            std::ignore = m_budget.charge({rows.examined, 0U});
             if (out_of_budget())
             {
                 return WalkStep::closed;
@@ -1812,7 +1798,8 @@ namespace
                 }
                 // The first link of a list that goes on is never left for the next page again, so the list ends.
                 auto const first = goes_on && &row == &rows.rows.front();
-                if (!(first ? m_budget.charge(stored->json.size()) : m_budget.charge_within(stored->json.size())))
+                auto const cost = parse_cost_of(stored->json);
+                if (!(first ? m_budget.charge(cost) : m_budget.charge_within(cost)))
                 {
                     if (first)
                     {
@@ -1946,6 +1933,7 @@ namespace
         }
 
         database::PersistentStore const& m_store;
+        PublicRoomSummaryCache& m_summaries;
         std::string m_our_server;
         std::string m_user_id;
         // The token this page came with. `at` and `stack` are taken out of it while the walk goes on.
@@ -2059,7 +2047,7 @@ namespace
         });
 
         auto links = SpaceLinks{};
-        if (!budget.charge(examined)) // as in link_rows
+        if (!budget.charge({examined, 0U})) // as in link_rows
         {
             links.complete = false;
             return links;
@@ -2067,7 +2055,7 @@ namespace
         auto read = std::map<std::size_t, ChildLink>{};
         for (auto const& row : rows)
         {
-            if (!budget.charge(row.stored->json.size()))
+            if (!budget.charge(parse_cost_of(row.stored->json)))
             {
                 links.complete = false;
                 break;
@@ -2207,9 +2195,10 @@ auto handle_client_room_summary(HomeserverRuntime& runtime, std::string_view use
     }
 
     // One room: the budget bounds the rooms its join rule names, and the rest is its own few state events.
+    auto& summaries = runtime.public_room_summaries;
     auto budget = ReadBudget{};
     auto answers = NamedRoomAnswers{};
-    auto const room = read_room_access(store, budget, room_id);
+    auto const room = read_room_access(store, summaries, budget, room_id);
     auto const membership = authenticated ? read_membership(store, budget, room_id, user_id) : std::nullopt;
     auto const visible = authenticated ? (can_view_room_client(store, budget, user_id, room, membership, answers) ||
                                           (membership.has_value() && *membership == "knock"))
@@ -2222,7 +2211,7 @@ auto handle_client_room_summary(HomeserverRuntime& runtime, std::string_view use
     }
 
     // RoomSummary has no `children_state`; that belongs to a hierarchy chunk.
-    auto summary = room_summary_fields(store, budget, room);
+    auto summary = room_summary_fields(store, summaries, budget, room);
     if (membership.has_value())
     {
         add_field(summary, "membership", json_str(*membership));
@@ -2232,10 +2221,11 @@ auto handle_client_room_summary(HomeserverRuntime& runtime, std::string_view use
     return answer;
 }
 
-auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::string_view room_id, bool suggested_only,
+auto answer_federation_space_hierarchy(HomeserverRuntime& runtime, std::string_view room_id, bool suggested_only,
                                        std::string_view origin) -> SpaceHierarchyResult
 {
     auto const& store = runtime.database.persistent_store;
+    auto& summaries = runtime.public_room_summaries;
     auto const our_server = std::string{runtime.config.server().server_name};
     auto budget = ReadBudget{};
     auto answers = NamedRoomAnswers{};
@@ -2249,12 +2239,12 @@ auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::st
     {
         return answered(404U, {});
     }
-    auto const space = read_room_access(store, budget, room_id);
+    auto const space = read_room_access(store, summaries, budget, room_id);
     if (!can_view_room_federation(store, budget, space, origin, answers))
     {
         return answered(404U, {});
     }
-    auto fields = room_summary_fields(store, budget, space);
+    auto fields = room_summary_fields(store, summaries, budget, space);
     budget.require_payment();
 
     auto const links =
@@ -2271,9 +2261,9 @@ auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::st
             // outright excluded from the response instead."
             continue;
         }
-        auto const child = read_room_access(store, budget, link.room_id);
+        auto const child = read_room_access(store, summaries, budget, link.room_id);
         auto const visible = can_view_room_federation(store, budget, child, origin, answers);
-        auto child_fields = visible ? room_summary_fields(store, budget, child) : JsonFields{};
+        auto child_fields = visible ? room_summary_fields(store, summaries, budget, child) : JsonFields{};
         if (budget.exhausted())
         {
             // No details can be given on this child and those after it, so they are excluded, never called
@@ -2306,7 +2296,7 @@ auto answer_federation_space_hierarchy(HomeserverRuntime const& runtime, std::st
     return answered(200U, json_object_text(response));
 }
 
-auto build_federation_space_hierarchy_response(HomeserverRuntime const& runtime, std::string_view room_id,
+auto build_federation_space_hierarchy_response(HomeserverRuntime& runtime, std::string_view room_id,
                                                bool suggested_only, std::string_view origin) -> std::string
 {
     return answer_federation_space_hierarchy(runtime, room_id, suggested_only, origin).body;

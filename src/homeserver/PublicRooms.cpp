@@ -64,7 +64,6 @@ namespace
         std::array{PublicRoomField::room_type,       PublicRoomField::name,      PublicRoomField::topic,
                    PublicRoomField::canonical_alias, PublicRoomField::join_rule, PublicRoomField::history_visibility,
                    PublicRoomField::guest_access,    PublicRoomField::avatar_url};
-    static_assert(entry_fields.size() == public_room_field_count);
 
     // An empty name, alias, type or avatar URL is a room without one: the response omits a field the room does not
     // have, and its types do not allow an empty alias or URI.

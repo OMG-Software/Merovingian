@@ -20,8 +20,11 @@ enum class PublicRoomField : std::uint8_t
     history_visibility,
     guest_access,
     avatar_url,
+    // These two are not in a directory entry; a room summary shows them.
+    room_version,
+    encryption,
 };
 
-inline constexpr auto public_room_field_count = std::size_t{8U};
+inline constexpr auto public_room_field_count = std::size_t{10U};
 
 } // namespace merovingian::homeserver

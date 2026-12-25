@@ -649,7 +649,7 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_public_rooms_page_size` | `1000` | 1..10,000 |
 | `max_create_room_invites` | `100` | 1..10,000 |
 | `max_create_room_initial_state` | `100` | 1..10,000 |
-| `max_hierarchy_rooms` | `1000` | 1..10,000; a page also ends after 1 MiB of state read, about 300 ordinary rooms, with a `next_batch` (ADR-0902) |
+| `max_hierarchy_rooms` | `1000` | 1..10,000; a page also ends after 1 MiB of state read, about 300 ordinary rooms, or 131,072 JSON values, with a `next_batch` (ADR-0902, ADR-0981) |
 | `max_threads_page_size` | `500` | 1..1,000 |
 | `max_notifications_retained_per_user` | `1000` | 1..100,000 |
 | `max_to_device_messages_per_user_device` | `10000` | 1..1,000,000 |

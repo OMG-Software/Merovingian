@@ -3033,9 +3033,11 @@ nothing, all from trusting the worker's view or the hook's transport.
   before each parse; no parsed event is kept; a join rule is judged by its first 32 entries, as a join is, and each
   named room is read once (ADR-0902). A page ends at its limit, at the budget or at the calls it may make, and its
   token names a place in the space tree. **Residual risk:** a request may still hold the runtime lock for the parse of
-  about 1 MiB. A federation answer has no pages, so the largest links of a space with more than 1 MiB of links are
-  missing from it with no sign. The page token is not signed: every space it names is judged for the user, and it never
-  holds the ID of a link that was not read. Tests: `[byte-budget]`, `[allow-list]`, `[pagination]`.
+  about 1 MiB; it also counts JSON values, 131,072 for a request, and what it reads of a room is kept for the next one, as
+  for a room summary, which needs no account (ADR-0981). A federation answer has no pages, so the largest links of a
+  space with more than 1 MiB of links are missing from it with no sign. The page token is not signed: every space it
+  names is judged for the user, and it never holds the ID of a link that was not read. Tests: `[byte-budget]`,
+  `[allow-list]`, `[pagination]`.
 - **Our hierarchy disclosing restricted rooms to other servers.** `GET /_matrix/federation/v1/hierarchy`
   serves a restricted room only to an authenticated origin with a user joined to one of its
   allowed rooms; other known children are listed only by ID in `inaccessible_children`.

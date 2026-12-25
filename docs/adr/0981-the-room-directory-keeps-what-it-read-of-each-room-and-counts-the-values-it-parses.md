@@ -1,6 +1,6 @@
 # The room directory keeps what it read of each room, and counts the values it parses
 
-* Status: accepted; amends [ADR-0976](0976-a-page-of-the-room-directory-is-made-from-a-bounded-number-of-state-bytes.md) and [ADR-0724](0724-a-filtered-directory-request-parses-a-bounded-number-of-bytes.md) (bytes alone do not bound a parse), and [ADR-0460](0460-one-listing-and-one-strict-reader-serve-the-published-room-directory.md) (a page is at most 1 MiB)
+* Status: accepted; amends [ADR-0902](0902-a-hierarchy-request-parses-1-mib-and-its-token-names-a-place-in-the-tree.md) (a hierarchy request also counts values), [ADR-0976](0976-a-page-of-the-room-directory-is-made-from-a-bounded-number-of-state-bytes.md) and [ADR-0724](0724-a-filtered-directory-request-parses-a-bounded-number-of-bytes.md) (bytes alone do not bound a parse), and [ADR-0460](0460-one-listing-and-one-strict-reader-serve-the-published-room-directory.md) (a page is at most 1 MiB)
 * Deciders: James Chapman
 * Date: 2026-12-25
 
@@ -30,7 +30,8 @@ lock most of the time. How does a repeated request become cheap?
 
 ## Decision Outcome
 
-Chosen option: 1, `PublicRoomSummaryCache`, guarded by `HomeserverRuntime::mutex`.
+Chosen option: 1, `PublicRoomSummaryCache`. It has a mutex of its own, a leaf, because the threads of a federation
+worker that answer a hierarchy read the worker's store at the same time.
 
 * **What makes a text invalid.** `database::room_state_revision` (ADR-0624, ADR-0697) moves with every change of a
   current state row, with an event that becomes rejected, and with `replace_event_json`, which a redaction uses. When it
@@ -47,6 +48,11 @@ Chosen option: 1, `PublicRoomSummaryCache`, guarded by `HomeserverRuntime::mutex
   values, so repeated requests get through the directory. Without this, one room with more values than the budget would
   hide every room after it from a search.
 * **The page.** At most 1 MiB instead of 8 MiB. When nothing is parsed, copying and writing the texts is the work.
+* **Room summaries and space hierarchies.** They need no account, or are open to any server, and read the same events. They
+  use the kept texts, and beside them the room version, the encryption and the rooms that a join rule allows. An event
+  that several of these come from is parsed and charged once. The budget of a hierarchy request (ADR-0902) counts values
+  as well: 131,072 beside its 1 MiB, for the state and the links that it parses. The answer of another server counts its
+  bytes only, because it is parsed without the runtime lock and within the memory for large documents (ADR-0910).
 * **The rate.** `/_matrix/client/v3/publicRooms` has a built-in limit of 120 requests per minute for each address,
   instead of the 600 of the generic tier, for what the bounds above leave. An operator's own setting still wins.
 
@@ -69,6 +75,9 @@ Measured with `-O2`, in milliseconds under the lock:
 
 * After a start, the first answers for a large directory have fewer rooms: about 360 ordinary rooms for each request,
   with a `next_batch`. A search finds only what it examined, as since ADR-0724, until the directory was read once.
+* The links of a space (`m.space.child`) are not kept, because there can be any number of them. A hierarchy parses them for
+  each request, within its budget.
+* Hierarchies and summaries of rooms that are not published take places in the cache too.
 * Somebody with more than about 50,000 published rooms can push the others out. A request then costs what a first
   request costs.
 * A search still reads up to 4 MiB of long texts for each request, about 4 ms. Clients are held to 120 a minute. Another

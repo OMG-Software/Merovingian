@@ -385,6 +385,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
 - **A budget for parsing counts JSON values, and not only bytes.** 64 KiB of small members take about 15 times as long
   to parse as one string of that size. What a request without an account makes the server parse is kept, so that a
   repeated request is cheap, and is checked against the state it was read from.
+  Charge with `parse_cost_of`, and read the state that a room shows through `PublicRoomSummaryCache`: the directory, the
+  room summary and the space hierarchy do.
   Why: a byte budget left the public room list open to requests that held the runtime lock (CWE-407, CWE-770; security
   audit run-1). ADR-0981.
   Source: `src/homeserver/AGENTS.md`.

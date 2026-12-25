@@ -3,6 +3,7 @@
 #pragma once
 
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/homeserver/PublicRoomAllowList.hpp"
 #include "merovingian/homeserver/PublicRoomField.hpp"
 #include "merovingian/homeserver/PublicRoomReadCost.hpp"
 #include "merovingian/homeserver/PublicRoomText.hpp"
@@ -11,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <list>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
@@ -20,14 +22,16 @@
 namespace merovingian::homeserver
 {
 
-// The texts that the entries of the room directory are made from, read from the state events once and kept while the
-// room holds the same events (ADR-0981). An unchanged directory is listed and searched without parsing an event.
+// The texts that the entries of the room directory, a space hierarchy and a room summary are made from, read from the
+// state events once and kept while the room holds the same events (ADR-0981). An unchanged directory is listed and
+// searched without parsing an event.
 //
 // Nothing has to clear it. A room's texts are used while `database::room_state_revision` is the one they were checked
 // at. When it moved, each text whose state event is still the same one, with JSON of the same size, stays, so a join
 // in a room costs its entry no parse.
 //
-// Not thread-safe: every call needs HomeserverRuntime::mutex, which guards the store as well.
+// Its own mutex guards it, because the readers of a federation worker share the lock of the worker's store. Nobody may
+// change the store during a call: in main that is what HomeserverRuntime::mutex is held for. The mutex is a leaf.
 class PublicRoomSummaryCache final
 {
 public:
@@ -48,13 +52,20 @@ public:
     PublicRoomSummaryCache(PublicRoomSummaryCache&&) = delete;
     auto operator=(PublicRoomSummaryCache&&) -> PublicRoomSummaryCache& = delete;
 
-    // What `read` of these fields costs now: a whole event for each that is not kept, else the length of its text.
+    // What `read` of these fields costs now: each event that is not kept once, else the length of the text.
     [[nodiscard]] auto cost_of(database::PersistentStore const& store, std::string_view room_id,
                                std::span<PublicRoomField const> fields) -> PublicRoomReadCost;
 
     // The text of the field, or nullopt when the room has none. Charge `cost_of` to the request's budget first.
     [[nodiscard]] auto read(database::PersistentStore const& store, std::string_view room_id, PublicRoomField field)
         -> std::optional<std::string>;
+
+    // The `allow` list of the room's join rule, empty when it has none. Charge `cost_of_allow_list` first. It is kept
+    // whole: all of it is in a room's summary.
+    [[nodiscard]] auto cost_of_allow_list(database::PersistentStore const& store, std::string_view room_id)
+        -> PublicRoomReadCost;
+    [[nodiscard]] auto read_allow_list(database::PersistentStore const& store, std::string_view room_id)
+        -> PublicRoomAllowList;
 
     // Forgets every room. Needed only when the store itself is replaced, whose revisions start again.
     auto clear() noexcept -> void;
@@ -70,14 +81,21 @@ private:
         std::string room_id{};
         std::uint64_t state_revision{0U};
         std::array<std::optional<PublicRoomText>, public_room_field_count> texts{};
+        std::optional<PublicRoomAllowList> allow_list{};
         std::size_t bytes{0U};
     };
 
+    // All of these expect the mutex to be held.
     // The room, first in the list and holding only texts that are still right.
     [[nodiscard]] auto current(database::PersistentStore const& store, std::string_view room_id) -> Room&;
     // Counts the room again after its texts changed, and drops the rooms not used for the longest time.
     auto recount(Room& room) -> void;
+    // Parses the event of the field, and keeps what each field of that event says, and the allow list if it has one.
+    // The text of the field itself, also when it cannot be kept.
+    [[nodiscard]] auto read_event(database::PersistentStore const& store, Room& room, PublicRoomField field)
+        -> std::optional<std::string>;
 
+    mutable std::mutex m_mutex{};
     std::size_t m_max_rooms{default_max_rooms};
     std::size_t m_max_bytes{default_max_bytes};
     // Most recently used first.

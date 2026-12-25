@@ -4,12 +4,21 @@
 #include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
 
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/homeserver/PublicRoomAllowList.hpp"
+#include "merovingian/homeserver/RestrictedJoin.hpp"
 
 #include <algorithm>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <tuple>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace merovingian::homeserver
 {
@@ -43,6 +52,10 @@ namespace
             return {"m.room.guest_access", "guest_access"};
         case PublicRoomField::avatar_url:
             return {"m.room.avatar", "url"};
+        case PublicRoomField::room_version:
+            return {"m.room.create", "room_version"};
+        case PublicRoomField::encryption:
+            return {"m.room.encryption", "algorithm"};
         }
         std::unreachable();
     }
@@ -54,15 +67,6 @@ namespace
         auto const event_id = database::find_current_state_event_id(store, room_id, source_of(field).event_type, {});
         auto const event = event_id.has_value() ? store.events.find(*event_id) : store.events.end();
         return event == store.events.end() ? nullptr : &*event;
-    }
-
-    // How many values the JSON can hold at most. Every value but the first follows one of these characters; those
-    // inside strings are counted too, which spares telling them apart.
-    [[nodiscard]] auto most_values(std::string_view json) noexcept -> std::uint64_t
-    {
-        return 1U + static_cast<std::uint64_t>(std::ranges::count_if(json, [](char character) {
-                   return character == ',' || character == ':' || character == '[' || character == '{';
-               }));
     }
 
     [[nodiscard]] auto member_of(canonicaljson::Value const* value, std::string_view key) noexcept
@@ -125,6 +129,29 @@ namespace
         return false;
     }
 
+    // The rooms that an `allow` list names, as RestrictedJoin.cpp counts its entries.
+    auto read_allowed_rooms(canonicaljson::Value const* allow, PublicRoomAllowList& list) -> void
+    {
+        auto const* const entries = allow == nullptr ? nullptr : std::get_if<canonicaljson::Array>(&allow->storage());
+        if (entries == nullptr)
+        {
+            return;
+        }
+        auto examined = std::size_t{0U};
+        for (auto const& entry : *entries)
+        {
+            auto const judged = ++examined <= max_restricted_join_conditions;
+            auto const* const type = string_of(member_of(&entry, "type"));
+            auto const* const room_id = string_of(member_of(&entry, "room_id"));
+            if (type == nullptr || *type != "m.room_membership" || room_id == nullptr)
+            {
+                continue;
+            }
+            list.room_ids.push_back(*room_id);
+            list.judged += judged ? 1U : 0U;
+        }
+    }
+
 } // namespace
 
 PublicRoomSummaryCache::PublicRoomSummaryCache(std::size_t max_rooms, std::size_t max_bytes) noexcept
@@ -142,7 +169,7 @@ auto PublicRoomSummaryCache::current(database::PersistentStore const& store, std
     }
     else
     {
-        m_rooms.push_front(Room{std::string{room_id}, revision, {}, 0U});
+        m_rooms.push_front(Room{std::string{room_id}, revision, {}, {}, 0U});
         m_index.emplace(m_rooms.front().room_id, m_rooms.begin());
         recount(m_rooms.front());
     }
@@ -151,22 +178,23 @@ auto PublicRoomSummaryCache::current(database::PersistentStore const& store, std
     {
         return room;
     }
+    auto const drop_if_changed = [&](auto& kept, PublicRoomField field) {
+        if (!kept.has_value())
+        {
+            return;
+        }
+        auto const* const event = current_event(store, room_id, field);
+        if (event == nullptr ? !kept->event_id.empty()
+                             : kept->event_id != event->event_id || kept->event_bytes != event->json.size())
+        {
+            kept.reset();
+        }
+    };
     for (auto index = std::size_t{0U}; index < room.texts.size(); ++index)
     {
-        auto& text = room.texts[index];
-        if (!text.has_value())
-        {
-            continue;
-        }
-        auto const* const event = current_event(store, room_id, static_cast<PublicRoomField>(index));
-        auto const same = event == nullptr
-                              ? text->event_id.empty()
-                              : text->event_id == event->event_id && text->event_bytes == event->json.size();
-        if (!same)
-        {
-            text.reset();
-        }
+        drop_if_changed(room.texts[index], static_cast<PublicRoomField>(index));
     }
+    drop_if_changed(room.allow_list, PublicRoomField::join_rule);
     room.state_revision = revision;
     recount(room);
     return room;
@@ -182,6 +210,14 @@ auto PublicRoomSummaryCache::recount(Room& room) -> void
     {
         room.bytes += text.has_value() ? text->event_id.size() + text->text.size() : 0U;
     }
+    if (room.allow_list.has_value())
+    {
+        room.bytes += room.allow_list->event_id.size() + room.allow_list->room_ids.capacity() * sizeof(std::string);
+        for (auto const& allowed : room.allow_list->room_ids)
+        {
+            room.bytes += allowed.size();
+        }
+    }
     m_bytes = m_bytes - before + room.bytes;
     // The first room is the one in use.
     while (m_rooms.size() > 1U && (m_rooms.size() > m_max_rooms || m_bytes > m_max_bytes))
@@ -195,19 +231,26 @@ auto PublicRoomSummaryCache::recount(Room& room) -> void
 auto PublicRoomSummaryCache::cost_of(database::PersistentStore const& store, std::string_view room_id,
                                      std::span<PublicRoomField const> fields) -> PublicRoomReadCost
 {
+    auto const lock = std::lock_guard{m_mutex};
     auto cost = PublicRoomReadCost{};
+    auto parsed = std::vector<std::string_view>{};
     auto const& room = current(store, room_id);
     for (auto const field : fields)
     {
         if (auto const& kept = room.texts[static_cast<std::size_t>(field)]; kept.has_value())
         {
             cost.bytes += kept_text_cost + std::max(kept->text.size(), kept->token_bytes);
+            continue;
         }
-        else if (auto const* const event = current_event(store, room_id, field); event != nullptr)
+        auto const* const event = current_event(store, room_id, field);
+        if (event == nullptr || std::ranges::find(parsed, source_of(field).event_type) != parsed.end())
         {
-            cost.bytes += event->json.size();
-            cost.values += most_values(event->json);
+            continue;
         }
+        parsed.push_back(source_of(field).event_type);
+        auto const parse = parse_cost_of(event->json);
+        cost.bytes += parse.bytes;
+        cost.values += parse.values;
     }
     return cost;
 }
@@ -215,54 +258,122 @@ auto PublicRoomSummaryCache::cost_of(database::PersistentStore const& store, std
 auto PublicRoomSummaryCache::read(database::PersistentStore const& store, std::string_view room_id,
                                   PublicRoomField field) -> std::optional<std::string>
 {
+    auto const lock = std::lock_guard{m_mutex};
     auto& room = current(store, room_id);
-    auto& kept = room.texts[static_cast<std::size_t>(field)];
+    auto const& kept = room.texts[static_cast<std::size_t>(field)];
     if (kept.has_value() && kept->token_bytes == 0U)
     {
         return kept->present ? std::optional{kept->text} : std::nullopt;
     }
-    auto const* const event = current_event(store, room_id, field);
-    if (kept.has_value() && event != nullptr)
+    if (auto const* const event = current_event(store, room_id, field); kept.has_value() && event != nullptr)
     {
         return decoded(std::string_view{event->json}.substr(kept->token_offset, kept->token_bytes));
     }
+    return read_event(store, room, field);
+}
 
-    auto read = PublicRoomText{};
-    auto answer = std::optional<std::string>{};
+auto PublicRoomSummaryCache::read_event(database::PersistentStore const& store, Room& room, PublicRoomField field)
+    -> std::optional<std::string>
+{
+    auto const event_type = source_of(field).event_type;
+    auto const* const event = current_event(store, room.room_id, field);
+    auto parsed = canonicaljson::ParseResult{};
     if (event != nullptr)
     {
         ++m_parsed_events;
-        auto const parsed = canonicaljson::parse_lossless(event->json);
+        parsed = canonicaljson::parse_lossless(event->json);
         if (parsed.error == canonicaljson::ParseError::memory_unavailable)
         {
             return std::nullopt; // says nothing about the event, so nothing is kept
         }
-        read.event_id = event->event_id;
-        read.event_bytes = event->json.size();
-        auto const* const text = parsed.error == canonicaljson::ParseError::none
-                                     ? string_of(member_of(member_of(&parsed.value, "content"), source_of(field).key))
-                                     : nullptr;
-        if (text != nullptr)
+    }
+    auto const* const content = event != nullptr && parsed.error == canonicaljson::ParseError::none
+                                    ? member_of(&parsed.value, "content")
+                                    : nullptr;
+    auto answer = std::optional<std::string>{};
+    for (auto index = std::size_t{0U}; index < room.texts.size(); ++index)
+    {
+        auto const other = source_of(static_cast<PublicRoomField>(index));
+        if (other.event_type != event_type)
         {
-            answer = *text;
+            continue;
+        }
+        auto read = PublicRoomText{};
+        auto keep = true;
+        if (event != nullptr)
+        {
+            read.event_id = event->event_id;
+            read.event_bytes = event->json.size();
+        }
+        if (auto const* const text = string_of(member_of(content, other.key)); text != nullptr)
+        {
+            if (index == static_cast<std::size_t>(field))
+            {
+                answer = *text;
+            }
             read.present = true;
             if (text->size() <= max_kept_text_bytes)
             {
                 read.text = *text;
             }
-            else if (!locate(event->json, *text, read))
+            else
             {
-                return answer;
+                keep = locate(event->json, *text, read);
             }
         }
+        if (keep)
+        {
+            room.texts[index] = std::move(read);
+        }
     }
-    kept = std::move(read);
+    if (field == PublicRoomField::join_rule)
+    {
+        auto list = PublicRoomAllowList{};
+        if (event != nullptr)
+        {
+            list.event_id = event->event_id;
+            list.event_bytes = event->json.size();
+        }
+        read_allowed_rooms(member_of(content, "allow"), list);
+        room.allow_list = std::move(list);
+    }
     recount(room);
     return answer;
 }
 
+auto PublicRoomSummaryCache::cost_of_allow_list(database::PersistentStore const& store, std::string_view room_id)
+    -> PublicRoomReadCost
+{
+    auto const lock = std::lock_guard{m_mutex};
+    auto const& room = current(store, room_id);
+    if (!room.allow_list.has_value())
+    {
+        auto const* const event = current_event(store, room_id, PublicRoomField::join_rule);
+        return event == nullptr ? PublicRoomReadCost{} : parse_cost_of(event->json);
+    }
+    auto cost = PublicRoomReadCost{};
+    for (auto const& allowed : room.allow_list->room_ids)
+    {
+        cost.bytes += kept_text_cost + allowed.size();
+    }
+    return cost;
+}
+
+auto PublicRoomSummaryCache::read_allow_list(database::PersistentStore const& store, std::string_view room_id)
+    -> PublicRoomAllowList
+{
+    auto const lock = std::lock_guard{m_mutex};
+    auto& room = current(store, room_id);
+    if (!room.allow_list.has_value())
+    {
+        std::ignore = read_event(store, room, PublicRoomField::join_rule);
+    }
+    return room.allow_list.value_or(PublicRoomAllowList{});
+}
+
 auto PublicRoomSummaryCache::clear() noexcept -> void
 {
+    auto const lock = std::lock_guard{m_mutex};
     m_index.clear();
     m_rooms.clear();
     m_bytes = 0U;
@@ -270,16 +381,19 @@ auto PublicRoomSummaryCache::clear() noexcept -> void
 
 auto PublicRoomSummaryCache::parsed_events() const noexcept -> std::uint64_t
 {
+    auto const lock = std::lock_guard{m_mutex};
     return m_parsed_events;
 }
 
 auto PublicRoomSummaryCache::rooms() const noexcept -> std::size_t
 {
+    auto const lock = std::lock_guard{m_mutex};
     return m_rooms.size();
 }
 
 auto PublicRoomSummaryCache::bytes() const noexcept -> std::size_t
 {
+    auto const lock = std::lock_guard{m_mutex};
     return m_bytes;
 }
 
