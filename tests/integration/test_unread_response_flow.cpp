@@ -429,7 +429,7 @@ SCENARIO("A client that comes back to its response gets every byte, and its conn
             auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
             auto tls = hs::make_tls_server_context(certificate.certificate_file, certificate.private_key_file);
             REQUIRE(tls.ok());
-            auto server = Server{started.runtime, {}, &*tls.context};
+            auto server = Server{started.runtime, {}, tls.context.has_value() ? &*tls.context : nullptr};
             auto context = std::unique_ptr<SSL_CTX, SslContextDeleter>{SSL_CTX_new(TLS_client_method())};
             REQUIRE(context != nullptr);
             SSL_CTX_set_verify(context.get(), SSL_VERIFY_NONE, nullptr);
