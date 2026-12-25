@@ -48,6 +48,7 @@
 #include "merovingian/observability/Observability.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
+#include "merovingian/sync/SlidingSyncConnectionKey.hpp"
 #include "merovingian/trust_safety/PolicyEngine.hpp"
 #include "merovingian/trust_safety/PolicySurface.hpp"
 
@@ -73,6 +74,22 @@ namespace merovingian::homeserver
 {
 namespace
 {
+
+    // ADR-0975: what sliding sync keeps for a device ends with the device's sessions. Runs with runtime.mutex held.
+    auto end_sliding_sync_of_device(HomeserverRuntime& runtime, std::string_view user_id, std::string_view device_id)
+        -> void
+    {
+        runtime.sliding_sync_connections.erase_prefix(sync::sliding_sync_device_prefix(user_id, device_id));
+    }
+
+    // The same for all devices of a user, or for all but `kept_device`.
+    auto end_sliding_sync_of_user(HomeserverRuntime& runtime, std::string_view user_id,
+                                  std::string_view kept_device = {}) -> void
+    {
+        runtime.sliding_sync_connections.erase_prefix(
+            sync::sliding_sync_user_prefix(user_id),
+            kept_device.empty() ? std::string{} : sync::sliding_sync_device_prefix(user_id, kept_device));
+    }
 
     // F-62 (ADR-0416). A login that fails records the claimed user ID and device ID as the audit row's actor
     // and target, and the caller is unauthenticated: it chooses both. Only text that is a well-formed
@@ -1783,6 +1800,7 @@ auto refresh_local_session(HomeserverRuntime& runtime, std::string_view refresh_
                 session.revoked = true;
             }
         }
+        end_sliding_sync_of_device(runtime, user_id, device_id);
         append_local_audit(runtime.database, observability::AuditCategory::auth, "auth.refresh.reuse_detected", user_id,
                            device_id, "retired refresh token presented; session revoked");
         return {false, 401U, {}, {}, {}, {}, "refresh token rejected"};
@@ -2242,6 +2260,7 @@ auto end_device_session(HomeserverRuntime& runtime, std::string_view user_id_vie
     // Spec (POST /logout): "The device associated with the access token is also deleted." The
     // tokens are already revoked, so a failure here leaves a listed device nobody can use; it is
     // retried by nothing, so it is logged rather than turned into a failed logout.
+    end_sliding_sync_of_device(runtime, user_id, device_id);
     if (!database::delete_device(runtime.database.persistent_store, user_id, device_id))
     {
         log_diagnostic("logout.device_not_deleted",
@@ -2311,6 +2330,7 @@ auto logout_all_local_user(HomeserverRuntime& runtime, std::string_view access_t
             candidate.revoked = true;
         }
     }
+    end_sliding_sync_of_user(runtime, session->user_id);
     // Spec (POST /logout/all): "All devices for the user are also deleted." Taken as a copy: the
     // store erases from its own list as each device goes.
     auto devices_to_delete = std::vector<std::string>{};
@@ -2467,6 +2487,7 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
             candidate.revoked = true;
         }
     }
+    end_sliding_sync_of_user(runtime, user_id);
     // Every pusher goes too, with its queued retries: nobody can sign in to remove one, and a pusher
     // that an earlier compromised session registered would keep receiving the account's room
     // messages. Delivery also refuses a deactivated recipient, so a pusher that could not be deleted
@@ -2620,6 +2641,7 @@ auto delete_local_device(HomeserverRuntime& runtime, std::string_view user_id, s
         }
     }
     std::ignore = runtime.database.sessions.revoke_device(user_id, device_id);
+    end_sliding_sync_of_device(runtime, user_id, device_id);
     if (!device_known)
     {
         return make_operation_result(false, {}, "device not found", 404U);
@@ -2739,6 +2761,7 @@ auto change_local_user_password(HomeserverRuntime& runtime, std::string_view acc
                 candidate.revoked = true;
             }
         }
+        end_sliding_sync_of_user(runtime, user_id, session->device_id);
     }
     end_account_page_access(runtime, user_id);
     append_local_audit(runtime.database, observability::AuditCategory::auth, "auth.password_changed", user_id,
@@ -2834,6 +2857,7 @@ namespace
                     candidate.revoked = true;
                 }
             }
+            end_sliding_sync_of_user(runtime, user_id);
         }
         end_account_page_access(runtime, user_id);
         append_local_audit(runtime.database, observability::AuditCategory::auth, audit.event, user_id, {},

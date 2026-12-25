@@ -376,6 +376,12 @@ quickly finding everything a given `AGENTS.md` file contributed.
   (CWE-436; security audit run-1). `tests/integration/test_room_target_encoding_flow.cpp` holds the invariant.
   Source: `src/homeserver/AGENTS.md`.
 
+- **A budget counts everything that is kept.** Memory that a client makes the server keep is measured where it is stored,
+  with every copy of it, and has a limit for the user and one in total. It goes when the device is signed out.
+  Why: the budget of a sliding sync connection counted 256 KiB while it kept more than 30 MiB (CWE-770; security audit
+  run-1). ADR-0975.
+  Source: `src/sync/AGENTS.md`.
+
 - **What a stranger can use up is never what the owner of an account needs.** A pool, a code or a mail budget that
   anonymous requests can reach is paced, has a share for each client, and is not refused to the next one when it is full.
   Where the answers must not tell whether an account exists, no limit that a caller can see depends on the account.

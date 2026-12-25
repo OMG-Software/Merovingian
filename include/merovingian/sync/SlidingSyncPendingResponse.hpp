@@ -4,13 +4,13 @@
 
 #include "merovingian/sync/ExtensionScopeHistory.hpp"
 #include "merovingian/sync/SlidingSyncList.hpp"
+#include "merovingian/sync/SlidingSyncWindows.hpp"
 
 #include <cstdint>
 #include <map>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace merovingian::sync
 {
@@ -22,7 +22,7 @@ struct SlidingSyncPendingResponse final
 {
     std::string request_pos{};
     std::string response_pos{};
-    std::map<std::string, std::vector<std::string>> list_prev_windows{};
+    SlidingSyncWindows list_prev_windows{};
     std::unordered_map<std::string, std::uint64_t> rooms_seen{};
     // Candidate lazy-loaded ("$LAZY") member user_ids per room; see
     // SlidingSyncConnectionState::lazy_members_sent.

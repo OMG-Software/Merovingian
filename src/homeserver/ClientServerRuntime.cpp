@@ -220,6 +220,7 @@
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSync.hpp"
+#include "merovingian/sync/SlidingSyncConnectionKey.hpp"
 #include "merovingian/sync/SlidingSyncConnectionState.hpp"
 #include "merovingian/sync/SlidingSyncExtensionResponses.hpp"
 #include "merovingian/sync/SlidingSyncExtensions.hpp"
@@ -233,6 +234,7 @@
 #include "merovingian/sync/SlidingSyncRoomList.hpp"
 #include "merovingian/sync/SlidingSyncRoomResponse.hpp"
 #include "merovingian/sync/SlidingSyncRoomSubscription.hpp"
+#include "merovingian/sync/SlidingSyncWindows.hpp"
 #include "merovingian/sync/StateGroupLookup.hpp"
 #include "merovingian/sync/StickySelection.hpp"
 #include "merovingian/sync/StreamToken.hpp"
@@ -8544,23 +8546,6 @@ namespace
     // Evicts idle sliding-sync connection state, then bounds how many connections
     // one user/device may hold, discarding least-recently-used first. See the
     // call site in sliding_sync_json for why this is required (#487).
-    // Length-prefixes each component so the composed key is unambiguous. A plain
-    // "user/device/conn" join is not: a Matrix device ID may itself contain '/',
-    // so every connection belonging to device "A/B" also carries the prefix built
-    // for device "A", and pruning device A would count and evict A/B's state.
-    [[nodiscard]] auto sliding_sync_device_prefix(std::string_view user, std::string_view device_id) -> std::string
-    {
-        return std::to_string(user.size()) + ':' + std::string{user} + std::to_string(device_id.size()) + ':' +
-               std::string{device_id};
-    }
-
-    [[nodiscard]] auto sliding_sync_connection_key(std::string_view user, std::string_view device_id,
-                                                   std::string_view conn_id) -> std::string
-    {
-        return sliding_sync_device_prefix(user, device_id) + std::to_string(conn_id.size()) + ':' +
-               std::string{conn_id};
-    }
-
     auto prune_sliding_sync_connections(HomeserverRuntime& runtime, std::string_view user, std::string_view device_id,
                                         std::string const& conn_key, std::uint32_t max_per_device) -> void
     {
@@ -8581,7 +8566,7 @@ namespace
             return;
         }
 
-        auto const prefix = sliding_sync_device_prefix(user, device_id);
+        auto const prefix = sync::sliding_sync_device_prefix(user, device_id);
         auto const& states = connections.states();
         auto owned = std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>>{};
         for (auto it = states.lower_bound(prefix); it != states.end() && it->first.starts_with(prefix); ++it)
@@ -8610,7 +8595,7 @@ namespace
                                                             std::string_view device_id, std::string const& conn_key)
         -> std::uint64_t
     {
-        auto const prefix = sliding_sync_device_prefix(user, device_id);
+        auto const prefix = sync::sliding_sync_device_prefix(user, device_id);
         auto total = std::uint64_t{0U};
         auto const& connections = runtime.sliding_sync_connections.states();
         for (auto it = connections.lower_bound(prefix); it != connections.end() && it->first.starts_with(prefix); ++it)
@@ -9233,7 +9218,7 @@ namespace
         // every room's timeline so its indexes over the store are built once.
         auto history_visibility = sync::HistoryVisibility{store, user};
 
-        auto const conn_key = sliding_sync_connection_key(
+        auto const conn_key = sync::sliding_sync_connection_key(
             user, device_id, ssreq.conn_id.has_value() ? std::string_view{*ssreq.conn_id} : "__default__");
 
         // MSC4186: a pos this server did not issue cannot be served
@@ -9382,11 +9367,9 @@ namespace
             request_lookups->include_departed_rooms(sliding_previously_sent_rooms(conn.rooms_seen), ignored_senders);
             for (auto const& [list_name, list] : ssreq.lists)
             {
-                auto const empty_prev = std::vector<std::string>{};
-                auto const it = conn.list_prev_windows.find(list_name);
-                auto const& prev_win = (it != conn.list_prev_windows.end()) ? it->second : empty_prev;
                 list_results[list_name] =
-                    sync::compute_room_list(user, list, prev_win, store, *unread_classifier, *request_lookups);
+                    sync::compute_room_list(user, list, conn.list_prev_windows.rooms_of(list_name), store,
+                                            *unread_classifier, *request_lookups);
             }
         };
         bool const list_config_changed = std::ranges::any_of(ssreq.lists, [&conn](auto const& entry) {
@@ -9409,9 +9392,9 @@ namespace
             }
             for (auto const& entry : ssreq.lists)
             {
-                if (auto const prev = conn.list_prev_windows.find(entry.first); prev != conn.list_prev_windows.end())
+                if (conn.list_prev_windows.contains(entry.first))
                 {
-                    windows.emplace(entry.first, prev->second);
+                    windows.emplace(entry.first, conn.list_prev_windows.rooms_of(entry.first));
                 }
             }
             return windows;
@@ -10319,11 +10302,14 @@ namespace
             auto& sent = next_state.lazy_members_sent[room_id];
             sent.insert(included.begin(), included.end());
         }
-        for (auto const& [lname, result] : list_results)
-        {
-            next_state.list_prev_windows[lname] = result.windowed_room_ids;
-        }
+        next_state.list_prev_windows = sync::SlidingSyncWindows{list_results};
         conn.pending_response = std::move(next_state);
+        // ADR-0975: both copies of the state count, against the user's limit and the server's. Another connection makes
+        // room, and starts again with a full response; only one that is over the user's limit by itself is refused.
+        if (!rt.homeserver.sliding_sync_connections.retain(conn_key, rt.limits.sliding_sync))
+        {
+            return complete(err(400U, "M_INVALID_PARAM", "the lists of this connection hold too many rooms"));
+        }
 
         // ── Assemble response body ───────────────────────────────────────────
 

@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/core/QueryParams.hpp"
+#include "merovingian/events/Limits.hpp"
 #include "merovingian/sync/RequiredStateElement.hpp"
 
 #include <algorithm>
@@ -735,6 +736,19 @@ namespace
     [[nodiscard]] auto extension_limit_violation(SlidingSyncExtensionRequests const& extensions,
                                                  SlidingSyncLimits const& limits) -> std::optional<std::string_view>
     {
+        auto const names_too_long = [&limits](auto const& extension) {
+            auto const too_long = [&limits](std::string const& name) {
+                return name.size() > limits.name_bytes;
+            };
+            return extension.has_value() &&
+                   ((extension->rooms.has_value() && std::ranges::any_of(*extension->rooms, too_long)) ||
+                    (extension->lists.has_value() && std::ranges::any_of(*extension->lists, too_long)));
+        };
+        if (names_too_long(extensions.receipts) || names_too_long(extensions.typing) ||
+            names_too_long(extensions.account_data) || names_too_long(extensions.sticky_events))
+        {
+            return "a room or list named by an extension is too long";
+        }
         if (extensions.receipts.has_value())
         {
             if (exceeds(extensions.receipts->rooms, limits.room_subscriptions))
@@ -988,8 +1002,13 @@ auto sliding_sync_request_limit_violation(SlidingSyncRequest const& request, Sli
             return "too many bump_event_types in a list";
         }
     }
-    for ([[maybe_unused]] auto const& [room_id, subscription] : request.room_subscriptions)
+    for (auto const& [room_id, subscription] : request.room_subscriptions)
     {
+        // A connection keeps the names, also of rooms that the user is not in (ADR-0975).
+        if (room_id.size() < 2U || !room_id.starts_with('!') || room_id.size() > events::max_id_length_bytes)
+        {
+            return "a room_subscriptions key must be a room ID of at most 255 bytes";
+        }
         if (required_state_entries(subscription) > limits.required_state_entries)
         {
             return "too many required_state entries in a room subscription";

@@ -1957,6 +1957,11 @@ threats they represent, and the mitigations now in place:
   stored with the cached copy and ended with it, after a day at the latest, and another spelling of the server name was
   never blocked. Mitigation: the decision is a policy rule for the canonical server name and the media ID, asked before the
   cache and before any fetch (ADR-0974). Residual: the origin can offer the same bytes under a new media ID.
+- **One account could fill the server's memory with sliding sync state (security audit run-1).** The budgets counted the
+  list definitions, not the windows, the rooms sent or the names of subscriptions, and signing out freed nothing.
+  Mitigation: all of it is counted, a user keeps at most 128 MiB and all users 1 GiB, the connections unused for the
+  longest time go first, and a removed device's connections go with it (ADR-0975). Residual: eight or more accounts can
+  reach the total, and then the connections of the users who keep the most start again with a full response.
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any
