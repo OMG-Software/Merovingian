@@ -36,9 +36,11 @@
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
+#include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StreamTokenEpoch.hpp"
 #include "merovingian/homeserver/TestOnlyProcessHardening.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
+#include "merovingian/homeserver/UnfinishedEvents.hpp"
 #include "merovingian/media/LocalMediaBlob.hpp"
 #include "merovingian/media/LocalMediaRecord.hpp"
 #include "merovingian/media/LocalMediaRepository.hpp"
@@ -742,7 +744,8 @@ auto bootstrap_local_database(config::Config const& config) -> LocalDatabase
     return bootstrap_local_database(config, {});
 }
 
-auto hydrate_local_database(LocalDatabase& database, database::TableLoadProfile profile) -> void
+auto hydrate_local_database(LocalDatabase& database, config::Config const& config, database::TableLoadProfile profile)
+    -> void
 {
     database.users.reserve(database.persistent_store.users.size());
     for (auto const& user : database.persistent_store.users)
@@ -778,6 +781,17 @@ auto hydrate_local_database(LocalDatabase& database, database::TableLoadProfile 
     if (database.persistent_store.event_stream_watermark >= database.next_stream_ordering)
     {
         database.next_stream_ordering = database.persistent_store.event_stream_watermark + 1U;
+    }
+
+    // ADR-0953: an event that an earlier release stored without all of its bookkeeping, such as a ban, is finished
+    // before anything reads the memberships or the current state. Main only, as below.
+    if (profile == database::TableLoadProfile::full)
+    {
+        std::ignore = finish_unfinished_events(database.persistent_store,
+                                               state_resolution_limits(config.security().federation.state_resolution),
+                                               [&database] {
+                                                   return database.next_stream_ordering++;
+                                               });
     }
 
     // DB-4: the `membership` rows are what the roster below is built from, so
@@ -923,7 +937,7 @@ auto bootstrap_local_database(config::Config const& config, database::SchemaStat
     database.schema_validated = database::validate_persistent_store(database.persistent_store).valid;
     database.schema_version = database.persistent_store.schema.version;
     database.tables = database.persistent_store.schema.tables;
-    hydrate_local_database(database, profile);
+    hydrate_local_database(database, config, profile);
     // CSAZ-11: the main process applies redactions as events are stored, and once now for any
     // that were stored but never applied. The federation worker only reads; it serves the redacted
     // JSON the main process wrote.

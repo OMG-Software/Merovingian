@@ -516,9 +516,9 @@ Inbound federation PDUs used to be ingested while holding the global `Homeserver
 1. Validate the envelope (`room_id`, `room_version`, canonical JSON, content hash, sender signature already verified upstream).
 2. Lock the room's stripe mutex.
 3. Build the auth map and run `authorize_event_against_auth_events`.
-4. Prepare the persistent update with `database::prepare_store_event_with_state()`.
-5. Unlock the global `runtime.mutex` and commit the prepared statements with `database::commit_persistent_transaction()`, so commits for different rooms can overlap while each room's stripe remains held for ordering. A commit that writes a `current_state` or membership row keeps `runtime.mutex` instead: local sends write those rows under `runtime.mutex` without a stripe, and releasing it would let one apply before this commit's apply and leave memory and the database apart (ADR-0696).
-6. Re-lock the global `runtime.mutex` and call `database::apply_store_event_with_state()` to mirror the committed rows into the in-memory vectors.
+4. Prepare the event with all of its bookkeeping in `homeserver::store_received_event()`: its state groups, the forward extremities and what their resolution changes in the current state (ADR-0952).
+5. Unlock the global `runtime.mutex` and commit the prepared statements as one transaction with `database::commit_persistent_transaction()`, so commits for different rooms can overlap while each room's stripe remains held for ordering. A commit that writes a `current_state` or membership row keeps `runtime.mutex` instead: local sends write those rows under `runtime.mutex` without a stripe, and releasing it would let one apply before this commit's apply and leave memory and the database apart (ADR-0696).
+6. Re-lock the global `runtime.mutex` and mirror the committed rows in memory. If a local send changed the room meanwhile, the current state is recomputed.
 7. Update membership and the runtime's `LocalRoom` view while still under the stripe lock.
 
 This preserves ordering within a single room (all events for that room serialize on the same stripe) while allowing independent rooms to prepare, commit, and apply concurrently. The global `runtime.mutex` is held across a commit only when it writes a `current_state` or membership row (ADR-0696).

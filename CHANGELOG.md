@@ -138,6 +138,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * JSON documents that take much memory share 896 MiB for each process. A federation request that finds no room gets 503
   and can be sent again; ordinary requests never need the budget (ADR-0910).
 * A federation request that this server cannot sign is no longer sent with an empty signature (ADR-0910).
+* A ban is stored together with its effect. When the server stopped, or a write failed, between the two, the ban was
+  undone for good; bans that an earlier version left so take effect at the next start (ADR-0952, ADR-0953).
+* A received event is stored in one database commit, however many state keys it changes. One event could stall the
+  server with a commit for each key (ADR-0952).
 * A start no longer takes time that grows with the square of the stored room state, which a remote user could make too
   long, and no longer restores state that the room has dropped (ADR-0957).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending

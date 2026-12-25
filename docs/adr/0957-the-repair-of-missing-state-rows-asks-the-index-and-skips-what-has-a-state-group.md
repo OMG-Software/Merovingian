@@ -18,6 +18,8 @@ start in the time its supervisor allows. It also put back rows that state resolu
 * A key whose newest event has a state group is skipped. Such an event was placed, and the resolution of the forward
   extremities decided that it is not current
   ([ADR-0615](0615-current-state-drops-a-key-the-resolution-does-not-hold-and-keeps-a-row-from-outside-the-graph.md)).
+  An accepted event without its bookkeeping is the business of
+  [ADR-0953](0953-an-event-without-its-bookkeeping-is-finished-at-start-and-when-it-comes-again.md).
 * **Rule.** No pass at start may search the state rows, or the event table, for each row or event it looks at. A new
   pass is linear in what is stored and commits its writes together.
 

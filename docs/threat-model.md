@@ -3332,9 +3332,19 @@ Current state was only ever overwritten, so a key that one fork set and the reso
 stayed joined, a server ACL stayed applied. `recompute_current_state` now removes such keys and corrects the membership
 rows and the roster with them. Nothing is removed when the room has no tips or its resolution is refused.
 
-### Work that grows with the state of a room (1.1.3, ADR-0957)
+### A received event without its effect (1.1.3, ADR-0952, ADR-0953)
 
-The start-up repair compared each state event with each state row, so a
+A received event, its state group, its place among the forward extremities and the current state were separate
+commits. A stop or a failed commit in between left a stored ban that the next message on older history undid for good,
+since the same ban was then answered as already stored. They are one transaction now, a failed one is tried again, and
+an accepted event that an earlier version left without its bookkeeping is completed at start and when it is delivered
+again. **Residual risk:** one that has a state group and cites no current extremity cannot be told from one kept back
+on purpose, and is left as it is.
+
+### Work that grows with the state of a room (1.1.3, ADR-0952, ADR-0957)
+
+One event of a member who forked a room made one synchronous commit for each state key the forks differ in, with every
+other room waiting; it is one commit now. The start-up repair compared each state event with each state row, so a
 remote member could make a restart outlast its time limit; it asks an index and commits once.
 
 ### 0.12.71 audit follow-up

@@ -8,16 +8,20 @@
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/database/PreparedStatement.hpp"
 #include "merovingian/events/StateResolutionLimits.hpp"
 #include "merovingian/events/StateResolutionRequest.hpp"
 #include "merovingian/homeserver/CurrentStateRecompute.hpp"
 #include "merovingian/homeserver/EventBookkeeping.hpp"
 #include "merovingian/homeserver/NewEventBasis.hpp"
+#include "merovingian/homeserver/ReceivedEvent.hpp"
 #include "merovingian/homeserver/StateBeforeResult.hpp"
+#include "merovingian/homeserver/StoredReceivedEvent.hpp"
 #include "merovingian/homeserver/StoredWithBookkeeping.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -192,11 +196,12 @@ namespace merovingian::homeserver
 // Recomputes the room's current state as the state resolution over its
 // forward extremities' after-states (one extremity: that state directly, no
 // resolution needed), diffs it against the cached `current_state`, and
-// writes only the (event_type, state_key) entries that changed through
-// database::store_state — the same call every other state write already
-// goes through, so `state_transitions` (unsigned.replaces_state) and every
-// existing sync-detection path stay correct; current_state is never written
-// to directly elsewhere.
+// writes only the (event_type, state_key) entries that changed, through
+// database::prepare_current_state, so `state_transitions`
+// (unsigned.replaces_state) and every existing sync-detection path stay
+// correct. All of them, the removals and the memberships are ONE transaction,
+// however many keys change (ADR-0952): what one event of a remote server
+// changes must not cost a commit for each key while runtime.mutex is held.
 //
 // A key the resolution does not hold is removed (ADR-0615), unless its row's event has no state group and no tip's
 // state names it: such a row was written outside the graph (an outlier invite or leave). A membership row follows a
@@ -302,6 +307,28 @@ namespace merovingian::homeserver
     database::PersistentStore& store, rooms::RoomVersionPolicy const& policy, database::PersistentEvent event,
     std::optional<database::PersistentStateEvent> state, std::optional<database::MembershipProjection> membership,
     EventBookkeeping const& bookkeeping, events::StateResolutionLimits const& limits = {}) -> StoredWithBookkeeping;
+
+// Commits prepared statements and says whether that worked. `writes_shared_rows` says whether one of them writes a row
+// that a local send writes too. Only without one may the caller let go of runtime.mutex meanwhile (ADR-0696).
+using CommitReceivedEventFn =
+    std::function<bool(std::vector<database::PreparedStatement> const& statements, bool writes_shared_rows)>;
+
+// Stores an event of another server, already judged, with all of its bookkeeping in ONE transaction (ADR-0952): the
+// event, or the new status of one that is stored already, its current-state row and membership, the groups of the state
+// before and after it, its mapping, the forward-extremity change and what the resolution of the resulting extremities
+// changes in current state. Nothing is written unless all of it is: an accepted event always has its state group and
+// its place among the extremities, so no later resolution of the room can undo it. Memory changes after the commit.
+//
+// When the extremities cannot be resolved (F-49) the event is stored all the same with its own row, as in
+// recompute_current_state.
+//
+// Call it under runtime.mutex. `commit` may release that mutex, as described above, and must hold it again when it
+// returns. The room must then be kept from another received event by its stripe; a local send may come in between, and
+// current state is then recomputed on what it left.
+[[nodiscard]] auto store_received_event(database::PersistentStore& store, rooms::RoomVersionPolicy const& policy,
+                                        ReceivedEvent received, events::StateResolutionLimits const& limits,
+                                        std::uint64_t causing_stream_ordering, CommitReceivedEventFn const& commit)
+    -> StoredReceivedEvent;
 
 // Stores a locally created, already-composed-and-signed `event` (and its
 // `state` row, if it is a state event) and performs the same bookkeeping

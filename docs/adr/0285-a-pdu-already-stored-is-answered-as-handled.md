@@ -1,6 +1,6 @@
 # A PDU whose event ID is already stored is answered as handled, before it is verified
 
-* Status: accepted, amended by [ADR-0918](0918-an-event-is-never-rejected-for-a-state-that-one-server-listed.md) and [ADR-0919](0919-an-outlier-is-judged-when-its-own-server-delivers-it.md)
+* Status: accepted, amended by [ADR-0918](0918-an-event-is-never-rejected-for-a-state-that-one-server-listed.md), [ADR-0919](0919-an-outlier-is-judged-when-its-own-server-delivers-it.md) and [ADR-0953](0953-an-event-without-its-bookkeeping-is-finished-at-start-and-when-it-comes-again.md)
 * Date: 2026-10-30
 
 Technical Story: Complement run 12 (`TestUnrejectRejectedEvents`, `TestSync/parallel/sync_should_succeed_even_if_the_sync_token_points_to_a_redaction_of_an_unknown_event`)

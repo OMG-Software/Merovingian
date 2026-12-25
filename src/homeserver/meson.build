@@ -106,6 +106,7 @@ homeserver_sources = files(
   'RuntimeSigningKeyStore.cpp',
   'SpaceHierarchy.cpp',
   'StateBookkeeping.cpp',
+  'UnfinishedEvents.cpp',
   'StoredPushRules.cpp',
   'LibraryVersions.cpp',
   'Tls.cpp',

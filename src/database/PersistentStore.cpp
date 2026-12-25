@@ -4575,16 +4575,16 @@ namespace
 
 } // namespace
 
-auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
-                               std::vector<std::pair<std::string, std::string>> const& keys,
-                               std::vector<MembershipProjection> const& memberships,
-                               std::uint64_t causing_stream_ordering) -> bool
+auto prepare_current_state_removal(std::string_view room_id,
+                                   std::vector<std::pair<std::string, std::string>> const& keys,
+                                   std::vector<MembershipProjection> const& memberships)
+    -> std::optional<std::vector<PreparedStatement>>
 {
-    auto statements = std::vector<PreparedStatement>{};
     if (room_id.empty())
     {
-        return false;
+        return std::nullopt;
     }
+    auto statements = std::vector<PreparedStatement>{};
     for (auto const& [event_type, state_key] : keys)
     {
         statements.push_back(
@@ -4597,22 +4597,39 @@ auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
         if (!membership_projection_is_valid(projection) ||
             !append_membership_projection_statements(statements, room_id, projection))
         {
-            return false;
+            return std::nullopt;
         }
     }
-    if (!commit_persistent_transaction(store, statements))
-    {
-        return false;
-    }
-    remove_state_rows_from_mirror(store, room_id, keys, causing_stream_ordering);
+    return statements;
+}
+
+auto apply_current_state_removal(PersistentStore& store, std::string_view room_id,
+                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                 std::vector<MembershipProjection> const& memberships,
+                                 std::uint64_t causing_stream_ordering) -> void
+{
     if (!keys.empty())
     {
+        remove_state_rows_from_mirror(store, room_id, keys, causing_stream_ordering);
         note_room_state_changed(store, std::string{room_id});
     }
     for (auto const& projection : memberships)
     {
         apply_membership_projection(store, room_id, projection);
     }
+}
+
+auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
+                               std::vector<std::pair<std::string, std::string>> const& keys,
+                               std::vector<MembershipProjection> const& memberships,
+                               std::uint64_t causing_stream_ordering) -> bool
+{
+    auto const statements = prepare_current_state_removal(room_id, keys, memberships);
+    if (!statements.has_value() || !commit_persistent_transaction(store, *statements))
+    {
+        return false;
+    }
+    apply_current_state_removal(store, room_id, keys, memberships, causing_stream_ordering);
     return true;
 }
 
@@ -5453,90 +5470,109 @@ namespace
     return prepared->state_group_id;
 }
 
+namespace
+{
+
+    // The group for `full_state` as a delta of `parent`, whose full state is `parent_state`; a snapshot without one.
+    [[nodiscard]] auto state_group_on(PersistentStateGroup const* parent,
+                                      std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                      std::string_view room_id, std::string_view new_state_group_id,
+                                      std::vector<PersistentStateGroupStateEntry> const& full_state)
+        -> PreparedStateGroup
+    {
+        auto const requested_map = to_state_group_map(full_state);
+        auto const parent_map = to_state_group_map(parent_state);
+        if (parent != nullptr && requested_map == parent_map)
+        {
+            // Unchanged: reuse the parent group, writing nothing.
+            auto reused = PreparedStateGroup{};
+            reused.state_group_id = parent->state_group_id;
+            return reused;
+        }
+        auto write_snapshot = parent == nullptr || (parent->delta_depth + 1U) > events::max_state_group_delta_depth;
+        if (!write_snapshot)
+        {
+            for (auto const& parent_entry : parent_map)
+            {
+                if (!requested_map.contains(parent_entry.first))
+                {
+                    write_snapshot = true; // deltas never encode deletions
+                    break;
+                }
+            }
+        }
+
+        auto rows_to_persist = std::vector<PersistentStateGroupStateEntry>{};
+        if (write_snapshot)
+        {
+            rows_to_persist = full_state;
+        }
+        else
+        {
+            for (auto const& entry : full_state)
+            {
+                auto const key = state_group_entry_key(entry.event_type, entry.state_key);
+                auto const parent_it = parent_map.find(key);
+                if (parent_it == parent_map.end() || parent_it->second != entry.event_id)
+                {
+                    rows_to_persist.push_back(entry);
+                }
+            }
+        }
+
+        auto const new_depth = write_snapshot ? std::uint32_t{0U} : parent->delta_depth + 1U;
+        auto const parent_id = write_snapshot ? std::nullopt : std::optional<std::string>{parent->state_group_id};
+
+        auto prepared = PreparedStateGroup{};
+        prepared.state_group_id = std::string{new_state_group_id};
+        prepared.group =
+            PersistentStateGroup{std::string{new_state_group_id}, std::string{room_id}, parent_id, new_depth};
+        prepared.statements.push_back(record_statement(
+            "insert_state_group",
+            "INSERT INTO state_groups (state_group_id, room_id, parent_state_group_id, delta_depth) "
+            "VALUES ($1, $2, $3, $4)",
+            {public_value(new_state_group_id), public_value(room_id), public_value(parent_id.value_or(std::string{})),
+             public_value(std::to_string(new_depth))}));
+        for (auto row : rows_to_persist)
+        {
+            prepared.statements.push_back(
+                record_statement("insert_state_group_state", "INSERT INTO state_group_state VALUES ($1, $2, $3, $4)",
+                                 {public_value(new_state_group_id), public_value(row.event_type),
+                                  public_value(row.state_key), public_value(row.event_id)}));
+            row.state_group_id = std::string{new_state_group_id};
+            prepared.rows.push_back(std::move(row));
+        }
+        return prepared;
+    }
+
+} // namespace
+
 [[nodiscard]] auto prepare_state_group(PersistentStore const& store, std::string_view room_id,
                                        std::string_view new_state_group_id,
                                        std::optional<std::string> const& parent_state_group_id,
                                        std::vector<PersistentStateGroupStateEntry> const& full_state)
     -> std::optional<PreparedStateGroup>
 {
-    auto const requested_map = to_state_group_map(full_state);
-
-    auto parent_depth = std::uint32_t{0U};
-    auto parent_map = std::unordered_map<std::string, std::string>{};
-    if (parent_state_group_id.has_value())
+    if (!parent_state_group_id.has_value())
     {
-        auto const* parent_group = find_persistent_state_group(store, *parent_state_group_id);
-        auto const parent_full = read_state_group_full_state(store, *parent_state_group_id);
-        if (parent_group == nullptr || !parent_full.has_value())
-        {
-            return std::nullopt; // fail closed: cannot verify the parent
-        }
-        parent_depth = parent_group->delta_depth;
-        parent_map = to_state_group_map(*parent_full);
-        if (requested_map == parent_map)
-        {
-            // Unchanged: reuse the parent group, writing nothing.
-            auto reused = PreparedStateGroup{};
-            reused.state_group_id = *parent_state_group_id;
-            return reused;
-        }
+        return state_group_on(nullptr, {}, room_id, new_state_group_id, full_state);
     }
-
-    auto write_snapshot =
-        !parent_state_group_id.has_value() || (parent_depth + 1U) > events::max_state_group_delta_depth;
-    if (!write_snapshot)
+    auto const* parent = find_persistent_state_group(store, *parent_state_group_id);
+    auto const parent_state = read_state_group_full_state(store, *parent_state_group_id);
+    if (parent == nullptr || !parent_state.has_value())
     {
-        for (auto const& parent_entry : parent_map)
-        {
-            if (!requested_map.contains(parent_entry.first))
-            {
-                write_snapshot = true; // deltas never encode deletions
-                break;
-            }
-        }
+        return std::nullopt; // fail closed: cannot verify the parent
     }
+    return state_group_on(parent, *parent_state, room_id, new_state_group_id, full_state);
+}
 
-    auto rows_to_persist = std::vector<PersistentStateGroupStateEntry>{};
-    if (write_snapshot)
-    {
-        rows_to_persist = full_state;
-    }
-    else
-    {
-        for (auto const& entry : full_state)
-        {
-            auto const key = state_group_entry_key(entry.event_type, entry.state_key);
-            auto const parent_it = parent_map.find(key);
-            if (parent_it == parent_map.end() || parent_it->second != entry.event_id)
-            {
-                rows_to_persist.push_back(entry);
-            }
-        }
-    }
-
-    auto const new_depth = write_snapshot ? std::uint32_t{0U} : parent_depth + 1U;
-    auto const parent_column_value = write_snapshot ? std::string{} : *parent_state_group_id;
-
-    auto prepared = PreparedStateGroup{};
-    prepared.state_group_id = std::string{new_state_group_id};
-    prepared.group = PersistentStateGroup{std::string{new_state_group_id}, std::string{room_id},
-                                          write_snapshot ? std::nullopt : parent_state_group_id, new_depth};
-    prepared.statements.push_back(
-        record_statement("insert_state_group",
-                         "INSERT INTO state_groups (state_group_id, room_id, parent_state_group_id, delta_depth) "
-                         "VALUES ($1, $2, $3, $4)",
-                         {public_value(new_state_group_id), public_value(room_id), public_value(parent_column_value),
-                          public_value(std::to_string(new_depth))}));
-    for (auto row : rows_to_persist)
-    {
-        prepared.statements.push_back(record_statement("insert_state_group_state",
-                                                       "INSERT INTO state_group_state VALUES ($1, $2, $3, $4)",
-                                                       {public_value(new_state_group_id), public_value(row.event_type),
-                                                        public_value(row.state_key), public_value(row.event_id)}));
-        row.state_group_id = std::string{new_state_group_id};
-        prepared.rows.push_back(std::move(row));
-    }
-    return prepared;
+[[nodiscard]] auto prepare_state_group(PersistentStateGroup const& parent,
+                                       std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                       std::string_view new_state_group_id,
+                                       std::vector<PersistentStateGroupStateEntry> const& full_state)
+    -> PreparedStateGroup
+{
+    return state_group_on(&parent, parent_state, parent.room_id, new_state_group_id, full_state);
 }
 
 auto apply_state_group(PersistentStore& store, PreparedStateGroup const& prepared) -> void
@@ -5618,7 +5654,10 @@ auto apply_event_state_group(PersistentStore& store, std::string_view event_id, 
         return {};
     }
     auto statements = std::vector<PreparedStatement>{};
-    for (auto const& replaced_event_id : replaced_event_ids)
+    // In one order, so that two transactions that replace the same tips never wait for each other's row (ADR-0952).
+    auto in_order = replaced_event_ids;
+    std::ranges::sort(in_order);
+    for (auto const& replaced_event_id : in_order)
     {
         statements.push_back(record_statement("delete_forward_extremity",
                                               "DELETE FROM forward_extremities WHERE room_id = $1 AND event_id = $2",
@@ -5658,22 +5697,23 @@ auto rebuild_forward_extremity_servers(PersistentStore& store) -> void
     return store.forward_extremities.tips_of_room(room_id);
 }
 
-[[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool
+[[nodiscard]] auto prepare_event_status(PersistentStore const& store, std::string_view event_id,
+                                        std::string_view status) -> std::optional<PreparedStatement>
 {
-    if (!event_status_is_valid(status))
+    if (!event_status_is_valid(status) || !store.events.contains(event_id))
     {
-        return false;
+        return std::nullopt;
     }
+    return record_statement("update_event_status", "UPDATE events SET status = $2 WHERE event_id = $1",
+                            {public_value(event_id), public_value(status)});
+}
+
+auto apply_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> void
+{
     auto const existing = store.events.find(event_id);
     if (existing == store.events.end())
     {
-        return false;
-    }
-    if (!record_and_persist(store,
-                            record_statement("update_event_status", "UPDATE events SET status = $2 WHERE event_id = $1",
-                                             {public_value(event_id), public_value(status)})))
-    {
-        return false;
+        return;
     }
     // A resolution reads an event's status, so what it came to may no longer hold (ADR-0600).
     store.resolved_state_memo.forget_room(existing->room_id);
@@ -5682,6 +5722,16 @@ auto rebuild_forward_extremity_servers(PersistentStore& store) -> void
     store.events.modify(existing, [status](PersistentEvent& event) {
         event.status = std::string{status};
     });
+}
+
+[[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool
+{
+    auto statement = prepare_event_status(store, event_id, status);
+    if (!statement.has_value() || !record_and_persist(store, std::move(*statement)))
+    {
+        return false;
+    }
+    apply_event_status(store, event_id, status);
     return true;
 }
 
@@ -10871,6 +10921,13 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
         rebuild_state_index(store);
     }
 
+    // A row to add, and the stream ordering of the event it names.
+    struct MissingRow final
+    {
+        PersistentStateEvent row{};
+        std::uint64_t stream_ordering{0U};
+    };
+    auto missing = std::unordered_map<std::string, MissingRow>{};
     for (auto const& event : store.events)
     {
         // FED-1 (ADR-0083): only an accepted event can be current state. An
@@ -10908,13 +10965,6 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
     auto statements = std::vector<PreparedStatement>{};
     for (auto& [key, found] : missing)
     {
-    // A row to add, and the stream ordering of the event it names.
-    struct MissingRow final
-    {
-        PersistentStateEvent row{};
-        std::uint64_t stream_ordering{0U};
-    };
-    auto missing = std::unordered_map<std::string, MissingRow>{};
         // The state after this event is recorded, so the row is missing because the resolution of the room's forward
         // extremities took the key out (ADR-0615), and putting it back would undo that.
         if (find_event_state_group(store, found.row.event_id).has_value() ||
@@ -10922,11 +10972,6 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
         {
             continue;
         }
-    }
-    return repairs.size();
-}
-
-} // namespace merovingian::database
         auto repair = prepare_current_state(std::move(found.row), {});
         statements.insert(statements.end(), repair.statements.begin(), repair.statements.end());
         repairs.push_back(std::move(repair));
@@ -10938,3 +10983,8 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
     for (auto const& repair : repairs)
     {
         apply_current_state(store, repair);
+    }
+    return repairs.size();
+}
+
+} // namespace merovingian::database

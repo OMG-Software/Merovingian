@@ -932,7 +932,18 @@ value. Test fixtures that do not exercise persistence select it through
     `update_forward_extremities`, `store_state`) are prepare, commit, apply. A
     refusal at any part writes nothing. Before, each part committed on its own,
     so a 500 could leave the event stored and the room's tip moved, or a user
-    joined with no state group. Inbound PDUs keep their separate commits.
+    joined with no state group.
+  - A received event is one transaction with its bookkeeping as well (ADR-0952):
+    `homeserver::store_received_event`, used by `ingest_pdu_event`, the
+    membership acceptor and the backfill. It writes the event, or the new
+    status of a stored one, its state groups, the forward extremities and every
+    `current_state` and membership row the resolution changes, however many
+    keys that is. When the commit fails nothing is stored: `/send` retains the
+    PDU for another try and `send_*` answers 500.
+  - `homeserver::finish_unfinished_events` runs at start-up, before the
+    membership reconciliation, and completes accepted events that an earlier
+    version stored without all of that (ADR-0953); a re-delivery of such an
+    event completes it too.
   - The federated-join flow (`join_room`/`perform_federated_join`,
     `RoomService.cpp`) seeds the room's state from the
     `send_join` response's state (stored as `status = "outlier"` events by

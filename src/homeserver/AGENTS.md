@@ -28,6 +28,7 @@ This is the largest and most complex module — read this file carefully before 
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
 | `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `HttpServer.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
 | `MediaUploadNotifier.cpp` | `MediaUploadNotifier`: wakes downloads waiting for a reserved media ID's content. Leaf mutex: never waited on with `runtime.mutex` held (ADR-0212) |
+| `UnfinishedEvents.cpp` | Accepted events an earlier version stored without their bookkeeping: `event_is_unfinished`, `finish_event` (on re-delivery) and `finish_unfinished_events` (at start, full profile) (ADR-0953); `room_builds_on` (ADR-0919) |
 | `UrlPreviewService.cpp` | `GET .../preview_url` (ADR-0213): the SSRF gate (`gated_fetch`: resolve, check, pin, follow redirects itself) and the preview cache. Every fetch of a client-named URL goes through it |
 | `RoomService.cpp` | Room operations, event persistence, signing-key lifecycle, appservice and push delivery |
 | `AppserviceDelivery.cpp` | Application Service API outbound queue (ADR-0163): `enqueue_appservice_delivery` (request path, no network) and `drain_appservice_queues` (the one drainer thread, run by a `PeriodicJob` from `main.cpp`) |
@@ -826,7 +827,16 @@ missing-history fetch and before the ordering is reserved; that one is the race-
 applies its event to the in-memory store before it releases the stripe. The exception: an `outlier` in a resident room
 that is not the current state of its key is judged when the server of its sender delivers it
 (`awaits_its_own_delivery`, ADR-0919). Keep nothing between that check and
-`prepare_store_event_with_state` that releases either lock.
+`store_received_event` that releases either lock. An event an earlier version stored without its bookkeeping
+(`event_is_unfinished`, ADR-0953) is finished before it is answered; a check that skips a stored PDU asks this too.
+
+## A received event is one transaction (ADR-0952)
+
+Every path that places a remote event in a room goes through `store_received_event`, and so does the backfill: the
+event or its new status, its state groups, the forward extremities and all that the resolution changes in current
+state. Never commit one of them on its own, and never answer a PDU as handled when that commit failed. The caller's
+commit function releases `runtime.mutex` only when it is told that no shared row is written (ADR-0696); do not
+remember a resolution, or skip the recomputation, after a commit that let a local send in between.
 
 The lock order is the room stripe, then `runtime.mutex` (ADR-0848). `ingest_pdu_event` releases and re-takes
 `runtime.mutex` with the stripe held, so it refuses (`internal_error`, nothing done, an error logged) a caller that holds

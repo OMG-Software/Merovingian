@@ -1070,6 +1070,17 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
                                              std::vector<std::pair<std::string, std::string>> const& keys,
                                              std::vector<MembershipProjection> const& memberships,
                                              std::uint64_t causing_stream_ordering = 0U) -> bool;
+// remove_current_state_rows' statements, uncommitted (ADR-0952); nullopt for an empty `room_id` or an invalid
+// membership.
+[[nodiscard]] auto prepare_current_state_removal(std::string_view room_id,
+                                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                                 std::vector<MembershipProjection> const& memberships)
+    -> std::optional<std::vector<PreparedStatement>>;
+// Mirrors a committed prepare_current_state_removal in memory.
+auto apply_current_state_removal(PersistentStore& store, std::string_view room_id,
+                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                 std::vector<MembershipProjection> const& memberships,
+                                 std::uint64_t causing_stream_ordering = 0U) -> void;
 // DB-4: makes each `membership` row agree with its room's current m.room.member
 // state event, which is the user's membership (Matrix v1.19 "m.room.member").
 // A row is rewritten to the event's membership when the row is missing, when it
@@ -1118,6 +1129,13 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
                                        std::optional<std::string> const& parent_state_group_id,
                                        std::vector<PersistentStateGroupStateEntry> const& full_state)
     -> std::optional<PreparedStateGroup>;
+// The same on a parent that is itself only prepared: `parent` is its row and `parent_state` its full state. The two
+// are committed in one transaction, the parent first (ADR-0952).
+[[nodiscard]] auto prepare_state_group(PersistentStateGroup const& parent,
+                                       std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                       std::string_view new_state_group_id,
+                                       std::vector<PersistentStateGroupStateEntry> const& full_state)
+    -> PreparedStateGroup;
 // Mirrors a committed prepare_state_group into the in-memory store.
 auto apply_state_group(PersistentStore& store, PreparedStateGroup const& prepared) -> void;
 
@@ -1187,6 +1205,11 @@ auto apply_forward_extremities_update(PersistentStore& store, std::string_view r
 // row. Returns false for an unrecognised status string, an unknown
 // event_id, or a backend write failure.
 [[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool;
+// set_event_status' statement, uncommitted (ADR-0952); nullopt for an unrecognised status or an unknown event.
+[[nodiscard]] auto prepare_event_status(PersistentStore const& store, std::string_view event_id,
+                                        std::string_view status) -> std::optional<PreparedStatement>;
+// Mirrors a committed prepare_event_status in memory.
+auto apply_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> void;
 // Returns event_id's current status, or nullopt if the event is not known
 // to this store.
 [[nodiscard]] auto find_event_status(PersistentStore const& store, std::string_view event_id)
@@ -1294,6 +1317,8 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 // Required when upgrading from versions that used !state_key.empty() to detect
 // state events — that check silently dropped events with state_key="" such as
 // m.room.create, m.room.join_rules, and m.room.power_levels.
+// Leaves out an event with a recorded state group: state resolution took its key out (ADR-0615). It runs at every
+// start and costs one lookup for each state event and one commit (ADR-0957).
 [[nodiscard]] auto repair_missing_state_entries(PersistentStore& store) -> std::size_t;
 [[nodiscard]] auto store_room_alias(PersistentStore& store, PersistentRoomAlias alias) -> bool;
 [[nodiscard]] auto find_room_alias(PersistentStore const& store, std::string_view room_alias)
@@ -1317,8 +1342,6 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 [[nodiscard]] auto claim_one_time_key(PersistentStore& store, std::string_view user_id, std::string_view device_id,
                                       std::string_view algorithm = {}) -> std::optional<PersistentOneTimeKey>;
 // Claims one one-time key for each entry of one `POST /keys/claim`, in ONE backend transaction (ADR-0901). The result
-// Leaves out an event with a recorded state group: state resolution took its key out (ADR-0615). It runs at every
-// start and costs one lookup for each state event and one commit (ADR-0957).
 // has one element for each claim, in order: the key, or nullopt when the device has no key of that algorithm left. Two
 // claims never get the same key. nullopt when the commit failed: every key is still stored, and nothing is known to be
 // used up, so the caller must not answer as if it were.
