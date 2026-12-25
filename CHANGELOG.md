@@ -158,6 +158,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   and none when they change nothing (ADR-0962).
 * Typing, receipts, presence and device lists leave a quarter of the outbound queue to events and to-device messages
   (ADR-0963).
+* An invite that another server sends again is answered 200 and changes nothing, also after the user rejected it; it got
+  500 on every try, so the sender kept repeating it (ADR-0964).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers

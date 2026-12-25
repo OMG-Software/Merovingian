@@ -651,6 +651,8 @@ on that record, each by the inviter's server, which the spec calls a resident se
   transaction's copy places it) and `/sync` and sliding sync hide the invite until the state has it
   (`InviteRoomStateIndex`, built once per request: never scan the store's state per invite).
   Do not store the event in the handler, or make the invite visible before the state has it.
+- An invite whose event is stored already is answered as the first time and writes nothing (`classify_repeated_invite`,
+  ADR-0964). Keep it after every check that refuses the user and before the limits: a 5xx makes the sender repeat it.
 - The leave that rejects an invite is stored as an outlier (ADR-0294), or `/sync` has no leave event to report.
   Always, whatever the room's residency: the resident's fan-out of an accepted `send_leave` excludes the server
   that sent it, so no transaction brings it back. Never make keeping it depend on `room_state_is_current`.

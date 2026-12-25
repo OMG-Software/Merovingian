@@ -3215,6 +3215,10 @@ nothing, all from trusting the worker's view or the hook's transport.
 - **A refused invite held back a server's other traffic (ADR-0945).** A queued invite now has its own retry state, so
   a server's transactions wait for one attempt of it at most (up to about 40 s), and it is never sent after the event
   that withdraws it.
+- **A repeated invite was answered 500 for ever.** The sender took it for a passing fault and repeated it 32 times, and an
+  older sender held back all its traffic to this server meanwhile. **Mitigation:** an invite whose event is stored is
+  answered 200 and changes nothing, after the checks that can refuse the user and before the limits; an ID that belongs to
+  another event is a 400 (ADR-0964). Tests: `[adr-0964]`.
 
 ### An excluded server reached through another server, and one signature covering many event IDs (0.12.71, F-72, F-69, F-57, F-56, F-83)
 

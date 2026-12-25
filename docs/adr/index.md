@@ -822,3 +822,4 @@
 * [0961 - To-device deliveries are charged to their sender](0961-to-device-deliveries-are-charged-to-their-sender.md)
 * [0962 - The EDUs of a request share one transaction for each server, and no change sends none](0962-the-edus-of-a-request-share-one-transaction-for-each-server-and-no-change-sends-none.md)
 * [0963 - Typing, receipts, presence and device lists leave a quarter of the outbound queue to events](0963-edus-leave-a-quarter-of-the-outbound-queue-to-events.md)
+* [0964 - An invite that arrives again is answered as the first time](0964-an-invite-that-arrives-again-is-answered-as-the-first-time.md)

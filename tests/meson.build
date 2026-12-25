@@ -1149,6 +1149,7 @@ shell = find_program('sh')
       'integration/test_filter_list_cap_flow.cpp',
       'integration/test_room_read_examination_budget_flow.cpp',
       'integration/test_stored_invite_caps_flow.cpp',
+      'integration/test_repeated_invite_flow.cpp',
       'integration/test_delayed_events_flow.cpp',
       'integration/test_sticky_events_sync_flow.cpp',
       'integration/test_delayed_events_routes_flow.cpp',

@@ -735,6 +735,50 @@ namespace
         return content == nullptr ? nullptr : string_member(*content, "membership");
     }
 
+    // What this server already did with the event of an inbound invite (ADR-0964).
+    enum class RepeatedInvite : std::uint8_t
+    {
+        new_event,   // the event is not stored
+        known_event, // stored, as a room's history brings it, but the invited user was never told
+        handled,     // stored, and the user was invited by it or has a later membership
+        other_event, // another event has this ID (room versions 1 and 2, where the sender chooses it)
+    };
+
+    [[nodiscard]] auto classify_repeated_invite(database::PersistentStore const& store,
+                                                federation::InviteRequest const& invite, std::string_view sender,
+                                                std::string_view target_user,
+                                                database::PersistentMembership const* held_membership) -> RepeatedInvite
+    {
+        auto const stored = store.events.find(invite.event_id);
+        if (stored == store.events.end())
+        {
+            return RepeatedInvite::new_event;
+        }
+        auto const parsed = canonicaljson::parse_lossless(stored->json);
+        auto const* const event = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* const type = event == nullptr ? nullptr : string_member(*event, "type");
+        auto const* const state_key = event == nullptr ? nullptr : string_member(*event, "state_key");
+        auto const* const membership = event == nullptr ? nullptr : content_membership(*event);
+        if (stored->room_id != invite.room_id || stored->sender_user_id != sender || type == nullptr ||
+            *type != "m.room.member" || state_key == nullptr || *state_key != target_user || membership == nullptr ||
+            *membership != "invite")
+        {
+            return RepeatedInvite::other_event;
+        }
+        if (held_membership != nullptr)
+        {
+            auto const pending = held_membership->membership == "invite";
+            return pending && database::find_invite_row(store, invite.room_id, target_user) == nullptr
+                       ? RepeatedInvite::known_event
+                       : RepeatedInvite::handled;
+        }
+        // A user who rejected the invite and forgot the room has no membership row, but the state still names the
+        // leave.
+        auto const current = database::find_current_state_event_id(store, invite.room_id, "m.room.member", target_user);
+        return current.has_value() && *current != invite.event_id ? RepeatedInvite::handled
+                                                                  : RepeatedInvite::known_event;
+    }
+
     [[nodiscard]] auto server_name_from_user_id(std::string_view user_id) -> std::string_view
     {
         return auth::user_id_server_name(user_id);
@@ -3367,6 +3411,23 @@ namespace
                 return {false, 403U, matrix_error("M_FORBIDDEN", "the invited user is banned from the room"), {}};
             }
             auto const already_joined = held_membership != nullptr && held_membership->membership == "join";
+            // ADR-0964: the same request again, because its first answer was lost or came too late, is answered as the
+            // first one was. Nothing is written, so no limit applies, and an invite the user has rejected stays
+            // rejected.
+            auto const receipt = already_joined ? RepeatedInvite::new_event
+                                                : classify_repeated_invite(rt->database.persistent_store, invite,
+                                                                           *sender, *target_user, held_membership);
+            if (receipt == RepeatedInvite::other_event)
+            {
+                return {false, 400U, "the invite's event ID belongs to another event", {}};
+            }
+            if (receipt == RepeatedInvite::handled)
+            {
+                auto signed_again = sign_invite_event(*rt, parsed.value, signing_room_version);
+                return signed_again.has_value()
+                           ? federation::InviteAcceptResult{true, 200U, {}, std::move(*signed_again)}
+                           : federation::InviteAcceptResult{false, 500U, "invite signing failed", {}};
+            }
             // ADR-0619: past the user's stored invite limits nothing is signed. Spec (PUT /v2/invite, 403 M_FORBIDDEN):
             // "The sender is not allowed to send invites to the target user/homeserver". The check is repeated on the
             // signed record below, which is the one the writer would store.
@@ -3433,8 +3494,9 @@ namespace
             // path does the full PDU checks and is what places the event and updates room state, and
             // storing the event here would make that later copy a duplicate that is never placed
             // (ADR-0085, ADR-0285). The membership row and invite metadata are all this endpoint
-            // records; /sync shows the invite once the room's state has it (ADR-0301).
-            if (room_known_locally)
+            // records; /sync shows the invite once the room's state has it (ADR-0301). An event that is stored already,
+            // as history brings it, is not stored again either.
+            if (room_known_locally || receipt == RepeatedInvite::known_event)
             {
                 if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id,
                                                            std::move(projection)))
@@ -3468,6 +3530,9 @@ namespace
                 {
                     return {false, 500U, "invite event persistence failed", {}};
                 }
+            }
+            if (!room_known_locally)
+            {
                 // R07: an appservice's virtual user is "the target of the event". No transaction will
                 // bring this event again (this server is not in the room), so this is the only place
                 // it can be queued; this server knows no member of the room, so only the target, the
