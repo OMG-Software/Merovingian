@@ -18,14 +18,20 @@ KEY = re.compile(r"""(?:([A-Za-z0-9_][A-Za-z0-9_./-]*)|'([^'\\]*)'|"([^"\\]*)"):
 BLOCK_HEADER = re.compile(r"([|>](?:[-+]?[1-9]?|[1-9][-+]))(?:\s+#.*)?")
 QUOTED = re.compile(r"""'((?:[^']|'')*)'(?!')|"([^"\\]*)\"""")
 COMMENT_OR_END = re.compile(r"\s*$|\s+#")
-# Characters YAML may take for a line break, or refuse, where Python's split("\n") does not.
-UNREADABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028\u2029\ufeff]")
+# Characters YAML may take for a line break, or refuse, where Python's split("\n") does not, and the white space that
+# Python's `\s` and strip() take for a blank where YAML, which knows only the space and the tab, keeps it as text.
+UNREADABLE = re.compile("[\x00-\x08\x0b-\x1f\x7f-\xa0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]")
+
+
+# The environment names a guarded workflow or job may set. Another, such as PATH or BASH_ENV, could change what a
+# command runs.
+COMPILER_NAMES = {"CC", "CXX"}
 
 
 class _Reader:
     def __init__(self, text: str) -> None:
         if UNREADABLE.search(text):
-            raise ValueError("a control character is not read")
+            raise ValueError("a control character, or white space that YAML reads as text, is not read")
         self.lines = text.split("\n")
         self.position = 0
 
@@ -118,6 +124,9 @@ class _Reader:
                     raise self.refuse("a line indented less than the block it is in is not read")
                 if not line.strip().startswith("#"):
                     body.append(line.strip())
+                elif "${{" in line:
+                    # GitHub puts the expression's value in the script first, and its second line is no comment.
+                    raise self.refuse("an expression in a script's comment is not read")
             elif "\t" in line or (first_indent is None and line_indent > indent + 1):
                 raise self.refuse("a blank line that YAML may take for the block's indentation is not read")
             self.position += 1
@@ -184,6 +193,16 @@ def job_steps(job: object) -> list[dict[str, object]]:
     if not isinstance(steps, list) or not all(isinstance(step, dict) for step in steps):
         raise ValueError(f"the steps are not a list of mappings: {steps!r}")
     return steps
+
+
+def key_problems(scope: str, settings: dict[str, object], allowed: set[str]) -> list[str]:
+    """What `settings`, the keys of a workflow, a job or a step, sets beyond `allowed`, and any name but
+    COMPILER_NAMES in its `env`."""
+    problems = [f"the {scope} sets {key!r}" for key in sorted(settings.keys() - allowed)]
+    environment = settings.get("env") or {}
+    if not isinstance(environment, dict):
+        return [*problems, f"the {scope}'s env is not a block mapping"]
+    return problems + [f"the {scope}'s env sets {name!r}" for name in sorted(environment.keys() - COMPILER_NAMES)]
 
 
 def workflow_steps(workflow: str) -> list[dict[str, object]]:

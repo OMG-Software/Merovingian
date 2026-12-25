@@ -26,7 +26,7 @@ import unittest
 from pathlib import Path
 from urllib.parse import unquote
 
-from workflow_steps import job_steps, read_workflow
+from workflow_steps import job_steps, key_problems, read_workflow
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -164,7 +164,7 @@ def ci_job(workflow: str, job: str) -> str:
 def workflow_problems(workflow: str) -> list[str]:
     """What the workflow sets at its top level that could change how every job's steps run."""
     try:
-        return [f"the workflow sets {key!r}" for key in read_workflow(workflow).keys() - WORKFLOW_KEYS]
+        return key_problems("workflow", read_workflow(workflow), WORKFLOW_KEYS)
     except ValueError as error:
         return [str(error)]
 
@@ -174,12 +174,13 @@ def docs_staging_problems(job_text: str) -> list[str]:
     (read_workflow), not from its text: a disabled step, or a stager chained to a command that
     hides its failure, would still name the command (ADR-0885).
 
-    The job sets only JOB_KEYS, so no `defaults` (which can change the shell of every step) and no
-    `continue-on-error`. Its `if` is not judged: a job that does not run ships no artifact. Exactly
-    one step runs the stager. That step sets only STAGING_STEP_KEYS, so no `if`, no
-    `continue-on-error` and no `shell` (the default shell stops at the first failed command). Its
-    script is only plain commands (PLAIN_COMMAND), so no shell construct can skip the stager or hide
-    its failure, and it runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own.
+    The job sets only JOB_KEYS, so no `defaults` (which can change the shell of every step), no
+    `continue-on-error`, and no `env` but the compiler's names. Its `if` is not judged: a job that
+    does not run ships no artifact. Exactly one step runs the stager. That step sets only
+    STAGING_STEP_KEYS, so no `if`, no `continue-on-error` and no `shell` (the default shell stops at
+    the first failed command). Its script is only plain commands (PLAIN_COMMAND), so no shell
+    construct can skip the stager or hide its failure, and it runs CI_CONFIG_STEP and then
+    CI_DOCS_STEP, each as a line of its own.
 
     Nothing else in the job names the stager or copies Markdown. That is judged on the job's text
     without its comment lines, not on the steps, so a VM action's script or a folded block, which
@@ -195,7 +196,7 @@ def docs_staging_problems(job_text: str) -> list[str]:
         steps = job_steps(job)
     except ValueError as error:
         return [*problems, str(error)]
-    problems += [f"the job sets {key!r}" for key in job.keys() - JOB_KEYS]
+    problems += key_problems("job", job, JOB_KEYS)
     commands = [(index, line) for index, step in enumerate(steps) for line in str(step.get("run", "")).splitlines()]
     stager = [(index, line) for index, line in commands if "stage_release_docs.py" in line]
     stager_steps = sorted({index for index, _ in stager})
@@ -207,8 +208,7 @@ def docs_staging_problems(job_text: str) -> list[str]:
             problems.append(f"the stager runs as {line!r}, not as the command of its own {CI_DOCS_STEP!r}")
     for index in stager_steps:
         step = steps[index]
-        for key in step.keys() - STAGING_STEP_KEYS:
-            problems.append(f"the stager's step sets {key!r}: {step[key]}")
+        problems += key_problems("stager's step", step, STAGING_STEP_KEYS)
         lines = str(step.get("run", "")).splitlines()
         for line in lines:
             if line and not line.startswith("#") and PLAIN_COMMAND.fullmatch(line) is None:
@@ -366,7 +366,7 @@ class DocsStagingStepRuleTests(unittest.TestCase):
         self.assertEqual(docs_staging_problems(self.job(docs=CI_DOCS_STEP + "\n          tar -cf docs.tar .")), [])
         # AND neither the job's own indentation nor a comment after a value is.
         self.assertEqual(docs_staging_problems(textwrap.indent(self.job(), "  ")), [])
-        self.assertEqual(docs_staging_problems("    env: {A: 1} # keep the runner's logs live\n" + self.job()), [])
+        self.assertEqual(docs_staging_problems("    strategy: {fail-fast: false} # the runner's\n" + self.job()), [])
 
     def test_a_stager_that_cannot_fail_the_job_is_refused(self) -> None:
         # GIVEN staging steps that are disabled, that may fail without failing the job, or whose
@@ -405,6 +405,10 @@ class DocsStagingStepRuleTests(unittest.TestCase):
                 "    defaults:\n      run:\n        shell: bash {0}\n" + self.job(), "  "),
             "job shell after the steps": self.job() + "    defaults:\n      run:\n        shell: bash {0}\n",
             "job shell by a quoted key": '    "defaults":\n      run:\n        shell: bash {0}\n' + self.job(),
+            "job shell start-up file": "    env:\n      BASH_ENV: tools/env.sh\n" + self.job(),
+            "job search path in a collection": "    env: {PATH: tools}\n" + self.job(),
+            "job container": "    container: other\n" + self.job(),
+            "an expression in a comment": self.job(docs="# ${{ inputs.a }}\n          " + CI_DOCS_STEP),
             "job continue-on-error": "    continue-on-error: true\n" + self.job(),
             "quoted job continue-on-error": "    'continue-on-error': true\n" + self.job(),
             "tagged job continue-on-error": "    !!str continue-on-error: true\n" + self.job(),
@@ -419,6 +423,7 @@ class DocsStagingStepRuleTests(unittest.TestCase):
 
     def test_workflow_defaults_are_refused_however_the_key_is_written(self) -> None:
         # GIVEN a workflow that sets the shell of every job's steps.
+        self.assertEqual(workflow_problems("name: CI\nenv:\n  BASH_ENV: a\n"), ["the workflow's env sets 'BASH_ENV'"])
         for key in ("defaults", '"defaults"', "defaults ", "!!str defaults", "? defaults"):
             # WHEN its top-level keys are judged. THEN the key is refused.
             with self.subTest(key):
