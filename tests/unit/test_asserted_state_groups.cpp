@@ -10,6 +10,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/events/StateResolutionLimits.hpp"
 #include "merovingian/homeserver/StateBeforeResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -363,6 +365,122 @@ SCENARIO("What a list may know that is newer is put on the state held here", "[p
         {
             CHECK(chosen("$line9000") == "$line10002");
             CHECK(chosen("$line0") == "$line0");
+        }
+    }
+}
+
+SCENARIO("A listed state is resolved with the states after the prev_events that this server knows",
+         "[pdu_ingestion][state_groups][peer_state][rollback]")
+{
+    GIVEN("two topics, one after the other, and an event on the later one and on an event that is not here")
+    {
+        auto room = Room{};
+        room.topic("$old", {"$admin"});
+        std::ignore = room.place("$old", {}, false);
+        room.topic("$new", {"$old"});
+        std::ignore = room.place("$new", {}, false);
+        auto const prev = std::vector<std::string>{"$not_here", "$new"};
+        auto const before_with = [&](std::vector<std::string> const& prev_event_ids,
+                                     std::vector<database::PersistentStateGroupStateEntry> const& listed,
+                                     events::StateResolutionLimits const& limits = {}) {
+            return homeserver::compute_state_before_with_list(room.store(), room_id(), room.policy(), prev_event_ids,
+                                                              listed, limits);
+        };
+        auto const event_ids = [](std::vector<database::PersistentStateGroupStateEntry> const& state) {
+            auto ids = std::set<std::string>{};
+            for (auto const& entry : state)
+            {
+                ids.insert(entry.event_id);
+            }
+            return ids;
+        };
+        auto const state_after_new = std::set<std::string>{"$create", "$admin", "$new"};
+
+        WHEN("the list has the old topic")
+        {
+            auto const before = before_with(prev, room.state_after("$old"));
+
+            THEN("the later topic stays, and the state is marked and not remembered as that of the known events")
+            {
+                REQUIRE(before.ok);
+                CHECK(event_ids(before.state) == state_after_new);
+                CHECK(before.asserted);
+                CHECK(before.resolved_group_ids.empty());
+                CHECK_FALSE(before.state_group_id.has_value());
+            }
+        }
+
+        WHEN("the list leaves out all but the create event")
+        {
+            auto const before = before_with(prev, room.state_after("$create"));
+
+            THEN("nothing is lost")
+            {
+                REQUIRE(before.ok);
+                CHECK(event_ids(before.state) == state_after_new);
+            }
+        }
+
+        WHEN("the list has a key that is not known here")
+        {
+            room.add_event("$name", "m.room.name", "", R"({"name":"n"})", {"$old"}, {"$create", "$admin"});
+            auto listed = room.state_after("$old");
+            listed.push_back({{}, "m.room.name", "", "$name"});
+            auto const before = before_with(prev, listed);
+
+            THEN("it is added")
+            {
+                REQUIRE(before.ok);
+                CHECK(event_ids(before.state) == std::set<std::string>{"$create", "$admin", "$new", "$name"});
+            }
+        }
+
+        WHEN("every prev_event has a state here")
+        {
+            auto const before = before_with({"$new"}, room.state_after("$old"));
+
+            THEN("the list is not used")
+            {
+                REQUIRE(before.ok);
+                CHECK(event_ids(before.state) == state_after_new);
+                CHECK_FALSE(before.asserted);
+            }
+        }
+
+        WHEN("no prev_event has a state here")
+        {
+            auto const before = before_with({"$not_here"}, room.state_after("$old"));
+
+            THEN("the state is the list")
+            {
+                REQUIRE(before.ok);
+                CHECK(event_ids(before.state) == std::set<std::string>{"$create", "$admin", "$old"});
+                CHECK(before.asserted);
+            }
+        }
+
+        WHEN("the prev_event without a state is a forward extremity")
+        {
+            room.message("$no_state", {"$new"});
+            database::apply_forward_extremities_update(room.store(), room_id(), "$no_state", {"$new"});
+            auto const before = before_with({"$no_state"}, room.state_after("$old"));
+
+            THEN("the event cannot be placed, since it would take the place of a state nobody can read")
+            {
+                CHECK_FALSE(before.ok);
+            }
+        }
+
+        WHEN("the resolution is over its limit")
+        {
+            auto limits = events::StateResolutionLimits{};
+            limits.max_state_groups = 1U;
+            auto const before = before_with(prev, room.state_after("$old"), limits);
+
+            THEN("the event cannot be placed, and the list is not used alone")
+            {
+                CHECK_FALSE(before.ok);
+            }
         }
     }
 }

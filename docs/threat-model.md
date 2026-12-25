@@ -2174,12 +2174,18 @@ until the refresh).
   the original PDU still returns `missing_prev_state` and is not applied, so
   unverified data never authorises a PDU.
 - **An event that only this server cannot verify (ADR-0956):** a member's server could withhold the key of one event
-  from this server alone, and every later event of the room, a ban included, then failed for want of the state after
-  it. The state is now asked at the verifiable events above it, and a list of state is used without an event that does
-  not verify here, whose key keeps the value held here. **Residual risk:** a server that answers slowly for the key
-  can delay each later event by about four minutes; what that event changed is not changed here; a later event that
-  names it in its `auth_events` is still not accepted; an extremity from before it stays beside the new one until an
-  event cites both, and the most a server can add of those is its share of the room's extremities (ADR-0602).
+  from this server alone, and every later event of the room, a ban included, then failed for want of the state after it.
+  The state is now asked at the verifiable events above it, and a list of state is used without an event that does not
+  verify here, whose key keeps the value held here. The list stands in for the unverifiable parents of an event only: it
+  is resolved with the states after the parents known here, and what it leaves out keeps the known value. Otherwise a
+  member of power 0 could forge an event in another server's name, send a message on it and on a ban, list the state
+  from before the ban, and so undo the ban or a demotion, since the message takes the place of the ban among the room's
+  extremities. Test: `[rollback]` in `tests/integration/test_peer_asserted_state_flow.cpp`. **Residual risk:** a server
+  that answers slowly for the key can delay each later event by about four minutes; what that event changed is not
+  changed here; a later event that names it in its `auth_events` is still not accepted; an extremity that the new event
+  does not cite stays beside it until an event cites both, and the most a server can add of those is its share of the
+  room's extremities (ADR-0602); where list and known state differ on a key, state resolution chooses, so a list can do
+  what an ordinary event on old history can (CASA gap G10).
 - **`/state_ids` fallback (ADR-0069, ADR-0070):** when those fetches cannot
   close the gap, the origin is asked for the state at the missing event. Every
   named event is verified before use, and the snapshot is refused if it names
@@ -2209,9 +2215,11 @@ until the refresh).
   the moderator made, which then fails authorisation. A remote server with a joined user of power 0 can cause this; it
   needs no forged list. In a public room (versions 10 to 12), and in an invite-only room of version 12, the removed user
   then counts as joined again and can read new messages and send, also after a restart. In invite-only rooms of versions
-  10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
-  new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
-  another check, and is not decided.
+  10 and 11 the user gets no access. A server ACL or other setting that such a moderator made goes back to the older
+  value in the same way, and so does a join rule that a sender with more power put in the place of a moderator's, since
+  the event of the lesser sender is applied last. A kick or ban by a sender who keeps the power holds. **Residual risk
+  (open):** a new kick or ban by an administrator repairs it. Closing the gap departs from the specified state
+  resolution or needs another check, and is not decided.
 - **A join keeps the room's protection or is refused (ADR-0942):** an event of a `send_join` answer is dropped when its
   signature cannot be checked, for example because its sender's server is down, and with it what rests on that event. When
   the room's encryption, its server ACL or its history visibility is among these, the join is refused with 502 and nothing

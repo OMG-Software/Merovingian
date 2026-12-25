@@ -82,6 +82,25 @@ namespace merovingian::homeserver
                                         std::vector<std::string> const& prev_event_ids,
                                         events::StateResolutionLimits const& limits = {}) -> StateBeforeResult;
 
+// The state before an event of which a prev_event has no state here and never will, because this server cannot verify
+// it, or because nobody supplies it. `listed` is the state before the event as one server gave it (/state_ids).
+//
+// It stands in for the state after those prev_events only: it is resolved together with the states after the others,
+// which this server knows, as if it were the state after one more prev_event (ADR-0956). A key it has no event for has
+// the known one. So it adds events to what is known here and leaves nothing out: an event placed on the list alone
+// would take the place of the extremities it cites, and a ban among them would be gone. Which of two events for one key
+// stands is for state resolution to say, as between two branches of the room. With no prev_event known the result is
+// the list. The result is asserted.
+//
+// The same as compute_state_before when every prev_event has a state: then no list is used. Not ok when that state
+// cannot be computed, when the resolution is refused, or when a prev_event without a state is a forward extremity.
+[[nodiscard]] auto compute_state_before_with_list(database::PersistentStore const& store, std::string_view room_id,
+                                                  rooms::RoomVersionPolicy const& policy,
+                                                  std::vector<std::string> const& prev_event_ids,
+                                                  std::vector<database::PersistentStateGroupStateEntry> const& listed,
+                                                  events::StateResolutionLimits const& limits = {})
+    -> StateBeforeResult;
+
 // The state before a stored `event`, taken from the state groups recorded for it and for its prev_events: nothing is
 // parsed and nothing is resolved, so it is what a read asks (ADR-0936). An event that sets no key in its own group, a
 // message or a rejected one, has its own group as the state before. For any other the own group holds all but one

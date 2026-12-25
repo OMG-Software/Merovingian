@@ -142,8 +142,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   undone for good; bans that an earlier version left so take effect at the next start (ADR-0952, ADR-0953).
 * A received event is stored in one database commit, however many state keys it changes. One event could stall the
   server with a commit for each key (ADR-0952).
-* An event that only this server cannot verify no longer keeps every later event of the room, such as a ban, from being
-  accepted (ADR-0956).
+* An event that only this server cannot verify no longer keeps later events, such as a ban, from being accepted. The
+  state another server lists for them adds to what is known here and does not replace it (ADR-0956).
 * A start no longer takes time that grows with the square of the stored room state, which a remote user could make too
   long, and no longer restores state that the room has dropped (ADR-0957).
 * A presence message from another server is one database commit instead of up to 200, and none when it repeats what is

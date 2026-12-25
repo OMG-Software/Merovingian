@@ -4816,14 +4816,14 @@ namespace
 
         // The state before the event, computed from its prev_events wherever that is possible. `listed_state_before`
         // is one peer's word, so it is used only where a prev_event has no state here, and it is marked (ADR-0917).
+        // It adds to the states of the prev_events that have one, and never replaces them (ADR-0956).
+        auto const resolution_limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
         auto state_before =
-            compute_state_before(runtime.database.persistent_store, room_id, policy, envelope.prev_event_ids,
-                                 state_resolution_limits(runtime.config.security().federation.state_resolution));
-        if (!state_before.ok && listed_state_before.has_value())
-        {
-            state_before = StateBeforeResult{true, *listed_state_before};
-            state_before.asserted = true;
-        }
+            listed_state_before.has_value()
+                ? compute_state_before_with_list(runtime.database.persistent_store, room_id, policy,
+                                                 envelope.prev_event_ids, *listed_state_before, resolution_limits)
+                : compute_state_before(runtime.database.persistent_store, room_id, policy, envelope.prev_event_ids,
+                                       resolution_limits);
         // ADR-0069: historical state events pulled in by the /state_ids
         // fallback may have prev_events whose state groups are not recorded
         // locally. Only for events fetched through /event_auth may we then
@@ -6512,15 +6512,17 @@ namespace
     // PduIngestionStatus::missing_prev_state). This applies regardless of
     // `outcome` above: a rejected event's after-state is still defined as
     // "the state before it", so that state must still be resolvable.
+    //
+    // A list is one server's word, so what rests on it is marked, and an event it denies is not rejected for that
+    // (ADR-0917, ADR-0918). It adds to the states of the prev_events that have one and never replaces them: this event
+    // takes the place of the extremities it cites, so what the list lacks of them would be lost (ADR-0956).
+    auto const resolution_limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
     auto state_before =
-        compute_state_before(runtime.database.persistent_store, room_id, *room_policy, envelope.prev_event_ids,
-                             state_resolution_limits(runtime.config.security().federation.state_resolution));
-    if (!state_before.ok && listed_state_before.has_value())
-    {
-        // One server's word, so it is marked, and an event it denies is not rejected for that (ADR-0917, ADR-0918).
-        state_before = StateBeforeResult{true, std::move(*listed_state_before)};
-        state_before.asserted = true;
-    }
+        listed_state_before.has_value()
+            ? compute_state_before_with_list(runtime.database.persistent_store, room_id, *room_policy,
+                                             envelope.prev_event_ids, *listed_state_before, resolution_limits)
+            : compute_state_before(runtime.database.persistent_store, room_id, *room_policy, envelope.prev_event_ids,
+                                   resolution_limits);
     if (!state_before.ok)
     {
         return defer_unresolved("no recorded state group for a prev_event; awaiting backfill");

@@ -1091,11 +1091,13 @@ fetches them from that origin before retrying the PDU.
   if that does not allow it either it is soft failed. An event the state denies that this server computed itself is
   rejected as before.
 * An event whose signature does not verify with any key this server can get is never stored, and does not stop the
-  events above it (ADR-0956). The state is then asked at the lowest held PDU that builds on it, and at the received
-  PDU itself when that one cites it (`place_above_unverifiable`, `fetch_listed_state`). A list that names such an
-  event is used without it, with the event this server holds for its key, unless the event is one of the listing
-  server's own. While the key is still looked up outside the recovery the PDU stays retained, for at most three failed
-  retries.
+  events above it (ADR-0956). The state is then asked at the lowest held PDU that builds on it, and at the received PDU
+  itself when that one cites it (`place_above_unverifiable`, `fetch_listed_state`). A list that names such an event is
+  used without it, with the event this server holds for its key, unless the event is one of the listing server's own.
+  The list stands in for the unverifiable `prev_events` only: it is resolved with the states after the known ones, and a
+  key it leaves out keeps the known event (`compute_state_before_with_list`), so an event that takes the place of the
+  extremities it cites also carries their state. While the key is still looked up outside the recovery the PDU stays
+  retained, for at most three failed retries.
 * If references remain missing after the capped attempt, the original PDU is not applied (and
   not stored in `events`), but it is no longer forgotten: see "Retention of unresolved PDUs"
   below. Fail-closed is preserved; backfill only turns a *resolvable* gap into accepted

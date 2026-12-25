@@ -784,9 +784,15 @@ public:
     // Whether the state after the event has the event itself.
     [[nodiscard]] auto is_in_its_own_state(RoomEvent const& event) -> bool
     {
+        return holds_after(event, event);
+    }
+
+    // Whether the state after `event`, from which later events are resolved, has `held`.
+    [[nodiscard]] auto holds_after(RoomEvent const& event, RoomEvent const& held) -> bool
+    {
         auto const group = tests::require_value(database::find_event_state_group(store(), event.id));
         auto const entries = tests::require_value(database::read_state_group_full_state(store(), group));
-        return std::ranges::contains(entries, event.id, &database::PersistentStateGroupStateEntry::event_id);
+        return std::ranges::contains(entries, held.id, &database::PersistentStateGroupStateEntry::event_id);
     }
 
     // Whether the administrator's client is shown the event by /sync, /messages, /event or /state.
@@ -4013,6 +4019,291 @@ SCENARIO("A list of state is refused when the server that gives it lists a forge
             {
                 CHECK(result == "not stored");
                 CHECK(fixture.status(forged.id) == "not stored");
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// A change that an administrator of the honest server makes, and what its target would do if it were taken back.
+struct Revocation final
+{
+    // The state the change replaces.
+    StateMap old_state{};
+    std::vector<std::string> old_tips{};
+    RoomEvent change{};
+    std::string kind{};
+    // The room's current state with the change.
+    StateMap in_force{};
+};
+
+// `kind` is "ban", "demotion", "server ACL" or "join rules". The change is accepted, current and the one tip.
+[[nodiscard]] auto revoke(PeerStateFixture& fixture, std::string const& kind) -> Revocation
+{
+    fixture.set_state("m.room.server_acl", object({
+                                               {"allow", texts({"*"})}
+    }));
+    fixture.set_state("m.room.power_levels", fixture.levels({
+                                                 {carol(),   100},
+                                                 {mallory(), 50 }
+    }));
+    if (kind != "join rules")
+    {
+        fixture.join(mallory());
+    }
+    auto result = Revocation{fixture.state(), fixture.tips(), {}, kind, {}};
+    if (kind == "ban")
+    {
+        result.change = fixture.compose(carol(), "m.room.member", mallory(), membership("ban"), fixture.tips());
+    }
+    else if (kind == "demotion")
+    {
+        result.change = fixture.compose(carol(), "m.room.power_levels", "",
+                                        fixture.levels({
+                                            {carol(), 100}
+        }),
+                                        fixture.tips());
+    }
+    else if (kind == "server ACL")
+    {
+        result.change = fixture.compose(carol(), "m.room.server_acl", "",
+                                        object({
+                                            {"allow", texts({"*"})           },
+                                            {"deny",  texts({"evil.example"})}
+        }),
+                                        fixture.tips());
+    }
+    else
+    {
+        result.change = fixture.compose(carol(), "m.room.join_rules", "",
+                                        object({
+                                            {"join_rule", text("invite")}
+        }),
+                                        fixture.tips());
+    }
+    REQUIRE(fixture.send(honest(), result.change) == "accepted");
+    REQUIRE(fixture.is_current(result.change));
+    REQUIRE(fixture.is_tip(result.change));
+    result.in_force = fixture.current_state();
+    return result;
+}
+
+// A message in the name of a user of the honest server, signed with a key that server does not have.
+[[nodiscard]] auto forged_message(PeerStateFixture& fixture, Revocation const& revoked) -> RoomEvent
+{
+    fixture.strange_key() = std::pair{std::string{"ed25519:invented"}, std::string{"invented-seed"}};
+    auto event = fixture.compose(dave(), "m.room.message", std::nullopt, message("forged"), revoked.old_tips,
+                                 revoked.old_state, true);
+    fixture.strange_key().reset();
+    return event;
+}
+
+// An event of bob, who has no power, whose state the hostile server lists as it was before the change.
+[[nodiscard]] auto event_on_old_list(PeerStateFixture& fixture, Revocation const& revoked,
+                                     std::vector<std::string> const& prev, bool is_state_event = false) -> RoomEvent
+{
+    auto event = is_state_event ? fixture.compose(bob(), "m.room.member", bob(),
+                                                  object({
+                                                      {"membership",  text("join")  },
+                                                      {"displayname", text("Robert")}
+    }),
+                                                  prev, revoked.old_state, true)
+                                : fixture.compose(bob(), "m.room.message", std::nullopt, message("placed on a list"),
+                                                  prev, revoked.old_state, true);
+    fixture.lie_about(event, revoked.old_state);
+    return event;
+}
+
+// What the target of the change does next, on `prev` and with the auth events of the time before the change.
+[[nodiscard]] auto defiance(PeerStateFixture& fixture, Revocation const& revoked, std::vector<std::string> const& prev)
+    -> RoomEvent
+{
+    if (revoked.kind == "join rules")
+    {
+        return fixture.compose(mallory(), "m.room.member", mallory(), membership("join"), prev, revoked.old_state,
+                               true);
+    }
+    if (revoked.kind == "demotion")
+    {
+        return fixture.compose(mallory(), "m.room.topic", "",
+                               object({
+                                   {"topic", text("mine again")}
+        }),
+                               prev, revoked.old_state, true);
+    }
+    return fixture.compose(mallory(), "m.room.message", std::nullopt, message("I am back"), prev, revoked.old_state,
+                           true);
+}
+
+// The change is in force, in the state of the room and in the member list, and so is all else but bob's own membership.
+auto check_in_force(PeerStateFixture& fixture, Revocation const& revoked) -> void
+{
+    CHECK(fixture.is_current(revoked.change));
+    auto const now = fixture.current_state();
+    for (auto const& [key, event_id] : revoked.in_force)
+    {
+        INFO("current value of " << key);
+        CHECK((key == "m.room.member|" + bob() || (now.contains(key) && now.at(key) == event_id)));
+    }
+    auto const* row = database::find_membership_row(fixture.store(), fixture.room(), mallory());
+    CHECK((row == nullptr ? "none" : row->membership) == (revoked.kind == "ban"          ? "ban"
+                                                          : revoked.kind == "join rules" ? "none"
+                                                                                         : "join"));
+}
+
+} // namespace
+
+// ADR-0956: a list that one server gives adds to the state this server has for the known prev_events of an event. It
+// never takes the place of that state.
+SCENARIO("A list of state for an event beside an unverifiable one takes back nothing that its other parents hold",
+         "[pdu_ingestion][peer_state][unverifiable][rollback][security]")
+{
+    auto const version = every_version();
+    auto const kind =
+        GENERATE(std::string{"ban"}, std::string{"demotion"}, std::string{"server ACL"}, std::string{"join rules"});
+    auto const placed = GENERATE(std::string{"a message"}, std::string{"a message with an almost empty list"},
+                                 std::string{"a state event"}, std::string{"two events, each on such a list"},
+                                 std::string{"an event below the sent one, delivered later"},
+                                 std::string{"an event below the sent one, which cites the change too"});
+    GIVEN("a " + kind + " that is in force, and " + placed + " on it and on a forged event, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const revoked = revoke(fixture, kind);
+        auto const& change = revoked.change;
+        auto on_lists = std::vector<RoomEvent>{};
+        auto const forged = forged_message(fixture, revoked);
+        on_lists.push_back(event_on_old_list(fixture, revoked, {change.id, forged.id}, placed == "a state event"));
+        if (placed.ends_with("almost empty list"))
+        {
+            fixture.lie_about(on_lists.front(), thin(revoked.old_state));
+        }
+        else if (placed.starts_with("two events"))
+        {
+            REQUIRE(fixture.send(hostile(), on_lists.front()) == "accepted");
+            on_lists.push_back(
+                event_on_old_list(fixture, revoked, {on_lists.front().id, forged_message(fixture, revoked).id}));
+        }
+        else if (placed.starts_with("an event below"))
+        {
+            auto prev = std::vector<std::string>{on_lists.front().id};
+            if (placed.ends_with("too"))
+            {
+                prev.push_back(change.id);
+            }
+            on_lists.push_back(event_on_old_list(fixture, revoked, prev));
+        }
+        auto const sent = fixture.send(hostile(), on_lists.back());
+        if (placed.ends_with("delivered later"))
+        {
+            CHECK(fixture.send(hostile(), on_lists.front()) == "accepted");
+        }
+        fixture.stop_lying();
+        auto const restarts = GENERATE(false, true);
+
+        WHEN("the target of the change goes on" << (restarts ? " after a restart" : ""))
+        {
+            if (restarts)
+            {
+                fixture.restart();
+            }
+            check_in_force(fixture, revoked);
+            CHECK(fixture.is_tip(on_lists.back()));
+            for (auto const& event : on_lists)
+            {
+                INFO("placed on a list: " << event.id << " as " << fixture.status(event.id));
+                CHECK(fixture.rests_on_a_list(event.id));
+                CHECK(fixture.holds_after(event, change));
+            }
+            auto const next = defiance(fixture, revoked, {on_lists.back().id});
+            auto const verdict = fixture.send(hostile(), next);
+
+            THEN("the event is placed, and the change is still in force against its target")
+            {
+                CHECK(sent == "accepted");
+                check_in_force(fixture, revoked);
+                if (kind != "server ACL")
+                {
+                    CHECK(verdict != "accepted");
+                    fixture.check_without_effect(next);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("A list of state for an event that joins several known branches takes back nothing of any of them",
+         "[pdu_ingestion][peer_state][unverifiable][rollback][security]")
+{
+    auto const version = every_version();
+    GIVEN("a ban and a topic made apart from each other, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const revoked = revoke(fixture, "ban");
+        auto const topic = fixture.compose(carol(), "m.room.topic", "",
+                                           object({
+                                               {"topic", text("apart")}
+        }),
+                                           revoked.old_tips);
+        REQUIRE(fixture.send(honest(), topic) == "accepted");
+        REQUIRE(fixture.is_current(topic));
+
+        WHEN("an event cites both and a forged event, and its server lists the state before all of them")
+        {
+            auto const forged = forged_message(fixture, revoked);
+            auto const merge = event_on_old_list(fixture, revoked, {forged.id, topic.id, revoked.change.id});
+            auto const sent = fixture.send(hostile(), merge);
+
+            THEN("it is placed and both changes stay in force")
+            {
+                CHECK(sent == "accepted");
+                CHECK(fixture.is_tip(merge));
+                CHECK(fixture.holds_after(merge, topic));
+                CHECK(fixture.holds_after(merge, revoked.change));
+                CHECK(fixture.is_current(topic));
+                check_in_force(fixture, revoked);
+            }
+        }
+    }
+}
+
+SCENARIO("What an honest list adds to the known parents of an event is taken over",
+         "[pdu_ingestion][peer_state][unverifiable]")
+{
+    auto const version = every_version();
+    GIVEN("a demotion that is known only from below an event that cannot be verified, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.join(mallory());
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(),   100},
+                                                     {mallory(), 50 }
+        }));
+        auto const fork = fixture.tips();
+        auto const known = fixture.compose(mallory(), "m.room.message", std::nullopt, message("known"), fork);
+        REQUIRE(fixture.send(hostile(), known) == "accepted");
+        auto const demotion = fixture.compose(carol(), "m.room.power_levels", "",
+                                              fixture.levels({
+                                                  {carol(), 100}
+        }),
+                                              fork);
+        fixture.strange_key() = std::pair{std::string{"ed25519:withheld"}, std::string{"withheld-seed"}};
+        auto const unreadable =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unreadable"), {demotion.id});
+        fixture.strange_key().reset();
+
+        WHEN("an honest event cites the known event and the unverifiable one")
+        {
+            auto const merge =
+                fixture.compose(carol(), "m.room.message", std::nullopt, message("merge"), {known.id, unreadable.id});
+            auto const sent = fixture.send(honest(), merge);
+
+            THEN("it is accepted and the demotion is in force")
+            {
+                CHECK(sent == "accepted");
+                CHECK(fixture.is_current(demotion));
+                CHECK(fixture.holds_after(merge, demotion));
             }
         }
     }

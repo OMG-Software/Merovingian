@@ -896,6 +896,10 @@ the PDU is retained and nothing is fetched. All PDUs of one request share `backf
   then takes the value held here: never just omit it, since a list could so drop the power levels. A refused or late
   key lookup (503, 504) does not make an event unverifiable, nor does one while the server's name is in the
   `RecoveryKeyQueue`, until the PDU has failed `max_attempts_awaiting_key` retries.
+- Never place an event on a listed state directly, only through `compute_state_before_with_list`: it resolves the list
+  with the states after the `prev_events` known here and fills in what the list leaves out. An accepted event retires the
+  extremities it cites, so whatever its state lacks of them, a ban for one, is undone (ADR-0956). The result is not
+  remembered as the resolution of the known groups.
 - `verify_and_store_backfilled_event` is called with `runtime.mutex` released. It takes the room stripe and then
   `runtime.mutex` itself once its last signature check (which may fetch a key) is done, and holds them through the
   authorization reads and the write. Never read the store in it before that point.
