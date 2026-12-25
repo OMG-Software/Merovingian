@@ -35,7 +35,7 @@ struct PasswordResetMail final
     // False while the send is running, and when nobody can tell.
     [[nodiscard]] auto never_left() const noexcept -> bool
     {
-        return fate != nullptr && fate->never_left.load(std::memory_order_relaxed);
+        return fate != nullptr && fate->never_left.load();
     }
 };
 

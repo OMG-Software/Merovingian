@@ -165,7 +165,7 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
             if (outcome.result != email::SmtpSendResult::sent)
             {
                 // Before the slot goes back: who sees the send ended also sees this.
-                fate->never_left.store(!outcome.message_offered, std::memory_order_relaxed);
+                fate->never_left.store(!outcome.message_offered);
                 log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
             }
         });

@@ -96,11 +96,19 @@ namespace
             {
                 for (auto const* const child : children_in_room(store, query.room_id, target))
                 {
-                    if (level > 1 && ++indirect_examined > relations_max_indirect_examined)
+                    if (level > 1)
+                    {
+                        ++indirect_examined;
+                    }
+                    if (indirect_examined > relations_max_indirect_examined)
                     {
                         return related;
                     }
-                    if (!passes(store, query, *child) || !seen.insert(child->event_id).second)
+                    if (!passes(store, query, *child))
+                    {
+                        continue;
+                    }
+                    if (auto const first_time = seen.insert(child->event_id).second; !first_time)
                     {
                         continue;
                     }
