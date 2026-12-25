@@ -638,8 +638,8 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `sliding_sync_max_room_subscriptions` | `100` | 1..4,096 (above 100 acts as 100: MSC4186 caps a request at 100 subscriptions) |
 | `sliding_sync_max_required_state_entries` | `256` | 1..4,096 |
 | `sliding_sync_connections_per_device` | `16` | 1..64 |
-| `max_registration_validation_sessions` | `1024` | 1..65,536 |
-| `max_registration_validation_sessions_per_remote` | `16` | 1..256; counted per client address as the rate limiter resolves it (ADR-0684) |
+| `max_registration_validation_sessions` | `1024` | 1..65,536; for each of registration, third-party addresses and password reset (ADR-0973) |
+| `max_registration_validation_sessions_per_remote` | `16` | 1..256; counted per client address as the rate limiter resolves it (ADR-0684). A password reset over either limit drops an older session and is never refused |
 | `max_uia_sessions` | `2048` | 1..65,536; one owner holds at most 16, and a full pool answers a new challenge 429 (ADR-0683) |
 | `max_safety_report_rows` | `1000` | 1..10,000 |
 | `max_notifications_page_size` | `1000` | 1..10,000; a page also ends at 2 MiB of event JSON, with a `next_token` (ADR-0923) |
@@ -1324,8 +1324,9 @@ in can reset the password from their client (`m.login.email.identity`, an 8-char
 account). The message holds the code and the server name only, and the endpoint answers alike whether or not an account
 holds the address. Without a relay `POST /account/password/email/requestToken` is `400 M_THREEPID_MEDIUM_NOT_SUPPORTED`.
 Phone-number reset is not supported (no SMS).
-A reset mail goes to one address at most once a minute and ten times a day, whoever asks; a session that asked inside the
-minute has no code of its own and is judged against the latest code mailed to the address (ADR-0685).
+A reset mail goes to one address at most ten times a day, whoever asks: the first four at least a minute apart, each later
+one 3.5 hours after the one before, and at most three for one client address. A request that may not send a mail is still
+answered as usual. Every code mailed in the last 15 minutes is good in any session for the address (ADR-0973).
 
 Email pushers (`kind: "email"` in `POST /pushers/set`) are **refused unless
 `server.email.smtp_url` is set**; the section is independent of

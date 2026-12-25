@@ -133,6 +133,7 @@
 #include "merovingian/homeserver/OperatorAdmin.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/PasswordReset.hpp"
+#include "merovingian/homeserver/PasswordResetSid.hpp"
 #include "merovingian/homeserver/PresenceReadStatus.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PresenceWrite.hpp"
@@ -2347,8 +2348,6 @@ namespace
         core::secure_zero(std::as_writable_bytes(
             std::span{session.identity_access_token.data(), session.identity_access_token.size()}));
         session.identity_access_token.clear();
-        core::secure_zero(std::as_writable_bytes(std::span{session.reset_token.data(), session.reset_token.size()}));
-        session.reset_token.clear();
     }
 
     auto prune_registration_validation_sessions(ClientServerRuntime& rt, std::uint64_t now_ms) -> void
@@ -2514,63 +2513,95 @@ namespace
         return iterator == rt.registration_validation_sessions.end() ? nullptr : &(*iterator);
     }
 
-    // The latest code this server mailed for `address` that is still held by a session (C17, ADR-0685), empty when
-    // none is. The code is the same for every session of the address that asks within the throttle interval.
-    [[nodiscard]] auto latest_password_reset_code(ClientServerRuntime const& rt, std::string_view address)
-        -> std::string
+    // The record of the mails sent to the address with this hash, or nullptr. Clears every record's expired codes on
+    // the way, at most once a minute, so a code outlives its use by a minute at most however quiet its address is.
+    [[nodiscard]] auto find_password_reset_address(ClientServerRuntime& rt, std::string const& address_hash,
+                                                   std::uint64_t now_ms) -> PasswordResetAddress*
     {
-        auto const* latest = static_cast<RegistrationValidationSession const*>(nullptr);
-        for (auto const& candidate : rt.registration_validation_sessions)
+        if (now_ms < rt.password_reset_swept_at_ms ||
+            now_ms - rt.password_reset_swept_at_ms >= password_reset_address_interval_ms)
         {
-            if (candidate.purpose == password_reset_purpose && candidate.address == address &&
-                !candidate.reset_token.empty() &&
-                (latest == nullptr || candidate.reset_sent_at_ms > latest->reset_sent_at_ms))
-            {
-                latest = &candidate;
-            }
+            rt.password_reset_swept_at_ms = now_ms;
+            std::erase_if(rt.password_reset_addresses, [now_ms](auto& entry) {
+                entry.second.forget_expired(now_ms);
+                return entry.second.mails.empty();
+            });
         }
-        return latest == nullptr ? std::string{} : latest->reset_token;
+        auto const found = rt.password_reset_addresses.find(address_hash);
+        return found == rt.password_reset_addresses.end() ? nullptr : &found->second;
     }
 
-    // A code is single use: once one session of the address has proved it, no session of the address holds it.
-    auto spend_password_reset_code(ClientServerRuntime& rt, std::string_view address, std::string_view code) -> void
+    // Puts a password-reset session in the pool, and never refuses one (ADR-0973). A client at its cap, or a full pool,
+    // drops the oldest open session of that client, or of the pool: a dropped session is known again by its `sid`, so
+    // nothing is lost with it but the wrong codes it had counted, and those are capped for each code as well. Whether
+    // an account holds the address changes nothing here (ADR-0481). A validated or spent session is neither counted nor
+    // dropped: each one took a mailed code, so there are few.
+    [[nodiscard]] auto admit_password_reset_session(ClientServerRuntime& rt, RegistrationValidationSession session)
+        -> RegistrationValidationSession&
     {
-        for (auto& candidate : rt.registration_validation_sessions)
+        auto& sessions = rt.registration_validation_sessions;
+        auto const is_open = [](RegistrationValidationSession const& candidate) {
+            return candidate.purpose == password_reset_purpose && candidate.validated_at_ms == 0U && !candidate.spent;
+        };
+        auto const is_open_of_client = [&](RegistrationValidationSession const& candidate) {
+            return is_open(candidate) && candidate.client_ip == session.client_ip;
+        };
+        auto const of_client = static_cast<std::size_t>(std::ranges::count_if(sessions, is_open_of_client));
+        auto const in_all = static_cast<std::size_t>(std::ranges::count_if(sessions, is_open));
+        auto dropped = sessions.end();
+        if (of_client >= rt.limits.max_registration_validation_sessions_per_remote)
         {
-            if (candidate.purpose == password_reset_purpose && candidate.address == address &&
-                candidate.reset_token == code)
-            {
-                core::secure_zero(
-                    std::as_writable_bytes(std::span{candidate.reset_token.data(), candidate.reset_token.size()}));
-                candidate.reset_token.clear();
-            }
+            dropped = std::ranges::find_if(sessions, is_open_of_client);
         }
+        else if (in_all >= rt.limits.max_registration_validation_sessions)
+        {
+            dropped = std::ranges::find_if(sessions, is_open);
+        }
+        if (dropped != sessions.end())
+        {
+            sessions.erase(dropped);
+        }
+        sessions.push_back(std::move(session));
+        return sessions.back();
     }
 
-    // Whether another reset mail may go to `address` today. Times older than a day are dropped as they are read.
-    // Only an address that was mailed has an entry, and only an address with an account is mailed.
-    [[nodiscard]] auto password_reset_mail_budget_left(ClientServerRuntime& rt, std::string const& address,
-                                                       std::uint64_t now_ms) -> bool
+    // The deployment key the `sid` of a password reset is made with, empty when the runtime has none: then no `sid` is.
+    [[nodiscard]] auto password_reset_sid_key(ClientServerRuntime const& rt) -> std::span<std::uint8_t const>
     {
-        auto const entry = rt.password_reset_mail_times.find(address);
-        if (entry == rt.password_reset_mail_times.end())
-        {
-            return true;
-        }
-        std::erase_if(entry->second, [now_ms](std::uint64_t sent) {
-            return now_ms > sent && now_ms - sent >= password_reset_address_window_ms;
-        });
-        if (entry->second.empty())
-        {
-            rt.password_reset_mail_times.erase(entry);
-            return true;
-        }
-        return entry->second.size() < password_reset_address_daily_cap;
+        auto const& key = rt.homeserver.database.mutual_rooms_token_key;
+        return key.has_value() ? key->bytes() : std::span<std::uint8_t const>{};
     }
 
-    auto note_password_reset_mail(ClientServerRuntime& rt, std::string const& address, std::uint64_t now_ms) -> void
+    // The session a password-reset `sid` and `client_secret` name. One the pool has dropped is made again from its
+    // `sid` as it was when it was opened, with no wrong codes counted. nullptr for a `sid` this server did not hand out
+    // for that secret, or one that is too old.
+    [[nodiscard]] auto find_or_restore_password_reset_session(ClientServerRuntime& rt, std::string_view sid,
+                                                              std::string_view client_secret,
+                                                              std::string_view client_key, std::uint64_t now_ms)
+        -> RegistrationValidationSession*
     {
-        rt.password_reset_mail_times[address].push_back(now_ms);
+        prune_registration_validation_sessions(rt, now_ms);
+        if (auto* const held =
+                find_registration_validation_session_by_sid(rt, password_reset_purpose, sid, client_secret);
+            held != nullptr)
+        {
+            return held;
+        }
+        auto const content = read_password_reset_sid(sid, client_secret, password_reset_sid_key(rt));
+        if (!content.has_value() ||
+            (now_ms > content->issued_at_ms && now_ms - content->issued_at_ms > registration_validation_session_ttl_ms))
+        {
+            return nullptr;
+        }
+        auto session = RegistrationValidationSession{};
+        session.sid = std::string{sid};
+        session.purpose = std::string{password_reset_purpose};
+        session.medium = "email";
+        session.client_secret = std::string{client_secret};
+        session.client_ip = std::string{client_key};
+        session.created_at_ms = content->issued_at_ms;
+        session.updated_at_ms = content->issued_at_ms;
+        return &admit_password_reset_session(rt, std::move(session));
     }
 
     // Records the validation session for a requestToken the identity server
@@ -2580,8 +2611,11 @@ namespace
     // identity server's base URL and the caller's access token for it, in memory,
     // to ask that server later. Every call creates a fresh session: a retry makes
     // the identity server issue a fresh sid, and de-duplicating against an older
-    // session would surface a stale one. Returns nullptr when the per-remote or
-    // global session cap is reached.
+    // session would surface a stale one.
+    //
+    // Each purpose has a pool of its own (ADR-0973), so requests for one kind of session never refuse another kind.
+    // Returns nullptr when this client is at its cap, or when the pool is full and no client holds clearly more of it
+    // than this one: otherwise the client that holds the most gives up its oldest session that is not validated.
     [[nodiscard]] auto record_identity_validation_session(
         ClientServerRuntime& rt, std::string_view purpose, std::string_view medium, std::string_view address,
         std::string_view client_secret, std::string_view client_ip, std::uint64_t send_attempt, std::string_view sid,
@@ -2591,14 +2625,41 @@ namespace
     {
         auto const now_ms = wall_clock_milliseconds();
         prune_registration_validation_sessions(rt, now_ms);
-        auto const per_remote_sessions = static_cast<std::size_t>(std::ranges::count_if(
-            rt.registration_validation_sessions, [client_ip](RegistrationValidationSession const& session) {
-                return session.client_ip == client_ip;
-            }));
-        if (per_remote_sessions >= rt.limits.max_registration_validation_sessions_per_remote ||
-            rt.registration_validation_sessions.size() >= rt.limits.max_registration_validation_sessions)
+        auto held = std::unordered_map<std::string_view, std::size_t>{};
+        auto in_pool = std::size_t{0U};
+        for (auto const& session : rt.registration_validation_sessions)
+        {
+            if (session.purpose == purpose)
+            {
+                ++held[session.client_ip];
+                ++in_pool;
+            }
+        }
+        auto const own = held.contains(client_ip) ? held.at(client_ip) : std::size_t{0U};
+        if (own >= rt.limits.max_registration_validation_sessions_per_remote)
         {
             return nullptr;
+        }
+        if (in_pool >= rt.limits.max_registration_validation_sessions)
+        {
+            auto const most = std::ranges::max_element(held, {}, [](auto const& entry) {
+                return entry.second;
+            });
+            if (most == held.end() || most->second <= own + 1U)
+            {
+                return nullptr;
+            }
+            auto const oldest = std::ranges::find_if(
+                rt.registration_validation_sessions, [&](RegistrationValidationSession const& session) {
+                    return session.purpose == purpose && session.client_ip == most->first &&
+                           session.validated_at_ms == 0U;
+                });
+            if (oldest == rt.registration_validation_sessions.end())
+            {
+                return nullptr;
+            }
+            scrub_session_credentials(*oldest);
+            rt.registration_validation_sessions.erase(oldest);
         }
         rt.registration_validation_sessions.push_back(
             {std::string{sid}, std::string{purpose}, std::string{medium}, std::string{address},
@@ -2622,6 +2683,21 @@ namespace
             }
             return matches;
         });
+    }
+
+    // Ends a password-reset session that has done its work. It stays in the pool until it ages out: without it the
+    // `sid` would look like one the pool dropped, and would open the session again (ADR-0973).
+    auto spend_password_reset_session(ClientServerRuntime& rt, std::string_view sid, std::string_view client_secret)
+        -> void
+    {
+        if (auto* const session =
+                find_registration_validation_session_by_sid(rt, password_reset_purpose, sid, client_secret);
+            session != nullptr)
+        {
+            session->spent = true;
+            session->validated_at_ms = 0U;
+            session->user_id.reset();
+        }
     }
 
     // A comparison form of a 3PID address. An email address is compared
@@ -18438,10 +18514,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     // request alike, 200 with a fresh `sid`, and emails the code only when an active account holds the address, so
     // the endpoint tells a caller nothing about who has an account. The SMTP exchange runs in a background task, off
     // this thread; building the message and starting the task still happen only for an address with an account
-    // (a small local difference, and requestToken is rate limited). One email per address per
-    // password_reset_address_interval_ms across all sessions: a throttled request answers the same 200 with its
-    // `sid`, keeps an existing session's code and tries, and gives a new session no code. Runs under runtime.mutex;
-    // the scan is over registration_validation_sessions, which is capped; the send holds no lock.
+    // (a small local difference, and requestToken is rate limited). PasswordResetAddress::may_mail paces the mails of
+    // an address across all sessions. No request is refused for want of room, because the refusal of a full pool would
+    // let strangers stop every reset (ADR-0973). Runs under runtime.mutex; the scan is over
+    // registration_validation_sessions, which is capped; the send holds no lock.
     if (req.method == "POST" && request_path == "/_matrix/client/v3/account/password/email/requestToken")
     {
         auto const body = parse_register_email_request_body(req.body);
@@ -18476,65 +18552,65 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 : std::nullopt;
         auto const now_ms = wall_clock_milliseconds();
         prune_registration_validation_sessions(rt, now_ms);
-        auto* session = static_cast<RegistrationValidationSession*>(nullptr);
-        auto throttled = false;
-        for (auto& candidate : rt.registration_validation_sessions)
-        {
-            if (candidate.purpose != password_reset_purpose || candidate.address != address)
-            {
-                continue;
-            }
-            throttled = throttled || (candidate.reset_sent_at_ms != 0U &&
-                                      now_ms - candidate.reset_sent_at_ms < password_reset_address_interval_ms);
-            if (session == nullptr &&
-                crypto::constant_time_equal_variable_length(candidate.client_secret, body->client_secret))
-            {
-                session = &candidate;
-            }
-        }
+        auto const client_key = rate_limit_client_key(req, rt.homeserver.config.server());
+        auto const sid_key = password_reset_sid_key(rt);
+        auto const address_hash = password_reset_address_hash(address, sid_key);
+        auto const known = std::ranges::find_if(
+            rt.registration_validation_sessions, [&](RegistrationValidationSession const& candidate) {
+                return candidate.purpose == password_reset_purpose && candidate.address == address &&
+                       !candidate.spent &&
+                       crypto::constant_time_equal_variable_length(candidate.client_secret, body->client_secret);
+            });
+        auto* session = known == rt.registration_validation_sessions.end() ? nullptr : &*known;
         // Spec (send_attempt): the server "will only send an email if the send_attempt is a number greater than the
         // most recent one"; otherwise it "should respond with success but not resend".
         auto send_code = false;
         if (session == nullptr)
         {
-            auto sid = crypto::secure_random_hex(16U);
+            auto sid = address_hash.has_value()
+                           ? make_password_reset_sid({*address_hash, now_ms}, body->client_secret, sid_key)
+                           : std::nullopt;
             if (!sid.has_value())
             {
-                return dispatch_err(req, rt, 500U, "M_UNKNOWN", "no randomness for a session ID");
+                return dispatch_err(req, rt, 500U, "M_UNKNOWN", "could not make a session ID");
             }
-            session = record_identity_validation_session(
-                rt, std::string{password_reset_purpose}, "email", address, body->client_secret,
-                rate_limit_client_key(req, rt.homeserver.config.server()), body->send_attempt, *sid, {}, {});
-            if (session == nullptr)
-            {
-                return dispatch_err(req, rt, 429U, "M_LIMIT_EXCEEDED", "too many outstanding validation sessions",
-                                    60000U);
-            }
-            // A new session is born throttled or not; either way it records the owner, and a throttled one has
-            // no code, so it fails like a wrong code.
-            session->user_id = owner;
+            auto opened = RegistrationValidationSession{};
+            opened.sid = std::move(*sid);
+            opened.purpose = std::string{password_reset_purpose};
+            opened.medium = "email";
+            opened.address = address;
+            opened.client_secret = body->client_secret;
+            opened.client_ip = client_key;
+            opened.user_id = owner;
+            opened.send_attempt = body->send_attempt;
+            opened.created_at_ms = now_ms;
+            opened.updated_at_ms = now_ms;
+            session = &admit_password_reset_session(rt, std::move(opened));
             send_code = true;
         }
         else if (body->send_attempt > session->send_attempt)
         {
+            // Asking for another mail starts the session's tries over, also when no mail goes out: a difference would
+            // tell a caller which addresses are mailed. The guesses at a code are capped with the code (ADR-0973).
             session->send_attempt = body->send_attempt;
+            session->token_attempts = 0U;
             send_code = session->validated_at_ms == 0U;
         }
-        // A day's mail to one address is capped as well as its pace (C17, ADR-0685); an address past the cap is
-        // answered as a throttled one is, and the code already mailed stays good for every session of the address.
-        if (send_code && !throttled && password_reset_mail_budget_left(rt, address, now_ms))
+        // The pace of an address's mails is kept in its record and not in its sessions (ADR-0973). A request that may
+        // not mail is answered like any other, and the codes already mailed stay good for every session of the address.
+        if (send_code && owner.has_value() && address_hash.has_value())
         {
-            session->user_id = owner;
-            session->reset_token.clear();
-            session->token_attempts = 0U;
-            if (owner.has_value())
+            auto const* const record = find_password_reset_address(rt, *address_hash, now_ms);
+            if (record == nullptr || record->may_mail(now_ms, client_key))
             {
                 auto token = make_password_reset_token();
                 if (token.has_value() && send_password_reset_email(rt.homeserver, address, *token))
                 {
-                    session->reset_token = std::move(*token);
-                    session->reset_sent_at_ms = now_ms;
-                    note_password_reset_mail(rt, address, now_ms);
+                    session->user_id = owner;
+                    auto& mailed = rt.password_reset_addresses[*address_hash];
+                    mailed.address = address;
+                    mailed.forget_expired(now_ms);
+                    mailed.mails.push_back({std::move(*token), *owner, client_key, now_ms});
                 }
             }
         }
@@ -18574,9 +18650,9 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     }
 
     // The `submit_url` requestToken returns: the identity-server shape (POST /validate/email/submitToken, ADR-0481).
-    // A code is judged against the session by constant-time comparison; a session takes
-    // password_reset_max_token_attempts wrong codes and is then dropped. A session opened for an address no account
-    // holds has no code and fails exactly as a wrong code does, so this endpoint leaks nothing either.
+    // A code is judged by constant-time comparison; a session takes password_reset_max_token_attempts wrong codes and
+    // is then over. An address no account holds has no code and fails exactly as a wrong code does, so this endpoint
+    // leaks nothing either.
     if (req.method == "POST" &&
         request_path == "/_matrix/client/unstable/org.merovingian/account/password/email/submitToken")
     {
@@ -18588,10 +18664,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "sid, client_secret and token are required strings");
         }
-        prune_registration_validation_sessions(rt, wall_clock_milliseconds());
-        auto* const session =
-            find_registration_validation_session_by_sid(rt, password_reset_purpose, *sid, *client_secret);
-        if (session == nullptr)
+        auto const now_ms = wall_clock_milliseconds();
+        auto const client_key = rate_limit_client_key(req, rt.homeserver.config.server());
+        auto* const session = find_or_restore_password_reset_session(rt, *sid, *client_secret, client_key, now_ms);
+        if (session == nullptr || session->spent)
         {
             return dispatch_err(req, rt, 400U, "M_SESSION_EXPIRED", "the validation session does not exist or expired");
         }
@@ -18601,35 +18677,26 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
         if (session->token_attempts >= password_reset_max_token_attempts)
         {
-            // Over its tries the session is dead, but it stays until it ages out: it carries the time its code was
-            // sent, which the per-address throttle reads. Its code goes now.
-            core::secure_zero(
-                std::as_writable_bytes(std::span{session->reset_token.data(), session->reset_token.size()}));
-            session->reset_token.clear();
+            // Only the session is over: the code belongs to the address, and its owner can use it in another session.
             return dispatch_err(req, rt, 400U, "M_SESSION_EXPIRED", "too many wrong codes; request a new one");
         }
         ++session->token_attempts;
-        // An empty stored code (no account) is compared like any other, so the work does not depend on it. The code
-        // judged is this session's own or the latest one mailed to the address, whichever session asked for it (C17,
-        // ADR-0685): the address keeps one code per throttle interval, so a session the throttle gave no code of its
-        // own is not locked out. Both comparisons always run.
-        auto const typed = normalize_password_reset_token(*token);
-        auto const dummy = std::string(password_reset_token_length, '-');
-        auto const latest = latest_password_reset_code(rt, session->address);
-        auto const own_matches = crypto::constant_time_equal_variable_length(
-                                     typed, session->reset_token.empty() ? dummy : session->reset_token) &&
-                                 !session->reset_token.empty();
-        auto const latest_matches =
-            crypto::constant_time_equal_variable_length(typed, latest.empty() ? dummy : latest) && !latest.empty();
-        auto const matches = own_matches | latest_matches;
-        if (!matches)
+        // The code is judged against every one mailed to the address that is still good, whichever session asked for it
+        // (ADR-0973). An address with no record is judged against an empty one, which does the same comparisons, so
+        // the answer and the work do not tell whether an account holds the address.
+        auto const content = read_password_reset_sid(*sid, *client_secret, password_reset_sid_key(rt));
+        auto no_mails = PasswordResetAddress{};
+        auto* const record =
+            content.has_value() ? find_password_reset_address(rt, content->address_hash, now_ms) : nullptr;
+        auto& mailed = record == nullptr ? no_mails : *record;
+        auto user_id = mailed.accept(normalize_password_reset_token(*token), client_key, now_ms);
+        if (!user_id.has_value())
         {
             return dispatch_err(req, rt, 400U, "M_TOKEN_INCORRECT", "the code is not correct");
         }
-        session->validated_at_ms = wall_clock_milliseconds();
-        spend_password_reset_code(rt, session->address, typed);
-        core::secure_zero(std::as_writable_bytes(std::span{session->reset_token.data(), session->reset_token.size()}));
-        session->reset_token.clear();
+        session->address = mailed.address;
+        session->user_id = std::move(user_id);
+        session->validated_at_ms = now_ms;
         return dispatch_resp(req, rt, 200U, R"({"success":true})");
     }
 
@@ -18669,7 +18736,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         prune_registration_validation_sessions(rt, wall_clock_milliseconds());
         auto const* const session =
             find_registration_validation_session_by_sid(rt, password_reset_purpose, *sid, *secret);
-        if (session == nullptr || session->validated_at_ms == 0U || !session->user_id.has_value())
+        if (session == nullptr || session->spent || session->validated_at_ms == 0U || !session->user_id.has_value())
         {
             return dispatch_resp(
                 req, rt, 401U,
@@ -18686,7 +18753,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         });
         if (!still_bound)
         {
-            consume_registration_validation_session(rt, password_reset_purpose, *sid, *secret);
+            spend_password_reset_session(rt, *sid, *secret);
             return dispatch_resp(
                 req, rt, 401U,
                 uia_failure_body(challenge, "M_SESSION_NOT_VALIDATED", "the email address is not validated"));
@@ -18706,7 +18773,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             }
             return dispatch_err(req, rt, result.status, "M_FORBIDDEN", result.reason);
         }
-        consume_registration_validation_session(rt, password_reset_purpose, *sid, *secret);
+        spend_password_reset_session(rt, *sid, *secret);
         if (reset_logs_out)
         {
             // F-07: every session of the account was revoked, and the login tokens with them.

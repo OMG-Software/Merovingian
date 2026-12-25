@@ -1773,3 +1773,212 @@ SCENARIO("A password-reset session fails once the address has left the account",
         }
     }
 }
+
+namespace
+{
+
+constexpr auto flood_clients = 64;
+constexpr auto flood_sessions_per_client = 16;
+
+[[nodiscard]] auto post_json_from(ClientServerRuntime& runtime, std::string const& client, std::string const& target,
+                                  std::string const& body) -> merovingian::homeserver::DispatchResult
+{
+    auto request = merovingian::homeserver::LocalHttpRequest{"POST", target, {}, body};
+    request.remote_addr = client;
+    return merovingian::homeserver::handle_client_server_request(runtime, request);
+}
+
+[[nodiscard]] auto request_code_from(ClientServerRuntime& runtime, std::string const& client,
+                                     std::string const& address, std::string const& secret, int attempt)
+    -> merovingian::homeserver::DispatchResult
+{
+    return post_json_from(runtime, client, "/_matrix/client/v3/account/password/email/requestToken",
+                          R"({"client_secret":")" + secret + R"(","email":")" + address + R"(","send_attempt":)" +
+                              std::to_string(attempt) + "}");
+}
+
+[[nodiscard]] auto submit_code_from(ClientServerRuntime& runtime, std::string const& client, std::string const& sid,
+                                    std::string const& secret, std::string const& code)
+    -> merovingian::homeserver::DispatchResult
+{
+    return post_json_from(runtime, client, std::string{reset_submit_path},
+                          R"({"sid":")" + sid + R"(","client_secret":")" + secret + R"(","token":")" + code + R"("})");
+}
+
+// Opens as many reset sessions as the pool holds by default (1,024), from 64 clients and for addresses no account
+// holds. Returns how many were answered 200.
+[[nodiscard]] auto flood_reset_sessions(ClientServerRuntime& runtime, std::string const& name) -> int
+{
+    auto answered = 0;
+    for (auto client = 0; client < flood_clients; ++client)
+    {
+        for (auto session = 0; session < flood_sessions_per_client; ++session)
+        {
+            auto const id = name + std::to_string(client) + "_" + std::to_string(session);
+            auto const result = request_code_from(runtime, "198.51.100." + std::to_string(client + 1),
+                                                  id + "@example.net", "flood_" + id, 1);
+            answered += result.response.status == 200U ? 1 : 0;
+        }
+    }
+    return answered;
+}
+
+} // namespace
+
+// Security audit run-1 (ADR-0973): a session that leads nowhere never refuses one that can, and the answers still do
+// not tell whether an address has an account (ADR-0481), also while the pool is full.
+SCENARIO("Strangers who fill the pool of reset sessions stop nobody from resetting a password",
+         "[integration][email][password-reset][security][reset-flood]")
+{
+    if (!smtp_supported(RelayMode::cleartext))
+    {
+        SKIP(smtp_unsupported);
+    }
+
+    GIVEN("an account with an email address, a relay, and a server whose pool of sessions strangers fill")
+    {
+        auto const relay = MockSmtpRelay{RelayMode::cleartext};
+        auto started = merovingian::homeserver::start_client_server(email_test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        relay.install(runtime);
+        std::ignore = reset_fixture(runtime);
+
+        WHEN("the pool is full before the owner asks")
+        {
+            REQUIRE(flood_reset_sessions(runtime, "before") == flood_clients * flood_sessions_per_client);
+            auto const owner = request_code_from(runtime, "203.0.113.9", std::string{alice_address}, "owner_secret", 1);
+
+            THEN("the owner is answered 200, is mailed a code, and resets the password with it")
+            {
+                REQUIRE(owner.response.status == 200U);
+                auto const sessions = relay.delivered();
+                REQUIRE(sessions.size() == 1U);
+                auto const sid = sid_from(owner);
+                REQUIRE(submit_code_from(runtime, "203.0.113.9", sid, "owner_secret", reset_code_in(sessions.front()))
+                            .response.status == 200U);
+                REQUIRE(reset_with(runtime, sid, "owner_secret", "BrandNewPass9!").response.status == 200U);
+            }
+        }
+
+        WHEN("the pool is filled over again after the owner asked")
+        {
+            auto const owner = request_code_from(runtime, "203.0.113.9", std::string{alice_address}, "owner_secret", 1);
+            auto const code = reset_code_in(relay.delivered().front());
+            REQUIRE(flood_reset_sessions(runtime, "after") == flood_clients * flood_sessions_per_client);
+
+            THEN("the owner's session still takes the code and resets the password")
+            {
+                auto const sid = sid_from(owner);
+                REQUIRE(submit_code_from(runtime, "203.0.113.9", sid, "owner_secret", code).response.status == 200U);
+                REQUIRE(flood_reset_sessions(runtime, "last") > 0);
+                REQUIRE(reset_with(runtime, sid, "owner_secret", "BrandNewPass9!").response.status == 200U);
+            }
+        }
+
+        WHEN("an address with an account and one without are probed while the pool is full")
+        {
+            REQUIRE(flood_reset_sessions(runtime, "probe") == flood_clients * flood_sessions_per_client);
+            auto const probe = [&runtime](std::string const& client, std::string const& address) {
+                auto answers = std::vector<std::string>{};
+                auto const requested = request_code_from(runtime, client, address, "probe_secret", 1);
+                answers.push_back(std::to_string(requested.response.status) + "/" +
+                                  std::to_string(requested.response.body.size()));
+                for (auto attempt = 0; attempt < 6; ++attempt)
+                {
+                    auto const submitted =
+                        submit_code_from(runtime, client, sid_from(requested), "probe_secret", "ZZZZZZZZ");
+                    answers.push_back(std::to_string(submitted.response.status) + "/" + submitted.response.body);
+                }
+                // Asking for another mail with the same session must not tell the two apart either.
+                auto const again = request_code_from(runtime, client, address, "probe_secret", 2);
+                REQUIRE(sid_from(again) == sid_from(requested));
+                auto const after = submit_code_from(runtime, client, sid_from(again), "probe_secret", "ZZZZZZZZ");
+                answers.push_back(std::to_string(after.response.status) + "/" + after.response.body);
+                return answers;
+            };
+            auto const known = probe("203.0.113.20", std::string{alice_address});
+            auto const unknown = probe("203.0.113.21", "nobody@example.net");
+
+            THEN("every answer is the same for both")
+            {
+                REQUIRE(known.front().starts_with("200/"));
+                REQUIRE(known == unknown);
+            }
+        }
+
+        WHEN("one client asks for more sessions than it may hold, the last for an address with an account")
+        {
+            auto statuses = std::vector<std::uint16_t>{};
+            for (auto session = 0; session < flood_sessions_per_client; ++session)
+            {
+                statuses.push_back(request_code_from(runtime, "203.0.113.30",
+                                                     "none" + std::to_string(session) + "@example.net",
+                                                     "cap_" + std::to_string(session), 1)
+                                       .response.status);
+            }
+            auto const last = request_code_from(runtime, "203.0.113.30", std::string{alice_address}, "cap_owner", 1);
+
+            THEN("every request is answered 200 and the last one's code works")
+            {
+                REQUIRE(statuses == std::vector<std::uint16_t>(flood_sessions_per_client, 200U));
+                REQUIRE(last.response.status == 200U);
+                auto const code = reset_code_in(relay.delivered().front());
+                REQUIRE(submit_code_from(runtime, "203.0.113.30", sid_from(last), "cap_owner", code).response.status ==
+                        200U);
+            }
+        }
+    }
+}
+
+// Security audit run-1 (ADR-0973): a mailed code belongs to the address, so a stranger who uses up the tries of the
+// session that asked for it takes nothing from the owner.
+SCENARIO("A stranger's wrong codes do not void the code mailed to the owner",
+         "[integration][email][password-reset][security][reset-void]")
+{
+    if (!smtp_supported(RelayMode::cleartext))
+    {
+        SKIP(smtp_unsupported);
+    }
+
+    GIVEN("a stranger whose request mailed the code, and the owner who asked within the same minute")
+    {
+        auto const relay = MockSmtpRelay{RelayMode::cleartext};
+        auto started = merovingian::homeserver::start_client_server(email_test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        relay.install(runtime);
+        std::ignore = reset_fixture(runtime);
+        auto const stranger =
+            request_code_from(runtime, "198.51.100.7", std::string{alice_address}, "stranger_secret", 1);
+        auto const code = reset_code_in(relay.delivered().front());
+        auto const owner = request_code_from(runtime, "203.0.113.9", std::string{alice_address}, "owner_secret", 1);
+
+        WHEN("the stranger submits wrong codes until the session is over, and keeps opening more")
+        {
+            auto last = merovingian::homeserver::DispatchResult{};
+            for (auto attempt = 0; attempt < 6; ++attempt)
+            {
+                last = submit_code_from(runtime, "198.51.100.7", sid_from(stranger), "stranger_secret", "ZZZZZZZZ");
+            }
+            for (auto session = 0; session < 3; ++session)
+            {
+                auto const secret = "stranger_more_" + std::to_string(session);
+                auto const more = request_code_from(runtime, "198.51.100.7", std::string{alice_address}, secret, 1);
+                for (auto attempt = 0; attempt < 3; ++attempt)
+                {
+                    std::ignore = submit_code_from(runtime, "198.51.100.7", sid_from(more), secret, "ZZZZZZZZ");
+                }
+            }
+
+            THEN("the stranger's session is over and the owner resets the password with the mailed code")
+            {
+                REQUIRE(errcode_from(last) == "M_SESSION_EXPIRED");
+                REQUIRE(
+                    submit_code_from(runtime, "203.0.113.9", sid_from(owner), "owner_secret", code).response.status ==
+                    200U);
+                REQUIRE(reset_with(runtime, sid_from(owner), "owner_secret", "BrandNewPass9!").response.status == 200U);
+            }
+        }
+    }
+}

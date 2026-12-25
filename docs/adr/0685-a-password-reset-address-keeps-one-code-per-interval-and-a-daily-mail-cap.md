@@ -1,6 +1,6 @@
 # A password reset address keeps one code per interval and a daily mail cap
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0973](0973-strangers-cannot-use-up-the-sessions-codes-or-mails-of-a-password-reset.md): the statement that others cannot stop the owner using a mailed code was false, and so was the one that spending the ten mails needs many client addresses. The guess bound for one client is now 10 a code
 * Date: 2026-11-12
 
 Technical Story: security audit run-3, finding C17.

@@ -706,6 +706,8 @@ shell = find_program('sh')
       'unit/test_streamed_body.cpp',
       'unit/test_parked_response_budget.cpp',
       'unit/test_pending_response.cpp',
+      'unit/test_password_reset_address.cpp',
+      'unit/test_password_reset_sid.cpp',
       'unit/test_client_outbound_proxy.cpp',
       'unit/test_deferred_pdu_shares.cpp',
       'unit/test_pdu_recovery_ledger.cpp',

@@ -1,0 +1,189 @@
+// SPDX-FileCopyrightText: 2026 James Chapman
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "merovingian/homeserver/PasswordReset.hpp"
+#include "merovingian/homeserver/PasswordResetAddress.hpp"
+
+#include <catch2/catch_test_macros.hpp>
+#include <sodium.h>
+
+#include <algorithm>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <tuple>
+#include <utility>
+#include <vector>
+
+namespace
+{
+
+namespace hs = merovingian::homeserver;
+
+constexpr auto start_ms = std::uint64_t{1'800'000'000'000U};
+constexpr auto minute_ms = std::uint64_t{60'000U};
+constexpr auto day_ms = std::uint64_t{86'400'000U};
+
+[[nodiscard]] auto mail(std::string code, std::uint64_t sent_at_ms, std::string client = "owner")
+    -> hs::PasswordResetMail
+{
+    return {std::move(code), "@alice:example.org", std::move(client), sent_at_ms};
+}
+
+} // namespace
+
+SCENARIO("The reset mails of a day are paced", "[homeserver][password-reset][security]")
+{
+    GIVEN("an address that strangers, a new client each time, ask to mail every minute for ten days")
+    {
+        auto address = hs::PasswordResetAddress{};
+        auto sent = std::vector<std::uint64_t>{};
+
+        WHEN("every allowed mail goes out")
+        {
+            for (auto now = start_ms; now < start_ms + 10U * day_ms; now += minute_ms)
+            {
+                address.forget_expired(now);
+                if (address.may_mail(now, "client-" + std::to_string(now)))
+                {
+                    address.mails.push_back(mail("AAAAAAAA", now, "client-" + std::to_string(now)));
+                    sent.push_back(now);
+                }
+            }
+
+            THEN("no day has more than the cap, and there is never a longer wait than the spacing")
+            {
+                auto longest_wait = std::uint64_t{0U};
+                for (auto index = std::size_t{0U}; index < sent.size(); ++index)
+                {
+                    auto const in_day = std::ranges::count_if(sent, [&](std::uint64_t other) {
+                        return other >= sent[index] && other - sent[index] < day_ms;
+                    });
+                    REQUIRE(in_day <= static_cast<std::ptrdiff_t>(hs::password_reset_address_daily_cap));
+                    if (index > 0U)
+                    {
+                        longest_wait = std::max(longest_wait, sent[index] - sent[index - 1U]);
+                    }
+                }
+                REQUIRE(longest_wait == hs::password_reset_mail_spacing_ms);
+                REQUIRE(sent[hs::password_reset_mail_burst - 1U] - sent[0] == 3U * minute_ms);
+            }
+        }
+    }
+
+    GIVEN("an address mailed as often as one client may cause it")
+    {
+        auto address = hs::PasswordResetAddress{};
+        for (auto index = std::uint64_t{0U}; index < hs::password_reset_mails_per_client; ++index)
+        {
+            address.mails.push_back(mail("AAAAAAAA", start_ms + index * minute_ms, "stranger"));
+        }
+        auto const now = start_ms + 10U * minute_ms;
+
+        WHEN("that client and another one ask")
+        {
+            auto const same = address.may_mail(now, "stranger");
+            auto const other = address.may_mail(now, "owner");
+
+            THEN("only the other one is mailed")
+            {
+                REQUIRE_FALSE(same);
+                REQUIRE(other);
+            }
+        }
+
+        WHEN("the clock goes back an hour")
+        {
+            THEN("the last mail counts as just sent, and nothing wraps around")
+            {
+                REQUIRE_FALSE(address.may_mail(start_ms - 60U * minute_ms, "owner"));
+            }
+        }
+    }
+}
+
+SCENARIO("A mailed reset code is good for its lifetime, once, and against a capped number of guesses",
+         "[homeserver][password-reset][security]")
+{
+    GIVEN("an address with two codes mailed a minute apart")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto address = hs::PasswordResetAddress{};
+        address.mails = {mail("AAAAAAAA", start_ms), mail("BBBBBBBB", start_ms + minute_ms)};
+        auto const now = start_ms + 2U * minute_ms;
+
+        WHEN("the older code is typed, twice")
+        {
+            auto const first = address.accept("AAAAAAAA", "owner", now);
+            auto const second = address.accept("AAAAAAAA", "owner", now);
+
+            THEN("it names the account once, and the newer code stays good")
+            {
+                REQUIRE(first == std::optional<std::string>{"@alice:example.org"});
+                REQUIRE_FALSE(second.has_value());
+                REQUIRE(address.accept("BBBBBBBB", "owner", now).has_value());
+            }
+        }
+
+        WHEN("the older code has reached its lifetime and gone past it")
+        {
+            auto at_the_end = address;
+            THEN("it is good to the last millisecond and is then wiped")
+            {
+                REQUIRE(at_the_end.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms).has_value());
+                REQUIRE_FALSE(
+                    address.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms + 1U).has_value());
+                REQUIRE(address.mails.front().code.empty());
+                REQUIRE(address.mails.size() == 2U);
+            }
+        }
+
+        WHEN("one client has made its share of wrong guesses")
+        {
+            for (auto guess = std::uint32_t{0U}; guess < hs::password_reset_max_guesses_per_client; ++guess)
+            {
+                REQUIRE_FALSE(address.accept("ZZZZZZZZ", "stranger", now).has_value());
+            }
+
+            THEN("the right code no longer helps that client, and still helps the owner")
+            {
+                REQUIRE_FALSE(address.accept("BBBBBBBB", "stranger", now).has_value());
+                REQUIRE(address.accept("BBBBBBBB", "owner", now).has_value());
+            }
+        }
+
+        WHEN("many clients together have made every guess a code allows")
+        {
+            for (auto guess = std::uint32_t{0U}; guess < hs::password_reset_max_guesses_per_code + 100U; ++guess)
+            {
+                std::ignore = address.accept("ZZZZZZZZ", "client-" + std::to_string(guess), now);
+            }
+
+            THEN("the code is not compared with again, and the record has stopped growing")
+            {
+                REQUIRE_FALSE(address.accept("BBBBBBBB", "owner", now).has_value());
+                REQUIRE(address.mails.back().wrong_guesses == hs::password_reset_max_guesses_per_code);
+                REQUIRE(address.mails.back().wrong_guesses_by_client.size() == hs::password_reset_max_guesses_per_code);
+            }
+        }
+    }
+
+    GIVEN("an address that was never mailed")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto address = hs::PasswordResetAddress{};
+
+        WHEN("the placeholder, an empty text and a code are typed")
+        {
+            THEN("none is accepted and nothing is recorded")
+            {
+                for (auto const* typed : {"--------", "", "AAAAAAAA"})
+                {
+                    REQUIRE_FALSE(address.accept(typed, "owner", start_ms).has_value());
+                }
+                REQUIRE(address.mails.empty());
+            }
+        }
+    }
+}

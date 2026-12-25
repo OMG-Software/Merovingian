@@ -376,6 +376,13 @@ quickly finding everything a given `AGENTS.md` file contributed.
   (CWE-436; security audit run-1). `tests/integration/test_room_target_encoding_flow.cpp` holds the invariant.
   Source: `src/homeserver/AGENTS.md`.
 
+- **What a stranger can use up is never what the owner of an account needs.** A pool, a code or a mail budget that
+  anonymous requests can reach is paced, has a share for each client, and is not refused to the next one when it is full.
+  Where the answers must not tell whether an account exists, no limit that a caller can see depends on the account.
+  Why: anonymous password-reset requests filled the session pool, voided the mailed codes and spent the day's mails
+  (CWE-770, CWE-645; security audit run-1). ADR-0973.
+  Source: `src/homeserver/AGENTS.md`.
+
 - **A gate that reads the path of a request is not the only check.** The service that acts refuses too: `join_room`
   refuses a suspended user, and a suspended user's redaction names an event of their own in the room of the request.
   Why: the suspension gate lets the redaction endpoint through, and that endpoint could be made to join a room.

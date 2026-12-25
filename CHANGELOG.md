@@ -301,6 +301,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   verified; before, the room was joined without the setting and apps sent plain text (ADR-0942).
 * The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
   and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
+* Anonymous requests can no longer fill the pool of password-reset sessions: resets have their own pool, and a full one
+  drops a session that its `sid` brings back (ADR-0973).
+* A password-reset code belongs to the address: a stranger's wrong codes no longer void it. The day's ten mails are
+  paced, and one client causes at most three (ADR-0973).
 
 ## Bug fixes
 

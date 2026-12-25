@@ -94,6 +94,8 @@ This is the largest and most complex module — read this file carefully before 
 | `PresenceService.cpp` | Presence (CS API "Presence", SS API `m.presence`): `read_presence` (GET), `apply_sync_presence` (the `/sync` `set_presence` parameter), `build_sync_presence_events` (`presence.events`), `accept_inbound_presence` (the EDU sink's presence case) and `record_presence`, the one place a presence row is stored. `expire_idle_presence` (the idle sweep, ADR-0492). `presence_limit_clock_ms`, the clock of `AccountPresenceTracker`. `presence.enabled=false` turns every entry point into a no-op. Sending the EDU stays in `ClientServerRuntime.cpp` (`broadcast_presence_edu`), beside the other outbound EDUs |
 | `PushRetry.cpp` | `attempt_push_delivery` (every push attempt: circuit breaker, rejected pushkeys, scheduling retries) and `PushRetryJob`, the one thread that sends retries (R14, ADR-0206); a run is bounded by a time budget, takes retries one recipient at a time in turn and sends with a shorter timeout (ADR-0410), and a slow answer counts against the gateway's circuit (ADR-0409) |
 | `PasswordReset.cpp` | Password reset by email (ADR-0481): `make_password_reset_token` (8 characters, 40 bits), `normalize_password_reset_token`, `send_password_reset_email` (a background task parked in `orphan_futures_`, at most 8 in flight, no lock held while it sends). The endpoints are in `ClientServerRuntime.cpp` before the auth gate; `reset_local_user_password` is in `AuthService.cpp` |
+| `PasswordResetAddress.cpp` | `PasswordResetAddress`: the reset mails of one address in the last day, their pace, and the judging of a typed code (ADR-0973). Guarded by `runtime.mutex` |
+| `PasswordResetSid.cpp` | The `sid` of a password reset: time, nonce and keyed address hash under a MAC, so a session the pool dropped is known again (ADR-0973) |
 | `ClientServerRuntime.cpp` (MatrixRTC) | `GET /_matrix/client/v1/rtc/transports` and `GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports` advertise `server.rtc.livekit.service_url` as `{"type":"livekit","livekit_service_url":...}` (`livekit_transport_json`): `transports` and `[]` when none on the stable path, `rtc_transports` and `{}` on the unstable one; both flags `org.matrix.msc4143` and `org.matrix.msc4143.stable` are always in `/versions`, and the well-known document gains `org.matrix.msc4143.rtc_foci` only with a URL (ADR-0822). With the built-in token service instead (`server.rtc.livekit.url`, ADR-0829) they list `{"type":"livekit","url":...}` (`livekit_sfu_transport_json`), the stable path `m.livekit` after it, and `org.matrix.msc4195` and `.stable` are true; `rtc_foci` stays for the external service only. `voip/turnServer` returns `server.turn.server` or, when that is empty, each `server.turn.uris` entry in order (ADR-0821) |
 | `LiveKitTokenService.cpp` | `POST /_matrix/client/{v1,unstable/io.element.msc4195}/rtc/livekit/get_token` (`issue_client_livekit_token`, ADR-0829): reads the body strictly, compares `url` with `server.rtc.livekit.url` byte for byte, requires the caller's `memberships` row to say `join` (an unknown room is the same 403), reads the API secret per request, signs through `crypto/LiveKitToken` only, and creates the LiveKit room first under an ADR-0079 slot, one deadline and `RuntimeLockRelease{guard}`. Logs under `livekit` with `user_id` and `room_id` only: never the token, the secret, the slot or the member ID |
 | `LiveKitRoomService.cpp` | Every call to LiveKit's room service (ADR-0830): `livekit_create_room_request` and `livekit_get_participant_request` build the Twirp request to `server.rtc.livekit.api_url` only, each with its own 60-second token (`roomCreate` only; `roomAdmin` over the one room); `perform_livekit_request` resolves with the operator-trusted lookup, pins, and reads at most 16 KiB. `HomeserverRuntime::test_livekit_perform` replaces the network in tests. A new call is a row in ADR-0830 and a typed signer |
@@ -320,15 +322,15 @@ and no access token are answered before the authentication gate. Rules for chang
   shape for an address with an account. The SMTP exchange is a background task for that reason; do not make it inline.
   Drawing a code, building the message and starting the task do run only for an address with an account (a small local
   difference, bounded by the rate limit); do not add more work there.
-- **One reset email per address per 60 seconds (`password_reset_address_interval_ms`), across sessions**, read from
-  `reset_sent_at_ms` on the sessions of the address (the list is capped). A throttled request answers as usual, keeps an
-  existing session's code and tries, and gives a new session no code. A session out of tries stays until it ages out
-  so the throttle record survives it.
-  A throttled session has no code of its own, and a code typed into a session is judged against its own code or the
-  latest one mailed to the address (`latest_password_reset_code`), so the owner can use a code another caller caused to
-  be sent; the code is spent from every session of the address once one session proves it, and a caller never sees
-  it. At most `password_reset_address_daily_cap` (10) mails go to one address a day (`password_reset_mail_times`).
-  Never key the throttle per client address: it multiplies the mail one address can be sent (ADR-0685).
+- **What an address was mailed is in its `PasswordResetAddress` (`ClientServerRuntime::password_reset_addresses`,
+  ADR-0973), never in a session.** It paces the mails (`may_mail`: a minute apart, four before the 3.5-hour spacing,
+  three for one client, `password_reset_address_daily_cap` (10) a day) and judges a typed code (`accept`) against every
+  code of the last 15 minutes, whichever session asked for it. Nothing a caller does to a session may take a code away.
+  Wrong guesses are capped with the code, for each client and in all; over a cap the answer is that to a wrong code.
+- **The reset pool never refuses.** `admit_password_reset_session` drops the oldest open session of a client at its cap,
+  or of a full pool, and `find_or_restore_password_reset_session` makes it again from its `sid` (`PasswordResetSid.cpp`,
+  a MAC under the pagination token key). Every step that a caller can see, the reset of the tries by a higher
+  `send_attempt` included, must be the same for an address without an account.
 - **Reset sends are counted by `password_reset_sends_in_flight_`, never by `orphan_futures_.size()`**, which holds
   unrelated background tasks. The permit releases the slot on every exit path.
 - **Completion re-checks that `account_threepids` still binds the address to the session's user**; otherwise it spends
@@ -336,13 +338,14 @@ and no access token are answered before the authentication gate. Rules for chang
 - **Only an address on the account counts (ADR-0584).** A row with `added_at_ms` zero records a bind at an identity
   server, which takes nothing but an access token. The request and completion steps, `GET /account/3pid`,
   `owned_email_pusher_address` and `threepid_in_use` all ask `is_account_threepid`; a new reader of the table does too.
-- **A session exists for an unknown address too**, with an empty `reset_token`. The submit step compares against a
+- **A session exists for an unknown address too**, but no `PasswordResetAddress`. The submit step compares against a
   fixed dummy then, so it does the same work and gives the same `M_TOKEN_INCORRECT`.
 - **Constant-time comparison** (`crypto::constant_time_equal_variable_length`) is used for the code and for the
   `client_secret`. The `sid` is looked up with a plain comparison: it is sent to the client and useless without the
-  secret. A code is wrong five times at most (`password_reset_max_token_attempts`), then the session is dropped.
-- A session is consumed only by a successful reset, never by a refusal such as a weak password.
-- The code is never logged and never put in a response; `scrub_session_credentials` wipes it with the session.
+  secret. A session takes five wrong codes (`password_reset_max_token_attempts`) and is then over; its code is not.
+- A session is spent only by a successful reset (or when its address has left the account), never by a refusal such as a
+  weak password. A spent session stays, marked, until it ages out: without it the `sid` would open the session again.
+- The code is never logged and never put in a response; `PasswordResetAddress` wipes it when it is used or expires.
 - The unauthenticated form of `POST /account/password` is served only with no access token and only when
   `server.email.smtp_url` is set; otherwise the request reaches the authenticated handler and its `M_MISSING_TOKEN`.
 
@@ -1035,7 +1038,8 @@ client, sender or remote server controls, and per-user rows that requests scan m
 - `POST /rooms/{roomId}/report/{eventId}` and `POST /users/{userId}/report` go through `record_safety_report` and
   `ClientServerRuntime::safety_reports` (a `SafetyReportIndex`): never read `audit_log` (`load_audit_events_by_type_prefix`)
   on the request path to find a repeat. 20 a minute per user (`builtin_per_user`), 100 distinct a day (C26, ADR-0686).
-- The cap on open identity validation sessions (`record_identity_validation_session`) is counted per `rate_limit_client_key`,
+- The caps on open identity validation sessions (`record_identity_validation_session`) are for each purpose (ADR-0973), and
+  the per-client one is counted per `rate_limit_client_key`,
   never `req.remote_addr`: behind a proxy the raw peer is shared by every client (C10, ADR-0684).
 - `GET /relations?recurse=true` walks at most 3 levels and offers at most 2048 events beyond the first level; it
   continues only through events that pass the filters and `HistoryVisibility` (ADR-0475). Keep both bounds.

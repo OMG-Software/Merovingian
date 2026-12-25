@@ -18,6 +18,7 @@
 #include "merovingian/homeserver/LocalHttpResponse.hpp"
 #include "merovingian/homeserver/LoginTokenStore.hpp"
 #include "merovingian/homeserver/OperationResult.hpp"
+#include "merovingian/homeserver/PasswordResetAddress.hpp"
 #include "merovingian/homeserver/PresenceWrite.hpp"
 #include "merovingian/homeserver/RegistrationValidationSession.hpp"
 #include "merovingian/homeserver/SafetyReportIndex.hpp"
@@ -63,9 +64,11 @@ struct ClientServerRuntime final
     ClientApiLimits limits{};
     std::vector<ClientDevice> devices{};
     std::vector<RegistrationValidationSession> registration_validation_sessions{};
-    // When reset mail went to each address in the last day (C17, ADR-0685): only addresses that were mailed, so bounded
-    // by the accounts with an email address times password_reset_address_daily_cap. Guarded by homeserver.mutex.
-    std::unordered_map<std::string, std::vector<std::uint64_t>> password_reset_mail_times{};
+    // The reset mails of the last day and their codes, by password_reset_address_hash of the address (ADR-0973). Only
+    // an address that was mailed has an entry, so the table is bounded by the accounts with an email address. When
+    // every entry was last cleared of expired codes. Guarded by homeserver.mutex.
+    std::unordered_map<std::string, PasswordResetAddress> password_reset_addresses{};
+    std::uint64_t password_reset_swept_at_ms{0U};
     // Outstanding UIAA challenges. Bounded and TTL-pruned in
     // issue_uia_session(); in-memory only, because a UIAA session carries no
     // authority of its own (the credential travels in the auth block) and must

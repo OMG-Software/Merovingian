@@ -592,9 +592,11 @@ so it has its own, deliberately separate, lifecycle:
   statement deleting every expired row (all users) and the deletes of the user's oldest live rows beyond
   `max_openid_tokens_per_user` (32) in one transaction.
   See `docs/database-persistence.md`.
-- **Password reset mail (C17, ADR-0685).** One mail per address per 60 seconds and ten per day, across every session
-  and caller. A session the throttle gave no code is judged against the latest code mailed to its address, and a code
-  proved by one session is spent from all of them.
+- **Password reset mail (C17, ADR-0685, ADR-0973).** One mail per address per 60 seconds and ten per day, across every
+  session and caller: after four, one each 3.5 hours, and at most three for one client. The codes are kept with the address
+  (`PasswordResetAddress`), so every session of it is judged against each code of the last 15 minutes, a used code is
+  gone for all of them, and no session can void one. A full pool drops the oldest open session and refuses nobody: the
+  `sid` carries a MAC, so a dropped session is made again when it comes back.
 - **Revocation (F-77, ADR-0408).** `database::revoke_openid_tokens_for_user`
   deletes a user's rows from the table and the in-memory list.
   `deactivate_local_user`, `logout_all_local_user` and

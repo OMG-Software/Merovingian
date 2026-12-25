@@ -815,3 +815,4 @@
 * [0970 - A response its client does not read waits without a thread, within a budget](0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md)
 * [0971 - Every OpenSSL call on a connection starts with an empty error queue](0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md)
 * [0972 - A documented recipe never leaves a secret file readable by others, and a test runs each one](0972-a-documented-recipe-never-leaves-a-secret-file-readable-by-others-and-a-test-runs-each-one.md)
+* [0973 - Strangers cannot use up the sessions, codes or mails of a password reset](0973-strangers-cannot-use-up-the-sessions-codes-or-mails-of-a-password-reset.md)

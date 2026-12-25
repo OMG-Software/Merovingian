@@ -1,6 +1,6 @@
 # Identity validation sessions are capped per rate-limit client key
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0973](0973-strangers-cannot-use-up-the-sessions-codes-or-mails-of-a-password-reset.md) (each purpose has its own pool, and a password reset is never refused)
 * Date: 2026-11-12
 
 Technical Story: security audit run-3, finding C10.

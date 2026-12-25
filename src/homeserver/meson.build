@@ -34,6 +34,8 @@ homeserver_sources = files(
   'EmailPushJob.cpp',
   'ParkedResponseBudget.cpp',
   'PasswordReset.cpp',
+  'PasswordResetAddress.cpp',
+  'PasswordResetSid.cpp',
   'PendingResponse.cpp',
   'PduRecoveryLedger.cpp',
   'PduRecoveryPermit.cpp',

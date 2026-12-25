@@ -1,6 +1,6 @@
 # Password reset by email is answered alike and completed with a short code
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0973](0973-strangers-cannot-use-up-the-sessions-codes-or-mails-of-a-password-reset.md) (where the code, the wrong guesses and the time of the last mail are kept, and what a full pool does)
 * Date: 2026-11-04
 
 ## Context and Problem Statement
