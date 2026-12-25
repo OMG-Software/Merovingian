@@ -31,6 +31,7 @@
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/homeserver/RuntimeMutex.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
 #include "merovingian/homeserver/Tls.hpp"
@@ -696,10 +697,15 @@ SCENARIO("a notification that finds its gateway busy waits, and the senders take
                 5s));
             // The batches go in the order of the user IDs: this one is the last.
             auto const last = "@member9:example.org";
-            auto const pushers = merovingian::database::list_pushers_for_user(server.database.persistent_store, last);
-            REQUIRE(pushers.size() == 1U);
-            REQUIRE(merovingian::database::delete_pusher(server.database.persistent_store, last, pushers.front().app_id,
-                                                         pushers.front().pushkey));
+            {
+                // The delivery tasks read the pushers under this lock.
+                auto const guard = homeserver::RuntimeLock{server.mutex};
+                auto& store = server.database.persistent_store;
+                auto const pushers = merovingian::database::list_pushers_for_user(store, last);
+                REQUIRE(pushers.size() == 1U);
+                REQUIRE(
+                    merovingian::database::delete_pusher(store, last, pushers.front().app_id, pushers.front().pushkey));
+            }
             gateways.release_and_drain();
 
             THEN("it is not sent, and the others are")

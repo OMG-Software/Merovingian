@@ -511,6 +511,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 ## Release notes
 
 Version 1.1.3 is in progress: a LiveKit token service built into the server for MatrixRTC calls, with delegated leaves,
+* A test of the push delivery line no longer changes the pushers without the runtime lock, a data race that
+  ThreadSanitizer reported.
 an exact `state_after` on `/sync`, and sticky events (MSC4354) for Element Call. It adds migrations 004
 (`livekit_delegations`) and 005 (`sticky_events`). After a restart, the first `state_after` sync of each room with news
 carries its whole state once. A SQLite server no longer refuses writes under sustained write load, and
