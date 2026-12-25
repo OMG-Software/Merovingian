@@ -311,6 +311,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   connections make room. It ends with the device, and a subscription must name a room ID (ADR-0975).
 * A page of the public room list is made from at most 4 MiB of state events, for clients and for federation: before, a
   request without an account parsed 500 KB for each padded room (ADR-0976).
+* A page of `/messages` or `/initialSync`, and each side of `/context`, parses at most 2 MiB of events, and a sync at
+  most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
 
 ## Bug fixes
 

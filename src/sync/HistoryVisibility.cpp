@@ -16,6 +16,7 @@
 #include "merovingian/sync/StateGroupLookup.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <string>
 #include <unordered_set>
 #include <utility>
@@ -309,27 +310,32 @@ auto HistoryVisibility::max_join_depth(std::string_view room_id) -> std::optiona
             candidates.insert(state.event_id);
         }
     }
-    auto newest = std::optional<std::uint64_t>{};
-    auto newest_ids = std::vector<std::string_view>{};
+    // Deepest first, and no further than the depth of the first join: each one read is a parse, and a user may have
+    // changed their profile in the room any number of times (ADR-0977).
+    auto held = std::vector<std::reference_wrapper<database::PersistentEvent const>>{};
     for (auto const candidate : candidates)
     {
         auto const* event = find_event(candidate);
-        if (event == nullptr || event->room_id != room_id || event_is_withheld(*event))
+        if (event != nullptr && event->room_id == room_id && !event_is_withheld(*event))
         {
-            continue;
+            held.push_back(std::cref(*event));
         }
-        if (content_string(candidate, "membership") != std::optional<std::string>{"join"})
+    }
+    std::ranges::sort(held, std::ranges::greater{}, [](database::PersistentEvent const& event) noexcept {
+        return event.depth;
+    });
+    auto newest = std::optional<std::uint64_t>{};
+    auto newest_ids = std::vector<std::string_view>{};
+    for (database::PersistentEvent const& event : held)
+    {
+        if (newest.has_value() && event.depth < *newest)
         {
-            continue;
+            break;
         }
-        if (!newest.has_value() || event->depth > *newest)
+        if (content_string(event.event_id, "membership") == std::optional<std::string>{"join"})
         {
-            newest = event->depth;
-            newest_ids.clear();
-        }
-        if (event->depth == *newest)
-        {
-            newest_ids.push_back(candidate);
+            newest = event.depth;
+            newest_ids.push_back(event.event_id);
         }
     }
     join_depths_.emplace(key, newest);

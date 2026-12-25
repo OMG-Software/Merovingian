@@ -18,6 +18,7 @@ Spec authority:
 | `SyncNotifier.cpp` | Broadcasts new events to waiting long-poll sync requests; handles the `timeout=` wait |
 | `ParkedPollRegistry.cpp` | `ParkedPollRegistry`: parked long-polls (an opaque `ParkedPoll` each) indexed by user and by deadline, one thread that resumes woken and expired ones through a callback; mutex is a leaf; owned by `SyncNotifier` (ADR-0569) |
 | `TimelineWindow.cpp` | `newest_timeline_window`: a classic `/sync` room's timeline, read newest first through the room index, stopping when full and after `max_timeline_rows_skipped` rows not taken (ADR-0616) |
+| `TimelineEventSelector.cpp`, `RoomPageWalk.cpp` | Whether an event of a timeline is for the user (filter, ignore list, history visibility), and one walk that fills a page of `/messages`, `/context` or `/initialSync`; both charge an `EventReadBudget` (ADR-0977) |
 | `SlidingSyncParser.cpp` | Parses MSC4186 request body (list operators, range, required_state, etc.) |
 | `SlidingSyncPos.cpp` | `encode_sliding_sync_pos` / `decode_sliding_sync_pos`: a sliding sync `pos`, a stream token and an optional `.<page>` read strictly (ADR-0862); `decode_sync_position_token`, a stream token or a bound `pos` as a pagination token (ADR-0866) |
 | `SlidingSyncRequestLookups.cpp` | `SlidingSyncRequestLookups`: one per sliding sync request, learns the caller's joined, invited, knocked and departed rooms (own membership rows; `include_departed_rooms` decides which departed ones a list holds, ADR-0867), encryption and room type (state index), `m.direct`, favourites and read markers (the user's own receipt rows per room, through the receipt index, ADR-0737), and the `by_recency`/`by_name` keys per room (ADR-0666; `recency` reads at most 1000 rows and 128 KiB of their JSON, ADR-0655), each once; every list and `build_room_response` reads it (ADR-0665) |
@@ -86,7 +87,7 @@ committed. Other writes followed by a position check `sync_stream_has_write_rese
 
 A classic `/sync` joined room's `timeline` is the newest `timeline_cap` events after `since` that pass
 the filters, read by `newest_timeline_window` from the newest row (ADR-0616). `limited` is true when that window was cut by
-the cap, when the walk ran out of its budget of rows not taken, **or** when an event in it has a hole
+the cap, when the walk ran out of its budget of rows not taken or of bytes parsed (ADR-0977), **or** when an event in it has a hole
 before it: any ID in its `prev_events` that is not *held*, i.e. has no `store.events` row or a row whose
 status is `outlier` with no state group (rejected and soft-failed rows are held; an outlier that `/get_missing_events` or backfill placed has a state group and is held, ADR-0290). The window then starts at the newest such
 event (kept: the hole lies before it) and `prev_batch` is that event's stream ordering, so `/messages`
@@ -398,7 +399,7 @@ nothing else decides what a user may see** (ADR-0084; audit CSAZ-2, CSAZ-3).
   room's **current** visibility is `world_readable` (`room_is_world_readable`); each event is
   still judged on its own state.
 - `/messages` moves its token past hidden events and examines at most
-  `ClientApiLimits::max_messages_events_examined` events per page.
+  `ClientApiLimits::max_messages_events_examined` events and `room_page_event_bytes` of their JSON per page (ADR-0977).
 
 Tests that write events straight into a `PersistentStore` must record a state group for them
 (`tests/support/RoomHistoryFixture.hpp`), or the filter hides them.
@@ -605,12 +606,26 @@ each room. ADR-0904 has the measurement behind the numbers. Rules:
 - Start each walk with `begin_room_walk(room_id)`: that is what adds the room's bytes. Reads outside a walk have 1 MiB.
 - Ask `refused()` after each classifier call, before you use its answer: a refused `counted_after()` is not "never
   joined", and a refused `visible()` is not "hidden". Never cache either.
-- `HistoryVisibility::can_see` without a budget decides timelines. Nothing a refused read left behind may change it.
+- Nothing a refused read left behind may change what a later `HistoryVisibility::can_see` answers.
 - A sliding sync request counts a room once, through `SlidingSyncRequestLookups::unread_counts`, whatever the number of
   lists that sort by it.
 - The form of `event_thread_id` without a budget is for one or two events of a request.
 
 In `sync_json` the "nothing new" check for a room runs before its counts.
+
+## Choosing the events of a timeline parses a bounded number of bytes (ADR-0977)
+
+`TimelineEventSelector` decides whether a room event is for a user: the RoomEventFilter, the ignore list, then
+`HistoryVisibility`. `/messages`, `/context` and `/initialSync` use it through `RoomPageWalk` (one per walk), `/sync`
+directly. Rules:
+
+- Never parse a stored event to decide this without a charge to the walk's `EventReadBudget` first, and never write the
+  three checks out again for a new route.
+- `Verdict::unread` is neither shown nor withheld: stop before the event, and make the token lead to it.
+- A page deals with its first row whatever it costs, or paging stops there. `RoomPageWalk` does this.
+- The timelines of one request share one budget (`SlidingSyncRequestLookups::timeline_reads` for sliding sync), apart
+  from the one of the counts. Call `begin_room_walk(room_id)` for each room, and give the budget to
+  `newest_timeline_window`, which ends the window before a row whose read was refused.
 
 ## Room reads that skip rows a reader may not see take an examination budget (ADR-0656)
 

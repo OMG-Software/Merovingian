@@ -2465,9 +2465,8 @@ membership. No whole-finding or release acceptance is claimed. See proposed
   before leaving. `/notifications` rows are
   returned as recorded: they were created for a user who was joined at delivery, and are not
   re-filtered. `/messages` examines at most `server.client_api.max_messages_events_examined`
-  (default 10,000) events per
-  page, but each request still builds a sorted list of the room's events, so its cost grows
-  with room history, as before. The per-request indexes (events, state groups) are O(store)
+  (default 10,000) events and 2 MiB of their JSON per
+  page, read in place from where its token stands (ADR-0977). The per-request indexes (events, state groups) are O(store)
   to build, in line with the store's existing linear scans.
 
 ### Unauthenticated proxying pinned request workers; the remote-fetch opt-in was not enforced (audit HTTP-2, OUT-7)
@@ -3434,6 +3433,12 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   2 MiB of event JSON and never guesses `read` (ADR-0923). The state of `include_state` is part of what the answer asks
   memory for, together with the results. **Residual risk:** bundled aggregations are not limited by it before they are
   made.
+- **A search for events in a room of large events.** `/messages`, `/context`, `/initialSync` and the timelines of both
+  syncs limited the rows they look at, and the senders chose how large a row is: one request could parse 640 MB with the
+  runtime lock held. **Mitigation:** a page, or a side of `/context`, is chosen within 2 MiB of event JSON, and the timelines of a sync within
+  512 KiB for a room and 12 MiB for the request. The page ends early, and its token goes on from there (ADR-0977).
+  **Residual risk:** a filter that nothing passes still costs about 40 ms for each request, up to the request limit of
+  the account; the bundled aggregations of the returned events are not limited by it.
 - **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before

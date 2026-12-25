@@ -217,6 +217,7 @@
 #include "merovingian/sync/RoomAccess.hpp"
 #include "merovingian/sync/RoomFilter.hpp"
 #include "merovingian/sync/RoomListResult.hpp"
+#include "merovingian/sync/RoomPageWalk.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSync.hpp"
@@ -240,6 +241,7 @@
 #include "merovingian/sync/StreamToken.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
 #include "merovingian/sync/SyncNotifier.hpp"
+#include "merovingian/sync/TimelineEventSelector.hpp"
 #include "merovingian/sync/TimelineExpansion.hpp"
 #include "merovingian/sync/TimelineWindow.hpp"
 #include "merovingian/sync/ViewerEventUnsigned.hpp"
@@ -5880,36 +5882,6 @@ namespace
         return type == nullptr ? std::string{} : *type;
     }
 
-    // Whether a stored event passes a RoomEventFilter (/messages, /context). The content is
-    // parsed only when the filter asks about contains_url.
-    [[nodiscard]] auto passes_room_event_filter(sync::EventTypeFilter const& filter,
-                                                database::PersistentEvent const& event) -> bool
-    {
-        auto content_has_url = false;
-        if (filter.contains_url.has_value())
-        {
-            auto const parsed = canonicaljson::parse_lossless(event.json);
-            auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-            auto const* content = object == nullptr ? nullptr : object_member_as_object(*object, "content");
-            content_has_url = content != nullptr && object_member(*content, "url") != nullptr;
-        }
-        return sync::event_passes_room_event_filter(filter, stored_event_type(event), event.sender_user_id,
-                                                    content_has_url);
-    }
-
-    // Whether a stored event passes the RoomEventFilter a /sync request names for a room's timeline.
-    // The event's JSON is parsed only when the filter restricts types or asks about contains_url, so
-    // the common request, which restricts neither, costs no parse.
-    [[nodiscard]] auto passes_sync_timeline_filter(sync::EventTypeFilter const& filter,
-                                                   database::PersistentEvent const& event) -> bool
-    {
-        if (filter.types.empty() && filter.not_types.empty() && !filter.contains_url.has_value())
-        {
-            return sync::event_passes_filter(filter, std::string_view{}, event.sender_user_id);
-        }
-        return passes_room_event_filter(filter, event);
-    }
-
     using StateEntries = std::vector<database::PersistentStateGroupStateEntry>;
 
     // Adds to `chosen` the events of `entries` that the RoomEventFilter's types and senders and the selector keep.
@@ -7121,8 +7093,10 @@ namespace
         return state;
     }
 
+    // `timeline` judges the events of the room's timeline and charges its reads to `timeline_reads`.
     [[nodiscard]] auto build_left_room(database::PersistentStore const& store, sync::SyncFilter const& filter,
                                        sync::HistoryVisibility& history_visibility,
+                                       sync::TimelineEventSelector& timeline, sync::EventReadBudget& timeline_reads,
                                        sync::ViewerEventUnsigned& viewer_unsigned,
                                        std::unordered_set<std::string> const& ignored_senders,
                                        LeftRoomRequest const& request, LazySyncRequest& lazy, AnswerCost& cost,
@@ -7140,16 +7114,15 @@ namespace
         auto const since_ordering = request.since_ordering.value_or(std::uint64_t{0U});
 
         // Newest first, stopping once the window is full (ADR-0616), as a joined room's timeline is built.
+        timeline_reads.begin_room_walk(request.room_id);
         auto const window = sync::newest_timeline_window(
             store, request.room_id, request.since_ordering, upper_bound, request.timeline_cap,
             [&](database::PersistentEvent const& event) {
-                if (!passes_sync_timeline_filter(filter.room.timeline, event))
-                {
-                    return false;
-                }
                 auto const is_leave = leave_event != store.events.end() && event.event_id == leave_event->event_id;
-                return is_leave || (!withheld_as_ignored(ignored_senders, event) && history_visibility.can_see(event));
-            });
+                auto const verdict = is_leave ? timeline.judge_own_leave(event) : timeline.judge(event);
+                return verdict == sync::TimelineEventSelector::Verdict::shown;
+            },
+            &timeline_reads);
         auto const& matched = window.matched;
 
         auto const cut_by_cap = matched.size() > request.timeline_cap;
@@ -7569,6 +7542,11 @@ namespace
             PushRuleUnreadClassifier{store, user, rt.limits.max_push_rules_per_user, history_visibility};
         // What the read markers and unread counts of every room may read between them (ADR-0904).
         auto unread_reads = sync::EventReadBudget{};
+        // What choosing the events of every room's timeline may read between them, by the same rule (ADR-0977). Apart
+        // from the counts, so that neither takes from the other.
+        auto timeline_reads = sync::EventReadBudget{};
+        auto timeline_selector =
+            sync::TimelineEventSelector{filter.room, ignored_senders, history_visibility, timeline_reads};
         // The request's own `unsigned.transaction_id` and `unsigned.membership` on every timeline event.
         auto viewer_unsigned = sync::ViewerEventUnsigned{store, history_visibility, user, device_id};
         // The RoomEventFilter's `limit` bounds each room's timeline, and a `limit` of 0 asks for none.
@@ -7610,12 +7588,15 @@ namespace
             //   - a non-state event from an ignored sender. State events are still sent (spec: "Servers must still
             //     send state events sent by ignored users to clients");
             //   - an event the user may not see by Room History Visibility.
+            // It also stops when the budget refuses to read a row (ADR-0977).
+            timeline_reads.begin_room_walk(room.room_id);
             auto const window = sync::newest_timeline_window(
                 store, room.room_id, since_ordering > 0U ? std::optional<std::uint64_t>{since_ordering} : std::nullopt,
-                sync_position, timeline_cap, [&](database::PersistentEvent const& event) {
-                    return passes_sync_timeline_filter(filter.room.timeline, event) &&
-                           !withheld_as_ignored(ignored_senders, event) && history_visibility.can_see(event);
-                });
+                sync_position, timeline_cap,
+                [&](database::PersistentEvent const& event) {
+                    return timeline_selector.judge(event) == sync::TimelineEventSelector::Verdict::shown;
+                },
+                &timeline_reads);
             auto const& matched = window.matched;
 
             // Spec MUST: `limited` is true only when older events were dropped
@@ -7963,7 +7944,8 @@ namespace
                 if (leave_count < rt.limits.max_sync_rooms)
                 {
                     auto left_room = build_left_room(
-                        store, filter, history_visibility, viewer_unsigned, ignored_senders,
+                        store, filter, history_visibility, timeline_selector, timeline_reads, viewer_unsigned,
+                        ignored_senders,
                         {membership.room_id, user, membership.stream_ordering,
                          since_token.has_value() ? std::optional<std::uint64_t>{since_ordering} : std::nullopt,
                          sync_position, timeline_cap, sync::room_read_access_for(store, membership.room_id, user),
@@ -13147,25 +13129,6 @@ namespace
         // did not exist for pagination purposes) except state events, which
         // the spec requires servers to keep sending.
         auto const ignored_senders = trust_safety::resolve_ignored_users(store, user_id);
-        auto entries = std::vector<database::PersistentEvent const*>{};
-        // The room's own rows in stream order (ADR-0435); a room the filter excludes contributes none.
-        if (room_selected)
-        {
-            for (auto const& event : store.events.room_in_stream_order(room_id))
-            {
-                // ADR-0064 phase B2: /messages paginates the timeline, so a
-                // rejected or soft-failed event is excluded the same as sync's.
-                if (event.status == "rejected" || event.status == "soft_failed")
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, event))
-                {
-                    continue;
-                }
-                entries.push_back(&event);
-            }
-        }
         // Room History Visibility (CSAZ-3): an event the user may not see is skipped, but the
         // token still moves past it, so a page of hidden events yields a token to continue
         // from rather than repeating itself.
@@ -13175,22 +13138,27 @@ namespace
         auto chunk = canonicaljson::SerializedArrayWriter{};
         auto omitted = std::size_t{0U};
         auto start_token = std::string{};
-        auto end_token = std::string{};
-        auto examined = std::size_t{0U};
-        // True when the walk stopped with an event still to consider (page full, or examination budget
+        // What decides which events the page holds, and ends it when it has looked at enough rows or bytes (ADR-0977).
+        auto walk =
+            sync::RoomPageWalk{room_filter, ignored_senders, visibility, rt.limits.max_messages_events_examined};
+        // True when the walk stopped with an event still to consider (page full, or the walk's budget
         // spent); only then is there an `end` token to continue from (ADR-0470).
         auto more_events = false;
         // Senders appearing in the chunk, for lazy-loaded membership state below.
         auto chunk_senders = std::unordered_set<std::string>{};
-        // Returns false once the page is complete (full, or out of examination budget).
+        // Returns false once the page is complete (full, or out of budget).
         auto const consider = [&](database::PersistentEvent const& event) {
-            if (chunk.size() >= limit || examined >= rt.limits.max_messages_events_examined)
+            if (chunk.size() >= limit)
+            {
+                // Rows no client is ever sent are not worth another page.
+                return event.status == "rejected" || event.status == "soft_failed";
+            }
+            auto const show = walk.examine(event);
+            if (!show.has_value())
             {
                 return false;
             }
-            ++examined;
-            end_token = std::to_string(event.stream_ordering);
-            if (!visibility.can_see(event) || !passes_room_event_filter(event_filter, event))
+            if (!*show)
             {
                 return true;
             }
@@ -13202,42 +13170,31 @@ namespace
             chunk_senders.insert(event.sender_user_id);
             return true;
         };
-        if (backwards)
+        // The room's own rows in stream order (ADR-0435), read in place from where the page starts: a page costs the
+        // rows it looks at, never a copy of the room (ADR-0656). A room the filter excludes contributes none.
+        auto const rows = store.events.room_in_stream_order(room_id);
+        auto const ordering = &database::PersistentEvent::stream_ordering;
+        if (room_selected && backwards)
         {
-            for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+            auto const stop = to_boundary.has_value() ? std::ranges::upper_bound(rows, *to_boundary, {}, ordering)
+                                                      : std::ranges::begin(rows);
+            auto row = from_token.has_value() ? std::ranges::lower_bound(rows, *from_token, {}, ordering)
+                                              : std::ranges::end(rows);
+            while (row > stop && !more_events)
             {
-                if (from_token.has_value() && (*it)->stream_ordering >= *from_token)
-                {
-                    continue;
-                }
-                if (to_boundary.has_value() && (*it)->stream_ordering <= *to_boundary)
-                {
-                    break;
-                }
-                if (!consider(**it))
-                {
-                    more_events = true;
-                    break;
-                }
+                --row;
+                more_events = !consider(*row);
             }
         }
-        else
+        else if (room_selected)
         {
-            for (auto const* event : entries)
+            auto const stop = to_boundary.has_value() ? std::ranges::lower_bound(rows, *to_boundary, {}, ordering)
+                                                      : std::ranges::end(rows);
+            auto row = from_token.has_value() ? std::ranges::upper_bound(rows, *from_token, {}, ordering)
+                                              : std::ranges::begin(rows);
+            for (; row < stop && !more_events; ++row)
             {
-                if (from_token.has_value() && event->stream_ordering <= *from_token)
-                {
-                    continue;
-                }
-                if (to_boundary.has_value() && event->stream_ordering >= *to_boundary)
-                {
-                    break;
-                }
-                if (!consider(*event))
-                {
-                    more_events = true;
-                    break;
-                }
+                more_events = !consider(*row);
             }
         }
         if (chunk.size() == 0U && !from_text.empty())
@@ -13275,9 +13232,9 @@ namespace
         members.push_back(json_member("start", json_str(start_token)));
         // "If no further events are available ... this property is omitted": an empty token would be read back
         // as no `from` at all.
-        if (more_events && !end_token.empty())
+        if (more_events && walk.last_examined().has_value())
         {
-            members.push_back(json_member("end", json_str(end_token)));
+            members.push_back(json_member("end", json_str(std::to_string(*walk.last_examined()))));
         }
         members.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
         return stored_data_response(json_obj(std::move(members)), std::move(memory), cost.body_bytes());
@@ -13331,17 +13288,12 @@ namespace
         {
             ++target_index;
         }
-        // ADR-0064 phase B2: events_before/events_after page through the timeline, so a rejected or soft-failed event
-        // is excluded the same as sync's and /messages'. `target` itself is handled by the caller (a rejected or
-        // soft-failed target_event_id 404s before this function is even called).
-        auto const hidden_status = [](database::PersistentEvent const& event) {
-            return event.status == "rejected" || event.status == "soft_failed";
-        };
-        // Every row looked at, visible or not, counts against the examination budget /messages has, for each of the
-        // two walks (ADR-0656).
-        auto examined = std::size_t{0U};
-        auto examined_after = std::size_t{0U};
-        auto const examination_budget = rt.limits.max_messages_events_examined;
+        // Each of the two walks has the rows (ADR-0656) and the bytes (ADR-0977) of a page of /messages. `target`
+        // itself is handled by the caller (a rejected or soft-failed target_event_id 404s before this function is
+        // called).
+        auto const examination_budget = std::size_t{rt.limits.max_messages_events_examined};
+        auto walk_before = sync::RoomPageWalk{filter, ignored_senders, visibility, examination_budget};
+        auto walk_after = sync::RoomPageWalk{filter, ignored_senders, visibility, examination_budget};
 
         // RoomEventFilter.rooms/not_rooms gate the whole response: this
         // endpoint is inherently single-room, so a room list that excludes
@@ -13358,33 +13310,17 @@ namespace
         auto omitted = std::size_t{0U};
         auto events_before = canonicaljson::SerializedArrayWriter{};
         auto start_token = std::to_string(target.stream_ordering);
-        auto last_examined_before = target.stream_ordering;
-        auto last_examined_after = target.stream_ordering;
         if (room_allowed && target_index > 0U)
         {
             for (auto i = target_index; i > 0U && events_before.size() < before_limit; --i)
             {
-                if (examined >= examination_budget)
+                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i - 1U)];
+                auto const show = walk_before.examine(candidate);
+                if (!show.has_value())
                 {
                     break;
                 }
-                ++examined;
-                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i - 1U)];
-                if (hidden_status(candidate))
-                {
-                    last_examined_before = candidate.stream_ordering;
-                    continue;
-                }
-                last_examined_before = candidate.stream_ordering;
-                if (!passes_room_event_filter(filter.timeline, candidate))
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, candidate))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(candidate))
+                if (!*show)
                 {
                     continue;
                 }
@@ -13395,9 +13331,9 @@ namespace
             }
             // The budget ended the walk before the page was full: the token is the last row examined, so a
             // /messages request from it carries on (as /messages does when its own budget ends, ADR-0470).
-            if (examined >= examination_budget && events_before.size() < before_limit)
+            if (walk_before.ended())
             {
-                start_token = std::to_string(last_examined_before);
+                start_token = std::to_string(walk_before.last_examined().value_or(target.stream_ordering));
             }
         }
 
@@ -13413,26 +13349,13 @@ namespace
         {
             for (auto i = target_index + 1U; i < row_count && events_after.size() < after_limit; ++i)
             {
-                if (examined_after >= examination_budget)
+                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i)];
+                auto const show = walk_after.examine(candidate);
+                if (!show.has_value())
                 {
                     break;
                 }
-                ++examined_after;
-                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i)];
-                last_examined_after = candidate.stream_ordering;
-                if (hidden_status(candidate))
-                {
-                    continue;
-                }
-                if (!passes_room_event_filter(filter.timeline, candidate))
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, candidate))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(candidate))
+                if (!*show)
                 {
                     continue;
                 }
@@ -13442,9 +13365,9 @@ namespace
                 end_token = std::to_string(candidate.stream_ordering);
                 last_returned_event_id = candidate.event_id;
             }
-            if (examined_after >= examination_budget && events_after.size() < after_limit)
+            if (walk_after.ended())
             {
-                end_token = std::to_string(last_examined_after);
+                end_token = std::to_string(walk_after.last_examined().value_or(target.stream_ordering));
             }
         }
 
@@ -13976,6 +13899,11 @@ namespace
         auto scan_reads = sync::EventReadBudget{kSearchScanBytes, rt.limits.max_search_events_scanned};
         // Adds `candidate` to the matches when it is one. False when the budget ended before that was known.
         auto const examine = [&](database::PersistentEvent const& candidate) -> bool {
+            // The row holds the sender, so an event of a sender the filter leaves out costs no parse (ADR-0977).
+            if (!request.prepared_filter.event_passes({}, candidate.sender_user_id))
+            {
+                return true;
+            }
             auto const parsed = scan_reads.parse(candidate);
             if (!parsed.has_value())
             {
@@ -14297,26 +14225,24 @@ namespace
         auto omitted = std::size_t{0U};
         auto start_token = std::string{};
         auto end_token = std::string{};
-        auto last_examined = std::optional<std::uint64_t>{};
         auto const rows = store.events.room_in_stream_order(room_id);
-        auto const budget = rt.limits.max_messages_events_examined;
-        auto examined = std::size_t{0U};
+        auto const no_filter = sync::RoomFilter{};
+        // This deprecated endpoint does not apply the ignore list.
+        auto const nobody_ignored = std::unordered_set<std::string>{};
+        auto walk = sync::RoomPageWalk{no_filter, nobody_ignored, visibility, rt.limits.max_messages_events_examined};
         for (auto index = static_cast<std::size_t>(std::ranges::size(rows)); index > 0U; --index)
         {
-            if (chunk.size() >= limit || examined >= budget)
+            if (chunk.size() >= limit)
             {
                 break;
             }
-            ++examined;
             auto const& event = rows[static_cast<std::ptrdiff_t>(index - 1U)];
-            // ADR-0064 phase B2: a rejected or soft-failed event is never relayed to clients.
-            if (event.status == "rejected" || event.status == "soft_failed")
+            auto const show = walk.examine(event);
+            if (!show.has_value())
             {
-                last_examined = event.stream_ordering;
-                continue;
+                break;
             }
-            last_examined = event.stream_ordering;
-            if (!visibility.can_see(event))
+            if (!*show)
             {
                 continue;
             }
@@ -14328,13 +14254,13 @@ namespace
             write_event(chunk, client_event_with_id(store, event), omitted);
         }
         // The budget ended the walk before the page was full: the tokens stand at the last row examined.
-        if (examined >= budget && chunk.size() < limit && last_examined.has_value())
+        if (walk.ended() && walk.last_examined().has_value())
         {
             if (chunk.size() == 0U)
             {
-                start_token = std::to_string(*last_examined);
+                start_token = std::to_string(*walk.last_examined());
             }
-            end_token = std::to_string(*last_examined);
+            end_token = std::to_string(*walk.last_examined());
         }
         log_omitted_events("initial_sync", omitted);
         return {chunk.finish(), std::move(start_token), std::move(end_token)};

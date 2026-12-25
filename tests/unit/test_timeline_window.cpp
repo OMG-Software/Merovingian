@@ -7,6 +7,7 @@
 
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/TimelineWindow.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -197,6 +198,45 @@ SCENARIO("a timeline window reads the newest end of a room and stops", "[sync][t
             {
                 REQUIRE(window.matched.empty());
                 REQUIRE_FALSE(window.oldest_examined.has_value());
+            }
+        }
+    }
+}
+
+// ADR-0977: the row whose read was refused is not decided, so the token the caller derives must not step over it.
+SCENARIO("a timeline window ends before the row whose read was refused", "[sync][timeline][security][adr-0977]")
+{
+    GIVEN("a room with five rows and a budget for the reads of two of them")
+    {
+        auto store = db::PersistentStore{};
+        add_rows(store, 1U, 5U);
+        auto reads = sync::EventReadBudget{20U};
+        auto const take_read = [&reads](db::PersistentEvent const& /*event*/) {
+            return reads.spend_parse(10U);
+        };
+
+        WHEN("a window of ten is asked for")
+        {
+            auto const window = sync::newest_timeline_window(store, room, std::nullopt, 5U, 10U, take_read, &reads);
+
+            THEN("it holds the two that were read, and says that older ones were not looked at")
+            {
+                REQUIRE(orderings(window) == std::vector<std::uint64_t>{4U, 5U});
+                REQUIRE(window.budget_ran_out);
+                REQUIRE(window.oldest_examined == std::optional<std::uint64_t>{4U});
+            }
+        }
+
+        WHEN("nothing is left for the first row")
+        {
+            REQUIRE(reads.spend_parse(20U));
+            auto const window = sync::newest_timeline_window(store, room, std::nullopt, 5U, 10U, take_read, &reads);
+
+            THEN("it is empty, and events older than its position include that row")
+            {
+                REQUIRE(window.matched.empty());
+                REQUIRE(window.budget_ran_out);
+                REQUIRE(window.oldest_examined == std::optional<std::uint64_t>{6U});
             }
         }
     }

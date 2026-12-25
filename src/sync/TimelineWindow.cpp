@@ -10,7 +10,8 @@ namespace merovingian::sync
 
 auto newest_timeline_window(database::PersistentStore const& store, std::string_view room_id,
                             std::optional<std::uint64_t> after, std::uint64_t up_to, std::size_t cap,
-                            std::function<bool(database::PersistentEvent const&)> const& wanted) -> TimelineWindow
+                            std::function<bool(database::PersistentEvent const&)> const& wanted,
+                            EventReadBudget const* reads) -> TimelineWindow
 {
     auto window = TimelineWindow{};
     auto const rows = store.events.room_in_stream_order(room_id);
@@ -24,11 +25,18 @@ auto newest_timeline_window(database::PersistentStore const& store, std::string_
         --row;
         auto const& event = *row;
         store.sync_timeline_rows_examined.add(1U);
-        window.oldest_examined = event.stream_ordering;
         // ADR-0064 phase B2: a rejected or soft-failed event is never relayed to clients (spec "Rejection", "Soft
         // failure"). The response's `state` section is built separately, so a soft-failed state event that resolution
         // later admits into current state is still delivered there.
-        if (event.status != "rejected" && event.status != "soft_failed" && wanted(event))
+        auto const taken = event.status != "rejected" && event.status != "soft_failed" && wanted(event);
+        if (reads != nullptr && reads->refused())
+        {
+            window.budget_ran_out = true;
+            window.oldest_examined = window.oldest_examined.value_or(event.stream_ordering + 1U);
+            break;
+        }
+        window.oldest_examined = event.stream_ordering;
+        if (taken)
         {
             window.matched.push_back(&event);
             if (window.matched.size() > cap)

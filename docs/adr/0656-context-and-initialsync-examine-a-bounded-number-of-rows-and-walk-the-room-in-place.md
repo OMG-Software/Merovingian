@@ -1,6 +1,6 @@
 # /context and /initialSync examine a bounded number of rows and walk the room in place
 
-* Status: Accepted
+* Status: Accepted (its limit of rows refined by a budget of bytes in [ADR-0977](0977-a-page-of-a-rooms-events-is-chosen-within-a-budget-of-bytes.md), 2026-12-25)
 * Date: 2026-11-12
 
 Technical Story: run-3 audit finding C39 (hidden-event walks with no examination budget).
