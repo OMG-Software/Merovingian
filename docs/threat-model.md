@@ -2173,6 +2173,13 @@ until the refresh).
   any check are dropped; if the cap is reached or references remain missing,
   the original PDU still returns `missing_prev_state` and is not applied, so
   unverified data never authorises a PDU.
+- **An event that only this server cannot verify (ADR-0956):** a member's server could withhold the key of one event
+  from this server alone, and every later event of the room, a ban included, then failed for want of the state after
+  it. The state is now asked at the verifiable events above it, and a list of state is used without an event that does
+  not verify here, whose key keeps the value held here. **Residual risk:** a server that answers slowly for the key
+  can delay each later event by about four minutes; what that event changed is not changed here; a later event that
+  names it in its `auth_events` is still not accepted; an extremity from before it stays beside the new one until an
+  event cites both, and the most a server can add of those is its share of the room's extremities (ADR-0602).
 - **`/state_ids` fallback (ADR-0069, ADR-0070):** when those fetches cannot
   close the gap, the origin is asked for the state at the missing event. Every
   named event is verified before use, and the snapshot is refused if it names

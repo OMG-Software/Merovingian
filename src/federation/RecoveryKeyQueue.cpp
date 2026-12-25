@@ -235,6 +235,13 @@ auto RecoveryKeyQueue::done(Item const& item, Result result, Clock::time_point n
     }
 }
 
+auto RecoveryKeyQueue::holds(std::string_view server_name) const -> bool
+{
+    auto const name = RecoveryKeyServers::name_of(server_name);
+    auto const lock = std::lock_guard{m_mutex};
+    return std::ranges::find(m_entries, name, &Entry::name) != m_entries.end();
+}
+
 auto RecoveryKeyQueue::waiting() const -> bool
 {
     auto const lock = std::lock_guard{m_mutex};

@@ -883,6 +883,12 @@ the PDU is retained and nothing is fetched. All PDUs of one request share `backf
   it (neither held nor stored since) ends before it fetches any of its events. Only `backfill_state_ids_snapshot`'s listed-event fetch records or consults the set: the
   per-reference fetch and a snapshot's target fetch ask as before, since the target is fetched again once its state is
   known (ADR-0069). The set lives only as long as the recovery's `BackfillBudget`; the deferred retry asks again.
+- An event whose signature does not verify with any key this server can get goes into
+  `BackfillBudget::unverifiable_events` and never into the store (ADR-0956). The state is asked at the held PDUs above
+  it, never at it, and a list is used without it (`may_leave_out`), unless it is the listing server's own. Its key
+  then takes the value held here: never just omit it, since a list could so drop the power levels. A refused or late
+  key lookup (503, 504) does not make an event unverifiable, nor does one while the server's name is in the
+  `RecoveryKeyQueue`, until the PDU has failed `max_attempts_awaiting_key` retries.
 - `verify_and_store_backfilled_event` is called with `runtime.mutex` released. It takes the room stripe and then
   `runtime.mutex` itself once its last signature check (which may fetch a key) is done, and holds them through the
   authorization reads and the write. Never read the store in it before that point.

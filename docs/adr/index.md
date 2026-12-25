@@ -814,4 +814,5 @@
 * [0950 - The worker runs main's fetches on a pool no request waits in](0950-the-worker-runs-mains-fetches-on-a-pool-no-request-waits-in.md)
 * [0952 - A received event and everything it changes is one transaction](0952-a-received-event-and-everything-it-changes-is-one-transaction.md)
 * [0953 - An event without its bookkeeping is finished at start and when it comes again](0953-an-event-without-its-bookkeeping-is-finished-at-start-and-when-it-comes-again.md)
+* [0956 - An event that cannot be verified here does not stop the events after it](0956-an-event-that-cannot-be-verified-here-does-not-stop-the-events-after-it.md)
 * [0957 - The repair of missing state rows asks the index and skips what has a state group](0957-the-repair-of-missing-state-rows-asks-the-index-and-skips-what-has-a-state-group.md)

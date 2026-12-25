@@ -29,6 +29,7 @@
 #include "merovingian/events/EventSigner.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/DeferredPduRetry.hpp"
@@ -42,6 +43,7 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/homeserver/WaitingKeyLookups.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -676,7 +678,9 @@ public:
         {
             pdu.push_back(canonicaljson::make_member("state_key", text(*state_key)));
         }
-        auto json = signed_by(server_of(sender), pdu);
+        auto json = m_strange_key.has_value()
+                        ? signed_with(server_of(sender), pdu, m_strange_key->first, m_strange_key->second)
+                        : signed_by(server_of(sender), pdu);
         if (!cosigner.empty())
         {
             json = with_signature_of(json, signed_by(cosigner, std::move(pdu)));
@@ -938,6 +942,12 @@ public:
         return m_forced_time;
     }
 
+    // The ID and the seed of the key that signs the next events, in place of the one this server knows.
+    [[nodiscard]] auto strange_key() -> std::optional<std::pair<std::string, std::string>>&
+    {
+        return m_strange_key;
+    }
+
     // The auth chain the hostile server gives with a false list.
     [[nodiscard]] auto false_auth_chain() -> std::vector<std::string>&
     {
@@ -950,7 +960,49 @@ public:
         return m_withheld;
     }
 
+    // Whether a key this server lacks is not answered for in time, so that it is looked up outside the recovery.
+    [[nodiscard]] auto keys_are_slow() -> bool&
+    {
+        return m_keys_are_slow;
+    }
+
+    // Whether the key of strange_key() is served to who asks.
+    [[nodiscard]] auto served_key() -> std::optional<std::pair<std::string, std::string>>&
+    {
+        return m_served_key;
+    }
+
+    auto look_up_waiting_keys() -> void
+    {
+        std::ignore = homeserver::look_up_waiting_keys(runtime(), homeserver::StopFlag{});
+    }
+
+    // Retries the retained PDUs without waiting for their time.
+    auto retry() -> void
+    {
+        runtime().deferred_pdu_next_attempt.clear();
+        std::ignore = homeserver::retry_deferred_pdus(runtime(), homeserver::StopFlag{});
+    }
+
 private:
+    [[nodiscard]] auto answer_for_key(std::string_view server, std::string_view key_id)
+        -> std::optional<federation::FederationRemoteRuntime>
+    {
+        if (m_served_key.has_value() && m_served_key->first == key_id)
+        {
+            auto remote = federation::FederationRemoteRuntime{};
+            remote.server_name = server;
+            remote.signing_key = {std::string{server}, std::string{key_id}, 4'102'444'800'000U,
+                                  federation::test::keypair_from_seed(m_served_key->second).public_key};
+            return remote;
+        }
+        if (m_keys_are_slow)
+        {
+            federation::RecoveryKeyScope::note_well_known_ran_out();
+        }
+        return std::nullopt;
+    }
+
     // What the peers were asked since `started`, and what this server thinks of `origin` as a source of history.
     [[nodiscard]] auto recovery_report(std::string const& origin,
                                        std::chrono::steady_clock::time_point started) -> std::string
@@ -1018,6 +1070,11 @@ private:
             remote.trust.reputation_score = 100U;
             runtime().federation.remotes.push_back(std::move(remote));
         }
+        // The names of the peers are addresses that no network routes. A key this server lacks is not asked for there:
+        // the answer, or its time, would depend on the network the test runs in.
+        runtime().federation.remote_key_resolver = [this](std::string_view server, std::string_view key_id) {
+            return answer_for_key(server, key_id);
+        };
     }
 
     [[nodiscard]] auto federation(std::string const& origin, std::string const& method, std::string const& target,
@@ -1044,12 +1101,17 @@ private:
 
     [[nodiscard]] auto signed_by(std::string const& server, canonicaljson::Object pdu) const -> std::string
     {
+        return signed_with(server, std::move(pdu), peer_key_id, seed_of(server));
+    }
+
+    [[nodiscard]] auto signed_with(std::string const& server, canonicaljson::Object pdu, std::string const& key_id,
+                                   std::string const& seed) const -> std::string
+    {
         std::erase_if(pdu, [](auto const& member) {
             return member.key == "hashes" || member.key == "signatures" || member.key == "unsigned" ||
                    member.key == "event_id";
         });
-        return federation::test::make_signed_event_json(serialized(std::move(pdu)), server, peer_key_id,
-                                                        seed_of(server), m_version);
+        return federation::test::make_signed_event_json(serialized(std::move(pdu)), server, key_id, seed, m_version);
     }
 
     // `json` with the signature `other`, the same event signed by another server, has.
@@ -1159,8 +1221,11 @@ private:
     std::vector<std::string> m_tips{};
     std::optional<std::int64_t> m_forced_depth{};
     std::optional<std::int64_t> m_forced_time{};
+    std::optional<std::pair<std::string, std::string>> m_strange_key{};
     std::vector<std::string> m_false_auth_chain{};
     std::set<std::string> m_withheld{};
+    bool m_keys_are_slow{false};
+    std::optional<std::pair<std::string, std::string>> m_served_key{};
     std::string m_version;
     ScratchDirectory m_directory{};
     config::Config m_config;
@@ -3722,6 +3787,188 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
                 REQUIRE(answer.status == 200U);
                 REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids.front() == first);
                 CHECK(state_of_client(answer.body, fixture.room()) == at_leave);
+            }
+        }
+    }
+}
+
+// ADR-0956. The spec has an event whose signature cannot be checked dropped (server-server-api.md "Checks performed on
+// receipt of a PDU"), and the other servers of the room, which can check it, build on it. The server that wrote it
+// decides which server may see its key.
+SCENARIO("An event whose signature cannot be checked does not stop the later events of honest servers",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    auto const what = GENERATE(std::string{"message"}, std::string{"change of the sender's own membership event"});
+    // A key this server is never given, or one it was given other bytes for.
+    auto const key = GENERATE(std::pair{std::string{"ed25519:withheld"}, std::string{"withheld-seed"}},
+                              std::pair{std::string{peer_key_id}, std::string{"other-bytes"}});
+    GIVEN("a " + what + " signed with " + key.first + " that the room builds on, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100}
+        }));
+        auto const poison = [&] {
+            fixture.strange_key() = key;
+            auto event =
+                what == "message"
+                    ? fixture.compose(bob(), "m.room.message", std::nullopt, message("unreadable"), fixture.tips())
+                    : fixture.compose(bob(), "m.room.member", bob(),
+                                      object({
+                                          {"membership",  text("join")},
+                                          {"displayname", text("Bob") }
+            }),
+                                      fixture.tips());
+            fixture.strange_key().reset();
+            return event;
+        };
+        auto const say = [&](std::string const& sender) {
+            return fixture.compose(sender, "m.room.message", std::nullopt, message("hello"), fixture.tips());
+        };
+        auto const unreadable = poison();
+
+        WHEN("honest servers go on in the room")
+        {
+            auto statuses = std::set<std::string>{};
+            for (auto count = 0; count < 4; ++count)
+            {
+                statuses.insert(fixture.send(honest(), say(count % 2 == 0 ? carol() : dave())));
+            }
+            auto const ban = fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips());
+            auto const banned = fixture.send(honest(), ban);
+
+            THEN("every event of theirs is accepted at once and the ban among them takes effect")
+            {
+                CHECK(statuses == std::set<std::string>{"accepted"});
+                CHECK(banned == "accepted");
+                CHECK(fixture.is_current(ban));
+                CHECK(fixture.is_tip(ban));
+                CHECK(fixture.status(unreadable.id) == "not stored");
+                CHECK(fixture.current("m.room.member", bob()) != unreadable.id);
+                CHECK_FALSE(fixture.current("m.room.member", bob()).empty());
+            }
+        }
+
+        WHEN("only a later event arrives, behind a second one that cannot be checked")
+        {
+            auto const missed = fixture.compose(carol(), "m.room.topic", "",
+                                                object({
+                                                    {"topic", text("missed")}
+            }),
+                                                fixture.tips());
+            std::ignore = say(dave());
+            std::ignore = poison();
+            std::ignore = say(dave());
+            auto const last = say(carol());
+            auto const status = fixture.send(honest(), last);
+
+            THEN("it is accepted, and the topic set before it is current")
+            {
+                CHECK(status == "accepted");
+                CHECK(fixture.is_current(missed));
+                CHECK(fixture.is_tip(last));
+            }
+        }
+    }
+}
+
+SCENARIO("An event whose key is still looked up is waited for, but not for ever",
+         "[pdu_ingestion][peer_state][unverifiable][deferred_pdu][security]")
+{
+    auto const version = every_version();
+    GIVEN("a topic signed with a key its server is slow to give, and a ban above it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100},
+                                                     {bob(),   50 }
+        }));
+        fixture.keys_are_slow() = true;
+        fixture.strange_key() = std::pair{std::string{"ed25519:late"}, std::string{"late-seed"}};
+        auto const late = fixture.compose(bob(), "m.room.topic", "",
+                                          object({
+                                              {"topic", text("late")}
+        }),
+                                          fixture.tips());
+        auto const key = std::exchange(fixture.strange_key(), std::nullopt);
+        auto const ban = fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips());
+        auto const at_first = fixture.send(honest(), ban);
+
+        WHEN("the lookup outside the recovery finds the key")
+        {
+            fixture.served_key() = key;
+            fixture.look_up_waiting_keys();
+            fixture.retry();
+
+            THEN("both are placed and nothing is lost")
+            {
+                CHECK(at_first == "not stored");
+                CHECK(fixture.is_current(late));
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+
+        WHEN("the lookup finds none")
+        {
+            fixture.keys_are_slow() = false;
+            fixture.look_up_waiting_keys();
+            fixture.retry();
+
+            THEN("the ban is accepted without it at the next try")
+            {
+                CHECK(fixture.status(late.id) == "not stored");
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+
+        WHEN("the lookup never comes to an end")
+        {
+            auto tries = 0;
+            while (fixture.status(ban.id) == "not stored" && tries < 8)
+            {
+                fixture.retry();
+                ++tries;
+            }
+
+            THEN("the ban is accepted without it at the fourth try")
+            {
+                CHECK(tries == 4);
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+    }
+}
+
+SCENARIO("A list of state is refused when the server that gives it lists a forged event of its own",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    GIVEN("a hostile server that lists a member event of its own user with a wrong signature, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.strange_key() = std::pair{std::string{peer_key_id}, std::string{"other-bytes"}};
+        auto const forged = fixture.compose(bob(), "m.room.member", bob(),
+                                            object({
+                                                {"membership",  text("join")},
+                                                {"displayname", text("Fake")}
+        }),
+                                            fixture.tips(), std::nullopt, true);
+        fixture.strange_key().reset();
+        auto list = fixture.state();
+        list["m.room.member|" + bob()] = forged.id;
+
+        WHEN("it sends a message that can only be placed on that list")
+        {
+            auto const result = fixture.strike(list);
+
+            THEN("the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.status(forged.id) == "not stored");
             }
         }
     }
