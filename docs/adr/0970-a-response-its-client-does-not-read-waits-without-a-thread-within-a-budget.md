@@ -42,9 +42,10 @@ Chosen option: 1.
 * **A full budget takes from whoever holds the most.** The client with the most bytes loses its largest response, and is
   refused itself when it is the one that asks. A limit for each client alone would leave the total open; the total alone
   would let the first few clients keep all others out. The client is the one the rate limiter sees, so behind a trusted
-  proxy each user is one. The connection that lost its place is shut down, and the parker closes it when it sees the dead
-  socket, also when it waits for a worker, so its memory is free within a second. (It looks once a second: FreeBSD does
-  not wake a `poll()` that asked for no event.) `response.parked_evicted` says how many responses and bytes were taken,
+  proxy each user is one. The connection that lost its place is shut down, and the parker closes it when it sees that,
+  also when it waits for a worker, so its memory is free within a second. It looks once a second and asks the budget
+  (`output_abandoned()`), not `poll()` alone: FreeBSD does not wake a `poll()` that asked for no event, OpenBSD reports
+  a socket that this end shut down only once the peer has answered, and NetBSD never does. `response.parked_evicted` says how many responses and bytes were taken,
   at most once a minute.
 * A connection with an unread response is not read from. Requests that wait behind it are answered after it.
 * The server closes these connections when it stops, as all others that it holds.

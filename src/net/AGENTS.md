@@ -33,7 +33,8 @@ No Matrix-specific logic lives here.
   connection parks with `awaited_events()` as `POLLOUT` (ADR-0970). It has an `output_deadline()`: until then it may wait
   for its client's share, and the parker closes it once its socket is dead, also when it waits for the share.
   It looks once a second then, because FreeBSD does not wake a `poll()` that asked for no event. Never ask for one
-  there: it would spin.
+  there: it would spin. A response that lost its place says so itself (`output_abandoned()`): `poll()` does not report a
+  local `shutdown()` on every system.
 - **`ConnectionParker` locking**: one internal mutex, a leaf. It is never held while polling,
   closing a connection, calling a `Connection` method or running the dispatch callback, so the
   callback may call `park()` and release `ActiveShare`s freely. A connection is owned by exactly

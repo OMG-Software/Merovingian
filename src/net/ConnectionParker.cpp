@@ -84,9 +84,9 @@ namespace
         std::chrono::steady_clock::time_point ready_since{};
     };
 
-    // How often a connection that waits for a share with unsent output is looked at. FreeBSD tells of a dead socket
-    // when poll() begins, but does not wake a poll() that asked for no event. Asking for one would spin: such a socket
-    // is writable, and may be readable.
+    // How often a connection that waits for a share with unsent output is looked at, for output_abandoned() and for a
+    // dead socket: FreeBSD tells of one when poll() begins, but does not wake a poll() that asked for no event. Asking
+    // for one would spin: such a socket is writable, and may be readable.
     constexpr auto dead_socket_check_interval = std::chrono::milliseconds{1000};
 
     // Until when a ready connection may wait for a share.
@@ -326,8 +326,8 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
             fds.push_back(pollfd{entry.connection->fd(), entry.connection->awaited_events(), 0});
         }
         // Those that wait for a share, only for their sockets' end (POLLHUP and POLLERR need no asking, but see
-        // dead_socket_check_interval): a response that lost its place in the budget (ParkedResponseBudget) must not
-        // keep its memory until a worker is free. A readable connection is left out, with a descriptor poll() skips.
+        // dead_socket_check_interval): a response that nobody can get must not keep its memory until a worker is free.
+        // A readable connection is left out, with a descriptor poll() skips.
         for (auto const& entry : ready)
         {
             fds.push_back(pollfd{entry.connection->output_deadline().has_value() ? entry.connection->fd() : -1, 0, 0});
@@ -359,9 +359,9 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         {
             auto& entry = awaiting[index];
             auto const revents = poll_result > 0 ? fds[index + 1U].revents : short{0};
-            if ((revents & POLLNVAL) != 0)
+            if ((revents & POLLNVAL) != 0 || entry.connection->output_abandoned())
             {
-                // Not a descriptor we can wait on; drop it.
+                // Not a descriptor we can wait on, or a response that nobody is to get; drop it.
                 leaving.push_back(std::move(entry));
                 continue;
             }
@@ -403,7 +403,7 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         {
             auto& entry = ready[index];
             auto const revents = poll_result > 0 && index < polled_ready ? fds[first_ready + index].revents : short{0};
-            if (revents != 0)
+            if (revents != 0 || entry.connection->output_abandoned())
             {
                 leaving.push_back(std::move(entry));
             }

@@ -105,6 +105,10 @@ SCENARIO("A full budget takes the largest place of the client that holds the mos
                 REQUIRE_FALSE(was_shut_down(small));
                 REQUIRE_FALSE(was_shut_down(tiny));
                 REQUIRE_FALSE(was_shut_down(other));
+                // Its connection learns of it from the hold: not every system's poll() tells of the shutdown.
+                REQUIRE(merovingian::tests::require_value(large_hold).evicted());
+                REQUIRE_FALSE(merovingian::tests::require_value(small_hold).evicted());
+                REQUIRE_FALSE(merovingian::tests::require_value(admitted).evicted());
                 REQUIRE(budget.held_bytes() == 70U);
                 REQUIRE(budget.held_responses() == 4U);
             }

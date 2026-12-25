@@ -67,6 +67,11 @@ public:
         return pending_response.has_value() ? std::optional{pending_response->deadline()} : std::nullopt;
     }
 
+    [[nodiscard]] auto output_abandoned() const noexcept -> bool override
+    {
+        return response_hold.has_value() && response_hold->evicted();
+    }
+
     // Logs why a parked connection was closed: no first byte in time, idle
     // past the keep-alive timeout, or a response the client did not read.
     auto on_park_expired() noexcept -> void override;

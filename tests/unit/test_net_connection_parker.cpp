@@ -8,7 +8,9 @@
 #include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/net/ConnectionParker.hpp"
 
+#include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -73,6 +75,17 @@ public:
         return m_output_deadline;
     }
 
+    // The response is given up once `given_up` is true.
+    auto abandon_when(std::shared_ptr<std::atomic<bool>> given_up) -> void // SHARED_PTR: reviewed — test control
+    {
+        m_given_up = std::move(given_up);
+    }
+
+    [[nodiscard]] auto output_abandoned() const noexcept -> bool override
+    {
+        return m_given_up && m_given_up->load();
+    }
+
     auto on_park_expired() noexcept -> void override
     {
         if (m_expired)
@@ -86,7 +99,8 @@ private:
     bool m_buffered;
     short m_awaited{POLLIN};
     std::optional<std::chrono::steady_clock::time_point> m_output_deadline{};
-    std::shared_ptr<std::atomic<int>> m_expired; // SHARED_PTR: reviewed — test observer
+    std::shared_ptr<std::atomic<int>> m_expired;     // SHARED_PTR: reviewed — test observer
+    std::shared_ptr<std::atomic<bool>> m_given_up{}; // SHARED_PTR: reviewed — test control
 };
 
 struct Pair final
@@ -100,6 +114,25 @@ struct Pair final
     auto fds = std::array<int, 2U>{-1, -1};
     REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
     return {FileDescriptor{fds[0]}, FileDescriptor{fds[1]}};
+}
+
+// Two ends of a TCP connection over the loopback, as the server parks them. FreeBSD's poll() does not tell of a
+// shutdown on a socketpair.
+[[nodiscard]] auto make_tcp_pair() -> Pair
+{
+    auto const listener = FileDescriptor{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    auto address = sockaddr_in{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    auto length = static_cast<socklen_t>(sizeof(address));
+    REQUIRE(::bind(listener.get(), reinterpret_cast<sockaddr const*>(&address), length) == 0);
+    REQUIRE(::listen(listener.get(), 1) == 0);
+    REQUIRE(::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0);
+    auto peer = FileDescriptor{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    REQUIRE(::connect(peer.get(), reinterpret_cast<sockaddr const*>(&address), length) == 0);
+    auto parked = FileDescriptor{::accept(listener.get(), nullptr, nullptr)};
+    REQUIRE(parked.get() >= 0);
+    return {std::move(parked), std::move(peer)};
 }
 
 auto make_readable(FileDescriptor const& peer) -> void
@@ -668,12 +701,23 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
         auto taken = make_pair();
         REQUIRE(park_pair(parker, taken, "a", true));
         REQUIRE(collector.wait_for_count(1U, 2000ms));
-        auto pair = make_pair();
+        auto pair = make_tcp_pair();
         // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
         auto const parked_fd = pair.parked.get();
+        auto const given_up =
+            std::make_shared<std::atomic<bool>>(false); // SHARED_PTR: reviewed — test and connection share it
+        auto const closed_unserved = [&] {
+            auto const limit = std::chrono::steady_clock::now() + 3s;
+            while (parker.parked() != 0U && std::chrono::steady_clock::now() < limit)
+            {
+                std::this_thread::sleep_for(5ms);
+            }
+            return parker.parked() == 0U && collector.count() == 1U;
+        };
         auto const park_response = [&](std::chrono::milliseconds whole) {
             auto connection = std::make_unique<PairConnection>(std::move(pair.parked), false, nullptr);
             connection->await_room(std::chrono::steady_clock::now() + whole);
+            connection->abandon_when(given_up);
             return parker.park(std::move(connection), "a", std::chrono::steady_clock::now() + 100ms);
         };
 
@@ -702,6 +746,20 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
             }
         }
 
+        WHEN("its place goes to another response while it waits for the share")
+        {
+            REQUIRE(park_response(60s));
+            REQUIRE_FALSE(peer_sees_close(pair.peer, 300ms));
+            given_up->store(true);
+
+            THEN("the connection is destroyed without a worker, whatever the system tells of its socket")
+            {
+                REQUIRE(closed_unserved());
+            }
+        }
+
+#if defined(__linux__) || defined(__FreeBSD__)
+        // Elsewhere poll() does not tell of a socket that this end shut down.
         WHEN("its socket is shut down while it waits for the share")
         {
             REQUIRE(park_response(60s));
@@ -710,15 +768,10 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
 
             THEN("the connection is destroyed without a worker")
             {
-                auto const limit = std::chrono::steady_clock::now() + 3s;
-                while (parker.parked() != 0U && std::chrono::steady_clock::now() < limit)
-                {
-                    std::this_thread::sleep_for(5ms);
-                }
-                REQUIRE(parker.parked() == 0U);
-                REQUIRE(collector.count() == 1U);
+                REQUIRE(closed_unserved());
             }
         }
+#endif
         collector.clear();
         parker.request_stop();
     }

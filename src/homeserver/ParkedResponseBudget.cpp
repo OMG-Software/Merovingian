@@ -43,6 +43,16 @@ ParkedResponseBudget::Hold::~Hold()
     }
 }
 
+auto ParkedResponseBudget::Hold::evicted() const noexcept -> bool
+{
+    if (m_budget == nullptr)
+    {
+        return false;
+    }
+    auto const lock = std::lock_guard{m_budget->m_mutex};
+    return m_entry->evicted;
+}
+
 ParkedResponseBudget::ParkedResponseBudget(std::uint64_t limit_bytes) noexcept
     : m_limit{limit_bytes}
 {

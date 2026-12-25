@@ -18,7 +18,7 @@ namespace merovingian::homeserver
 // A response that does not fit beside the others takes the place of one that belongs to whoever holds the most, so
 // clients that read nothing cannot use the budget up and have every other slow reader refused. It is turned away only
 // when its own client would then hold the most. The connection that loses its place is shut down, not closed: its owner
-// finds the socket dead and closes it.
+// asks `Hold::evicted()`, or finds the socket dead, and closes it.
 //
 // Thread-safe. The mutex is a leaf: nothing but ::shutdown() is called while it is held.
 class ParkedResponseBudget final
@@ -44,6 +44,8 @@ public:
         auto operator=(Hold&&) -> Hold& = delete;
         ~Hold();
 
+        // Whether its place went to another response. Its connection is to be closed.
+        [[nodiscard]] auto evicted() const noexcept -> bool;
         // What was taken from other clients to make room for this one.
         [[nodiscard]] auto evicted_responses() const noexcept -> std::size_t
         {
