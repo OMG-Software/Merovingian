@@ -69,6 +69,8 @@ def workflow_steps(workflow: str) -> list[dict[str, object]]:
         key, separator, value = text.partition(":")
         if not separator:
             continue
+        # YAML reads a quoted key as the same key.
+        key = key.strip().strip("'\"")
         value = value.strip().strip("'\"")
         target: dict | None = None
         if indent == step_indent + 2:

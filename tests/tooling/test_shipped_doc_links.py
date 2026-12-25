@@ -52,6 +52,11 @@ CI_JOBS = (
 )
 CI_DOCS_STEP = "python3 scripts/stage_release_docs.py artifacts"
 CI_CONFIG_STEP = "cp config/merovingian.conf.example artifacts/config/"
+# The keys allowed in the workflow, in a job that stages docs, and in its staging step. A list of the keys that are
+# not allowed would miss one that YAML reads the same but that is written another way ("if", !!str if, "\x69f").
+WORKFLOW_KEYS = {"name", "on", "permissions", "concurrency", "env", "jobs"}
+JOB_KEYS = {"name", "needs", "if", "permissions", "runs-on", "strategy", "timeout-minutes", "env", "steps"}
+STAGING_STEP_KEYS = {"name", "run"}
 # One command, with no quote, expansion, redirection, separator or line continuation. A step of only these runs each
 # in turn and stops at the first that fails: nothing in it can skip the stager or hide its failure.
 PLAIN_COMMAND = re.compile(r"(?:mkdir|cp|python3|tar) [A-Za-z0-9 ./_-]+")
@@ -155,24 +160,31 @@ def ci_job(workflow: str, job: str) -> str:
     return match.group(1)
 
 
+def unexpected_keys(text: str, indent: int, allowed: set[str]) -> list[str]:
+    """The lines of `text` at exactly `indent` that are not a plain key of `allowed`."""
+    lines = [line[indent:] for line in text.splitlines()
+             if line.startswith(" " * indent) and line[indent:indent + 1] not in ("", " ", "#")]
+    return [line for line in lines if line.partition(":")[0] not in allowed or ":" not in line]
+
+
 def docs_staging_problems(job_text: str) -> list[str]:
     """What is wrong with how one CI job stages its artifact's docs, read from its steps
     (workflow_steps), not from its text: a disabled step, or a stager chained to a command that
     hides its failure, would still name the command (ADR-0885).
 
-    The job sets no `defaults` (which can change the shell of every step) and no `continue-on-error`.
-    Its `if` is not judged: a job that does not run ships no artifact. Exactly one step runs the
-    stager. That step has no `if`, no `continue-on-error` and no `shell` (the default shell stops
-    at the first failed command). Its script is only plain commands (PLAIN_COMMAND), so no shell
-    construct can skip the stager or hide its failure, and it runs CI_CONFIG_STEP and then
-    CI_DOCS_STEP, each as a line of its own.
+    The job sets only JOB_KEYS, so no `defaults` (which can change the shell of every step) and no
+    `continue-on-error`. Its `if` is not judged: a job that does not run ships no artifact. Exactly
+    one step runs the stager. That step sets only STAGING_STEP_KEYS, so no `if`, no
+    `continue-on-error` and no `shell` (the default shell stops at the first failed command). Its
+    script is only plain commands (PLAIN_COMMAND), so no shell construct can skip the stager or hide
+    its failure, and it runs CI_CONFIG_STEP and then CI_DOCS_STEP, each as a line of its own.
 
     Nothing else in the job names the stager or copies Markdown. That is judged on the job's text
     without its comment lines, not on the steps, so a VM action's script or a block that
     workflow_steps does not read cannot hide it."""
     problems: list[str] = []
-    for key in re.findall(r"^    (defaults|continue-on-error):", job_text, re.MULTILINE):
-        problems.append(f"the job sets {key}")
+    for line in unexpected_keys(job_text, 4, JOB_KEYS):
+        problems.append(f"the job sets {line!r}")
     text = "\n".join(line for line in job_text.splitlines() if not line.lstrip().startswith("#"))
     if text.count("stage_release_docs.py") > 1:
         problems.append("the job names the stager more than once")
@@ -190,9 +202,9 @@ def docs_staging_problems(job_text: str) -> list[str]:
             problems.append(f"the stager runs as {line!r}, not as the command of its own {CI_DOCS_STEP!r}")
     for index in stager_steps:
         step = steps[index]
-        for key in ("if", "continue-on-error", "shell"):
-            if key in step:
-                problems.append(f"the stager's step sets {key}: {step[key]}")
+        # workflow_steps adds `job` and an empty `with` to each step.
+        for key in step.keys() - STAGING_STEP_KEYS - {"job", "with"}:
+            problems.append(f"the stager's step sets {key!r}: {step[key]}")
         lines = str(step.get("run", "")).splitlines()
         for line in lines:
             if line and not line.startswith("#") and PLAIN_COMMAND.fullmatch(line) is None:
@@ -286,7 +298,7 @@ class ShippedDocLinkTests(unittest.TestCase):
         # GIVEN the CI workflow.
         workflow = CI_WORKFLOW.read_text(encoding="utf-8")
         # Workflow-level defaults could change the shell of every job's steps.
-        self.assertNotRegex(workflow, r"(?m)^defaults:")
+        self.assertEqual(unexpected_keys(workflow, 0, WORKFLOW_KEYS), [])
 
         for job in CI_JOBS:
             # WHEN the steps of the job that packs a CI artifact are read.
@@ -347,7 +359,14 @@ class DocsStagingStepRuleTests(unittest.TestCase):
         cases = {
             "disabled": self.job(extra="        if: false\n"),
             "disabled expression": self.job(extra="        if: ${{ false }}\n"),
+            "disabled by a quoted key": self.job(extra='        "if": false\n'),
+            "disabled by a key with a space after it": self.job(extra="        if : false\n"),
+            "disabled by a tagged key": self.job(extra="        !!str if: false\n"),
+            "disabled by an anchored key": self.job(extra="        &key if: false\n"),
+            "disabled by an escaped key": self.job(extra='        "\\x69f": false\n'),
+            "disabled by an explicit key": self.job(extra="        ? if\n        : false\n"),
             "continue-on-error": self.job(extra="        continue-on-error: true\n"),
+            "quoted continue-on-error": self.job(extra="        'continue-on-error': true\n"),
             "another shell": self.job(extra="        shell: sh {0}\n"),
             "or true": self.job(docs=CI_DOCS_STEP + " || true"),
             "and chained": self.job(docs="true && " + CI_DOCS_STEP),
@@ -362,7 +381,11 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             "continued from the line before": self.job(docs="echo \\\n          " + CI_DOCS_STEP),
             "job shell": "    defaults:\n      run:\n        shell: bash {0}\n" + self.job(),
             "job shell after the steps": self.job() + "    defaults:\n      run:\n        shell: bash {0}\n",
+            "job shell by a quoted key": '    "defaults":\n      run:\n        shell: bash {0}\n' + self.job(),
             "job continue-on-error": "    continue-on-error: true\n" + self.job(),
+            "quoted job continue-on-error": "    'continue-on-error': true\n" + self.job(),
+            "tagged job continue-on-error": "    !!str continue-on-error: true\n" + self.job(),
+            "explicit job continue-on-error": "    ? continue-on-error\n    : true\n" + self.job(),
             "commented out": self.job(docs="# " + CI_DOCS_STEP),
             "twice": self.job(docs=CI_DOCS_STEP + "\n          " + CI_DOCS_STEP),
         }
@@ -370,6 +393,14 @@ class DocsStagingStepRuleTests(unittest.TestCase):
             # WHEN its steps are judged. THEN the job is refused.
             with self.subTest(name):
                 self.assertNotEqual(docs_staging_problems(job), [])
+
+    def test_workflow_defaults_are_refused_however_the_key_is_written(self) -> None:
+        # GIVEN a workflow that sets the shell of every job's steps.
+        for key in ("defaults", '"defaults"', "defaults ", "!!str defaults", "? defaults"):
+            # WHEN its top-level keys are judged. THEN the key is refused.
+            with self.subTest(key):
+                workflow = f"name: CI\n# defaults:\n{key}:\n  run:\n    shell: bash {{0}}\njobs:\n"
+                self.assertEqual(unexpected_keys(workflow, 0, WORKFLOW_KEYS), [f"{key}:"])
 
     def test_a_second_stager_or_a_markdown_copy_cannot_hide_from_the_step_reader(self) -> None:
         # GIVEN a sound staging step beside a VM action whose script runs the stager again or copies
