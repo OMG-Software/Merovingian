@@ -823,3 +823,4 @@
 * [0962 - The EDUs of a request share one transaction for each server, and no change sends none](0962-the-edus-of-a-request-share-one-transaction-for-each-server-and-no-change-sends-none.md)
 * [0963 - Typing, receipts, presence and device lists leave a quarter of the outbound queue to events](0963-edus-leave-a-quarter-of-the-outbound-queue-to-events.md)
 * [0964 - An invite that arrives again is answered as the first time](0964-an-invite-that-arrives-again-is-answered-as-the-first-time.md)
+* [0965 - The domain that holds the most invites makes room for one that holds little](0965-the-domain-that-holds-the-most-invites-makes-room-for-one-that-holds-little.md)

@@ -123,7 +123,9 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
     writer of `invites` does too. Change `invites` only through `append_invite_row`, `replace_invite_row` and
     `erase_invite_row`, and look a record up with `find_invite` or `find_invite_row`. Rows are charged by
     `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`. The same three functions keep the byte ledger of remote invites
-    (`charge_invite_bytes`) that the per-origin and server-wide byte caps read (C04, ADR-0707).
+    (`remote_invite_ledger`) that the byte caps per origin, per registered domain and for all read (C04, ADR-0707). Past
+    the shared ones the invite handler asks `plan_remote_invite` which invites end; never end one that holds no more than
+    the newcomer will (ADR-0965).
 
 14. **A server's signing-key rows are read through `server_signing_key_index`** (C27, ADR-0713). Ask for one server's
     rows with `snapshot_server_signing_keys_of`, never `snapshot_server_signing_keys`, which copies every cached remote

@@ -86,6 +86,7 @@
 #include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
 #include "merovingian/database/RegistrationTokenTable.hpp"
+#include "merovingian/database/RemoteInviteLedger.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
 #include "merovingian/database/RoomAliasTable.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
@@ -348,7 +349,8 @@ struct PersistentStore final
     ExaminedRows invite_rows_examined{};
     // What the store will hold of what other servers choose (ADR-0619), enforced by every writer of `invites` before
     // the write. An invite from a user of the invitee's own server is never counted and never refused. Zero disables
-    // a bound. One origin may hold at most `remote_invite_origin_share_divisor`th of one user's count and bytes.
+    // a bound. The servers of one registered domain may hold at most a `remote_invite_origin_share_divisor`th of one
+    // user's count and bytes between them (ADR-0965).
     // `local_server_name` says who is local; while it is empty (a store with no runtime) no invite is charged.
     std::string local_server_name{};
     std::uint32_t max_remote_invites_per_user{1024U};
@@ -363,11 +365,12 @@ struct PersistentStore final
     // take together, whatever the number of local users (C04, ADR-0707). Zero disables a bound.
     std::uint64_t max_remote_invite_bytes_per_origin{67108864U};
     std::uint64_t max_remote_invite_bytes_total{268435456U};
-    // The bytes the remote invite records hold, per sending server and in all, kept by the writers of `invites`
-    // beside the three indexes and rebuilt by `rebuild_invite_indexes`. Trusted only while `invite_bytes_rows`
-    // equals `invites.size()`; a check that finds it out of step adds the rows up instead.
-    std::unordered_map<std::string, std::uint64_t> invite_origin_bytes{};
-    std::uint64_t remote_invite_bytes_total{0U};
+    // The same for all servers of one registered domain (ADR-0965): names under a domain cost nothing.
+    std::uint64_t max_remote_invite_bytes_per_domain{67108864U};
+    // The bytes the remote invite records hold, per sending server, per domain and in all, kept by the writers of
+    // `invites` beside the three indexes and rebuilt by `rebuild_invite_indexes`. Trusted only while
+    // `invite_bytes_rows` equals `invites.size()`; a check that finds it out of step adds the rows up instead.
+    RemoteInviteLedger remote_invite_ledger{};
     std::size_t invite_bytes_rows{0U};
     // Positions in `memberships` of each room's rows (ADR-0437), so a reader of one room's members does not scan
     // every room's. Maintained by every writer in PersistentStore.cpp and rebuilt after hydration and
@@ -1024,6 +1027,27 @@ auto apply_prepared_outlier_batch(PersistentStore& store, PreparedOutlierBatch c
 // by a handler that wants to refuse before it does any work. Replacing the row of a held (room, user) is judged on
 // its net bytes only. Costs the invitee's own charged rows, which the bound itself limits.
 [[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool;
+
+// The room and the user of a stored invite.
+using InviteKey = std::pair<std::string, std::string>;
+
+// The most stored invites that are ended to make room for one (ADR-0965). An invite of the largest size needs fewer.
+constexpr auto max_invites_ended_for_one = std::size_t{1024U};
+
+// Which stored invites of other servers must end so that `invite` fits (ADR-0965): none if it fits as it is, nullopt if
+// it is refused. Its own limits, those of its user and its server, are never made room for. Past the bytes that a
+// domain or all servers share, the largest holder gives its oldest, while it holds more than the newcomer will.
+// Changes nothing but the indexes, which it brings into step.
+[[nodiscard]] auto plan_remote_invite(PersistentStore& store, PersistentInvite const& invite)
+    -> std::optional<std::vector<InviteKey>>;
+
+// The stored invites that other servers sent to the local user `user_id`.
+[[nodiscard]] auto remote_invites_of_user(PersistentStore& store, std::string_view user_id) -> std::vector<InviteKey>;
+
+// Ends the invites `ended`, whose users then have left (membership `leave` at `stream_ordering`, which /sync reports),
+// and removes only the record of those in `records_only`, whose room says that the user is invited. One transaction.
+[[nodiscard]] auto end_invites(PersistentStore& store, std::vector<InviteKey> const& ended,
+                               std::vector<InviteKey> const& records_only, std::uint64_t stream_ordering) -> bool;
 // Brings the `invites` indexes in step. Hydration and `apply_room_snapshot` call it; the writers keep them so.
 auto rebuild_invite_indexes(PersistentStore& store) -> void;
 [[nodiscard]] auto store_room_with_membership(PersistentStore& store, PersistentRoom room,

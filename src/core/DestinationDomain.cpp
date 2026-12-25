@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -13,7 +13,7 @@
 #include <cstddef>
 #include <span>
 
-namespace merovingian::federation
+namespace merovingian::core
 {
 namespace
 {
@@ -113,4 +113,4 @@ auto destination_domain(std::string_view server_name) -> std::string
     return std::string{host.substr(wider ? label_start(host, second - 1U) : second)};
 }
 
-} // namespace merovingian::federation
+} // namespace merovingian::core

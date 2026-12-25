@@ -95,6 +95,7 @@
 #include "merovingian/homeserver/PublishedStreamOrdering.hpp"
 #include "merovingian/homeserver/ReceivedEvent.hpp"
 #include "merovingian/homeserver/ReceivedEventOutcome.hpp"
+#include "merovingian/homeserver/RemoteInviteEnding.hpp"
 #include "merovingian/homeserver/RemoteMediaRequestContext.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
 #include "merovingian/homeserver/RestrictedJoin.hpp"
@@ -784,10 +785,13 @@ namespace
         return auth::user_id_server_name(user_id);
     }
 
-    [[nodiscard]] auto local_user_exists(LocalDatabase const& database, std::string_view user_id) noexcept -> bool
+    // Whether other servers may invite the user: a deactivated account can neither accept an invite nor reject one, so
+    // an invite to it would only take room (ADR-0965).
+    [[nodiscard]] auto local_user_can_be_invited(LocalDatabase const& database, std::string_view user_id) noexcept
+        -> bool
     {
         return std::ranges::any_of(database.users, [&](LocalUser const& user) {
-            return user.user_id == user_id;
+            return user.user_id == user_id && !user.deactivated;
         });
     }
 
@@ -3359,7 +3363,7 @@ namespace
                 return {false, 400U, "invite event must be an m.room.member invite", {}};
             }
             if (server_name_from_user_id(*target_user) != rt->config.server().server_name ||
-                !local_user_exists(rt->database, *target_user))
+                !local_user_can_be_invited(rt->database, *target_user))
             {
                 return {false, 404U, "invited local user not found", {}};
             }
@@ -3430,7 +3434,8 @@ namespace
             }
             // ADR-0619: past the user's stored invite limits nothing is signed. Spec (PUT /v2/invite, 403 M_FORBIDDEN):
             // "The sender is not allowed to send invites to the target user/homeserver". The check is repeated on the
-            // signed record below, which is the one the writer would store.
+            // signed record below, which is the one the writer would store. When only the bytes that all servers share
+            // are used up, the largest holder's oldest invites make room (ADR-0965).
             auto const invite_limit_refusal = federation::InviteAcceptResult{
                 false,
                 403U,
@@ -3443,7 +3448,8 @@ namespace
                                                               invite.invite_event_json,
                                                               invite.invite_room_state_json,
                                                               0U};
-            if (!already_joined && database::invite_is_over_store_caps(rt->database.persistent_store, limit_candidate))
+            if (!already_joined &&
+                !database::plan_remote_invite(rt->database.persistent_store, limit_candidate).has_value())
             {
                 return invite_limit_refusal;
             }
@@ -3463,9 +3469,14 @@ namespace
                 return {true, 200U, {}, std::move(*signed_event)};
             }
             limit_candidate.signed_event_json = *signed_event;
-            if (database::invite_is_over_store_caps(rt->database.persistent_store, limit_candidate))
+            auto const making_room = database::plan_remote_invite(rt->database.persistent_store, limit_candidate);
+            if (!making_room.has_value())
             {
                 return invite_limit_refusal;
+            }
+            if (!end_remote_invites(*rt, *making_room))
+            {
+                return {false, 500U, "no room could be made for the invite", {}};
             }
             // Reserve the sync position before anything commits. At its ceiling the allocator throws
             // (ADR-0315): the invite is then refused whole, and the worker waiting on this answer is

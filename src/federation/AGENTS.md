@@ -396,7 +396,6 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `InboundRequest.cpp` | Parses and authenticates inbound federation HTTP requests |
 | `InboundIngestion.cpp` | Validates, verifies, and ingests inbound PDUs |
 | `OutboundTransactionSupport.cpp` | Batches local events and delivers them to remote servers |
-| `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0946) |
 | `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without the worker's mutex, and pass the entry before it in a batch (ADR-0945) |
 | `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0948) |
 | `RecoveryKeyScope.cpp` | Bounds the key lookups of the recovery that runs on this thread, and adds up what it waited for servers of other domains (ADR-0949) |

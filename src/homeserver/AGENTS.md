@@ -619,9 +619,11 @@ on that record, each by the inviter's server, which the spec calls a resident se
 (Rejecting Invites)", "Joining Rooms"):
 
 - `leave_room` rejects it with `make_leave` / `send_leave` to `invite_sender_server` (a version 12 room ID
-  names no server). If that server answers `make_leave` with 403 or 404 (it left the room), no leave can be
-  authored; the invite is ended as a local `leave` row and nothing is sent. Any other failure is a 502 and
-  the invite stays.
+  names no server). If that server cannot be reached, answers with an error or does not take the leave, the invite is
+  ended as a local `leave` row: it must not depend on the server that sent it (ADR-0965). A template that is refused is
+  a 502 and the invite stays, but the next rejection does not ask again (`failed_invite_rejections`).
+- `end_remote_invites` (`RemoteInviteEnding.cpp`) ends invites without an event: to make room for another
+  (`database::plan_remote_invite`) and with a deactivated account. The one place that does it (ADR-0965).
 - `join_room` with no `via` uses `invite_sender_server` as the candidate, with the room ID's domain behind it.
 - An invite this server sends to another server's user (`invite_user`, createRoom's `invite` list) is offered
   to that server first (`deliver_remote_invite`, ADR-0293) and stored and sent to the room's other servers only

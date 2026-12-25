@@ -3396,6 +3396,13 @@ remote member could make a restart outlast its time limit; it asks an index and 
 - **A remote server could store unbounded invites for a local user.** **Mitigation:** limits per user and per origin,
   enforced by every writer before the write, answered 403 `M_FORBIDDEN`. Invites from local users are not counted, so a
   remote server cannot starve them.
+- **A few server names could use up the room for all invites of other servers.** At the total, whoever came next was
+  refused, for ever: invites do not expire, and a rejection needed the inviter's server. **Mitigation:** servers are
+  counted by registered domain, and past the total the domain that holds the most gives its oldest invites to one that
+  will hold less; the user is told of each in `/sync`. A rejection always ends the invite, the second one when the
+  server's template was refused, and a deactivated account cannot be invited (ADR-0965). **Residual risk:** an attacker
+  with dozens of registered domains can end the oldest invites of a domain that holds more than each of his; servers
+  under one domain share its part. Tests: `[adr-0965]`.
 - **A resident chose how much a knock stored and how many signatures it cost.** **Mitigation:** the answer is bounded in
   bytes and the list in count and entry size before any signature check.
 

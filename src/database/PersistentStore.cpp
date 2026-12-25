@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/core/Utf8.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/GenericHash.hpp"
@@ -76,9 +77,11 @@
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
+#include "merovingian/database/RemoteInviteLedger.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
 #include "merovingian/database/RowGroupIndex.hpp"
 #include "merovingian/database/RowKeyIndex.hpp"
+#include "merovingian/database/TrialByteHolders.hpp"
 #include "merovingian/database/UnusableCredentials.hpp"
 #include "merovingian/events/Limits.hpp"
 #include "merovingian/observability/BoundedText.hpp"
@@ -1268,99 +1271,70 @@ namespace
                    : std::optional<std::size_t>{static_cast<std::size_t>(it - store.server_signing_keys.begin())};
     }
 
-    // Adds (or, with `subtract`, removes) one record's bytes to the per-origin and total ledger of remote invites.
+    // Adds (or, with `subtract`, removes) one record's bytes to the ledger of remote invites.
     auto charge_invite_bytes(PersistentStore& store, std::string_view origin, std::uint64_t bytes, bool subtract)
         -> void
     {
-        if (origin.empty())
-        {
-            return;
-        }
         if (subtract)
         {
-            auto const held = store.invite_origin_bytes.find(std::string{origin});
-            if (held != store.invite_origin_bytes.end())
-            {
-                held->second = held->second > bytes ? held->second - bytes : 0U;
-                if (held->second == 0U)
-                {
-                    store.invite_origin_bytes.erase(held);
-                }
-            }
-            store.remote_invite_bytes_total =
-                store.remote_invite_bytes_total > bytes ? store.remote_invite_bytes_total - bytes : 0U;
+            store.remote_invite_ledger.release(origin, bytes);
             return;
         }
-        store.invite_origin_bytes[std::string{origin}] += bytes;
-        store.remote_invite_bytes_total += bytes;
+        store.remote_invite_ledger.charge(origin, bytes);
+    }
+
+    [[nodiscard]] auto remote_invite_ledger_of(PersistentStore const& store) -> RemoteInviteLedger
+    {
+        auto ledger = RemoteInviteLedger{};
+        for (auto const& invite : store.invites)
+        {
+            ledger.charge(invite_origin_group_of(store.local_server_name, invite), invite_bytes(invite));
+        }
+        return ledger;
     }
 
     auto rebuild_invite_byte_ledger(PersistentStore& store) -> void
     {
-        store.invite_origin_bytes.clear();
-        store.remote_invite_bytes_total = 0U;
-        for (auto const& invite : store.invites)
-        {
-            charge_invite_bytes(store, invite_origin_group_of(store.local_server_name, invite), invite_bytes(invite),
-                                false);
-        }
+        store.remote_invite_ledger = remote_invite_ledger_of(store);
         store.invite_bytes_rows = store.invites.size();
     }
 
-    // C04 (ADR-0707): whether storing a record of `incoming_bytes` from `origin` would take that sending server over
-    // the bytes one server may hold in all, or all remote invites over the total. The record it replaces (`held`) is
-    // not counted. Two lookups in the ledger; while the ledger is out of step (rows just loaded) the rows are added
-    // up instead.
-    [[nodiscard]] auto invite_bytes_over_origin_or_total_cap(PersistentStore const& store, PersistentInvite const* held,
-                                                             std::string const& origin, std::uint64_t incoming_bytes)
-        -> bool
+    // C04 (ADR-0707, ADR-0965): whether storing a record of `incoming_bytes` from `origin` would take that sending
+    // server or its registered domain over the bytes one may hold in all, or all remote invites over the total. The
+    // record it replaces (`held`) is not counted. A few lookups in the ledger; while the ledger is out of step (rows
+    // just loaded) the rows are added up instead.
+    [[nodiscard]] auto invite_bytes_over_shared_caps(PersistentStore const& store, PersistentInvite const* held,
+                                                     std::string const& origin, std::uint64_t incoming_bytes) -> bool
     {
         auto const max_origin = store.max_remote_invite_bytes_per_origin;
+        auto const max_domain = store.max_remote_invite_bytes_per_domain;
         auto const max_total = store.max_remote_invite_bytes_total;
-        if ((max_origin == 0U && max_total == 0U) || origin.empty())
+        if ((max_origin == 0U && max_domain == 0U && max_total == 0U) || origin.empty())
         {
             return false;
         }
-        auto const& local = store.local_server_name;
-        auto origin_held = std::uint64_t{0U};
-        auto total_held = std::uint64_t{0U};
-        if (store.invite_bytes_rows == store.invites.size())
-        {
-            auto const found = store.invite_origin_bytes.find(origin);
-            origin_held = found == store.invite_origin_bytes.end() ? 0U : found->second;
-            total_held = store.remote_invite_bytes_total;
-        }
-        else
+        auto counted = std::optional<RemoteInviteLedger>{};
+        if (store.invite_bytes_rows != store.invites.size())
         {
             store.invite_rows_examined.add(store.invites.size());
-            for (auto const& row : store.invites)
-            {
-                auto const row_origin = invite_origin_group_of(local, row);
-                if (row_origin.empty())
-                {
-                    continue;
-                }
-                total_held += invite_bytes(row);
-                if (row_origin == origin)
-                {
-                    origin_held += invite_bytes(row);
-                }
-            }
+            counted = remote_invite_ledger_of(store);
         }
-        if (held != nullptr)
+        auto const& ledger = counted.has_value() ? *counted : store.remote_invite_ledger;
+        auto const domain = core::destination_domain(origin);
+        auto origin_held = ledger.servers_of(domain).bytes_of(origin);
+        auto domain_held = ledger.domains().bytes_of(domain);
+        auto total_held = ledger.total();
+        auto const held_origin =
+            held == nullptr ? std::string{} : invite_origin_group_of(store.local_server_name, *held);
+        if (!held_origin.empty())
         {
-            auto const held_origin = invite_origin_group_of(local, *held);
-            if (!held_origin.empty())
-            {
-                auto const replaced = invite_bytes(*held);
-                total_held = total_held > replaced ? total_held - replaced : 0U;
-                if (held_origin == origin)
-                {
-                    origin_held = origin_held > replaced ? origin_held - replaced : 0U;
-                }
-            }
+            auto const replaced = invite_bytes(*held);
+            total_held -= std::min(total_held, replaced);
+            domain_held -= core::destination_domain(held_origin) == domain ? std::min(domain_held, replaced) : 0U;
+            origin_held -= held_origin == origin ? std::min(origin_held, replaced) : 0U;
         }
         return (max_origin > 0U && origin_held + incoming_bytes > max_origin) ||
+               (max_domain > 0U && domain_held + incoming_bytes > max_domain) ||
                (max_total > 0U && total_held + incoming_bytes > max_total);
     }
 
@@ -4262,100 +4236,269 @@ namespace
     return position.has_value() ? &store.invites[*position] : nullptr;
 }
 
-[[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
+namespace
 {
-    auto const& local = store.local_server_name;
-    auto const quota_group = invite_quota_group_of(local, invite);
-    if (quota_group.empty())
+
+    // The limits that are the invite's own: those of the user it is stored for, and of the server that sent it. Nobody
+    // else can use them up, so nothing that others hold is ended for them. What a user's invites share is divided
+    // between registered domains, whose names cost nothing (ADR-0965).
+    [[nodiscard]] auto invite_is_over_own_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
     {
-        return false;
-    }
-    auto const quota_of = [&local](PersistentInvite const& row) {
-        return invite_quota_group_of(local, row);
-    };
-    // The record this one would replace is not counted: a re-sent invite is not one more.
-    auto const held_position = find_invite_position(store, invite.room_id, invite.user_id);
-    auto const* const held = held_position.has_value() ? &store.invites[*held_position] : nullptr;
-    auto const charged =
-        positions_in_group(store.invite_quota_index, store.invites, quota_group, quota_of, store.invite_rows_examined);
-    if (invite_is_knock(invite))
-    {
-        auto const others = charged.size() - (held != nullptr && quota_of(*held) == quota_group ? 1U : 0U);
-        if (store.max_remote_knocks_per_user > 0U && others + 1U > store.max_remote_knocks_per_user)
-        {
-            return true;
-        }
-        if (store.max_remote_knock_bytes_per_user == 0U)
+        auto const& local = store.local_server_name;
+        auto const quota_group = invite_quota_group_of(local, invite);
+        if (quota_group.empty())
         {
             return false;
         }
-        // C31: the bytes of the user's other knock records, at most `max_remote_knocks_per_user` rows.
-        auto knock_bytes = invite_bytes(invite);
+        auto const quota_of = [&local](PersistentInvite const& row) {
+            return invite_quota_group_of(local, row);
+        };
+        // The record this one would replace is not counted: a re-sent invite is not one more.
+        auto const held_position = find_invite_position(store, invite.room_id, invite.user_id);
+        auto const* const held = held_position.has_value() ? &store.invites[*held_position] : nullptr;
+        auto const charged = positions_in_group(store.invite_quota_index, store.invites, quota_group, quota_of,
+                                                store.invite_rows_examined);
+        if (invite_is_knock(invite))
+        {
+            auto const others = charged.size() - (held != nullptr && quota_of(*held) == quota_group ? 1U : 0U);
+            if (store.max_remote_knocks_per_user > 0U && others + 1U > store.max_remote_knocks_per_user)
+            {
+                return true;
+            }
+            if (store.max_remote_knock_bytes_per_user == 0U)
+            {
+                return false;
+            }
+            // C31: the bytes of the user's other knock records, at most `max_remote_knocks_per_user` rows.
+            auto knock_bytes = invite_bytes(invite);
+            for (auto const position : charged)
+            {
+                if (&store.invites[position] != held)
+                {
+                    knock_bytes += invite_bytes(store.invites[position]);
+                }
+            }
+            return knock_bytes > store.max_remote_knock_bytes_per_user;
+        }
+
+        auto const origin_group = invite_origin_group_of(local, invite);
+        auto const domain = core::destination_domain(origin_group);
+        auto user_count = std::uint64_t{0U};
+        auto user_bytes = std::uint64_t{0U};
+        auto domain_count = std::uint64_t{0U};
+        auto domain_bytes = std::uint64_t{0U};
         for (auto const position : charged)
         {
-            if (&store.invites[position] != held)
+            auto const& row = store.invites[position];
+            if (&row == held)
             {
-                knock_bytes += invite_bytes(store.invites[position]);
+                continue;
+            }
+            auto const bytes = invite_bytes(row);
+            ++user_count;
+            user_bytes += bytes;
+            auto const row_origin = invite_origin_group_of(local, row);
+            if (row_origin == origin_group || core::destination_domain(row_origin) == domain)
+            {
+                ++domain_count;
+                domain_bytes += bytes;
             }
         }
-        return knock_bytes > store.max_remote_knock_bytes_per_user;
+        auto const incoming_bytes = invite_bytes(invite);
+        auto const max_count = std::uint64_t{store.max_remote_invites_per_user};
+        auto const max_bytes = store.max_remote_invite_bytes_per_user;
+        if ((max_count > 0U && user_count + 1U > max_count) ||
+            (max_bytes > 0U && user_bytes + incoming_bytes > max_bytes))
+        {
+            return true;
+        }
+        auto const divisor = std::uint64_t{store.remote_invite_origin_share_divisor};
+        if (divisor > 0U && ((max_count > 0U && domain_count + 1U > std::max<std::uint64_t>(1U, max_count / divisor)) ||
+                             (max_bytes > 0U && domain_bytes + incoming_bytes > max_bytes / divisor)))
+        {
+            return true;
+        }
+        if (store.max_remote_invites_per_origin == 0U)
+        {
+            return false;
+        }
+        auto const origin_of = [&local](PersistentInvite const& row) {
+            return invite_origin_group_of(local, row);
+        };
+        auto origin_total = store.invite_origin_index.in_step(store.invites.size())
+                                ? store.invite_origin_index.count(origin_group)
+                                : positions_in_group(store.invite_origin_index, store.invites, origin_group, origin_of,
+                                                     store.invite_rows_examined)
+                                      .size();
+        if (held != nullptr && origin_of(*held) == origin_group)
+        {
+            --origin_total;
+        }
+        return origin_total + 1U > store.max_remote_invites_per_origin;
     }
 
-    auto const origin_group = invite_origin_group_of(local, invite);
-    auto user_count = std::uint64_t{0U};
-    auto user_bytes = std::uint64_t{0U};
-    auto origin_count = std::uint64_t{0U};
-    auto origin_bytes = std::uint64_t{0U};
-    for (auto const position : charged)
+} // namespace
+
+[[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
+{
+    if (invite_is_over_own_caps(store, invite))
     {
-        auto const& row = store.invites[position];
-        if (&row == held)
+        return true;
+    }
+    auto const origin = invite_origin_group_of(store.local_server_name, invite);
+    return !origin.empty() &&
+           invite_bytes_over_shared_caps(store, find_invite_row(store, invite.room_id, invite.user_id), origin,
+                                         invite_bytes(invite));
+}
+
+[[nodiscard]] auto plan_remote_invite(PersistentStore& store, PersistentInvite const& invite)
+    -> std::optional<std::vector<InviteKey>>
+{
+    if (invite_is_over_own_caps(store, invite))
+    {
+        return std::nullopt;
+    }
+    auto const& local = store.local_server_name;
+    auto const origin = invite_origin_group_of(local, invite);
+    auto ended = std::vector<InviteKey>{};
+    if (origin.empty())
+    {
+        return ended;
+    }
+    sync_invite_indexes(store);
+    auto const& ledger = store.remote_invite_ledger;
+    auto const domain = core::destination_domain(origin);
+    auto domains = TrialByteHolders{ledger.domains()};
+    auto servers = std::map<std::string, TrialByteHolders>{};
+    auto const servers_of = [&](std::string const& name) -> TrialByteHolders& {
+        return servers.try_emplace(name, ledger.servers_of(name)).first->second;
+    };
+    auto total = ledger.total();
+    auto const free_row = [&](std::string const& server, std::uint64_t bytes) {
+        auto const its_domain = core::destination_domain(server);
+        auto& its_servers = servers_of(its_domain);
+        its_servers.set(server, its_servers.bytes_of(server) - bytes);
+        domains.set(its_domain, domains.bytes_of(its_domain) - bytes);
+        total -= bytes;
+    };
+    auto const held = find_invite_position(store, invite.room_id, invite.user_id);
+    if (held.has_value())
+    {
+        if (auto const held_origin = invite_origin_group_of(local, store.invites[*held]); !held_origin.empty())
         {
-            continue;
+            free_row(held_origin, invite_bytes(store.invites[*held]));
         }
-        auto const bytes = invite_bytes(row);
-        ++user_count;
-        user_bytes += bytes;
-        if (invite_origin_group_of(local, row) == origin_group)
+    }
+    auto const incoming = invite_bytes(invite);
+    // The rows of a server that gives, in the order they were stored, and how many of them it gave.
+    auto rows = std::map<std::string, std::pair<std::vector<std::size_t>, std::size_t>>{};
+    while (true)
+    {
+        auto const of_server = servers_of(domain).bytes_of(origin) + incoming;
+        auto const of_domain = domains.bytes_of(domain) + incoming;
+        if (store.max_remote_invite_bytes_per_origin > 0U && of_server > store.max_remote_invite_bytes_per_origin)
         {
-            ++origin_count;
-            origin_bytes += bytes;
+            return std::nullopt;
+        }
+        auto const domain_is_full =
+            store.max_remote_invite_bytes_per_domain > 0U && of_domain > store.max_remote_invite_bytes_per_domain;
+        auto const all_is_full =
+            store.max_remote_invite_bytes_total > 0U && total + incoming > store.max_remote_invite_bytes_total;
+        if (!domain_is_full && !all_is_full)
+        {
+            return ended;
+        }
+        if (ended.size() == max_invites_ended_for_one)
+        {
+            return std::nullopt;
+        }
+        // The largest holder gives, and only while it holds more than the newcomer will: so nobody gives to one who
+        // holds as much, and two cannot push each other out in turn.
+        auto giver = domain;
+        if (auto const largest = domains.largest();
+            !domain_is_full && largest.has_value() && largest->first != domain && largest->second > of_domain)
+        {
+            giver = largest->first;
+        }
+        auto const server = servers_of(giver).largest();
+        if (!server.has_value() || (giver == domain && (server->first == origin || server->second <= of_server)))
+        {
+            return std::nullopt;
+        }
+        auto [found, added] = rows.try_emplace(server->first);
+        auto& [positions, given] = found->second;
+        if (added)
+        {
+            store.invite_origin_index.for_each(server->first, [&](std::size_t position) {
+                positions.push_back(position);
+                return positions.size() < max_invites_ended_for_one + std::size_t{1U};
+            });
+            store.invite_rows_examined.add(positions.size());
+        }
+        if (given < positions.size() && held.has_value() && positions[given] == *held)
+        {
+            ++given;
+        }
+        if (given == positions.size())
+        {
+            return std::nullopt;
+        }
+        auto const& row = store.invites[positions[given]];
+        ++given;
+        free_row(server->first, invite_bytes(row));
+        ended.emplace_back(row.room_id, row.user_id);
+    }
+}
+
+[[nodiscard]] auto remote_invites_of_user(PersistentStore& store, std::string_view user_id) -> std::vector<InviteKey>
+{
+    sync_invite_indexes(store);
+    auto keys = std::vector<InviteKey>{};
+    store.invite_quota_index.for_each(composite_key({"remote", user_id}), [&](std::size_t position) {
+        keys.emplace_back(store.invites[position].room_id, store.invites[position].user_id);
+        return true;
+    });
+    return keys;
+}
+
+[[nodiscard]] auto end_invites(PersistentStore& store, std::vector<InviteKey> const& ended,
+                               std::vector<InviteKey> const& records_only, std::uint64_t stream_ordering) -> bool
+{
+    auto statements = std::vector<PreparedStatement>{};
+    for (auto const& [room_id, user_id] : ended)
+    {
+        if (!append_membership_projection_statements(statements, room_id,
+                                                     {user_id, "leave", stream_ordering, std::nullopt}))
+        {
+            return false;
         }
     }
-    auto const incoming_bytes = invite_bytes(invite);
-    auto const max_count = std::uint64_t{store.max_remote_invites_per_user};
-    auto const max_bytes = store.max_remote_invite_bytes_per_user;
-    if ((max_count > 0U && user_count + 1U > max_count) || (max_bytes > 0U && user_bytes + incoming_bytes > max_bytes))
+    for (auto const& [room_id, user_id] : records_only)
     {
-        return true;
+        statements.push_back(record_statement("delete_invite",
+                                              "DELETE FROM invites WHERE room_id = $1 AND user_id = $2",
+                                              {public_value(room_id), public_value(user_id)}));
     }
-    auto const divisor = std::uint64_t{store.remote_invite_origin_share_divisor};
-    if (divisor > 0U && ((max_count > 0U && origin_count + 1U > std::max<std::uint64_t>(1U, max_count / divisor)) ||
-                         (max_bytes > 0U && origin_bytes + incoming_bytes > max_bytes / divisor)))
+    if (!sync_stream_has_write_reserve(store) || !commit_persistent_transaction(store, statements))
     {
-        return true;
-    }
-    if (invite_bytes_over_origin_or_total_cap(store, held, origin_group, incoming_bytes))
-    {
-        return true;
-    }
-    if (store.max_remote_invites_per_origin == 0U)
-    {
+        log_diagnostic("invite.end.rejected",
+                       {
+                           {"count", std::to_string(ended.size() + records_only.size()), false}
+        });
         return false;
     }
-    auto const origin_of = [&local](PersistentInvite const& row) {
-        return invite_origin_group_of(local, row);
-    };
-    auto origin_total = store.invite_origin_index.in_step(store.invites.size())
-                            ? store.invite_origin_index.count(origin_group)
-                            : positions_in_group(store.invite_origin_index, store.invites, origin_group, origin_of,
-                                                 store.invite_rows_examined)
-                                  .size();
-    if (held != nullptr && origin_of(*held) == origin_group)
+    for (auto const& [room_id, user_id] : ended)
     {
-        --origin_total;
+        apply_membership_projection(store, room_id, {user_id, "leave", stream_ordering, std::nullopt});
     }
-    return origin_total + 1U > store.max_remote_invites_per_origin;
+    for (auto const& [room_id, user_id] : records_only)
+    {
+        if (auto const position = find_invite_position(store, room_id, user_id); position.has_value())
+        {
+            erase_invite_row(store, *position);
+        }
+    }
+    return true;
 }
 
 auto rebuild_invite_indexes(PersistentStore& store) -> void

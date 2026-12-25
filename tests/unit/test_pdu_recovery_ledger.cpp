@@ -4,7 +4,7 @@
 // Which servers may fetch missing PDU history (ADR-0949), with a clock of the test's own.
 
 #include "../support/RequireValue.hpp"
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -300,8 +300,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
         WHEN("it is asked which networks have a name that answers")
         {
             auto const trusted = [&ledger](std::string const& server_name) {
-                return ledger.has_trusted_name(merovingian::federation::destination_domain(server_name),
-                                               start + seconds{15});
+                return ledger.has_trusted_name(merovingian::core::destination_domain(server_name), start + seconds{15});
             };
 
             THEN("it is the network of that address only, however a server in it is named")
@@ -327,7 +326,7 @@ SCENARIO("Servers named by an address share one place, but not each other's fail
         {
             THEN("that has a name that answers")
             {
-                CHECK(ledger.has_trusted_name(merovingian::federation::destination_domain("203.0.113.9"), start));
+                CHECK(ledger.has_trusted_name(merovingian::core::destination_domain("203.0.113.9"), start));
             }
         }
     }

@@ -3,9 +3,9 @@
 
 #include "merovingian/federation/DispatchWorker.hpp"
 
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/database/FederationDestinationStore.hpp"
 #include "merovingian/federation/CachedServerDiscovery.hpp"
-#include "merovingian/federation/DestinationDomain.hpp"
 #include "merovingian/federation/DiscoveryCachePolicy.hpp"
 #include "merovingian/federation/DispatchDestinationRecord.hpp"
 #include "merovingian/federation/DispatchDomainRecord.hpp"
@@ -476,7 +476,7 @@ auto DispatchWorker::record_locked(std::string const& name) -> DispatchDestinati
     if (added)
     {
         entry->second.state.server_name = name;
-        entry->second.domain = destination_domain(name);
+        entry->second.domain = core::destination_domain(name);
     }
     return entry->second;
 }
@@ -665,8 +665,8 @@ auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry, s
     // A domain may hold as many slots as are free, so however many server names it has, the others find room; and what
     // it may hold shrinks as more domains fill the queue. The minimum lets a small queue be used at all.
     auto const domain_minimum = std::max<std::size_t>(16U, destination_share / 8U);
-    auto const domain =
-        domains_.find(found != destinations_.end() ? record.domain : destination_domain(entry.transaction.destination));
+    auto const domain = domains_.find(
+        found != destinations_.end() ? record.domain : core::destination_domain(entry.transaction.destination));
     if (domain != domains_.end() && given_in_domain < entry.slots)
     {
         auto const free_slots = [](std::size_t bound, std::size_t used) {
@@ -710,7 +710,7 @@ auto DispatchWorker::make_room_locked(DispatchQueueEntry const& newcomer, std::u
     {
         return refusal; // it has its place already
     }
-    auto const domain = known ? found->second.domain : destination_domain(destination);
+    auto const domain = known ? found->second.domain : core::destination_domain(destination);
     auto const answered = known && found->second.answered();
     auto const answers = newcomer.send && known && found->second.proven();
     if (!plan.has_value())

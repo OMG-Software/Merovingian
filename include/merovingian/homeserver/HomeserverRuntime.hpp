@@ -525,6 +525,10 @@ struct HomeserverRuntime final
     // Every /join, /knock and /leave for a pair here is refused with 429 until the
     // exchange ends. Guarded by `mutex`.
     std::set<std::pair<std::string, std::string>> membership_exchanges{};
+    // (room_id, user_id) pairs of stored invites whose rejection asked the inviter's server and did not end the invite:
+    // its template was refused. The next rejection does not ask again and ends the invite here (ADR-0965), so that no
+    // server can keep its invite in place. Lost at a restart, which costs one more try. Guarded by `mutex`.
+    std::set<std::pair<std::string, std::string>> failed_invite_rejections{};
     // R03 (ADR-0165): when each retained federation PDU (store.deferred_pdus,
     // by event_id) may next be retried. In memory only: a row with no entry is
     // due at once, which is what every retained PDU is after a restart.

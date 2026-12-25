@@ -39,6 +39,7 @@
 #include "merovingian/homeserver/OpenidTokenIssueResult.hpp"
 #include "merovingian/homeserver/PasswordVerificationResult.hpp"
 #include "merovingian/homeserver/RegistrationTokens.hpp"
+#include "merovingian/homeserver/RemoteInviteEnding.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/SsoRedirectResult.hpp"
 #include "merovingian/oauth/AccessTokenLifetime.hpp"
@@ -2502,6 +2503,16 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
     if (!database::delete_sticky_events_of_user(runtime.database.persistent_store, user_id))
     {
         log_diagnostic("account.deactivated.sticky_events_removal_failed",
+                       {
+                           {"user_id", std::string{user_id}, false}
+        },
+                       observability::LogEventSeverity::warning);
+    }
+    // Every invite that another server sent to the account ends (ADR-0965): nobody can reject it any more, and it takes
+    // room that invites to others need. A failure is logged and deactivation goes on.
+    if (!end_remote_invites(runtime, database::remote_invites_of_user(runtime.database.persistent_store, user_id)))
+    {
+        log_diagnostic("account.deactivated.invites_removal_failed",
                        {
                            {"user_id", std::string{user_id}, false}
         },

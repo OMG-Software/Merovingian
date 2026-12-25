@@ -3,7 +3,7 @@
 
 #include "merovingian/federation/RecoveryKeyQueue.hpp"
 
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/federation/RecoveryKeyServers.hpp"
 
 #include <arpa/inet.h>
@@ -34,7 +34,7 @@ auto RecoveryKeyQueue::process() -> RecoveryKeyQueue&
 
 auto RecoveryKeyQueue::lane_of(std::string_view server_name) -> std::string
 {
-    auto domain = destination_domain(server_name);
+    auto domain = core::destination_domain(server_name);
     if (server_name.starts_with('['))
     {
         auto const address = std::string{server_name.substr(1U, server_name.find(']') - 1U)};

@@ -27,6 +27,9 @@ database_sources = files(
   'OAuthTables.cpp',
   'PersistentStore.cpp',
   'ReceiptOrderIndex.cpp',
+  'ByteHolders.cpp',
+  'RemoteInviteLedger.cpp',
+  'TrialByteHolders.cpp',
   'PersistentServerSigningKey.cpp',
   'PostgresqlConnection.cpp',
   'PostgresqlConnectionDeleter.cpp',
@@ -54,6 +57,6 @@ database_lib = static_library(
   database_sources,
   include_directories: inc,
   dependencies: [libpq_dep, sqlite_dep],
-  link_with: [auth_lib, canonicaljson_lib],
+  link_with: [auth_lib, canonicaljson_lib, core_lib],
   cpp_args: ['-DMEROVINGIAN_LIBPQ_BUILD_VERSION="' + libpq_build_version + '"'],
 )

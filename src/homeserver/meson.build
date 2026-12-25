@@ -80,6 +80,7 @@ homeserver_sources = files(
   'StateContentCheck.cpp',
   'StateEventRefs.cpp',
   'StateEventRendering.cpp',
+  'RemoteInviteEnding.cpp',
   'RoomResidency.cpp',
   'InvitePermission.cpp',
   'MutualRoomsToken.cpp',

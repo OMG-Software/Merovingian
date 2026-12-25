@@ -160,6 +160,11 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   (ADR-0963).
 * An invite that another server sends again is answered 200 and changes nothing, also after the user rejected it; it got
   500 on every try, so the sender kept repeating it (ADR-0964).
+* When stored invites from other servers fill their total, the domain that holds the most makes room for one that holds
+  less; an ended invite is in `rooms.leave` of `/sync` (ADR-0965).
+* A user can always reject an invite from another server, also when that server is down or answers with errors
+  (ADR-0965).
+* Other servers can no longer invite a deactivated account, and its pending invites end with it (ADR-0965).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers
