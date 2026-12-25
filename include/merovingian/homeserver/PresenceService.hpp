@@ -35,6 +35,10 @@ inline constexpr auto max_presence_status_msg_bytes = std::size_t{1024U};
 // runtime.mutex, so the list is cut off here rather than trusted to be short.
 inline constexpr auto max_inbound_presence_entries = std::size_t{100U};
 
+// How far the last activity that an inbound m.presence entry reports must be from the stored one to be a change on its
+// own (ADR-0958). Below it, an entry with the same state, status and `currently_active` costs no row and wakes nobody.
+inline constexpr auto presence_activity_step_ms = std::int64_t{60'000};
+
 // CS API "Presence", "Idle timeout": "The server will automatically set a user's presence to `unavailable` if
 // their last active time was over a threshold value (e.g. 5 minutes)." The spec names no value; this is the
 // spec's example (ADR-0492).
@@ -91,6 +95,11 @@ auto report_presence_tracker_saturation(HomeserverRuntime& runtime, std::int64_t
 // Stores one user's presence and tells appservices. The caller holds runtime.mutex and wakes the
 // sync notifier. `row.observed_at_ms` is set here.
 [[nodiscard]] auto record_presence(HomeserverRuntime& runtime, database::PersistentPresence row) -> bool;
+
+// The same for many users, with one commit for all of them (ADR-0958): all rows are stored or none. A caller with more
+// than one row uses this, never record_presence in a loop. An empty `rows` writes nothing and is no failure.
+[[nodiscard]] auto record_presence_batch(HomeserverRuntime& runtime, std::vector<database::PersistentPresence> rows)
+    -> bool;
 
 // CS API "Presence", "Idle timeout" (ADR-0492): sets to `unavailable`, with `currently_active` false, every LOCAL user
 // whose presence is `online` and whose last active time (`presence_last_active_ago`) at `now_ms` is over
@@ -157,7 +166,8 @@ auto note_local_message_activity(HomeserverRuntime& runtime, std::string_view us
 //   * the user is joined to a room that a user of this server is joined to ("Servers should only
 //     send presence updates for users that the receiving server would be interested in"), so a
 //     peer cannot make this server keep rows for users it has no use for.
-// Only the first max_inbound_presence_entries entries are looked at. With presence off the EDU is
+// Only the first max_inbound_presence_entries entries are looked at. The last entry of a user counts, an entry that
+// says what is stored already is not written again, and the rest is one commit (ADR-0958). With presence off the EDU is
 // dropped. The caller wakes the sync notifier.
 [[nodiscard]] auto accept_inbound_presence(HomeserverRuntime& runtime, std::string_view origin,
                                            std::string_view content_json) -> federation::EduDispositionResult;

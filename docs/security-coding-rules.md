@@ -1015,7 +1015,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
   inbound `m.presence` EDU is kept only for a user of its origin who shares a joined room with a local
   user.** `read_presence` answers 403 for both; `accept_inbound_presence` looks at the first
   `max_inbound_presence_entries` (100) entries, refuses a `presence` outside the enumeration and a
-  `status_msg` over 1024 bytes, and does one pass over the memberships per EDU, not per entry.
+  `status_msg` over 1024 bytes, and does one pass over the memberships per EDU, not per entry. The rows of an EDU, or
+  of an idle pass, are one commit, and an entry that changes nothing writes nothing (ADR-0958).
   Why: a 404 for a missing user would let any caller enumerate accounts, and unbounded rows keyed by
   a remote server's invented users would grow memory and the database without limit (CWE-204,
   CWE-770).

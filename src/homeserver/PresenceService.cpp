@@ -25,6 +25,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <variant>
@@ -216,23 +217,36 @@ auto presence_edu_content(database::PersistentPresence const& row, std::int64_t 
 
 auto record_presence(HomeserverRuntime& runtime, database::PersistentPresence row) -> bool
 {
-    row.observed_at_ms = presence_now_ms();
-    if (!database::upsert_presence(runtime.database.persistent_store, row))
+    auto rows = std::vector<database::PersistentPresence>{};
+    rows.push_back(std::move(row));
+    return record_presence_batch(runtime, std::move(rows));
+}
+
+auto record_presence_batch(HomeserverRuntime& runtime, std::vector<database::PersistentPresence> rows) -> bool
+{
+    auto const now_ms = presence_now_ms();
+    for (auto& row : rows)
+    {
+        row.observed_at_ms = now_ms;
+    }
+    if (!database::upsert_presence_states(runtime.database.persistent_store, rows))
     {
         return false;
     }
-    // Appservices that receive ephemeral data are told (R08).
-    queue_appservice_presence(runtime, row);
+    // Appservices that receive ephemeral data are told (R08), once the rows are durable.
+    for (auto const& row : rows)
+    {
+        queue_appservice_presence(runtime, row);
+    }
     return true;
 }
 
 auto expire_idle_presence(HomeserverRuntime& runtime, std::int64_t now_ms, std::size_t max_changes)
     -> std::vector<database::PersistentPresence>
 {
-    auto changed = std::vector<database::PersistentPresence>{};
     if (!presence_enabled(runtime))
     {
-        return changed;
+        return {};
     }
     // The pass also drops the devices and change windows that no longer speak for an account (ADR-0875). Its own
     // changes are neither limited nor noted: the server sets an account idle at most once per idle period, and a user
@@ -260,17 +274,18 @@ auto expire_idle_presence(HomeserverRuntime& runtime, std::int64_t now_ms, std::
     }
     for (auto& row : idle)
     {
-        // The stored time since the user was active is as of an earlier moment; record_presence restamps the row.
+        // The stored time since the user was active is as of an earlier moment; record_presence_batch restamps the row.
         row.last_active_ago = presence_last_active_ago(row, now_ms);
         row.presence = "unavailable";
         row.currently_active = false;
-        if (record_presence(runtime, row))
-        {
-            row.observed_at_ms = now_ms;
-            changed.push_back(std::move(row));
-        }
+        row.observed_at_ms = now_ms;
     }
-    return changed;
+    // One commit for the pass (ADR-0958). When it fails nothing has changed, and the next pass finds the same accounts.
+    if (!record_presence_batch(runtime, idle))
+    {
+        return {};
+    }
+    return idle;
 }
 
 auto note_local_message_activity(HomeserverRuntime& runtime, std::string_view user_id) -> void
@@ -523,6 +538,152 @@ auto build_sync_presence_events(database::PersistentStore const& store, sync::Ev
     return events;
 }
 
+namespace
+{
+
+    // What `accept_inbound_presence` read of one EDU.
+    struct InboundPresence final
+    {
+        // The state to store, one row for each user at most.
+        std::vector<database::PersistentPresence> rows{};
+        // Entries left out because a value in them is not valid.
+        std::size_t refused{0U};
+        // The answer to the EDU when an entry makes the whole of it invalid. `rows` holds the entries before it.
+        std::optional<federation::EduDispositionResult> refusal{};
+    };
+
+    // Reads the entries of `push`, at most `max_inbound_presence_entries`. A user named more than once has the last
+    // state only, so an EDU costs one row for each user however often it names them (ADR-0958).
+    [[nodiscard]] auto read_inbound_presence(canonicaljson::Array const& push, std::string_view origin,
+                                             std::unordered_set<std::string_view> const& interesting_users)
+        -> InboundPresence
+    {
+        using federation::EduDispositionStatus;
+        auto result = InboundPresence{};
+        auto position_of_user = std::unordered_map<std::string_view, std::size_t>{};
+        auto looked_at = std::size_t{0U};
+        for (auto const& entry_value : push)
+        {
+            if (looked_at == max_inbound_presence_entries)
+            {
+                log_presence("presence.inbound.truncated",
+                             {
+                                 {"origin",  std::string{origin},                          false},
+                                 {"entries", std::to_string(push.size()),                  false},
+                                 {"limit",   std::to_string(max_inbound_presence_entries), false}
+                },
+                             observability::LogEventSeverity::warning);
+                break;
+            }
+            ++looked_at;
+            auto const* entry = std::get_if<canonicaljson::Object>(&entry_value.storage());
+            if (entry == nullptr)
+            {
+                result.refusal = {EduDispositionStatus::rejected_invalid, "presence entry must be an object"};
+                break;
+            }
+            auto const* user_value = find_member(*entry, "user_id");
+            auto const* user_id = user_value == nullptr ? nullptr : std::get_if<std::string>(&user_value->storage());
+            if (user_id == nullptr || user_id->empty() || auth::user_id_server_name(*user_id) != origin)
+            {
+                // A server speaks only for its own users; a claim about anyone else is a spoof.
+                result.refusal = {EduDispositionStatus::rejected_invalid,
+                                  "presence user_id must belong to the sending origin"};
+                break;
+            }
+            auto const* state_value = find_member(*entry, "presence");
+            auto const* state = state_value == nullptr ? nullptr : std::get_if<std::string>(&state_value->storage());
+            if (state == nullptr || !presence_state_is_valid(*state))
+            {
+                ++result.refused;
+                continue;
+            }
+            auto status_msg = std::string{};
+            if (auto const* status_value = find_member(*entry, "status_msg"); status_value != nullptr)
+            {
+                auto const* text = std::get_if<std::string>(&status_value->storage());
+                // The parser accepts \u0000, which no database text can hold: it would refuse every row of the EDU.
+                if (text == nullptr || text->size() > max_presence_status_msg_bytes || text->contains('\0'))
+                {
+                    ++result.refused;
+                    continue;
+                }
+                status_msg = *text;
+            }
+            if (!interesting_users.contains(*user_id))
+            {
+                continue;
+            }
+            auto row = database::PersistentPresence{};
+            row.user_id = *user_id;
+            row.presence = *state;
+            row.status_msg = std::move(status_msg);
+            if (auto const* ago_value = find_member(*entry, "last_active_ago"); ago_value != nullptr)
+            {
+                auto const* ago = std::get_if<std::int64_t>(&ago_value->storage());
+                if (ago != nullptr && *ago >= 0)
+                {
+                    row.last_active_ago = *ago;
+                }
+            }
+            if (auto const* active_value = find_member(*entry, "currently_active"); active_value != nullptr)
+            {
+                auto const* active = std::get_if<bool>(&active_value->storage());
+                row.currently_active = active != nullptr && *active;
+            }
+            if (auto const [named, first] = position_of_user.try_emplace(*user_id, result.rows.size()); first)
+            {
+                result.rows.push_back(std::move(row));
+            }
+            else
+            {
+                result.rows[named->second] = std::move(row);
+            }
+        }
+        return result;
+    }
+
+    // Whether `reported` differs from `held` in something a client is told of. The time of the last activity moves on
+    // while the state stays the same: a server that reports a user's activity again and again would otherwise cost a
+    // row and wake every sync each time. It counts once it is off by `presence_activity_step_ms`, and never while the
+    // user is `currently_active`, which says the same and more (ADR-0958).
+    [[nodiscard]] auto presence_differs(database::PersistentPresence const& held,
+                                        database::PersistentPresence const& reported, std::int64_t now_ms) -> bool
+    {
+        if (held.presence != reported.presence || held.status_msg != reported.status_msg ||
+            held.currently_active != reported.currently_active)
+        {
+            return true;
+        }
+        if (reported.currently_active)
+        {
+            return false;
+        }
+        // Neither is negative, so the difference cannot overflow.
+        auto const difference = presence_last_active_ago(held, now_ms) - reported.last_active_ago;
+        return difference >= presence_activity_step_ms || difference <= -presence_activity_step_ms;
+    }
+
+    // Leaves in `rows` those that change what is stored. Of the others only the time of the last activity is kept, in
+    // memory, as `note_local_message_activity` does for a local user.
+    auto keep_presence_changes(database::PersistentStore& store, std::vector<database::PersistentPresence>& rows)
+        -> void
+    {
+        auto const now_ms = presence_now_ms();
+        std::erase_if(rows, [&store, now_ms](database::PersistentPresence const& row) {
+            auto* const held = database::find_mutable_presence_state(store, row.user_id);
+            if (held == nullptr || presence_differs(*held, row, now_ms))
+            {
+                return false;
+            }
+            held->last_active_ago = row.last_active_ago;
+            held->observed_at_ms = now_ms;
+            return true;
+        });
+    }
+
+} // namespace
+
 auto accept_inbound_presence(HomeserverRuntime& runtime, std::string_view origin, std::string_view content_json)
     -> federation::EduDispositionResult
 {
@@ -577,75 +738,24 @@ auto accept_inbound_presence(HomeserverRuntime& runtime, std::string_view origin
         }
     }
 
-    auto refused = std::size_t{0U};
-    auto looked_at = std::size_t{0U};
-    for (auto const& entry_value : *push)
+    auto entries = read_inbound_presence(*push, origin, interesting_users);
+    // The entries before a spoofed one are the sender's own and are kept.
+    keep_presence_changes(runtime.database.persistent_store, entries.rows);
+    auto const kept = entries.rows.size();
+    if (!record_presence_batch(runtime, std::move(entries.rows)))
     {
-        if (looked_at == max_inbound_presence_entries)
-        {
-            log_presence("presence.inbound.truncated",
-                         {
-                             {"origin",  std::string{origin},                          false},
-                             {"entries", std::to_string(push->size()),                 false},
-                             {"limit",   std::to_string(max_inbound_presence_entries), false}
-            },
-                         observability::LogEventSeverity::warning);
-            break;
-        }
-        ++looked_at;
-        auto const* entry = std::get_if<canonicaljson::Object>(&entry_value.storage());
-        if (entry == nullptr)
-        {
-            return {EduDispositionStatus::rejected_invalid, "presence entry must be an object"};
-        }
-        auto const* user_value = find_member(*entry, "user_id");
-        auto const* user_id = user_value == nullptr ? nullptr : std::get_if<std::string>(&user_value->storage());
-        if (user_id == nullptr || user_id->empty() || auth::user_id_server_name(*user_id) != origin)
-        {
-            // A server speaks only for its own users; a claim about anyone else is a spoof.
-            return {EduDispositionStatus::rejected_invalid, "presence user_id must belong to the sending origin"};
-        }
-        auto const* state_value = find_member(*entry, "presence");
-        auto const* state = state_value == nullptr ? nullptr : std::get_if<std::string>(&state_value->storage());
-        if (state == nullptr || !presence_state_is_valid(*state))
-        {
-            ++refused;
-            continue;
-        }
-        auto status_msg = std::string{};
-        if (auto const* status_value = find_member(*entry, "status_msg"); status_value != nullptr)
-        {
-            auto const* text = std::get_if<std::string>(&status_value->storage());
-            if (text == nullptr || text->size() > max_presence_status_msg_bytes)
-            {
-                ++refused;
-                continue;
-            }
-            status_msg = *text;
-        }
-        if (!interesting_users.contains(*user_id))
-        {
-            continue;
-        }
-        auto row = database::PersistentPresence{};
-        row.user_id = *user_id;
-        row.presence = *state;
-        row.status_msg = std::move(status_msg);
-        if (auto const* ago_value = find_member(*entry, "last_active_ago"); ago_value != nullptr)
-        {
-            auto const* ago = std::get_if<std::int64_t>(&ago_value->storage());
-            if (ago != nullptr && *ago >= 0)
-            {
-                row.last_active_ago = *ago;
-            }
-        }
-        if (auto const* active_value = find_member(*entry, "currently_active"); active_value != nullptr)
-        {
-            auto const* active = std::get_if<bool>(&active_value->storage());
-            row.currently_active = active != nullptr && *active;
-        }
-        std::ignore = record_presence(runtime, std::move(row));
+        log_presence("presence.inbound.store_failed",
+                     {
+                         {"origin", std::string{origin},  false},
+                         {"rows",   std::to_string(kept), false}
+        },
+                     observability::LogEventSeverity::warning);
     }
+    if (entries.refusal.has_value())
+    {
+        return *std::move(entries.refusal);
+    }
+    auto const refused = entries.refused;
     if (refused != 0U)
     {
         log_presence("presence.inbound.refused",

@@ -320,6 +320,7 @@ SCENARIO("a batch PostgreSQL refuses does not let a restart give its sync positi
                 REQUIRE(reloaded.store.to_device_messages.empty());
                 REQUIRE(reloaded.store.device_list_changes.empty());
                 REQUIRE(reloaded.store.receipts.empty());
+                REQUIRE(reloaded.store.presence_states.empty());
                 REQUIRE(reloaded.store.client_txn_ids.empty());
             }
         }

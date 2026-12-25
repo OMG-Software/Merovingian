@@ -1488,8 +1488,8 @@ event ID's `+` and `/`.
 
 ## Presence
 
-Every presence row is written through `record_presence` (it stamps `observed_at_ms`, stores, tells
-appservices) and every entry point checks `presence_enabled` first: a path that stores or sends presence
+Every presence row is written through `record_presence` or, for more than one, `record_presence_batch` (they stamp
+`observed_at_ms`, store in one commit, then tell appservices; never call the first in a loop, ADR-0958) and every entry point checks `presence_enabled` first: a path that stores or sends presence
 without that check ignores `presence.enabled=false`. Rules:
 
 - `GET /presence/{userId}/status` answers 403 for a user the caller shares no joined room with, whether or
@@ -1513,7 +1513,8 @@ without that check ignores `presence.enabled=false`. Rules:
   never wake a poll for what its response does not send.
 - `accept_inbound_presence` binds `user_id` to the sending origin, bounds the entries it looks at, and keeps
   only users who share a joined room with a local user (one pass over the memberships per EDU). A new field
-  accepted from the EDU needs a bound.
+  accepted from the EDU needs a bound. The last entry of a user counts, and an entry that says what is stored is not
+  written: only its last activity is kept, in memory (`presence_differs`, ADR-0958).
 - A local user who is `online` and has been inactive over `presence_idle_timeout_ms` (5 minutes) is set `unavailable`
   by `expire_idle_presence`, run every `presence_idle_sweep_interval` (30 s) by the `presence-idle` `PeriodicJob`
   (`run_presence_idle_sweep` in `ClientServerRuntime.cpp`: it takes `runtime.mutex` for one pass, queues the EDUs, makes no

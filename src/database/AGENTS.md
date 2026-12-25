@@ -458,7 +458,7 @@ stores, measures bytes, binds its values, and logs a count only.
 ## One request, one transaction (ADR-0652, ADR-0901)
 
 A handler collects the rows of its request and calls the batch function once: `store_uploaded_keys`, `claim_one_time_keys`,
-`enqueue_to_device_messages`, `record_device_list_changes`, `store_receipts`. Tests count commits with `committed_transaction_count`.
+`enqueue_to_device_messages`, `record_device_list_changes`, `store_receipts`, `upsert_presence_states`. Tests count commits with `committed_transaction_count`.
 
 A batch takes its stream positions from one `SyncPositions` and commits through it. That object writes the counter in the
 batch, and writes it alone when the batch is refused: a client may already hold a token at those positions, and a restart

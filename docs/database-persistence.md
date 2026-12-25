@@ -379,8 +379,8 @@ value. Test fixtures that do not exercise persistence select it through
   and is updated by `database::allocate_sync_stream_id()` before the ID is
   used for ephemeral events such as typing notifications and read receipts. This
   prevents the monotonic sync stream counter from rolling back across restarts.
-  Receipts, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
-  ADR-0898, ADR-0901), and a refused batch still records the positions it took.
+  Receipts, presence, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
+  ADR-0898, ADR-0901, ADR-0958), and a refused batch still records the positions it took.
 - `database::restore_sync_stream_id()` writes the highest `sync_stream_id` found
   in durable rows (account data, to-device messages, device-list changes,
   presence, read receipts) into the watermark on startup, so a restart starts from the
@@ -703,7 +703,7 @@ value. Test fixtures that do not exercise persistence select it through
   answers from the same position lookup, and the change keeps the row's `user_id`, the key of `presence_user_index`.
   `store_receipts` commits an inbound `m.receipt`
   EDU's accepted rows in one transaction and, past `max_inbound_receipt_entries`, deletes the oldest
-  remote rows in it, taken from the ordered `receipt_remote_by_stream` index (ADR-0652).
+  `upsert_presence_states` stores the presence rows of one EDU or idle pass in one transaction (ADR-0958).
 - The v1 schema's media tables carry the upload names and pending uploads.
   - `media.upload_name` (`TEXT NOT NULL DEFAULT ''`, ADR-0211) is the upload's `filename`
     (or the remote server's `Content-Disposition` filename), served back in

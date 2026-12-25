@@ -2938,7 +2938,8 @@ nothing, all from trusting the worker's view or the hook's transport.
   user of the sending origin who shares a joined room with a user of this server, so a hostile
   server cannot make this one keep rows (in memory and in `presence_state`) for invented users.
   Its first 100 entries are looked at, `presence` must be in the enumeration and `status_msg` at
-  most 1024 bytes. **Residual risk:** an origin can still set the presence of its own users who
+  most 1024 bytes. The EDU is one commit however many entries it has, and none when it repeats what is stored
+  (ADR-0958). **Residual risk:** an origin can still set the presence of its own users who
   do share a room with ours, and nothing expires a remote user's presence if their server stops
   reporting it.
 - **Presence off.** `presence.enabled=false` stores and sends nothing, so an operator who does not

@@ -9178,32 +9178,53 @@ namespace
 
 [[nodiscard]] auto upsert_presence(PersistentStore& store, PersistentPresence state) -> bool
 {
-    if (state.user_id.empty() || state.presence.empty())
+    auto states = std::vector<PersistentPresence>{};
+    states.push_back(std::move(state));
+    return upsert_presence_states(store, std::move(states));
+}
+
+[[nodiscard]] auto upsert_presence_states(PersistentStore& store, std::vector<PersistentPresence> states) -> bool
+{
+    if (std::ranges::any_of(states, [](PersistentPresence const& state) {
+            return state.user_id.empty() || state.presence.empty();
+        }))
     {
         return false;
     }
-    state.stream_id = allocate_sync_stream_id(store);
-    if (!record_and_persist(
-            store, record_statement(
-                       "upsert_presence",
-                       "INSERT INTO presence_state (user_id, stream_id, presence, status_msg, last_active_ago, "
-                       "currently_active) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id) DO UPDATE SET "
-                       "stream_id = $2, presence = $3, status_msg = $4, last_active_ago = $5, currently_active = $6",
-                       {public_value(state.user_id), public_value(std::to_string(state.stream_id)),
-                        public_value(state.presence), public_value(state.status_msg),
-                        public_value(std::to_string(state.last_active_ago)),
-                        public_value(state.currently_active ? "true" : "false")})))
+    if (states.empty())
+    {
+        return true;
+    }
+    auto positions = SyncPositions{store};
+    auto statements = std::vector<PreparedStatement>{};
+    statements.reserve(states.size() + 1U);
+    for (auto& state : states)
+    {
+        state.stream_id = positions.take();
+        statements.push_back(record_statement(
+            "upsert_presence",
+            "INSERT INTO presence_state (user_id, stream_id, presence, status_msg, last_active_ago, "
+            "currently_active) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id) DO UPDATE SET "
+            "stream_id = $2, presence = $3, status_msg = $4, last_active_ago = $5, currently_active = $6",
+            {public_value(state.user_id), public_value(std::to_string(state.stream_id)), public_value(state.presence),
+             public_value(state.status_msg), public_value(std::to_string(state.last_active_ago)),
+             public_value(state.currently_active ? "true" : "false")}));
+    }
+    if (!positions.commit(std::move(statements)))
     {
         return false;
     }
     sync_presence_index(store);
-    if (auto* const current = find_mutable_presence_state(store, state.user_id); current != nullptr)
+    for (auto& state : states)
     {
-        *current = std::move(state);
-        return true;
+        if (auto* const current = find_mutable_presence_state(store, state.user_id); current != nullptr)
+        {
+            *current = std::move(state);
+            continue;
+        }
+        store.presence_states.push_back(std::move(state));
+        store.presence_user_index.note_appended(store.presence_states.size(), store.presence_states.back().user_id);
     }
-    store.presence_states.push_back(std::move(state));
-    store.presence_user_index.note_appended(store.presence_states.size(), store.presence_states.back().user_id);
     return true;
 }
 

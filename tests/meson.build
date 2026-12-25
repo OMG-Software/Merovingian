@@ -1141,6 +1141,7 @@ shell = find_program('sh')
       'integration/test_sync_bounded_reads_flow.cpp',
       'integration/test_receipt_thread_admission_flow.cpp',
       'integration/test_receipt_edu_commit_flow.cpp',
+      'integration/test_presence_commit_flow.cpp',
       'integration/test_sync_per_room_reads_flow.cpp',
       'integration/test_filter_list_cap_flow.cpp',
       'integration/test_room_read_examination_budget_flow.cpp',
