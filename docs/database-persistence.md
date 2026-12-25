@@ -947,7 +947,10 @@ value. Test fixtures that do not exercise persistence select it through
     (ADR-0083) only entries whose room is the joined room are stored, and
     `auth_chain` events are stored as outliers with no `current_state` row;
     `repair_missing_state_entries` (start-up) likewise only promotes
-    `accepted` events, never an outlier or a rejected one.
+    `accepted` events, never an outlier or a rejected one, and none that has a
+    state group: resolution already decided about that one (ADR-0957). It asks
+    the state index once for each state event and commits its rows together;
+    no pass at start-up may scan the state rows for each event.
   - A source-tree guard test (`tests/unit/test_store_event_choke_point.cpp`)
     fails the build if `database::store_event_with_state(` appears anywhere
     in `src/` outside a reviewed, counted allowlist, and since 0.12.48 the

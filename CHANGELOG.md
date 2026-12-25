@@ -138,6 +138,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * JSON documents that take much memory share 896 MiB for each process. A federation request that finds no room gets 503
   and can be sent again; ordinary requests never need the budget (ADR-0910).
 * A federation request that this server cannot sign is no longer sent with an empty signature (ADR-0910).
+* A start no longer takes time that grows with the square of the stored room state, which a remote user could make too
+  long, and no longer restores state that the room has dropped (ADR-0957).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers

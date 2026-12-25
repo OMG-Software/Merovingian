@@ -10863,18 +10863,13 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
     // has a "state_key" field) but lack a store.state entry, and creates those
     // entries. For each (room_id, event_type, state_key) tuple with no entry the
     // highest-stream-ordering event is chosen as the current state.
-    struct StateTuple
+    //
+    // ADR-0957: it runs at every start, so it costs one index lookup for each stored state event and one commit,
+    // however many rows there are and whoever wrote them.
+    if (store.state_indexed_rows != store.state.size())
     {
-        std::string room_id;
-        std::string event_type;
-        std::string state_key;
-        [[nodiscard]] auto operator==(StateTuple const& other) const noexcept -> bool
-        {
-            return room_id == other.room_id && event_type == other.event_type && state_key == other.state_key;
-        }
-    };
-
-    auto candidates = std::vector<std::pair<StateTuple, PersistentEvent const*>>{};
+        rebuild_state_index(store);
+    }
 
     for (auto const& event : store.events)
     {
@@ -10888,50 +10883,58 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
         {
             continue;
         }
-        auto const json_state_key = top_level_json_string_field(event.json, "state_key");
-        if (!json_state_key.has_value())
+        auto state_key = top_level_json_string_field(event.json, "state_key");
+        if (!state_key.has_value())
         {
             continue; // state_key field absent — not a state event
         }
-        auto const json_event_type = top_level_json_string_field(event.json, "type");
-        if (!json_event_type.has_value() || json_event_type->empty())
+        auto event_type = top_level_json_string_field(event.json, "type");
+        if (!event_type.has_value() || event_type->empty() ||
+            find_current_state_event_id(store, event.room_id, *event_type, *state_key).has_value())
         {
             continue;
         }
-
-        auto const tuple = StateTuple{event.room_id, *json_event_type, *json_state_key};
-
-        // Skip tuples that already have a state entry.
-        if (std::ranges::any_of(store.state, [&tuple](PersistentStateEvent const& s) {
-                return s.room_id == tuple.room_id && s.event_type == tuple.event_type && s.state_key == tuple.state_key;
-            }))
+        auto& newest = missing[composite_key({event.room_id, *event_type, *state_key})];
+        if (newest.row.event_id.empty() || event.stream_ordering > newest.stream_ordering)
         {
-            continue;
-        }
-
-        // Track the highest-stream-ordering event for each unrepaired tuple.
-        auto it = std::ranges::find_if(candidates, [&tuple](auto const& pair) {
-            return pair.first == tuple;
-        });
-        if (it == candidates.end())
-        {
-            candidates.emplace_back(tuple, &event);
-        }
-        else if (event.stream_ordering > it->second->stream_ordering)
-        {
-            it->second = &event;
+            newest = {
+                {event.room_id, std::move(*event_type), std::move(*state_key), event.event_id},
+                event.stream_ordering
+            };
         }
     }
 
-    auto repaired = std::size_t{0U};
-    for (auto const& [tuple, event] : candidates)
+    auto repairs = std::vector<PreparedCurrentState>{};
+    auto statements = std::vector<PreparedStatement>{};
+    for (auto& [key, found] : missing)
     {
-        if (store_state(store, {tuple.room_id, tuple.event_type, tuple.state_key, event->event_id}))
+    // A row to add, and the stream ordering of the event it names.
+    struct MissingRow final
+    {
+        PersistentStateEvent row{};
+        std::uint64_t stream_ordering{0U};
+    };
+    auto missing = std::unordered_map<std::string, MissingRow>{};
+        // The state after this event is recorded, so the row is missing because the resolution of the room's forward
+        // extremities took the key out (ADR-0615), and putting it back would undo that.
+        if (find_event_state_group(store, found.row.event_id).has_value() ||
+            !state_matches_stored_event(store, found.row))
         {
-            ++repaired;
+            continue;
         }
     }
-    return repaired;
+    return repairs.size();
 }
 
 } // namespace merovingian::database
+        auto repair = prepare_current_state(std::move(found.row), {});
+        statements.insert(statements.end(), repair.statements.begin(), repair.statements.end());
+        repairs.push_back(std::move(repair));
+    }
+    if (repairs.empty() || !commit_persistent_transaction(store, statements))
+    {
+        return 0U;
+    }
+    for (auto const& repair : repairs)
+    {
+        apply_current_state(store, repair);

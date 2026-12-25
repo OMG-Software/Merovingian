@@ -168,6 +168,12 @@ with the value the mirror held before (not the one a statement was prepared agai
 wrong. The log is started after hydration and repair, so start-up writes are not changes; the federation worker never starts
 it. It is not thread-safe: every caller holds `runtime.mutex`.
 
+## Repair at start-up (ADR-0957)
+
+A pass over what is stored asks an index for each row it looks at, never scans `state` or `events` for each, and
+commits its writes together: a remote user decides how many rows there are. `repair_missing_state_entries` puts back a
+row only for an accepted event without a state group; one that has a group was decided on by state resolution.
+
 ## Per-user and per-ID indexes (ADR-0440, ADR-0441)
 
 `account_data_user_index`, `notification_user_index` and `federation_transaction_index` follow the state index's rule:

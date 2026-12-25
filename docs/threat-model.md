@@ -3332,6 +3332,11 @@ Current state was only ever overwritten, so a key that one fork set and the reso
 stayed joined, a server ACL stayed applied. `recompute_current_state` now removes such keys and corrects the membership
 rows and the roster with them. Nothing is removed when the room has no tips or its resolution is refused.
 
+### Work that grows with the state of a room (1.1.3, ADR-0957)
+
+The start-up repair compared each state event with each state row, so a
+remote member could make a restart outlast its time limit; it asks an index and commits once.
+
 ### 0.12.71 audit follow-up
 
 - **A remote `unsigned` shown as this server's own (F-70, ADR-0402).** Every path that stores a received PDU removes

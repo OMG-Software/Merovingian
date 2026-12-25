@@ -1317,6 +1317,8 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 [[nodiscard]] auto claim_one_time_key(PersistentStore& store, std::string_view user_id, std::string_view device_id,
                                       std::string_view algorithm = {}) -> std::optional<PersistentOneTimeKey>;
 // Claims one one-time key for each entry of one `POST /keys/claim`, in ONE backend transaction (ADR-0901). The result
+// Leaves out an event with a recorded state group: state resolution took its key out (ADR-0615). It runs at every
+// start and costs one lookup for each state event and one commit (ADR-0957).
 // has one element for each claim, in order: the key, or nullopt when the device has no key of that algorithm left. Two
 // claims never get the same key. nullopt when the commit failed: every key is still stored, and nothing is known to be
 // used up, so the caller must not answer as if it were.
