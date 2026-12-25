@@ -313,6 +313,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   request without an account parsed 500 KB for each padded room (ADR-0976).
 * A page of `/messages` or `/initialSync`, and each side of `/context`, parses at most 2 MiB of events, and a sync at
   most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
+* A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
+  user's messages to a large room made others lose most of their notifications (ADR-0978).
 
 ## Bug fixes
 

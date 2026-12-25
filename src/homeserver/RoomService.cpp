@@ -110,6 +110,7 @@
 #include "merovingian/homeserver/PersistOutcome.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PushBadgeCount.hpp"
+#include "merovingian/homeserver/PushDispatch.hpp"
 #include "merovingian/homeserver/PushRetry.hpp"
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
@@ -9607,95 +9608,26 @@ namespace
         return deliveries;
     }
 
-    // Fires the actual Push Gateway API network calls for `deliveries` — all
-    // of which were computed synchronously, in-memory, under runtime.mutex by
-    // build_pending_push_deliveries above. This function runs the deliveries
-    // entirely OFF that lock and off the request path: it is invoked from
-    // send_event() via std::async(std::launch::async, ...) and the resulting
-    // future is parked in runtime.orphan_futures_ (see the orphan_futures_ doc
-    // comment on HomeserverRuntime: runtime's destructor blocks until every
-    // such future has drained, so the captured `runtime&` reference stays
-    // valid for as long as this task can run).
-    //
-    // Each delivery is one attempt_push_delivery (PushRetry.hpp): an open circuit or a failure
-    // the spec says to retry ("If the endpoint returns an HTTP error code, the homeserver SHOULD
-    // retry for a reasonable amount of time using exponential backoff") goes to the retry queue,
-    // which the push retry job drains (R14, ADR-0206); a rejected pushkey loses its pusher and its
-    // queued retries. A slow, hostile, or unreachable gateway therefore cannot block or fail the
-    // request that triggered it: by the time any of this runs, send_event() has already returned
-    // its response to the client.
-    auto run_pending_push_deliveries(HomeserverRuntime& runtime, std::vector<PendingPushDelivery> deliveries) -> void
+    // The event is stored: losing its notifications must not fail it, and neither must logging that.
+    auto log_push_deliveries_lost(std::size_t deliveries) noexcept -> void
     {
-        auto client = push::PushGatewayClient{
-            *runtime.outbound_client, *runtime.cached_discovery, runtime.config.server().push,
-            &runtime.test_forced_push_gateway_resolution, std::ref(*runtime.push_gateway_in_flight_)};
-        // F-79 (ADR-0409): this batch holds one of the in-flight slots until the loop ends, and each
-        // attempt can take the whole timeout. Past the deadline the pushers not yet reached are
-        // queued for retry instead of being contacted now, so the slot is held for the deadline and
-        // one attempt, not for as many timeouts as the recipient has pushers.
-        auto const batch_started = std::chrono::steady_clock::now();
-        auto const batch_deadline = push_batch_deadline(runtime.config.server().push);
-        for (auto& delivery : deliveries)
+        try
         {
-            auto attempt = push::PushRetry{};
-            attempt.user_id = delivery.pusher.user_id;
-            attempt.app_id = delivery.pusher.app_id;
-            attempt.pushkey = delivery.pusher.pushkey;
-            attempt.gateway_url = delivery.pusher.data_url;
-            attempt.notification = std::move(delivery.notification);
-            if (std::chrono::steady_clock::now() - batch_started >= batch_deadline)
-            {
-                defer_push_delivery(runtime, std::move(attempt), std::chrono::steady_clock::now());
-                continue;
-            }
-            attempt_push_delivery(runtime, client, std::move(attempt), std::chrono::steady_clock::now());
+            log_diagnostic("push.delivery.dropped",
+                           {
+                               {"scope",      "allocation",               false},
+                               {"deliveries", std::to_string(deliveries), false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        catch (...)
+        {
+            // Best effort: there was no memory a moment ago.
         }
     }
 
-    // A permit counts one recipient batch against both budgets. Completion
-    // uses only atomics: no waiter-held mutex is needed to return admission.
-    class PushDeliveryPermit final
-    {
-    public:
-        PushDeliveryPermit(std::atomic<std::size_t>& global,
-                           std::shared_ptr<std::atomic<std::size_t>> // SHARED_PTR: reviewed - permit lifetime.
-                               recipient) noexcept
-            : global_{global}
-            , recipient_{std::move(recipient)}
-        {
-            ++global_.get();
-            ++*recipient_;
-        }
-
-        ~PushDeliveryPermit() noexcept
-        {
-            if (active_)
-            {
-                --*recipient_;
-                --global_.get();
-            }
-        }
-
-        PushDeliveryPermit(PushDeliveryPermit const&) = delete;
-        auto operator=(PushDeliveryPermit const&) -> PushDeliveryPermit& = delete;
-        PushDeliveryPermit(PushDeliveryPermit&& other) noexcept
-            : global_{other.global_}
-            , recipient_{std::move(other.recipient_)}
-            , active_{std::exchange(other.active_, false)}
-        {
-        }
-        auto operator=(PushDeliveryPermit&&) -> PushDeliveryPermit& = delete;
-
-    private:
-        std::reference_wrapper<std::atomic<std::size_t>> global_;
-        std::shared_ptr<std::atomic<std::size_t>> // SHARED_PTR: reviewed - permit lifetime.
-            recipient_;
-        bool active_{true};
-    };
-
     // push.delivery.gateway_not_allowed for a delivery left out of its batch (CASA 7.1.2, ADR-0889); the same event
-    // attempt_push_delivery logs. Called only inside dispatch_push_deliveries' try block, whose catch turns an
-    // allocation failure here into the "allocation" drop.
+    // attempt_push_delivery logs.
     auto log_push_gateway_not_allowed(PendingPushDelivery const& delivery) -> void
     {
         log_diagnostic("push.delivery.gateway_not_allowed",
@@ -9707,173 +9639,70 @@ namespace
                        observability::LogEventSeverity::warning);
     }
 
-    auto log_push_delivery_drop(std::string_view scope, std::size_t in_flight, std::size_t cap,
-                                std::size_t deliveries) noexcept -> void
-    {
-        try
-        {
-            log_diagnostic("push.delivery.dropped",
-                           {
-                               {"scope",      std::string{scope},         false},
-                               {"in_flight",  std::to_string(in_flight),  false},
-                               {"cap",        std::to_string(cap),        false},
-                               {"deliveries", std::to_string(deliveries), false}
-            },
-                           observability::LogEventSeverity::warning);
-        }
-        catch (...)
-        {
-            // Logging is best-effort, especially when admission failed due
-            // to allocation exhaustion. Never fail a persisted event for it.
-        }
-    }
-
-    // OUT-3: one independently admitted task per recipient, not per event.
-    // A recipient may hold at most eight batches and, for global budgets
-    // above one, never every slot. G=1 retains its existing serial/drop policy.
-    // The global configured cap and per-recipient pusher truncation remain.
-
-    // Dispatches `deliveries` asynchronously (see run_pending_push_deliveries)
-    // and parks the future in runtime.orphan_futures_. No-op when there is
-    // nothing to deliver or the runtime has no outbound transport wired
-    // (worker/test contexts that never populate outbound_client/cached_discovery).
-    //
-    // Before parking, reaps every already-completed future from
-    // orphan_futures_ (shared with join_room's make_join race — see
-    // reap_completed_futures) so the vector does not grow by one entry per
-    // event for the life of the runtime, and checks
-    // push_delivery_in_flight_ against the configured cap so a
-    // busy room or a client sending many events cannot drive unbounded
-    // thread creation. At capacity, the delivery is dropped — never spawned,
-    // never blocked on — and a warning is logged: a missed push is
-    // recoverable (the client still sees the event on its next /sync), an
-    // exhausted thread pool is not.
-    auto dispatch_push_deliveries(HomeserverRuntime& runtime, std::vector<PendingPushDelivery> deliveries) -> void
+    // Hands `deliveries`, all made by one event of `sender`, to dispatch_push_batches (PushDispatch.hpp), one batch for
+    // each recipient (OUT-3, ADR-0140). The network calls happen on background tasks, off the request path: by the time
+    // any of them runs, send_event() has answered its client. No-op when there is nothing to deliver or the runtime has
+    // no outbound transport (worker and test contexts).
+    auto dispatch_push_deliveries(HomeserverRuntime& runtime, std::string_view sender,
+                                  std::vector<PendingPushDelivery> deliveries) -> void
     {
         if (deliveries.empty() || runtime.outbound_client == nullptr || runtime.cached_discovery == nullptr)
         {
             return;
         }
-
-        auto batches = std::map<std::string, std::vector<PendingPushDelivery>>{};
-        auto const max_in_flight = static_cast<std::size_t>(runtime.config.server().push.max_in_flight_deliveries);
-        auto const recipient_cap = max_in_flight > 1U ? std::min(std::size_t{8U}, max_in_flight - 1U) : 1U;
+        auto const delivery_count = deliveries.size();
         try
         {
-            // CASA 7.1.2, ADR-0889: a pusher stored before its gateway host was taken off
-            // server.push.allowed_gateway_hosts is left out here, before batching, so it holds no delivery slot and
-            // its host, never proven reachable, takes no part in admission (ADR-0634). attempt_push_delivery and
-            // notify() check the same list again.
-            std::erase_if(deliveries, [&runtime](PendingPushDelivery const& delivery) {
-                if (push::push_gateway_host_is_allowed(delivery.pusher.data_url,
-                                                       runtime.config.server().push.allowed_gateway_hosts))
-                {
-                    return false;
-                }
-                log_push_gateway_not_allowed(delivery);
-                return true;
-            });
+            // The senders share the delivery slots (ADR-0978). A remote server chooses its users, so it is one sender.
+            auto const sender_domain = events::domain_of(sender);
+            auto const sent_by =
+                std::string{sender_domain == runtime.config.server().server_name ? sender : sender_domain};
+            auto batches = std::map<std::string, push::WaitingPushBatch>{};
             for (auto& delivery : deliveries)
             {
+                // CASA 7.1.2, ADR-0889: a pusher stored before its gateway host was taken off
+                // server.push.allowed_gateway_hosts is left out here, before batching, so it holds no delivery slot and
+                // its host, never proven reachable, takes no part in admission (ADR-0634). attempt_push_delivery and
+                // notify() check the same list again.
+                if (!push::push_gateway_host_is_allowed(delivery.pusher.data_url,
+                                                        runtime.config.server().push.allowed_gateway_hosts))
+                {
+                    log_push_gateway_not_allowed(delivery);
+                    continue;
+                }
                 auto& batch = batches[delivery.pusher.user_id];
-                batch.push_back(std::move(delivery));
+                batch.sent_by = sent_by;
+                batch.recipient = delivery.pusher.user_id;
+                if (auto host = push::push_gateway_host(delivery.pusher.data_url); host.has_value())
+                {
+                    batch.gateway_hosts.push_back(std::move(*host));
+                }
+                else
+                {
+                    batch.every_host_known = false;
+                }
+                batch.bytes += delivery.notification.content_json.size() + delivery.pusher.data_extra_json.size();
+                auto attempt = push::PushRetry{};
+                attempt.sent_by = sent_by;
+                attempt.user_id = std::move(delivery.pusher.user_id);
+                attempt.app_id = std::move(delivery.pusher.app_id);
+                attempt.pushkey = std::move(delivery.pusher.pushkey);
+                attempt.gateway_url = std::move(delivery.pusher.data_url);
+                attempt.notification = std::move(delivery.notification);
+                batch.deliveries.push_back(std::move(attempt));
             }
+            auto ready = std::vector<push::WaitingPushBatch>{};
+            ready.reserve(batches.size());
+            for (auto& [recipient, batch] : batches)
+            {
+                ready.push_back(std::move(batch));
+            }
+            dispatch_push_batches(runtime, std::move(ready));
         }
         catch (std::exception const&)
         {
-            log_push_delivery_drop("allocation", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                   deliveries.size());
-            return;
-        }
-
-        // ADR-0634: the gateway hosts a batch will contact, and whether each has answered promptly lately.
-        auto const& push_config = runtime.config.server().push;
-        auto const breaker_policy = push::GatewayCircuitBreakerPolicy{
-            push_config.gateway_failure_threshold, std::chrono::seconds{push_config.gateway_cooldown_seconds}};
-        for (auto& [recipient, batch] : batches)
-        {
-            auto const delivery_count = batch.size();
-            try
-            {
-                auto hosts = std::vector<std::string>{};
-                auto all_hosts_reachable = true;
-                for (auto const& delivery : batch)
-                {
-                    auto host = push::push_gateway_host(delivery.pusher.data_url);
-                    if (!host.has_value() || runtime.push_gateway_breaker_ == nullptr ||
-                        !runtime.push_gateway_breaker_->reachable_recently(*host, std::chrono::steady_clock::now(),
-                                                                           breaker_policy))
-                    {
-                        all_hosts_reachable = false;
-                    }
-                    if (host.has_value())
-                    {
-                        hosts.push_back(std::move(*host));
-                    }
-                }
-                auto const orphan_lock = std::lock_guard{runtime.orphan_futures_mutex_};
-                reap_completed_futures(runtime.orphan_futures_);
-                std::erase_if(runtime.push_delivery_in_flight_by_user_, [](auto const& entry) {
-                    return entry.second->load() == 0U;
-                });
-                if (at_background_task_capacity(runtime.push_delivery_in_flight_, max_in_flight))
-                {
-                    log_push_delivery_drop("global", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                           delivery_count);
-                    continue;
-                }
-
-                auto user = runtime.push_delivery_in_flight_by_user_.find(recipient);
-                if (user == runtime.push_delivery_in_flight_by_user_.end())
-                {
-                    auto counter = std::make_shared<std::atomic<std::size_t>>(0U);
-                    user = runtime.push_delivery_in_flight_by_user_.emplace(recipient, std::move(counter)).first;
-                }
-                if (at_background_task_capacity(*user->second, recipient_cap))
-                {
-                    log_push_delivery_drop("recipient", user->second->load(), recipient_cap, delivery_count);
-                    continue;
-                }
-
-                // ADR-0634: a share of the budget is kept for batches whose hosts answer, and one host carries
-                // an eighth of it, so gateways the pushers' owners chose cannot hold every slot.
-                auto admission = runtime.push_batch_admission_->admit(runtime.push_delivery_in_flight_.load(),
-                                                                      max_in_flight, hosts, all_hosts_reachable);
-                if (!admission.slot.has_value())
-                {
-                    log_push_delivery_drop(admission.refusal == push::PushBatchRefusal::gateway_host
-                                               ? "gateway_host"
-                                               : (admission.refusal == push::PushBatchRefusal::unproven_share
-                                                      ? "unproven_share"
-                                                      : "global"),
-                                           runtime.push_delivery_in_flight_.load(), max_in_flight, delivery_count);
-                    continue;
-                }
-
-                // Reserve BEFORE launch and keep the parking mutex held. The
-                // following future insertion then needs no allocation, so an
-                // allocation failure cannot wait on a running future while
-                // this request still owns runtime.mutex.
-                runtime.orphan_futures_.reserve(runtime.orphan_futures_.size() + 1U);
-                auto permit = PushDeliveryPermit{runtime.push_delivery_in_flight_, user->second};
-                auto push_future =
-                    std::async(std::launch::async, [&runtime, deliveries = std::move(batch), permit = std::move(permit),
-                                                    host_slot = std::move(admission.slot)]() mutable {
-                        // Return the counters on work completion (or throw),
-                        // not on destruction of the future's retained closure.
-                        auto const completion = std::move(permit);
-                        auto const host_completion = std::move(host_slot);
-                        run_pending_push_deliveries(runtime, std::move(deliveries));
-                    });
-                runtime.orphan_futures_.push_back(std::move(push_future));
-            }
-            catch (std::exception const&)
-            {
-                // Failed allocation/launch is best-effort delivery loss. The
-                // permit, if acquired, restores both counters during unwind.
-                log_push_delivery_drop("admission", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                       delivery_count);
-            }
+            // Out of memory. The event is stored, and its recipients find it on their next /sync.
+            log_push_deliveries_lost(delivery_count);
         }
     }
 
@@ -9900,7 +9729,7 @@ namespace
         if (auto deliveries = build_pending_push_deliveries(runtime, room, composed, sender, std::span{extra});
             !deliveries.empty())
         {
-            dispatch_push_deliveries(runtime, std::move(deliveries));
+            dispatch_push_deliveries(runtime, sender, std::move(deliveries));
         }
         queue_event_for_appservices(runtime, room, composed, sender);
     }
@@ -10211,7 +10040,7 @@ namespace
                 build_pending_push_deliveries(runtime, *room, *composed, user_id, {}, shared_badge_budget);
             !deliveries.empty())
         {
-            dispatch_push_deliveries(runtime, std::move(deliveries));
+            dispatch_push_deliveries(runtime, user_id, std::move(deliveries));
         }
         queue_event_for_appservices(runtime, *room, *composed, user_id);
         return make_operation_result(true, composed->event_id);
@@ -10578,7 +10407,7 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
     if (auto deliveries = build_pending_push_deliveries(runtime, *room, composed, envelope.sender, extra_span);
         !deliveries.empty())
     {
-        dispatch_push_deliveries(runtime, std::move(deliveries));
+        dispatch_push_deliveries(runtime, envelope.sender, std::move(deliveries));
     }
     queue_event_for_appservices(runtime, *room, composed, envelope.sender);
 }

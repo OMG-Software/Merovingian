@@ -20,15 +20,15 @@ wait indefinitely for a severity bump or a large burst of traffic.
 
 ## Push overload diagnostics
 
-`push.delivery.dropped` is a warning, not debug-only. `scope=global` or
-`scope=recipient` identifies the exhausted budget; numeric `in_flight`, `cap` and
-`deliveries` describe that budget and the dropped recipient batch.
-`scope=allocation` or `scope=admission` reports resource/launch failure with global
-budget counts. The record excludes recipient identities, gateway URLs and pusher
+`push.delivery.dropped` is a warning, not debug-only. `scope=waiting_line` means that
+the line of batches waiting for a delivery slot was full (ADR-0978); `scope=allocation`,
+`scope=admission` and `scope=delivery` report resource, launch and task failures. The
+number lost is in `batches` or `deliveries`. The record excludes recipient identities, gateway URLs and pusher
 credentials. Logging failure does not fail the already-persisted event.
 
 Retries of failed notifications (ADR-0206) log `push.delivery.retry_scheduled` and
-`push.delivery.retry_abandoned` at debug, and `push.delivery.retry_dropped` (queue full) and
+`push.delivery.retry_abandoned` at debug, and `push.delivery.retry_dropped` (queue full),
+`push.delivery.retry_displaced` (queue full, and a retry of the sender with the most was dropped) and
 `push.delivery.gave_up` (last retry failed) at warning. Each carries `recipient`;
 `retry_abandoned` carries `reason`, and the others `attempts`. `push.delivery.circuit_open` is a
 warning with `gateway_host` and `recipient`, logged when a delivery or retry skips a gateway whose

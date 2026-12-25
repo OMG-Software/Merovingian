@@ -70,6 +70,7 @@ homeserver_sources = files(
   'PeriodicJob.cpp',
   'PresenceService.cpp',
   'PushBadgeCount.cpp',
+  'PushDispatch.cpp',
   'PushRetry.cpp',
   'PushRetryJob.cpp',
   'PushRoomFacts.cpp',

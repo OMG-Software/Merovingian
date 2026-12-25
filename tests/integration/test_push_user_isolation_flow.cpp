@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // OUT-3: docs/security-audit-report-2026-09-29.md:1836-1851.
-// This covers cross-user delivery isolation only, not registration limits,
-// gateway circuits, retries, or fairness within a mixed-recipient event.
+// This covers cross-user delivery isolation, not registration limits, gateway circuits or retries: the slots a
+// recipient can hold, and the turns that senders take on the slots of the gateway they all use (security audit run-1,
+// M-44, ADR-0978).
 
 #include "../support/JoiningThreads.hpp"
 #include "../support/StallingTlsServerState.hpp"
@@ -23,6 +24,7 @@
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
+#include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreBackend.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
@@ -33,6 +35,7 @@
 #include "merovingian/homeserver/TlsServerContextResult.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
+#include "merovingian/push/PushBatchAdmission.hpp"
 #include "merovingian/push/TestForcedPushGatewayResolution.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -45,6 +48,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -305,6 +309,15 @@ public:
         return std::ranges::any_of(receipts_, [&](auto const& receipt) {
             return receipt.event_id == event_id && receipt.room_id == room_id;
         });
+    }
+
+    // The event of each notification, in the order they came.
+    [[nodiscard]] auto received_events() const -> std::vector<std::string>
+    {
+        auto const lock = std::lock_guard{receipts_mutex_};
+        auto events = std::vector<std::string>{};
+        std::ranges::transform(receipts_, std::back_inserter(events), &NotifyReceipt::event_id);
+        return events;
     }
 
 private:
@@ -585,6 +598,113 @@ SCENARIO("one user's stalled push gateways do not prevent another user's notific
                 // Nonfatal RED above must still execute ordered cleanup.
                 gateways.release_and_drain();
                 CHECK(server.push_delivery_in_flight_.load() == 0U);
+            }
+        }
+    }
+}
+
+// ADR-0978. By default every user's pusher is on one gateway host, and that host carries an eighth of the delivery
+// slots. A message makes a delivery for each member of its room. Those that found no slot used to be dropped.
+SCENARIO("a notification that finds its gateway busy waits, and the senders take turns",
+         "[integration][push][security][adr-0978]")
+{
+    GIVEN("a gateway host with two slots, a room of twelve members and a room of two, all on that gateway")
+    {
+        constexpr auto members = std::size_t{12U};
+        auto directory = PushSqliteDirectory{};
+        auto config = isolation_config(directory.database_path());
+        config.server().push.max_in_flight_deliveries = 16U;
+        auto started = homeserver::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& server = runtime.homeserver;
+        REQUIRE(merovingian::push::PushBatchAdmission::host_cap(16U) == 2U);
+        auto gateways = PushGatewayFleet{server};
+        auto& gateway = gateways.add("push-healthy.localhost.test", true);
+
+        auto const loud = register_and_login(runtime, "loud");
+        auto const quiet = register_and_login(runtime, "quiet");
+        auto const friend_of_quiet = register_and_login(runtime, "friend");
+        auto const quiet_room = private_room(runtime, quiet, friend_of_quiet, "friend");
+        auto const created = homeserver::handle_client_server_request(
+            runtime, {"POST", "/_matrix/client/v3/createRoom", loud, R"({"preset":"public_chat"})"});
+        REQUIRE(created.response.status == 200U);
+        auto const created_room = parse_object(created.response.body);
+        auto const* const large_room_id = string_member(created_room, "room_id");
+        REQUIRE(large_room_id != nullptr);
+        auto const large_room = *large_room_id;
+        auto tokens = std::vector<std::string>{};
+        for (auto index = std::size_t{0U}; index < members; ++index)
+        {
+            tokens.push_back(register_and_login(runtime, "member" + std::to_string(index)));
+            REQUIRE(homeserver::handle_client_server_request(
+                        runtime, {"POST", "/_matrix/client/v3/rooms/" + large_room + "/join", tokens.back(), "{}"})
+                        .response.status == 200U);
+            register_http_pusher(runtime, tokens.back(), gateway.url(), index);
+        }
+        register_http_pusher(runtime, friend_of_quiet, gateway.url(), members);
+
+        WHEN("one message is sent to the large room")
+        {
+            auto const event = send_message(runtime, loud, large_room, "one");
+            REQUIRE(wait_until(
+                [&] {
+                    return gateway.received_events().size() == 2U;
+                },
+                5s));
+            gateways.release_and_drain();
+
+            THEN("every member is notified")
+            {
+                CHECK(std::ranges::count(gateway.received_events(), event) == std::ptrdiff_t{members});
+                CHECK(server.push_delivery_in_flight_.load() == 0U);
+            }
+        }
+
+        WHEN("many messages are sent to it before one to the small room")
+        {
+            for (auto index = 0; index < 6; ++index)
+            {
+                std::ignore = send_message(runtime, loud, large_room, "many" + std::to_string(index));
+            }
+            auto const quiet_event = send_message(runtime, quiet, quiet_room, "quiet");
+            REQUIRE(wait_until(
+                [&] {
+                    return gateway.received_events().size() == 2U;
+                },
+                5s));
+            gateways.release_and_drain();
+
+            THEN("the one is sent when its sender's turn comes, and none is lost")
+            {
+                auto const events = gateway.received_events();
+                CHECK(events.size() == 6U * members + 1U);
+                auto const place = std::ranges::find(events, quiet_event);
+                REQUIRE(place != events.end());
+                // Two were being sent already, and two go at a time.
+                CHECK(std::distance(events.begin(), place) <= 6);
+            }
+        }
+
+        WHEN("a member removes their pusher while their notification waits")
+        {
+            std::ignore = send_message(runtime, loud, large_room, "removed");
+            REQUIRE(wait_until(
+                [&] {
+                    return gateway.received_events().size() == 2U;
+                },
+                5s));
+            // The batches go in the order of the user IDs: this one is the last.
+            auto const last = "@member9:example.org";
+            auto const pushers = merovingian::database::list_pushers_for_user(server.database.persistent_store, last);
+            REQUIRE(pushers.size() == 1U);
+            REQUIRE(merovingian::database::delete_pusher(server.database.persistent_store, last, pushers.front().app_id,
+                                                         pushers.front().pushkey));
+            gateways.release_and_drain();
+
+            THEN("it is not sent, and the others are")
+            {
+                CHECK(gateway.received_events().size() == members - 1U);
             }
         }
     }

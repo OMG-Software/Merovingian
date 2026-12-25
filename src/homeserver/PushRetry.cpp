@@ -27,6 +27,16 @@ namespace
         observability::log_diagnostic("rooms", event, fields, severity);
     }
 
+    // The queue was full, and a retry of the sender with the most in it was dropped for `recipient`'s (ADR-0978).
+    auto log_displaced_retry(std::string const& recipient) -> void
+    {
+        log_push("push.delivery.retry_displaced",
+                 {
+                     {"for_recipient", recipient, false}
+        },
+                 observability::LogEventSeverity::warning);
+    }
+
     // Counts the attempt that just failed and queues the next one, or gives up.
     auto schedule_retry(HomeserverRuntime& runtime, push::PushRetry delivery, std::chrono::steady_clock::time_point now)
         -> void
@@ -39,6 +49,9 @@ namespace
                                    : runtime.push_retry_queue_->schedule(std::move(delivery), now);
         switch (admission)
         {
+        case push::PushRetryAdmission::queued_in_place_of_another:
+            log_displaced_retry(user_id);
+            [[fallthrough]];
         case push::PushRetryAdmission::queued:
             log_push("push.delivery.retry_scheduled",
                      {
@@ -65,25 +78,23 @@ namespace
         }
     }
 
-    // Whether `delivery`'s pusher is still registered with the URL the retry would use. A pusher
-    // removed or re-pointed since the first attempt must not be sent to.
-    [[nodiscard]] auto pusher_still_registered(HomeserverRuntime& runtime, push::PushRetry const& delivery) -> bool
-    {
-        auto const guard = RuntimeLock{runtime.mutex};
-        // A deactivated account keeps no pusher, and a retry queued before it was deactivated must
-        // not outlive it (F-80), as EmailPush.cpp's prepare_email does not mail one.
-        if (!asserted_user_is_active(runtime, delivery.user_id))
-        {
-            return false;
-        }
-        auto const pushers = database::list_pushers_for_user(runtime.database.persistent_store, delivery.user_id);
-        return std::ranges::any_of(pushers, [&delivery](database::PersistentPusher const& pusher) {
-            return pusher.app_id == delivery.app_id && pusher.pushkey == delivery.pushkey &&
-                   pusher.data_url == delivery.gateway_url;
-        });
-    }
-
 } // namespace
+
+auto pusher_still_registered(HomeserverRuntime& runtime, push::PushRetry const& delivery) -> bool
+{
+    auto const guard = RuntimeLock{runtime.mutex};
+    // A deactivated account keeps no pusher, and a retry queued before it was deactivated must
+    // not outlive it (F-80), as EmailPush.cpp's prepare_email does not mail one.
+    if (!asserted_user_is_active(runtime, delivery.user_id))
+    {
+        return false;
+    }
+    auto const pushers = database::list_pushers_for_user(runtime.database.persistent_store, delivery.user_id);
+    return std::ranges::any_of(pushers, [&delivery](database::PersistentPusher const& pusher) {
+        return pusher.app_id == delivery.app_id && pusher.pushkey == delivery.pushkey &&
+               pusher.data_url == delivery.gateway_url;
+    });
+}
 
 auto push_batch_deadline(config::PushConfig const& config) noexcept -> std::chrono::seconds
 {
@@ -106,7 +117,13 @@ auto defer_push_delivery(HomeserverRuntime& runtime, push::PushRetry delivery,
     auto const admission = runtime.push_retry_queue_ == nullptr
                                ? push::PushRetryAdmission::queue_full
                                : runtime.push_retry_queue_->schedule(std::move(delivery), now);
-    log_push(admission == push::PushRetryAdmission::queued ? "push.delivery.deferred" : "push.delivery.retry_dropped",
+    if (admission == push::PushRetryAdmission::queued_in_place_of_another)
+    {
+        log_displaced_retry(user_id);
+    }
+    auto const is_queued = admission == push::PushRetryAdmission::queued ||
+                           admission == push::PushRetryAdmission::queued_in_place_of_another;
+    log_push(is_queued ? "push.delivery.deferred" : "push.delivery.retry_dropped",
              {
                  {"recipient", user_id, false}
     },

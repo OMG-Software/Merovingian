@@ -40,10 +40,11 @@ state was not stored whole logs `room.join.rejected` with `verified_state`, `rec
 logs `room.join.state_entry_dropped` with its `event_id` (both under `rooms`, at warning).
 
 Push overload emits `push.delivery.dropped` at warning severity. Its `scope` is
-`global` or `recipient` for capacity drops, and `allocation` or `admission` for
-resource/launch failures. `in_flight`, `cap` and `deliveries` are numeric counts;
-capacity fields refer to the selected budget. Resource-failure fields use the
-global budget. No recipient identity, gateway URL or pusher credential is logged.
+`waiting_line` when the line of waiting batches was full (ADR-0978), `allocation` or
+`admission` for resource/launch failures, and `delivery` for a batch that failed with an
+exception. `batches`, or `deliveries` before they are batched, counts what was lost. A
+full retry queue that makes room for another sender logs `push.delivery.retry_displaced`
+(warning, with `for_recipient`). No other recipient identity, gateway URL or pusher credential is logged.
 Logging itself is best-effort on this already-persisted-event path.
 
 Push retries (R14, ADR-0206) log under the `rooms` logger, never with a gateway URL or pushkey:

@@ -43,6 +43,10 @@ inline constexpr auto push_retry_connect_timeout = std::chrono::seconds{5};
 // `config` with the shorter timeouts a retry uses.
 [[nodiscard]] auto push_retry_config(config::PushConfig config) noexcept -> config::PushConfig;
 
+// Whether `delivery`'s pusher is still registered with the URL it would be sent to, and its account active. A pusher
+// removed or re-pointed while the notification waited must not be sent to. Takes HomeserverRuntime::mutex.
+[[nodiscard]] auto pusher_still_registered(HomeserverRuntime& runtime, push::PushRetry const& delivery) -> bool;
+
 // Queues `delivery`, which a batch ran out of time before reaching, to be tried after the first
 // backoff. It has not been attempted, so it does not count as a failed attempt.
 auto defer_push_delivery(HomeserverRuntime& runtime, push::PushRetry delivery,

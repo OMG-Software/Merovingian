@@ -590,6 +590,7 @@ shell = find_program('sh')
       'unit/test_media_blob_store.cpp',
       'unit/test_policy_decision_cache.cpp',
       'unit/test_push_batch_admission.cpp',
+      'unit/test_push_waiting_line.cpp',
       'unit/test_media_upload_notifier.cpp',
       'unit/test_media_url_preview.cpp',
       'unit/test_media_security.cpp',

@@ -2027,6 +2027,11 @@ media-fetch-pool task.
   counts against the host's circuit. Why: a failing or slow gateway must not hold delivery slots,
   threads or unbounded memory (CWE-400, ADR-0206, ADR-0409, ADR-0410).
   Source: `src/push/AGENTS.md`.
+- **What waits for shared push capacity is shared by sender.** A batch that finds no delivery slot goes to
+  `PushWaitingLine`, never to a drop, and a full line or retry queue takes a place from the sender with the most in it.
+  A new place where notifications wait needs the sender (`sent_by`) too. Why: one message makes a delivery for each
+  member of a room, so a limit for each recipient does not stop one sender (CWE-770, ADR-0978).
+  Source: `src/push/AGENTS.md`.
 - **A deactivated account keeps no pusher and is never delivered to.** Deactivation deletes its
   pushers and queued retries, and delivery and the retry check refuse the recipient. Why: nobody can
   sign in to remove a pusher a compromised session registered, and it would keep receiving the

@@ -749,21 +749,22 @@ the pushers whose pushkeys it names. OUT-3, ADR-0151, ADR-0409.
 
 A quarter of `max_in_flight_deliveries` (none under 4) is kept for recipients whose
 gateway hosts have all answered promptly within the last hour, and one gateway host may
-carry at most an eighth of the batches in flight; a batch over either is dropped like one
-over the whole limit, with the reason in the `scope` of `push.delivery.dropped`, so
-gateways that never answer cannot hold every slot. A gateway never reached since the
+carry at most an eighth of the batches in flight; a batch over either waits like one
+over the whole limit, so gateways that never answer cannot hold every slot. A gateway never reached since the
 A gateway is proved by an answer within an eighth of `total_timeout_seconds`; one that answers more slowly (but within half) stops counting as reachable without being counted as a failed delivery, and while the reserve is in use one gateway host carries at most a thirty-second of the budget. ADR-0634, ADR-0721.
 
 The in-flight limit counts recipient batches, not whole events: gateways for one
 recipient run sequentially in that recipient's task. For global limit `G`, each
 recipient can hold at most `G > 1 ? min(8, G - 1) : 1` batches. A batch stops contacting
 gateways after twice `total_timeout_seconds` and queues the pushers it has not reached for
-retry (`push.delivery.deferred`), so it holds its slot for that and one attempt. At either bound,
-only that batch is dropped; dropped batches are not retried. At `G=1`, delivery
-remains serial and there is no reserved parallel capacity for another recipient.
-Use at least two slots for single-recipient isolation. Several recipients can
-still collectively fill the global budget; this is not a fairness guarantee.
-See [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md).
+retry (`push.delivery.deferred`), so it holds its slot for that and one attempt. At `G=1`, delivery
+is serial. See [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md).
+
+A batch that finds no slot waits in memory for one. The senders take turns: each local user, and each
+remote server, is one sender, so a user who sends much to a large room does not hold up the
+notifications of others. At most 64 MiB wait, and 8,192 batches. Past that the sender with the most
+waiting loses the newest (`push.delivery.dropped` with `scope=waiting_line`). A restart forgets what
+waits. ADR-0978.
 
 A notification the gateway answers with an HTTP error status, or that could not reach the
 gateway, is sent again 5 seconds later, then after 10, 20 and so on up to 10 minutes, and given up

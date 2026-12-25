@@ -1,6 +1,6 @@
 # A share of the push delivery budget is kept for gateways that answer, and one host carries an eighth of it
 
-* Status: accepted
+* Status: accepted (a refused batch waits: [ADR-0978](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md), 2026-12-25)
 * Deciders: James Chapman
 * Date: 2026-11-11
 

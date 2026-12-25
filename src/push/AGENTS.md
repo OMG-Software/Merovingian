@@ -68,8 +68,11 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
    returning `busy`, which is retried and not counted against the host. `PushBatchAdmission` (ADR-0634) decides whether a
    recipient batch starts: a quarter of `max_in_flight_deliveries` is kept for batches whose gateway hosts have all
    answered promptly within the hour (`GatewayCircuitBreaker::reachable_recently`), and one host carries at most an eighth
-   of the budget; a refusal is a drop, with its reason in the `scope` of `push.delivery.dropped`. The delivery caps and the
-   breaker are applied in `RoomService.cpp`; any change to how push is invoked must preserve them. Only an answer within an eighth of the total timeout proves a host (`GatewayCircuitOutcome::reachable`); a slower answer within half is `unproven_answer`, which revokes the proof without counting as a failure, and past the unreserved share a host carries at most a quarter of the per-host cap (ADR-0721).
+   of the budget. A refused batch waits in `PushWaitingLine`, where the senders take turns (`WaitingPushBatch::sent_by`: a
+   local user, or a remote server), and the delivery task that frees a slot takes the next batch (ADR-0978). Never drop a
+   batch because a slot is taken, never give a slot back without looking at the line under the same hold of
+   `push_schedule_mutex_`, and never let one sender fill what others wait in. The delivery caps are applied in
+   `homeserver/PushDispatch.cpp` and the breaker in `homeserver/PushRetry.cpp`; any change to how push is invoked must preserve them. Only an answer within an eighth of the total timeout proves a host (`GatewayCircuitOutcome::reachable`); a slower answer within half is `unproven_answer`, which revokes the proof without counting as a failure, and past the unreserved share a host carries at most a quarter of the per-host cap (ADR-0721).
 10. **No network call here runs under the caller's locks**, matching the project rule that
     `runtime.mutex` is never held across a blocking call.
 11. **Glob matching stays linear and never uses `std::regex`** (ADR-0175). Evaluation runs per
@@ -99,9 +102,10 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
 13. **Failed notifications are retried from the bounded queue only** (R14, ADR-0206). An HTTP error
     or an unreachable gateway is retried with exponential backoff (`push_retry_backoff`) up to
     `push_retry_max_retries`; nothing else is (`push_delivery_should_retry`). The queue's bounds
-    (`push_retry_queue_capacity`, `push_retry_per_user_capacity`) drop, never block. A rejected
+    (`push_retry_queue_capacity`, `push_retry_per_user_capacity`) drop, never block, and it is the sender with the most
+    in it who loses a retry (ADR-0978). A rejected
     pushkey drops its queued retries, and so does a deactivated account's pusher
-    (`drop_pusher`, ADR-0411). `take_due` takes retries one recipient at a time in turn, and the one
+    (`drop_pusher`, ADR-0411). `take_due` takes retries one recipient and one sender at a time in turn, and the one
     retry thread stops starting attempts after `push_retry_batch_budget`, puts the retries it had
     not reached back with `return_untried`, and sends retries with a total timeout of at most
     `push_retry_total_timeout` (ADR-0410): never take a batch and let a loop run it to the end
@@ -124,6 +128,8 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
 - `tests/conformance/test_push_rules_api_conformance.cpp` — Push Rules API and `m.push_rules`
 - `tests/unit/test_push_gateway_client.cpp` — request building, response parsing, SSRF gate
 - `tests/unit/test_push_retry_queue.cpp` — backoff, retry classification, queue bounds and concurrency
+- `tests/unit/test_push_waiting_line.cpp` — turns of the senders, and who loses a place in a full line
+- `tests/integration/test_push_user_isolation_flow.cpp` — one user's gateways or messages against another's notifications
 - `tests/unit/test_push_gateway_in_flight_limiter.cpp` — per-host and per-address in-flight caps, all-or-nothing keys, concurrency
 - `tests/unit/test_push_pusher_store.cpp` — pusher persistence
 - `tests/conformance/test_push_notifications_conformance.cpp` — spec conformance

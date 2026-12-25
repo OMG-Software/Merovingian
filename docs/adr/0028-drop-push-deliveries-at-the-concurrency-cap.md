@@ -1,6 +1,6 @@
 # Drop push deliveries at the concurrency cap
 
-* Status: accepted
+* Status: accepted (what happens to a refused delivery superseded by [ADR-0978](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md), 2026-12-25)
 * Date: 2026-09-06
 
 ## Context and Problem Statement

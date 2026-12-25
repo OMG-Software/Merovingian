@@ -820,3 +820,4 @@
 * [0975 - Everything a sliding sync connection keeps is counted, for its user and in total](0975-everything-a-sliding-sync-connection-keeps-is-counted-for-its-user-and-in-total.md)
 * [0976 - A page of the room directory is made from a bounded number of state bytes](0976-a-page-of-the-room-directory-is-made-from-a-bounded-number-of-state-bytes.md)
 * [0977 - A page of a room's events is chosen within a budget of bytes](0977-a-page-of-a-rooms-events-is-chosen-within-a-budget-of-bytes.md)
+* [0978 - A push notification that finds no slot waits, and the senders take turns](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md)

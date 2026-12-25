@@ -1344,9 +1344,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   would hang indefinitely on shutdown with a delivery still in flight. Fixed
   two ways: `push_delivery_in_flight_` is now a `std::atomic<std::size_t>`,
   so the background task's decrement never takes `orphan_futures_mutex_` at
-  all (the dispatcher-side check-and-increment still does, since that
-  read-modify-write against the cap must stay correct across concurrent
-  dispatchers); and both waiters now hold `orphan_futures_mutex_` only long
+  all (the check-and-increment is under `push_schedule_mutex_` since
+  ADR-0978, which nothing holds across a wait); and both waiters now hold `orphan_futures_mutex_` only long
   enough to move the parked futures out of `orphan_futures_`, waiting on the
   moved-out copies with the mutex released. This also means a runtime
   shutdown no longer blocks a concurrent `dispatch_push_deliveries` call
@@ -2854,6 +2853,12 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share
   (ADR-0721). Residual risk: many host keys answering promptly some of the time can still take the reserve; the
   pusher caps per user bound the keys.
+- **Push delivery slots held by one sender's messages.** All users share the slots of the operator's gateway, and a
+  message makes a batch for each member of its room. A batch that found no slot was lost, so one user who wrote to a
+  large room made others lose most of their notifications. **Mitigation:** the batch waits, and the senders take turns;
+  a full line, or a full retry queue, takes a place from the sender with the most in it (ADR-0978). **Residual risk:**
+  many accounts that send at once delay the others, because each has its own turn; a gateway that is slower than all
+  notifications together still makes some of them late, and then lost.
 - **Remote media owner forgery.** A local account named `remote-media` escaped local media quotas.
   **Mitigation:** cache membership is recorded per record and the name is reserved (ADR-0178).
 - **Room version divergence.** A resident server could seat a local user in a room whose create

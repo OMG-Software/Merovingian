@@ -11,6 +11,8 @@
 
 #include <algorithm>
 #include <iterator>
+#include <limits>
+#include <unordered_map>
 #include <utility>
 
 namespace merovingian::push
@@ -51,13 +53,27 @@ auto PushRetryQueue::schedule(PushRetry retry, std::chrono::steady_clock::time_p
         return PushRetryAdmission::gave_up;
     }
     auto const guard = std::lock_guard{mutex_};
-    auto const for_user = std::ranges::count_if(entries_, [&retry](PushRetry const& queued) {
+    auto const same_recipient = [&retry](PushRetry const& queued) {
         return queued.user_id == retry.user_id;
-    });
-    if (entries_.size() >= push_retry_queue_capacity ||
-        static_cast<std::size_t>(for_user) >= push_retry_per_user_capacity)
+    };
+    auto displaced = false;
+    if (static_cast<std::size_t>(std::ranges::count_if(entries_, same_recipient)) >= push_retry_per_user_capacity)
     {
-        return PushRetryAdmission::queue_full;
+        displaced = displace_for(retry.sent_by, same_recipient);
+        if (!displaced)
+        {
+            return PushRetryAdmission::queue_full;
+        }
+    }
+    else if (entries_.size() >= push_retry_queue_capacity)
+    {
+        displaced = displace_for(retry.sent_by, [](PushRetry const&) {
+            return true;
+        });
+        if (!displaced)
+        {
+            return PushRetryAdmission::queue_full;
+        }
     }
     retry.due = now + push_retry_backoff(retry.failed_attempts);
     entries_.push_back(std::move(retry));
@@ -65,7 +81,34 @@ auto PushRetryQueue::schedule(PushRetry retry, std::chrono::steady_clock::time_p
     {
         wake_();
     }
-    return PushRetryAdmission::queued;
+    return displaced ? PushRetryAdmission::queued_in_place_of_another : PushRetryAdmission::queued;
+}
+
+auto PushRetryQueue::displace_for(std::string_view sent_by, std::function<bool(PushRetry const&)> const& counts) -> bool
+{
+    auto held = std::unordered_map<std::string_view, std::size_t>{};
+    for (auto const& queued : entries_)
+    {
+        if (counts(queued))
+        {
+            ++held[queued.sent_by];
+        }
+    }
+    // Read before the iterator is taken: it adds the sender when they have none.
+    auto const own = held[sent_by];
+    auto const most = std::ranges::max_element(held, {}, [](auto const& entry) {
+        return entry.second;
+    });
+    if (most->second <= own)
+    {
+        return false;
+    }
+    // The last one added, or the one due last when take_due has sorted them since.
+    auto const loser = std::ranges::find_if(entries_.rbegin(), entries_.rend(), [&](PushRetry const& queued) {
+        return queued.sent_by == most->first && counts(queued);
+    });
+    entries_.erase(std::next(loser).base());
+    return true;
 }
 
 auto PushRetryQueue::take_due(std::chrono::steady_clock::time_point now, std::size_t max) -> std::vector<PushRetry>
@@ -78,34 +121,54 @@ auto PushRetryQueue::take_due(std::chrono::steady_clock::time_point now, std::si
     auto const due_count = static_cast<std::size_t>(std::distance(entries_.begin(), due_end));
     // Round robin by recipient (F-81, ADR-0410): one user's backlog of due retries cannot stand in
     // front of everyone else's. The users are ordered by their earliest due retry and each user's
-    // retries by due time, so with one user due this is the plain earliest-first order.
-    auto by_user = std::vector<std::pair<std::string_view, std::vector<std::size_t>>>{};
+    // retries by due time, so with one user due this is the plain earliest-first order. One sender's
+    // backlog spread over many recipients cannot either (ADR-0978): the turns of both are added up.
+    struct Recipient final
+    {
+        std::string_view user_id{};
+        std::vector<std::size_t> waiting{};
+        std::size_t turns{0U};
+    };
+    auto recipients = std::vector<Recipient>{};
+    auto position_of = std::unordered_map<std::string_view, std::size_t>{};
     for (auto index = std::size_t{0U}; index < due_count; ++index)
     {
         auto const user = std::string_view{entries_[index].user_id};
-        auto const found = std::ranges::find_if(by_user, [user](auto const& entry) {
-            return entry.first == user;
-        });
-        if (found == by_user.end())
+        auto const [found, added] = position_of.try_emplace(user, recipients.size());
+        if (added)
         {
-            by_user.emplace_back(user, std::vector<std::size_t>{index});
+            recipients.push_back({user, {}, 0U});
         }
-        else
-        {
-            found->second.push_back(index);
-        }
+        recipients[found->second].waiting.push_back(index);
     }
+    auto sender_turns = std::unordered_map<std::string_view, std::size_t>{};
     auto chosen = std::vector<std::size_t>{};
     chosen.reserve(std::min(due_count, max));
-    for (auto round = std::size_t{0U}; chosen.size() < max && chosen.size() < due_count; ++round)
+    while (chosen.size() < max && chosen.size() < due_count)
     {
-        for (auto const& [user, indices] : by_user)
+        auto fewest = std::numeric_limits<std::size_t>::max();
+        auto next_recipient = std::size_t{0U};
+        auto next_waiting = std::size_t{0U};
+        for (auto position = std::size_t{0U}; position < recipients.size(); ++position)
         {
-            if (round < indices.size() && chosen.size() < max)
+            auto const& recipient = recipients[position];
+            for (auto waiting = std::size_t{0U}; waiting < recipient.waiting.size(); ++waiting)
             {
-                chosen.push_back(indices[round]);
+                auto const turns = recipient.turns + sender_turns[entries_[recipient.waiting[waiting]].sent_by];
+                if (turns < fewest)
+                {
+                    fewest = turns;
+                    next_recipient = position;
+                    next_waiting = waiting;
+                }
             }
         }
+        auto& recipient = recipients[next_recipient];
+        auto const index = recipient.waiting[next_waiting];
+        recipient.waiting.erase(recipient.waiting.begin() + static_cast<std::ptrdiff_t>(next_waiting));
+        ++recipient.turns;
+        ++sender_turns[entries_[index].sent_by];
+        chosen.push_back(index);
     }
     auto taken = std::vector<PushRetry>{};
     taken.reserve(chosen.size());
