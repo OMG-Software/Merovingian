@@ -78,6 +78,10 @@ auto PendingResponse::drain(std::string_view data, std::size_t& taken, Writer co
 
 auto PendingResponse::advance_stream(Writer const& write) -> Progress
 {
+    if (!m_response.body_stream.has_value())
+    {
+        return Progress::failed;
+    }
     auto const& source = *m_response.body_stream;
     auto stopped = Progress::complete;
     // Where this call starts to read: write_streamed_body counts from there.

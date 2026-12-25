@@ -44,16 +44,27 @@ using Progress = merovingian::homeserver::PendingResponse::Progress;
 // A socket that takes `room` bytes before it is full.
 struct Socket final
 {
-    std::string received{};
-    std::size_t room{0U};
-
     [[nodiscard]] auto take(std::string_view data) -> std::optional<std::size_t>
     {
-        auto const count = std::min(room, data.size());
-        received.append(data.substr(0U, count));
-        room -= count;
+        auto const count = std::min(m_room, data.size());
+        m_received.append(data.substr(0U, count));
+        m_room -= count;
         return count;
     }
+
+    auto set_room(std::size_t room) -> void
+    {
+        m_room = room;
+    }
+
+    [[nodiscard]] auto received() const -> std::string const&
+    {
+        return m_received;
+    }
+
+private:
+    std::string m_received{};
+    std::size_t m_room{0U};
 };
 
 [[nodiscard]] auto pending(LocalHttpResponse response, HttpServeTuning const& tuning = {}) -> PendingResponse
@@ -95,7 +106,7 @@ SCENARIO("A response that is taken in parts arrives whole", "[homeserver][http][
             while (progress == Progress::blocked && rounds < 100U)
             {
                 ++rounds;
-                socket.room = 99991U;
+                socket.set_room(99991U);
                 progress = subject.advance([&socket](std::string_view data) {
                     return socket.take(data);
                 });
@@ -104,7 +115,7 @@ SCENARIO("A response that is taken in parts arrives whole", "[homeserver][http][
             THEN("it stops when the socket is full, and no byte is lost or sent twice")
             {
                 REQUIRE(progress == Progress::complete);
-                REQUIRE((socket.received == "HEAD\r\n\r\n" + body));
+                REQUIRE((socket.received() == "HEAD\r\n\r\n" + body));
                 REQUIRE(rounds == 1U + ((size + 8U) / 99991U));
                 REQUIRE(subject.keeps_connection());
             }
@@ -123,7 +134,7 @@ SCENARIO("A response fails when the connection is lost or its time is over", "[h
         response.body = pattern_bytes(200000U);
         auto subject = pending(std::move(response), tuning);
         auto socket = Socket{};
-        socket.room = 100000U;
+        socket.set_room(100000U);
         auto const take = [&socket](std::string_view data) {
             return socket.take(data);
         };
@@ -144,13 +155,13 @@ SCENARIO("A response fails when the connection is lost or its time is over", "[h
         WHEN("the socket has room again after that time")
         {
             std::this_thread::sleep_for(80ms);
-            socket.room = 1000000U;
+            socket.set_room(1000000U);
             auto const progress = subject.advance(take);
 
             THEN("it has failed, and nothing more was written")
             {
                 REQUIRE(progress == Progress::failed);
-                REQUIRE(socket.received.size() == 100000U);
+                REQUIRE(socket.received().size() == 100000U);
             }
         }
     }

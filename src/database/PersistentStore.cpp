@@ -7151,7 +7151,7 @@ namespace
 
     auto mirror_policy_rule(PersistentStore& store, PersistentPolicyRule rule) -> void
     {
-        auto existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
+        auto const existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
             return current.rule_id == rule.rule_id;
         });
         if (existing != store.policy_rules.end())

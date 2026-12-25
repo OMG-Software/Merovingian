@@ -105,6 +105,7 @@ namespace
             },
                 observability::LogEventSeverity::warning);
         }
+        // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
         catch (...)
         {
             // Best effort: the drop was most likely an allocation failure itself.
@@ -325,7 +326,7 @@ auto dispatch_push_batches(HomeserverRuntime& runtime, std::vector<push::Waiting
             auto const schedule = std::lock_guard{runtime.push_schedule_mutex_};
             left_behind = take_waiting(runtime, slot);
         }
-        if (left_behind.has_value())
+        if (left_behind.has_value() && slot.has_value())
         {
             start_delivery_task(runtime, std::move(*left_behind), std::move(*slot));
         }

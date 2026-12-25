@@ -9639,6 +9639,7 @@ namespace
             },
                            observability::LogEventSeverity::warning);
         }
+        // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
         catch (...)
         {
             // Best effort: there was no memory a moment ago.

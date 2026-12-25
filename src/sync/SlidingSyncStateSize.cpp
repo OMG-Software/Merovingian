@@ -40,7 +40,8 @@ namespace
         auto total = std::uint64_t{0U};
         for (auto const& [key, values] : entries)
         {
-            total += retained_node_bytes + retained_string_bytes(key) + sizeof(values) + bytes_of(values);
+            total += retained_node_bytes + retained_string_bytes(key) + sizeof(std::unordered_set<std::string>) +
+                     bytes_of(values);
         }
         return total;
     }

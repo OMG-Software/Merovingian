@@ -13232,9 +13232,9 @@ namespace
         members.push_back(json_member("start", json_str(start_token)));
         // "If no further events are available ... this property is omitted": an empty token would be read back
         // as no `from` at all.
-        if (more_events && walk.last_examined().has_value())
+        if (auto const last_examined = walk.last_examined(); more_events && last_examined.has_value())
         {
-            members.push_back(json_member("end", json_str(std::to_string(*walk.last_examined()))));
+            members.push_back(json_member("end", json_str(std::to_string(*last_examined))));
         }
         members.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
         return stored_data_response(json_obj(std::move(members)), std::move(memory), cost.body_bytes());
@@ -14254,13 +14254,13 @@ namespace
             write_event(chunk, client_event_with_id(store, event), omitted);
         }
         // The budget ended the walk before the page was full: the tokens stand at the last row examined.
-        if (walk.ended() && walk.last_examined().has_value())
+        if (auto const last_examined = walk.last_examined(); walk.ended() && last_examined.has_value())
         {
             if (chunk.size() == 0U)
             {
-                start_token = std::to_string(*walk.last_examined());
+                start_token = std::to_string(*last_examined);
             }
-            end_token = std::to_string(*walk.last_examined());
+            end_token = std::to_string(*last_examined);
         }
         log_omitted_events("initial_sync", omitted);
         return {chunk.finish(), std::move(start_token), std::move(end_token)};

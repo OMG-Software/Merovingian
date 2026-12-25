@@ -53,7 +53,7 @@ SCENARIO("A place in the budget is held until its owner gives it back", "[homese
         WHEN("the same client asks for 60 more, gives the first back, and asks again")
         {
             auto const refused = budget.try_hold("a", 60U, second.server.get());
-            auto moved = std::move(*hold);
+            auto moved = std::move(hold);
             hold.reset();
             auto const held_after_move = budget.held_bytes();
             {

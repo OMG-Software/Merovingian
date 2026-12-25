@@ -123,7 +123,7 @@ struct Origin final
 
 // Points a started server at `origin` and returns an administrator's token. The runtime is prepared in place: its wired
 // callbacks capture its address, so it must never be moved.
-[[nodiscard]] auto prepare(hs::ClientServerRuntime& runtime, Origin& origin, bool first_start) -> std::string
+[[nodiscard]] auto prepare(hs::ClientServerRuntime& runtime, Origin const& origin, bool first_start) -> std::string
 {
     runtime.homeserver.media_repository.config.private_address_fetches_blocked = false;
     runtime.rate_limit_engine.reset();
@@ -208,14 +208,14 @@ auto expire_copies(hs::ClientServerRuntime& runtime) -> void
 struct RunningOrigin final
 {
     explicit RunningOrigin(std::size_t requests)
-        : answers{
+        : m_answers{
               requests, {"/media/download/", media_response(sample_png())}
     }
     {
-        REQUIRE(origin.tls.ok());
-        REQUIRE(origin.acceptor.bind("127.0.0.1", 0U).ok);
-        thread = std::thread{[this] {
-            tls_mock::run_path_dispatch_tls_server(origin.acceptor, *origin.tls.context, answers, &captured);
+        REQUIRE(m_origin.tls.ok());
+        REQUIRE(m_origin.acceptor.bind("127.0.0.1", 0U).ok);
+        m_thread = std::thread{[this] {
+            tls_mock::run_path_dispatch_tls_server(m_origin.acceptor, *m_origin.tls.context, m_answers, &m_captured);
         }};
     }
 
@@ -229,20 +229,32 @@ struct RunningOrigin final
 
     auto finish() -> void
     {
-        if (thread.joinable())
+        if (m_thread.joinable())
         {
-            for (auto unused = std::size_t{0U}; unused < answers.size(); ++unused)
+            for (auto unused = std::size_t{0U}; unused < m_answers.size(); ++unused)
             {
-                release_waiting_acceptor(origin.acceptor.bound_port());
+                release_waiting_acceptor(m_origin.acceptor.bound_port());
             }
-            thread.join();
+            m_thread.join();
         }
     }
 
-    Origin origin{};
-    std::vector<std::pair<std::string, std::string>> answers;
-    std::vector<std::string> captured{};
-    std::thread thread{};
+    [[nodiscard]] auto origin() const -> Origin const&
+    {
+        return m_origin;
+    }
+
+    // The requests it was sent.
+    [[nodiscard]] auto captured() const -> std::vector<std::string> const&
+    {
+        return m_captured;
+    }
+
+private:
+    Origin m_origin{};
+    std::vector<std::pair<std::string, std::string>> m_answers;
+    std::vector<std::string> m_captured{};
+    std::thread m_thread{};
 };
 
 } // namespace
@@ -259,7 +271,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
             auto started = hs::start_client_server(config);
             REQUIRE(started.started);
             auto& runtime = started.runtime;
-            auto const token = prepare(runtime, peer.origin, true);
+            auto const token = prepare(runtime, peer.origin(), true);
             REQUIRE(fetch(runtime, token, "held") == 200U);
             REQUIRE(fetch(runtime, token, "gone") == 200U);
             REQUIRE(fetch(runtime, token, "untouched") == 200U);
@@ -280,7 +292,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                     CHECK(fetch_thumbnail(runtime, token, "gone") == 404U);
                     CHECK(fetch(runtime, token, "untouched") == 200U);
                     peer.finish();
-                    CHECK(peer.captured.size() == 4U);
+                    CHECK(peer.captured().size() == 4U);
                 }
             }
 
@@ -307,7 +319,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                         CHECK(fetch(runtime, token, "gone", name) == 404U);
                     }
                     peer.finish();
-                    CHECK(peer.captured.size() == 3U);
+                    CHECK(peer.captured().size() == 3U);
                 }
             }
 
@@ -339,7 +351,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                     expire_copies(runtime);
                     CHECK(fetch(runtime, token, "held") == 200U);
                     peer.finish();
-                    CHECK(peer.captured.size() == 4U);
+                    CHECK(peer.captured().size() == 4U);
                 }
             }
 
@@ -352,7 +364,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                     CHECK(fetch(runtime, token, "gone") == 200U);
                     CHECK(fetch(runtime, token, "gone") == 200U);
                     peer.finish();
-                    CHECK(peer.captured.size() == 4U);
+                    CHECK(peer.captured().size() == 4U);
                 }
             }
         }
@@ -362,7 +374,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
             auto restarted = hs::start_client_server(config);
             REQUIRE(restarted.started);
             auto& runtime = restarted.runtime;
-            auto const token = prepare(runtime, peer.origin, false);
+            auto const token = prepare(runtime, peer.origin(), false);
             expire_copies(runtime);
 
             THEN("both stay blocked")
@@ -370,7 +382,7 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                 CHECK(fetch(runtime, token, "held") == 451U);
                 CHECK(fetch(runtime, token, "gone") == 404U);
                 peer.finish();
-                CHECK(peer.captured.size() == 3U);
+                CHECK(peer.captured().size() == 3U);
             }
         }
 
@@ -390,7 +402,7 @@ SCENARIO("Decisions on remote files that an earlier version stored only with the
             auto started = hs::start_client_server(config);
             REQUIRE(started.started);
             auto& runtime = started.runtime;
-            auto const token = prepare(runtime, peer.origin, true);
+            auto const token = prepare(runtime, peer.origin(), true);
             for (auto const* media_id : {"held", "gone", "ended"})
             {
                 REQUIRE(fetch(runtime, token, media_id) == 200U);
@@ -409,7 +421,7 @@ SCENARIO("Decisions on remote files that an earlier version stored only with the
             auto restarted = hs::start_client_server(config);
             REQUIRE(restarted.started);
             auto& runtime = restarted.runtime;
-            auto const token = prepare(runtime, peer.origin, false);
+            auto const token = prepare(runtime, peer.origin(), false);
             expire_copies(runtime);
 
             THEN("the decisions hold, and one that an administrator ended does not come back")
@@ -436,7 +448,7 @@ SCENARIO("Decisions stored under an earlier form of the server name are still fo
         {
             auto started = hs::start_client_server(config);
             REQUIRE(started.started);
-            std::ignore = prepare(started.runtime, peer.origin, true);
+            std::ignore = prepare(started.runtime, peer.origin(), true);
             auto& store = started.runtime.homeserver.database.persistent_store;
             for (auto const& [entity, action] : std::array{
                      std::pair{std::string{"peer.example.org./held"},      std::string{"quarantine"}},
@@ -455,7 +467,7 @@ SCENARIO("Decisions stored under an earlier form of the server name are still fo
             auto restarted = hs::start_client_server(config);
             REQUIRE(restarted.started);
             auto& runtime = restarted.runtime;
-            auto const token = prepare(runtime, peer.origin, false);
+            auto const token = prepare(runtime, peer.origin(), false);
 
             THEN("they hold, a removal before a quarantine, and an administrator ends one under the usual name")
             {
@@ -484,7 +496,7 @@ SCENARIO("A decision on a remote file holds without a remote media cache",
         auto started = hs::start_client_server(sqlite_remote_media_config(path, settings));
         REQUIRE(started.started);
         auto& runtime = started.runtime;
-        auto const token = prepare(runtime, peer.origin, true);
+        auto const token = prepare(runtime, peer.origin(), true);
         REQUIRE(fetch(runtime, token, "held") == 200U);
         REQUIRE(moderate(runtime, token, "quarantine", copy_of(runtime, "held")) == 200U);
 
@@ -500,7 +512,7 @@ SCENARIO("A decision on a remote file holds without a remote media cache",
                 CHECK(before == 451U);
                 CHECK(other == 200U);
                 CHECK(after == 451U);
-                CHECK(peer.captured.size() == 2U);
+                CHECK(peer.captured().size() == 2U);
             }
         }
 
@@ -520,7 +532,7 @@ SCENARIO("A quarantine by the media policy ends with the copy", "[media][remote]
         {
             auto started = hs::start_client_server(config);
             REQUIRE(started.started);
-            auto const token = prepare(started.runtime, peer.origin, true);
+            auto const token = prepare(started.runtime, peer.origin(), true);
             REQUIRE(fetch(started.runtime, token, "file") == 451U);
         }
 
@@ -528,7 +540,7 @@ SCENARIO("A quarantine by the media policy ends with the copy", "[media][remote]
         {
             auto restarted = hs::start_client_server(sqlite_remote_media_config(path, {}));
             REQUIRE(restarted.started);
-            auto const token = prepare(restarted.runtime, peer.origin, false);
+            auto const token = prepare(restarted.runtime, peer.origin(), false);
             REQUIRE(fetch(restarted.runtime, token, "file") == 451U);
             expire_copies(restarted.runtime);
 
@@ -554,7 +566,7 @@ SCENARIO("A decision made while the file is being fetched stops the fetched copy
         auto token = std::string{};
         {
             auto peer = RunningOrigin{1U};
-            token = prepare(runtime, peer.origin, true);
+            token = prepare(runtime, peer.origin(), true);
             REQUIRE(fetch(runtime, token, "file") == 200U);
         }
         expire_copies(runtime);

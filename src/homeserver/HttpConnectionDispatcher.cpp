@@ -203,6 +203,10 @@ auto HttpConnectionDispatcher::Impl::park_for_next_request(ConnectionOwner owner
 auto HttpConnectionDispatcher::Impl::park_unread_response(ConnectionOwner owner) -> void
 {
     auto& connection = http_connection(owner);
+    if (!connection.pending_response.has_value())
+    {
+        return; // ~owner closes it: there is nothing to wait for
+    }
     auto const& response = *connection.pending_response;
     if (!connection.response_hold.has_value())
     {

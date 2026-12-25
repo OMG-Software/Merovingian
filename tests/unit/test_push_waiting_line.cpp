@@ -76,7 +76,7 @@ SCENARIO("Waiting push batches go one sender at a time in turn", "[push][securit
             THEN("the next one goes, and the first keeps its place")
             {
                 REQUIRE(taken.has_value());
-                REQUIRE(taken->recipient == "loud-2");
+                REQUIRE(taken.value_or(WaitingPushBatch{}).recipient == "loud-2");
                 REQUIRE(drain(line) == std::vector<std::string>{"quiet-1", "calm-1", "loud-1", "loud-3"});
             }
         }

@@ -32,8 +32,9 @@ constexpr auto alice = std::string_view{"@alice:example.org"};
 
 auto store_global(db::PersistentStore& store, std::string_view user, std::string type, std::string content) -> void
 {
-    REQUIRE(db::store_account_data(
-        store, db::PersistentAccountData{std::string{user}, std::string{}, std::move(type), std::move(content), 0U}));
+    auto const stored = db::store_account_data(
+        store, db::PersistentAccountData{std::string{user}, std::string{}, std::move(type), std::move(content), 0U});
+    REQUIRE(stored);
 }
 
 // An ignore list of about `bytes`, of users who are not alice, and `more`.
@@ -103,7 +104,7 @@ SCENARIO("a recipient's push rules and ignore list are parsed once for each chan
                         store,
                         db::PersistentAccountData{std::string{bob}, std::string{}, "m.ignored_user_list",
                                                   R"({"ignored_users":{"@alice:example.org":{}}})", 0U},
-                        10U, 1024U * 1024U) == db::CappedAccountDataStore::stored);
+                        10U, std::uint64_t{1024U} * 1024U) == db::CappedAccountDataStore::stored);
 
             THEN("it is read")
             {

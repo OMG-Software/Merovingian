@@ -2812,14 +2812,18 @@ SCENARIO("a failed TLS connection does not end another one on the same thread",
                 failing.client_socket = merovingian::core::SocketHandle{};
             }
             auto buffer = std::array<char, 64U>{};
-            auto const failed_read = failing.server.connection->read(buffer.data(), buffer.size());
+            auto const read_from = [&buffer](auto& peer) {
+                auto& connection = peer.server.connection;
+                return connection.has_value() ? connection->read(buffer.data(), buffer.size()) : -1;
+            };
+            auto const failed_read = read_from(failing);
 
             auto sent = false;
             auto client_thread = std::thread{[&waiting, &sent] {
                 std::this_thread::sleep_for(std::chrono::milliseconds{300});
                 sent = send_all_tls(*waiting.client, "ping");
             }};
-            auto const read = waiting.server.connection->read(buffer.data(), buffer.size());
+            auto const read = read_from(waiting);
             auto const left_behind = ERR_peek_error();
             client_thread.join();
 

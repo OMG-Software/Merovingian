@@ -522,8 +522,9 @@ SCENARIO("A search over a large directory parses a bounded number of bytes", "[p
 
         WHEN("it is searched with a budget of 300 KB")
         {
-            auto const body = page_of(database, filter, 10U, 0U, {},
-                                      merovingian::homeserver::max_public_rooms_page_bytes, 300U * 1024U);
+            auto const body =
+                page_of(database, filter, 10U, 0U, {}, merovingian::homeserver::max_public_rooms_page_bytes,
+                        std::uint64_t{300U} * 1024U);
             auto const answer = parse_object(body);
 
             THEN("it stops examining rooms before reaching the match, and still counts every published room")

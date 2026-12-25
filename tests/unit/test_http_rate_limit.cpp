@@ -135,7 +135,7 @@ SCENARIO("HTTP default client rate limit config resolves the design-doc caps per
                 REQUIRE(search.has_value());
                 REQUIRE(search->max_requests == 20U);
                 REQUIRE(directory.has_value());
-                REQUIRE(directory->max_requests == 120U);
+                REQUIRE(directory.value_or(merovingian::http::RateLimitPolicy{}).max_requests == 120U);
                 REQUIRE(merovingian::http::endpoint_default_rate_limit("GET", "/_matrix/client/v3/publicRooms")
                             .max_requests == 120U);
                 REQUIRE(media.has_value());

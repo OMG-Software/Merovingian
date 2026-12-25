@@ -334,7 +334,7 @@ SCENARIO("What is kept of the room directory is bounded, and dropped rooms are r
     GIVEN("a cache of 8 KB")
     {
         auto const database = directory_of(20U);
-        auto summaries = PublicRoomSummaryCache{100U, 8U * 1024U};
+        auto summaries = PublicRoomSummaryCache{100U, std::size_t{8U} * 1024U};
 
         WHEN("the rooms are listed")
         {

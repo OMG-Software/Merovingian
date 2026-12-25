@@ -1207,7 +1207,7 @@ SCENARIO("a user who keeps changing their profile has it sent to their rooms onc
                 // Spec MUST: the field is set.
                 auto const profile = merovingian::database::find_profile(store, alice);
                 REQUIRE(profile.has_value());
-                REQUIRE(profile->displayname == "Name9");
+                REQUIRE(profile.value_or(merovingian::database::PersistentProfile{}).displayname == "Name9");
                 // Project rule (ADR-0980): one commit for each change that waits.
                 REQUIRE(commits == 10U);
                 REQUIRE(store.events.size() == events_before);

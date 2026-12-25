@@ -33,7 +33,9 @@ namespace
     // What a request may still read (C24). Charged with the cost of the texts before they are read.
     struct ReadBudget final
     {
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): the request sets it when it starts.
         std::uint64_t bytes{0U};
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as `bytes`.
         std::uint64_t values{max_public_rooms_parsed_values};
         bool exhausted{false};
 
@@ -166,10 +168,12 @@ auto public_rooms_scope(appservice::AppserviceRegistry const& registry, bool inc
     return scope;
 }
 
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): three limits, each named by the constant its caller passes.
 auto public_rooms_response_json(LocalDatabase const& database, PublicRoomSummaryCache& summaries,
                                 federation::PublicRoomsFilter const& filter, std::size_t limit,
                                 std::size_t since_offset, PublicRoomsScope const& scope, std::size_t max_page_bytes,
                                 std::uint64_t max_examined_bytes, std::uint64_t max_page_state_bytes) -> std::string
+// NOLINTEND(bugprone-easily-swappable-parameters)
 {
     auto const& store = database.persistent_store;
     auto const page_size = std::max(limit, std::size_t{1U});

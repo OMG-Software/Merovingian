@@ -69,7 +69,7 @@ auto make_password_reset_sid(PasswordResetSid const& content, std::string_view c
     {
         return std::nullopt;
     }
-    auto sid = hex_time(content.issued_at_ms) + *nonce + content.address_hash;
+    auto const sid = hex_time(content.issued_at_ms) + *nonce + content.address_hash;
     auto const mac = mac_of(sid, client_secret, key);
     if (!mac.has_value())
     {

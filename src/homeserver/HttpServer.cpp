@@ -1529,6 +1529,10 @@ namespace detail
     auto continue_response(ConnectionContext& ctx, ConnectionOwner& owner) -> RoundOutcome
     {
         auto& connection = http_connection(owner);
+        if (!connection.pending_response.has_value())
+        {
+            return RoundOutcome::close_connection;
+        }
         auto& response = *connection.pending_response;
         auto progress = PendingResponse::Progress::failed;
         if (auto const stream = make_connection_stream(connection); stream != nullptr)

@@ -460,7 +460,7 @@ SCENARIO("the recipients of one message share the steps that matching their keyw
         {
             REQUIRE(merovingian::database::store_account_data(
                 store, PersistentAccountData{"@" + name + ":example.org", std::string{}, "m.push_rules",
-                                             std::string{*rules}, 1U}));
+                                             rules.value_or(std::string{}), 1U}));
         }
 
         WHEN("she sends a long message with the keyword that all of them have")

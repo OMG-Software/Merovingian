@@ -52,7 +52,7 @@ namespace hs = merovingian::homeserver;
 [[nodiscard]] auto call(hs::ClientServerRuntime& runtime, std::string method, std::string target, std::string token,
                         std::string body) -> std::string
 {
-    auto answer = hs::handle_client_server_request(
+    auto const answer = hs::handle_client_server_request(
         runtime, {std::move(method), std::move(target), std::move(token), std::move(body)});
     INFO(answer.response.body);
     REQUIRE(answer.response.status == 200U);

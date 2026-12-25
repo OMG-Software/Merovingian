@@ -62,7 +62,7 @@ auto SlidingSyncWindows::retained_bytes() const noexcept -> std::uint64_t
     }
     for (auto const& [list_name, window] : m_places)
     {
-        total += retained_node_bytes + retained_string_bytes(list_name) + sizeof(window) +
+        total += retained_node_bytes + retained_string_bytes(list_name) + sizeof(std::vector<std::uint32_t>) +
                  window.capacity() * sizeof(std::uint32_t);
     }
     return total;
