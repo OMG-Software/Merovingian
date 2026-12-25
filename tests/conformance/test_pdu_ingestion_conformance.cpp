@@ -625,9 +625,11 @@ SCENARIO("A PDU this server already stored is answered as handled and is not sto
 
             THEN("the probe the /send handler uses reports it stored, for its own room only")
             {
-                REQUIRE(merovingian::homeserver::pdu_event_already_stored(runtime, room_id, event_id));
-                REQUIRE_FALSE(merovingian::homeserver::pdu_event_already_stored(runtime, room_id, "$unknown:x"));
-                REQUIRE_FALSE(merovingian::homeserver::pdu_event_already_stored(runtime, "!other:x", event_id));
+                REQUIRE(merovingian::homeserver::pdu_event_already_stored(runtime, room_id, event_id, envelope.origin));
+                REQUIRE_FALSE(merovingian::homeserver::pdu_event_already_stored(runtime, room_id, "$unknown:x",
+                                                                                envelope.origin));
+                REQUIRE_FALSE(merovingian::homeserver::pdu_event_already_stored(runtime, "!other:x", event_id,
+                                                                                envelope.origin));
             }
         }
 

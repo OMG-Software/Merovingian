@@ -34,6 +34,11 @@ struct StateBeforeResult final
     // under which the group that comes to hold `state` is remembered.
     std::vector<std::string> resolved_group_ids{};
     std::string resolution_context{};
+    // Whether `state` rests on a state one peer listed (state_group_is_asserted): a group it was taken from is marked.
+    // What is derived from it is recorded with the mark, and an event it denies is never rejected for that (ADR-0917).
+    bool asserted{false};
+    // When none of the above names a group for `state`: a stored group it differs little from, as the parent of a delta.
+    std::optional<std::string> nearest_group_id{};
 };
 
 } // namespace merovingian::homeserver

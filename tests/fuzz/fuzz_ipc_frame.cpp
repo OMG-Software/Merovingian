@@ -19,7 +19,7 @@ extern "C" auto LLVMFuzzerTestOneInput(std::uint8_t const* data, std::size_t siz
     auto const json = merovingian::fuzz::to_string(data, size);
     auto const [key, body] = merovingian::fuzz::split_at_nul(json);
 
-    std::ignore = merovingian::ipc::deserialize_fed_request(json);
+    std::ignore = merovingian::ipc::read_worker_request(json);
     std::ignore = merovingian::ipc::deserialize_fed_response(json);
     std::ignore = merovingian::ipc::deserialize_outbound_http_request(json);
     std::ignore = merovingian::ipc::deserialize_outbound_http_response(json);

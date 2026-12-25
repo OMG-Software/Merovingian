@@ -19,18 +19,22 @@
 // receipt of a PDU" (state resolution determines "current state", not
 // arrival order).
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/FederationStateResolutionConfig.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/events/Limits.hpp"
 #include "merovingian/events/StateEventReference.hpp"
-#include "merovingian/events/StateResolutionRequest.hpp"
 #include "merovingian/events/StateResolution.hpp"
+#include "merovingian/events/StateResolutionRequest.hpp"
 #include "merovingian/homeserver/CurrentStateRecomputeStatus.hpp"
 #include "merovingian/homeserver/EventBookkeeping.hpp"
+#include "merovingian/homeserver/StateBeforeResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -38,6 +42,7 @@
 #include <optional>
 #include <string>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace
@@ -1488,6 +1493,467 @@ SCENARIO("The state-before memo holds at most its cap of entries, the oldest dro
             THEN("nothing is left")
             {
                 REQUIRE(memo.size() == 0U);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// A room that forked: `$left` sets the topic and x.left, `$right` the topic and x.right, and both hold x.kept from
+// before. Their resolution differs from either, so an event received on both keeps it as a group of its own. Events
+// have the shape of `version`, whose create event is the room's ID from version 12 on.
+class ForkedRoom final
+{
+public:
+    explicit ForkedRoom(std::string const& version)
+        : m_policy{merovingian::rooms::find_room_version_policy(version)}
+    {
+        REQUIRE(m_policy != nullptr);
+        auto const creator =
+            m_policy->create_event_is_room_id ? std::string{} : std::string{R"("@alice:example.org":100)"};
+        receive(create, "m.room.create", std::string{}, R"({"room_version":")" + version + R"("})", {});
+        receive("$alice", "m.room.member", std::string{alice}, R"({"membership":"join"})", {create});
+        receive("$levels", "m.room.power_levels", std::string{},
+                R"({"state_default":50,"users_default":0,"users":{)" + creator + "}}", {"$alice"});
+        receive("$rules", "m.room.join_rules", std::string{}, R"({"join_rule":"public"})", {"$levels"});
+        receive("$kept", "x.kept", std::string{}, "{}", {"$rules"});
+        m_last = "$kept";
+    }
+
+    // Makes both branches. With `listed`, the state after `$left` is taken for one that a peer listed (ADR-0917).
+    auto fork(bool listed = false) -> void
+    {
+        receive("$left_topic", "m.room.topic", std::string{}, R"({"topic":"left"})", {m_last});
+        receive("$left", "x.left", std::string{}, "{}", {"$left_topic"}, "accepted", listed);
+        receive("$right_topic", "m.room.topic", std::string{}, R"({"topic":"right"})", {m_last});
+        receive("$right", "x.right", std::string{}, "{}", {"$right_topic"});
+    }
+
+    // Lengthens the chain of deltas until a group below the two branches has depth `depth`.
+    auto lengthen_to(std::uint32_t depth) -> void
+    {
+        for (auto index = 0; depth_of(m_last) < depth; ++index)
+        {
+            auto const id = "$fill" + std::to_string(index);
+            receive(id, "x.fill", std::to_string(index), "{}", {m_last});
+            m_last = id;
+        }
+    }
+
+    // Stores an event and its state as on receipt.
+    auto receive(std::string const& event_id, std::string const& type, std::optional<std::string> const& state_key,
+                 std::string const& content, std::vector<std::string> const& prev,
+                 std::string const& status = "accepted", bool listed = false) -> void
+    {
+        store_row(event_id, type, state_key, content, prev, status);
+        auto before = state_before(prev);
+        before.asserted = before.asserted || listed;
+        auto const after =
+            status == "rejected" ? before.state : compute_state_after(before.state, event_id, type, state_key);
+        REQUIRE(record_event_state(m_store, room, event_id, prev, before, after, false).has_value());
+    }
+
+    // The same for an event of this server, whose group hangs from the one of its first prev_event, or of `parent`.
+    auto create_locally(std::string const& event_id, std::string const& type,
+                        std::optional<std::string> const& state_key, std::vector<std::string> const& prev,
+                        std::optional<std::string> const& parent = std::nullopt) -> void
+    {
+        store_row(event_id, type, state_key, "{}", prev, "accepted");
+        auto const after = compute_state_after(state_before(prev).state, event_id, type, state_key);
+        auto const group = merovingian::database::find_event_state_group(m_store, parent.value_or(prev.front()));
+        REQUIRE(
+            merovingian::homeserver::record_event_state_with_parent(m_store, room, event_id, prev, group, after, false)
+                .has_value());
+    }
+
+    // The same for an event placed on a state that a peer listed: the one after `listed`, not after `prev` (ADR-0917).
+    auto place_on_list(std::string const& event_id, std::string const& type,
+                       std::optional<std::string> const& state_key, std::string const& listed,
+                       std::vector<std::string> const& prev, std::string const& status = "accepted") -> void
+    {
+        store_row(event_id, type, state_key, "{}", prev, status);
+        auto before = merovingian::homeserver::StateBeforeResult{};
+        before.ok = true;
+        before.state = state_before({listed}).state;
+        before.asserted = true;
+        auto const after =
+            status == "rejected" ? before.state : compute_state_after(before.state, event_id, type, state_key);
+        REQUIRE(record_event_state(m_store, room, event_id, prev, before, after, false).has_value());
+    }
+
+    // The same for an event placed on the state held here, whose group hangs from the one of `tip` (ADR-0918). That
+    // state has another value than the tip's for the key the event sets, and one key more.
+    auto place_on_held_state(std::string const& event_id, std::string const& type, std::string const& tip,
+                             std::vector<std::string> const& prev,
+                             std::optional<std::string> const& state_key = std::string{}) -> void
+    {
+        if (!m_store.events.contains(event_id))
+        {
+            store_row(event_id, type, state_key, "{}", prev, "accepted");
+        }
+        auto held = merovingian::homeserver::StateBeforeResult{};
+        held.ok = true;
+        held.state = compute_state_after(state_before(prev).state, "$held", type, state_key);
+        held.state = compute_state_after(held.state, "$other", "x.other", std::string{});
+        held.asserted = true;
+        held.nearest_group_id = merovingian::database::find_event_state_group(m_store, tip);
+        REQUIRE(held.nearest_group_id.has_value());
+        auto const after = compute_state_after(held.state, event_id, type, state_key);
+        REQUIRE(record_event_state(m_store, room, event_id, prev, held, after, false).has_value());
+    }
+
+    [[nodiscard]] auto state_before(std::vector<std::string> const& prev) const
+        -> merovingian::homeserver::StateBeforeResult
+    {
+        auto before = compute_state_before(m_store, room, *m_policy, prev);
+        CAPTURE(before.reason);
+        REQUIRE(before.ok);
+        return before;
+    }
+
+    [[nodiscard]] auto recorded_before(std::string const& event_id) const
+        -> std::optional<std::vector<PersistentStateGroupStateEntry>>
+    {
+        return merovingian::homeserver::recorded_state_before(m_store, *m_store.events.find(event_id));
+    }
+
+    [[nodiscard]] auto group_of(std::string const& event_id) const -> std::string
+    {
+        return merovingian::database::find_event_state_group(m_store, event_id).value_or("none");
+    }
+
+    [[nodiscard]] auto depth_of(std::string const& event_id) const -> std::uint32_t
+    {
+        auto const group =
+            merovingian::tests::require_value(merovingian::database::find_event_state_group(m_store, event_id));
+        return merovingian::tests::require_value(merovingian::database::find_state_group(m_store, group)).delta_depth;
+    }
+
+    [[nodiscard]] auto store() -> PersistentStore&
+    {
+        return m_store;
+    }
+
+private:
+    PersistentStore m_store{};
+    static constexpr auto alice = "@alice:example.org";
+    static constexpr auto room = "!create";
+    static constexpr auto create = "$create";
+
+    auto store_row(std::string const& event_id, std::string const& type, std::optional<std::string> const& state_key,
+                   std::string const& content, std::vector<std::string> const& prev, std::string const& status) -> void
+    {
+        auto auth = std::string{};
+        if (event_id != create)
+        {
+            auto ids = std::vector<std::string>{};
+            if (!m_policy->create_event_is_room_id)
+            {
+                ids.emplace_back(create);
+            }
+            for (auto const* id : {"$alice", "$levels"})
+            {
+                if (m_store.events.contains(id))
+                {
+                    ids.emplace_back(id);
+                }
+            }
+            for (auto const& id : ids)
+            {
+                auth += (auth.empty() ? "\"" : ",\"") + id + "\"";
+            }
+        }
+        auto event = PersistentEvent{};
+        event.event_id = event_id;
+        event.room_id = room;
+        event.sender_user_id = alice;
+        event.json =
+            R"({"type":")" + type + "\"" +
+            (state_key.has_value() ? R"(,"state_key":")" + *state_key + "\"" : std::string{}) +
+            (event_id == create && m_policy->create_event_is_room_id ? std::string{}
+                                                                     : std::string{R"(,"room_id":")"} + room + "\"") +
+            R"(,"sender":")" + alice + R"(","origin_server_ts":)" + std::to_string(m_store.events.size() + 1U) +
+            R"(,"auth_events":[)" + auth + R"(],"prev_events":[],"content":)" + content + "}";
+        event.depth = m_store.events.size() + 1U;
+        event.prev_event_ids = prev;
+        event.status = status;
+        m_store.events.push_back(event);
+    }
+
+    merovingian::rooms::RoomVersionPolicy const* m_policy;
+    std::string m_last{};
+};
+
+} // namespace
+
+// ADR-0936: a read has no memory for the trees of a room's whole state, and what it needs was recorded when the event
+// came. Spec: rooms/v10.md and rooms/v12.md, "Algorithm", last step: "replacing any event with the event with the same
+// key from the unconflicted state map".
+SCENARIO(
+    "The state before a stored event is told from its recorded groups, and equals the resolution of its prev_events",
+    "[state_groups][recorded_state_before][room-state-bound][security][adr-0936]")
+{
+    auto const version = GENERATE(std::string{"10"}, std::string{"12"});
+    auto const both = std::vector<std::string>{"$left", "$right"};
+
+    GIVEN("a forked room of version " + version + " and an event received on both branches")
+    {
+        auto const listed = GENERATE(false, true);
+        // On which branches the key it sets has a value, and which.
+        auto const [type, status] = GENERATE(std::pair{"x.kept", "accepted"},        // on both, the same
+                                             std::pair{"m.room.topic", "accepted"},  // on both, not the same
+                                             std::pair{"x.left", "accepted"},        // on one
+                                             std::pair{"x.new", "accepted"},         // on none
+                                             std::pair{"m.room.topic", "rejected"}); // which it does not set
+        CAPTURE(listed, type, status);
+        auto room = ForkedRoom{version};
+        room.fork(listed);
+        room.receive("$merge", type, std::string{}, "{}", both, status);
+        auto other = ForkedRoom{version};
+        other.fork(listed);
+        other.receive("$message", "m.room.message", std::nullopt, "{}", both);
+
+        WHEN("the state before it is read")
+        {
+            auto const expected = room.state_before(both).state;
+            auto const parsed = room.store().state_events_parsed.value();
+            auto const parsed_in_other = other.store().state_events_parsed.value();
+            auto const merge = room.recorded_before("$merge");
+            auto const message = other.recorded_before("$message");
+
+            THEN("it is the resolution of both branches, and no event was parsed for it")
+            {
+                REQUIRE(room.store().state_events_parsed.value() == parsed);
+                REQUIRE(other.store().state_events_parsed.value() == parsed_in_other);
+                REQUIRE(expected.size() == 8U);
+                REQUIRE(same_state(merovingian::tests::require_value(merge), expected));
+                REQUIRE(same_state(merovingian::tests::require_value(message), expected));
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " and a second event on the same branches")
+    {
+        auto const listed = GENERATE(false, true);
+        auto const [type, state_key] = GENERATE(std::pair{"m.room.topic", std::optional{std::string{}}},
+                                                std::pair{"m.room.message", std::nullopt});
+        CAPTURE(listed, type);
+        auto room = ForkedRoom{version};
+        room.fork(listed);
+        room.receive("$first", "m.room.message", std::nullopt, "{}", both);
+        room.receive("$second", type, state_key, "{}", both);
+
+        WHEN("the state before it is read, for which it shares the first one's group")
+        {
+            auto const before = room.recorded_before("$second");
+
+            THEN("it is told, but not where the mark of a listed state may stand for another state")
+            {
+                REQUIRE(before.has_value() == !listed);
+                // A listed state tells nothing, so there is no state to compare then.
+                if (before.has_value())
+                {
+                    REQUIRE(same_state(*before, room.state_before(both).state));
+                }
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " and an event of this server on both branches")
+    {
+        auto room = ForkedRoom{version};
+        room.fork();
+
+        WHEN("it sets a key whose value both branches share")
+        {
+            room.create_locally("$merge", "x.kept", std::string{}, both);
+            room.create_locally("$message", "m.room.message", std::nullopt, both);
+
+            THEN("the state before it is told, as for a message")
+            {
+                auto const expected = room.state_before(both).state;
+                REQUIRE(same_state(merovingian::tests::require_value(room.recorded_before("$merge")), expected));
+                REQUIRE(same_state(merovingian::tests::require_value(room.recorded_before("$message")), expected));
+            }
+        }
+        WHEN("the branches do not agree on the key it sets, or none has it")
+        {
+            auto const type = GENERATE("m.room.topic", "x.left", "x.new");
+            CAPTURE(type);
+            room.create_locally("$merge", type, std::string{}, both);
+
+            THEN("the value it replaced is not told, and no other is taken for it")
+            {
+                REQUIRE_FALSE(room.recorded_before("$merge").has_value());
+            }
+        }
+        // `$between` has the group in which the state before `$first` was kept, and `$late` is on another branch.
+        WHEN("it is on a branch that ends in a message on both of these")
+        {
+            room.receive("$first", "m.room.message", std::nullopt, "{}", both);
+            room.receive("$between", "m.room.message", std::nullopt, "{}", {"$first"});
+            room.receive("$late", "m.room.topic", std::string{}, R"({"topic":"late"})", {"$right"});
+            room.create_locally("$merge", "m.room.topic", std::string{}, {"$between", "$late"});
+
+            THEN("the state after that message is not taken for the state before the event")
+            {
+                REQUIRE_FALSE(room.recorded_before("$merge").has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " and an event placed on the state held here")
+    {
+        auto room = ForkedRoom{version};
+        auto const placed_before = GENERATE(false, true);
+        // The value of x.kept is the same on both branches.
+        auto const [type, state_key] =
+            GENERATE(std::pair{"x.left", std::optional{std::string{}}},
+                     std::pair{"x.kept", std::optional{std::string{}}}, std::pair{"m.room.message", std::nullopt});
+        CAPTURE(placed_before, type);
+        room.fork();
+        room.receive("$tip", "m.room.message", std::nullopt, "{}", both);
+        if (placed_before)
+        {
+            room.receive("$merge", type, state_key, "{}", both, "accepted", true);
+        }
+        room.place_on_held_state("$merge", type, "$tip", both, state_key);
+
+        WHEN("the state before it is read")
+        {
+            auto const before = room.recorded_before("$merge");
+
+            THEN("neither that state nor the one after the tip its group hangs from is taken for it")
+            {
+                CAPTURE(room.group_of("$merge"));
+                REQUIRE_FALSE(before.has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " and an event placed on a state that a peer listed")
+    {
+        auto const [type, state_key, status] =
+            GENERATE(std::tuple{"m.room.topic", std::optional{std::string{}}, "accepted"},
+                     std::tuple{"x.kept", std::optional{std::string{}}, "accepted"},
+                     std::tuple{"m.room.topic", std::optional{std::string{}}, "rejected"},
+                     std::tuple{"m.room.message", std::nullopt, "accepted"});
+        // The state after `$left` is held in a group without a mark, of which a message gets a marked copy.
+        auto const* const listed = GENERATE("$kept", "$left");
+        CAPTURE(type, status, listed);
+        auto room = ForkedRoom{version};
+        room.fork();
+        room.place_on_list("$merge", type, state_key, listed, both, status);
+
+        WHEN("the state before it is read")
+        {
+            auto const before = room.recorded_before("$merge");
+
+            THEN("the listed state is not taken for the one after its prev_events, in no key")
+            {
+                CAPTURE(room.group_of("$merge"));
+                REQUIRE(room.group_of("$merge").starts_with("sa:"));
+                REQUIRE_FALSE(before.has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " where a release without the mark built on a listed state")
+    {
+        auto const [type, state_key] =
+            GENERATE(std::pair{"x.kept", std::optional{std::string{}}}, std::pair{"m.room.message", std::nullopt});
+        CAPTURE(type);
+        auto room = ForkedRoom{version};
+        room.fork(true);
+        room.create_locally("$merge", type, state_key, both);
+
+        WHEN("the state before it is read")
+        {
+            auto const before = room.recorded_before("$merge");
+
+            THEN("it is not told, although the name of its group has no mark")
+            {
+                REQUIRE(room.group_of("$merge") == "sg:$merge");
+                REQUIRE_FALSE(before.has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " and an event whose group hangs from the state after an older one")
+    {
+        auto room = ForkedRoom{version};
+        room.fork();
+        room.create_locally("$merge", "m.room.topic", std::string{}, both, "$kept");
+
+        WHEN("the state before it is read")
+        {
+            auto const before = room.recorded_before("$merge");
+
+            THEN("that older state is not taken for it")
+            {
+                REQUIRE_FALSE(before.has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " whose groups are as deep as they may be")
+    {
+        auto room = ForkedRoom{version};
+        // Each branch adds two, and the group of the state before a merge one more.
+        room.lengthen_to(static_cast<std::uint32_t>(merovingian::events::max_state_group_delta_depth) - 3U);
+        room.fork();
+        room.receive("$agreed", "x.kept", std::string{}, "{}", both);
+        room.receive("$conflicted", "m.room.topic", std::string{}, "{}", both);
+        REQUIRE(room.depth_of("$conflicted") == 0U);
+
+        WHEN("the state before an event is read whose own group had to be written whole")
+        {
+            auto const agreed = room.recorded_before("$agreed");
+            auto const conflicted = room.recorded_before("$conflicted");
+
+            THEN("it is told only where the branches agree")
+            {
+                REQUIRE(same_state(merovingian::tests::require_value(agreed), room.state_before(both).state));
+                REQUIRE_FALSE(conflicted.has_value());
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " where an event names two events with the same state")
+    {
+        auto room = ForkedRoom{version};
+        room.fork();
+        room.receive("$message", "m.room.message", std::nullopt, "{}", {"$left"});
+        room.receive("$merge", "x.new", std::string{}, "{}", {"$left", "$message"});
+
+        WHEN("the state before it is read")
+        {
+            auto const before = room.recorded_before("$merge");
+
+            THEN("it is that state, and has no value where that has none")
+            {
+                REQUIRE(same_state(merovingian::tests::require_value(before), room.state_before({"$left"}).state));
+            }
+        }
+    }
+
+    GIVEN("a forked room of version " + version + " where the state after one branch is not known")
+    {
+        auto room = ForkedRoom{version};
+        room.fork();
+        room.receive("$merge", "x.kept", std::string{}, "{}", both);
+        auto merge = *room.store().events.find("$merge");
+        merge.prev_event_ids.emplace_back("$not_held");
+
+        WHEN("the state before the event is read")
+        {
+            auto const before = merovingian::homeserver::recorded_state_before(room.store(), merge);
+
+            THEN("it is not told")
+            {
+                REQUIRE_FALSE(before.has_value());
             }
         }
     }

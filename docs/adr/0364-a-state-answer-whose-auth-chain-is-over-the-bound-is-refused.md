@@ -54,3 +54,4 @@ The walk uses the store's event hash index and a visited set, so it costs the ev
 
 * Refines [ADR-0284](0284-an-auth-chain-longer-than-the-bound-is-refused.md)
 * [ADR-0363](0363-state-at-an-event-is-read-from-the-recorded-state-groups.md)
+* Refined by [ADR-0935](0935-a-federation-answer-of-whole-state-events-is-bounded-in-bytes.md)

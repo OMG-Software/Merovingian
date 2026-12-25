@@ -1,6 +1,6 @@
 # Events verified only against their auth_events carry no state
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0917](0917-a-room-state-that-one-server-listed-is-marked-in-the-id-of-its-state-group.md)
 * Deciders: James Chapman
 * Date: 2026-09-27
 
@@ -72,6 +72,9 @@ How it works (`verify_and_store_backfilled_event`,
 
 * No PDU is authorised against a state the origin assembled from an event's
   `auth_events`.
+  (Note of 2026-12-22: that holds for `auth_events`, not for state in general. The `/state_ids` list used instead is
+  put together by the origin too. Verifying its events proves that they exist, not that the list is complete or
+  current. ADR-0917 marks what rests on such a list, and ADR-0918 says what it can decide.)
 * Events stored before ADR-0064's state groups also gain state through the
   same promotion path when a snapshot supplies it.
 

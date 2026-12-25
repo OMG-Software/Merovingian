@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/homeserver/PeriodicJob.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
@@ -41,9 +42,13 @@ inline constexpr auto deferred_pdu_idle_delay = std::chrono::minutes{5};
 
 // Retains `stored_json` (the envelope exactly as ingestion would have stored it,
 // possibly the redacted copy) for a retry. A PDU already retained keeps its
-// receive time and attempt count. Returns false, retaining nothing, when the
-// envelope has no origin to fetch its history from, or a bound of
-// database::max_deferred_pdus_* is reached. The caller holds
+// receive time and attempt count, and the server it is asked of. That changes in
+// two cases only (ADR-0896): the server of the PDU's own sender sends it, which
+// also gives the PDU all its attempts again, or the server asked has failed to
+// answer and the new one is known to. At a bound of database::max_deferred_pdus_*
+// it replaces PDUs of servers that hold more (deferred_pdus_to_replace). Returns
+// false, retaining nothing, when the envelope has no origin to fetch its history
+// from, or no other server's PDU may give way to it. The caller holds
 // HomeserverRuntime::mutex.
 [[nodiscard]] auto defer_unresolved_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
                                         std::string const& stored_json) -> bool;
@@ -60,12 +65,18 @@ auto wake_deferred_pdus_waiting_for(HomeserverRuntime& runtime, std::string_view
 
 // Drops the retained PDUs that are over age or attempt limits, then retries the
 // due ones (at most deferred_pdu_retry_batch), checking `stop` between PDUs.
+// A PDU that misses nothing is tried first. One that misses history needs a
+// place (PduRecoveryPermit::reserve_for_retry): the accounts of the sending
+// servers (PduRecoveryLedger::account_of) take turns, those known to answer
+// first and otherwise the one that waited longest, and one that is paused after
+// a failure is passed over, its PDUs not charged an attempt (ADR-0896).
 // A PDU that is now placed (accepted, soft-failed or rejected -- all of which
 // store it) or that can never be placed (rejected as invalid, e.g. we left the
 // room) is removed; one that still cannot be placed gets one more attempt and a
 // later retry time. Returns how long to wait before the next call: until the
 // earliest retry time, between one second and deferred_pdu_idle_delay.
 //
+// Several threads may run it at once: each takes its next PDU under the lock.
 // Takes no lock across the retry itself: ingestion takes its own locks and may
 // fetch missing history over the network. The retry re-enters ingestion after
 // the sender's signature has been verified, which is safe because a row is only

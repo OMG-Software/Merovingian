@@ -13,6 +13,7 @@
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/ForgedUnsigned.hpp"
 #include "../support/RemoteRoomFixture.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "../support/TlsTestCertificate.hpp"
@@ -1022,6 +1023,71 @@ SCENARIO("ingest_pdu_event backfills a missing prev_event from the sending serve
 
             std::filesystem::remove(path);
         }
+    }
+}
+
+// The target of a request is signed and sent as one string. A room ID is opaque and may hold '?' or '%', which would
+// otherwise name another path or start a query.
+SCENARIO("The get_missing_events request percent-encodes the room ID", "[pdu_ingestion][backfill][security]")
+{
+    GIVEN("a room whose ID holds characters that have a meaning in a URI, with a gap")
+    {
+        auto const path = unique_sqlite_path();
+        std::filesystem::remove(path);
+        auto started = merovingian::homeserver::start_runtime(config_with_sqlite(path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        merovingian::homeserver::wire_federation_callbacks(runtime);
+        auto const room_id = std::string{"!gap?limit=1%2F:local.example.org"};
+        seed_room_with_genesis_state_group(runtime, room_id);
+        auto const auth_event_ids =
+            std::vector<std::string>{room_id + ":create", room_id + ":pl", room_id + ":member:bob"};
+        auto const missing_event = make_remote_message_pdu(room_id, {room_id + ":member"}, auth_event_ids, 3, 10);
+        auto const pdu = make_remote_message_pdu(room_id, {missing_event.event_id}, auth_event_ids, 4, 20);
+
+        auto certificate = merovingian::tests::tls_mock::write_test_tls_certificate("localhost");
+        auto tls_context_result = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                                   certificate.private_key_file);
+        REQUIRE(tls_context_result.ok());
+        auto tls_context = merovingian::tests::require_value(std::move(tls_context_result.context));
+        auto acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        auto const port = acceptor.bound_port();
+        REQUIRE(port > 0U);
+        runtime.test_forced_outbound_resolution[remote_server] =
+            merovingian::homeserver::TestOnlyForcedOutboundResolution{
+                "localhost", port, {"127.0.0.1"}, certificate.certificate_pem};
+        runtime.federation.remote_key_resolver =
+            [](std::string_view server_name,
+               std::string_view key_id) -> std::optional<merovingian::federation::FederationRemoteRuntime> {
+            if (server_name != remote_server || key_id != remote_key_id)
+            {
+                return std::nullopt;
+            }
+            return remote_runtime();
+        };
+        auto captured_request = std::string{};
+        auto const http_response =
+            merovingian::tests::tls_mock::json_http_response("200 OK", get_missing_events_response(missing_event.json));
+        auto server_thread = std::thread{[&]() {
+            run_body_aware_tls_server(acceptor, tls_context, http_response, &captured_request);
+        }};
+        [[maybe_unused]] auto const join_server = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
+
+        WHEN("the PDU is ingested")
+        {
+            std::ignore = merovingian::homeserver::ingest_pdu_event(runtime, pdu);
+            server_thread.join();
+
+            THEN("the request line names the room as one encoded path component")
+            {
+                auto const expected = "POST /_matrix/federation/v1/get_missing_events/" +
+                                      merovingian::core::percent_encode_path_component(room_id) + " HTTP/1.1";
+                REQUIRE(captured_request.substr(0U, captured_request.find('\r')) == expected);
+            }
+        }
+
+        std::filesystem::remove(path);
     }
 }
 
@@ -2616,9 +2682,10 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing an event fro
 // URL: ../../docs/matrix-v1.19-spec/server-server-api.md#rejection
 //
 // A rejected event must never be used as state. A malicious /state_ids
-// response can list an event that was previously rejected (for example one
-// that failed the state-before check); if the snapshot accepted it, item 1
-// would be reopened by another path. The whole snapshot must be rejected.
+// response can list an event that was previously rejected; if the snapshot
+// accepted it, item 1 would be reopened by another path. The whole snapshot
+// must be rejected. An event rejected only for the state before it is judged
+// again first (ADR-0918; test_peer_asserted_state_flow.cpp).
 SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously rejected event",
          "[pdu_ingestion][backfill][conformance]")
 {
@@ -2639,15 +2706,18 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
         auto const member_bob_id = room_id + ":member:bob";
         auto const auth_event_ids = std::vector<std::string>{create_id, pl_id, member_bob_id};
 
-        // Seed a topic event that was previously rejected. Its after-state is
-        // the genesis state, so it is mapped to the same state group as the
-        // genesis tip.
+        // Seed a topic event that was previously rejected for its own
+        // auth_events: they do not show that its sender is in the room. Such a
+        // rejection holds whatever the state before it was (ADR-0918). Its
+        // after-state is the genesis state, so it is mapped to the same state
+        // group as the genesis tip.
+        auto const topic_auth_event_ids = std::vector<std::string>{create_id, pl_id};
         auto topic_content = canonicaljson::Object{};
         topic_content.push_back(
             canonicaljson::make_member("topic", canonicaljson::Value{std::string{"rejected topic"}}));
         auto const rejected_topic_json =
             make_remote_event_json(room_id, "m.room.topic", std::string{}, "@bob:remote.example.org",
-                                   std::move(topic_content), {pl_id}, auth_event_ids, 4, 10);
+                                   std::move(topic_content), {pl_id}, topic_auth_event_ids, 4, 10);
         auto const rejected_topic_id =
             merovingian::federation::parse_inbound_pdu_envelope(rejected_topic_json, room_version)->event_id;
         runtime.database.persistent_store.events.push_back({rejected_topic_id,
@@ -2657,7 +2727,7 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
                                                             4U,
                                                             0U,
                                                             {pl_id},
-                                                            auth_event_ids,
+                                                            topic_auth_event_ids,
                                                             {},
                                                             "rejected"});
         auto const genesis_group =
@@ -2732,6 +2802,13 @@ SCENARIO("ingest_pdu_event rejects a /state_ids snapshot containing a previously
                     auto const group =
                         merovingian::database::find_event_state_group(runtime.database.persistent_store, mid_event_id);
                     REQUIRE(!group.has_value());
+                }
+
+                THEN("the rejected event stays rejected")
+                {
+                    auto const topic = runtime.database.persistent_store.events.find(rejected_topic_id);
+                    REQUIRE(topic != runtime.database.persistent_store.events.end());
+                    REQUIRE(topic->status == "rejected");
                 }
             }
 

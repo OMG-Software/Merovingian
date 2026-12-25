@@ -180,6 +180,9 @@ public:
     // written ends the channel (healthy() turns false, ADR-0734); one over the cap is replaced as described above.
     auto send_response(std::uint64_t reply_to, std::string_view json_body) -> void;
 
+    // Says that the request gets no answer: its sender fails now, and not at its timeout.
+    auto send_failure(std::uint64_t reply_to) -> void;
+
     // Sends a one-way notification (no response expected). json_body: without "id"/"reply_to". False when the frame
     // (body plus header) is over the cap or could not be written; nothing was sent then.
     [[nodiscard]] auto send_notification(std::string_view json_body) -> bool;

@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include "merovingian/http/InFlightBudget.hpp"
+#include "merovingian/homeserver/OutboundSlotShare.hpp"
 
 #include <algorithm>
 #include <condition_variable>
@@ -25,9 +25,10 @@ namespace merovingian::homeserver
 //   - Once the race is decided (a winner) or over (the caller stopped waiting, `cancel()`), `next_candidate()` hands
 //   out
 //     nothing: no further outbound call is started.
-//   - The request's client-outbound slot lives here, not with the request (`adopt_slot()`). The last worker to finish
-//     (`worker_finished()`) releases it, so a client's in-flight budget still counts the join while any of its calls
-//     runs, after the request has returned.
+//   - The workers hold one share of the request's client-outbound slot between them (`adopt_slot()`), which the last
+//     one to finish gives up (`worker_finished()`), so a client's in-flight budget still counts the join while any of
+//     its calls runs, after the request has returned. The request keeps a share of its own for what it does after the
+//     race (ADR-0927).
 //
 // Every member is guarded by `mtx`. The methods take it themselves; the caller takes it to read `winner`, `last_error`,
 // `refused` and `remaining` after the race.
@@ -60,9 +61,9 @@ struct MakeJoinRaceState final
     int remaining;
     // The caller has stopped waiting.
     bool cancelled{false};
-    // Workers that have not finished, and the slot they hold between them.
+    // Workers that have not finished, and the share of the slot they hold between them.
     std::size_t live_workers;
-    std::optional<http::InFlightBudget::Slot> held_slot{};
+    std::optional<OutboundSlotShare> held_slot{};
 
     // The next candidate to call, or nullopt when the race is decided or over, or none is left. When it is decided or
     // over, the candidates not yet taken are counted out.
@@ -120,9 +121,9 @@ struct MakeJoinRaceState final
         cancelled = true;
     }
 
-    // Takes over the request's slot. With every worker already finished there is nothing left to hold it for, and it is
-    // released here.
-    auto adopt_slot(std::optional<http::InFlightBudget::Slot> slot) -> void
+    // Takes the workers' share of the request's slot. With every worker already finished there is nothing left to hold
+    // it for, and it is given up here.
+    auto adopt_slot(std::optional<OutboundSlotShare> slot) -> void
     {
         auto lock = std::unique_lock{mtx};
         if (live_workers > 0U && slot.has_value())
@@ -131,7 +132,7 @@ struct MakeJoinRaceState final
         }
     }
 
-    // A worker has ended, by return or by exception. The last one releases the slot.
+    // A worker has ended, by return or by exception. The last one gives up the workers' share of the slot.
     auto worker_finished() noexcept -> void
     {
         auto lock = std::unique_lock{mtx};

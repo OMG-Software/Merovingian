@@ -1,4 +1,5 @@
 platform_sources = files(
+  'AllocatorThresholds.cpp',
   'ElfProbe.cpp',
   'FileMetadataSupport.cpp',
   'HardeningSelfCheck.cpp',

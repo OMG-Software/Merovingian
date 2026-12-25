@@ -31,9 +31,10 @@ auto email_digest_backoff(std::uint32_t failed_attempts) noexcept -> std::chrono
     return std::min(backoff, ceiling);
 }
 
-auto EmailDigestQueue::schedule(Entry& entry, std::chrono::steady_clock::time_point now,
+auto EmailDigestQueue::schedule(Entry& entry, std::uint64_t stream_ordering, std::chrono::steady_clock::time_point now,
                                 EmailDigestPolicy const& policy) -> void
 {
+    entry.first_notified = stream_ordering;
     auto due = now + policy.delay;
     if (entry.last_sent.has_value())
     {
@@ -58,7 +59,8 @@ auto EmailDigestQueue::release_idle(std::chrono::steady_clock::time_point now) -
     });
 }
 
-auto EmailDigestQueue::note_notification(EmailDigestKey const& key, std::chrono::steady_clock::time_point now,
+auto EmailDigestQueue::note_notification(EmailDigestKey const& key, std::uint64_t stream_ordering,
+                                         std::chrono::steady_clock::time_point now,
                                          EmailDigestPolicy const& policy) -> EmailDigestAdmission
 {
     auto const lock = std::lock_guard{mutex_};
@@ -68,14 +70,15 @@ auto EmailDigestQueue::note_notification(EmailDigestKey const& key, std::chrono:
         auto& entry = existing->second;
         if (entry.sending)
         {
-            entry.renotified = true;
+            entry.renotified = std::min(entry.renotified.value_or(stream_ordering), stream_ordering);
             return EmailDigestAdmission::folded;
         }
         if (entry.due.has_value())
         {
+            entry.first_notified = std::min(entry.first_notified, stream_ordering);
             return EmailDigestAdmission::folded;
         }
-        schedule(entry, now, policy);
+        schedule(entry, stream_ordering, now, policy);
         return EmailDigestAdmission::scheduled;
     }
     if (entries_.size() >= email_digest_queue_capacity)
@@ -87,7 +90,7 @@ auto EmailDigestQueue::note_notification(EmailDigestKey const& key, std::chrono:
         }
     }
     auto& entry = entries_[key];
-    schedule(entry, now, policy);
+    schedule(entry, stream_ordering, now, policy);
     return EmailDigestAdmission::scheduled;
 }
 
@@ -117,10 +120,21 @@ auto EmailDigestQueue::take_due(std::chrono::steady_clock::time_point now, std::
         auto& entry = entries_.at(*key);
         entry.due.reset();
         entry.sending = true;
-        entry.renotified = false;
+        entry.renotified.reset();
         taken.push_back(*key);
     }
     return taken;
+}
+
+auto EmailDigestQueue::first_notified(EmailDigestKey const& key) const -> std::optional<std::uint64_t>
+{
+    auto const lock = std::lock_guard{mutex_};
+    auto const existing = entries_.find(key);
+    if (existing == entries_.end() || (!existing->second.due.has_value() && !existing->second.sending))
+    {
+        return std::nullopt;
+    }
+    return existing->second.first_notified;
 }
 
 auto EmailDigestQueue::complete(EmailDigestKey const& key, EmailDigestOutcome outcome,
@@ -134,7 +148,7 @@ auto EmailDigestQueue::complete(EmailDigestKey const& key, EmailDigestOutcome ou
     }
     auto& entry = existing->second;
     entry.sending = false;
-    auto const renotified = std::exchange(entry.renotified, false);
+    auto const renotified = std::exchange(entry.renotified, std::nullopt);
     switch (outcome)
     {
     case EmailDigestOutcome::abandoned:
@@ -162,9 +176,9 @@ auto EmailDigestQueue::complete(EmailDigestKey const& key, EmailDigestOutcome ou
         entry.failed_attempts = 0U;
         break;
     }
-    if (renotified)
+    if (renotified.has_value())
     {
-        schedule(entry, now, policy);
+        schedule(entry, *renotified, now, policy);
     }
     else if (!entry.last_sent.has_value() || now - *entry.last_sent >= entry.throttle)
     {

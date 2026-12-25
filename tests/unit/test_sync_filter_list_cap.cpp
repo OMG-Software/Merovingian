@@ -8,12 +8,16 @@
 // Spec: Matrix Client-Server API v1.19, "Filtering": the filter schema; a server may refuse a definition it cannot
 // serve. URL:  ../../docs/matrix-v1.19-spec/client-server-api.md#filtering
 
+#include "../support/RequireValue.hpp"
+#include "merovingian/sync/PreparedRoomEventFilter.hpp"
+#include "merovingian/sync/RoomFilter.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -149,6 +153,112 @@ SCENARIO("a filter at the cap still filters correctly", "[sync][filter][c09]")
                 REQUIRE(filter.room.timeline.types.size() == 100U);
                 REQUIRE(sync::event_passes_filter(filter.room.timeline, "m.room.message", "@a:example.org"));
                 REQUIRE_FALSE(sync::event_passes_filter(filter.room.timeline, "m.other", "@a:example.org"));
+            }
+        }
+    }
+}
+
+// ADR-0922: such a pattern is the one entry that costs more than a comparison for each event of a room.
+SCENARIO("an event filter holds at most 16 patterns with a wildcard before their last character",
+         "[sync][filter][security][adr-0922]")
+{
+    GIVEN("lists of patterns such as *x7*, and of patterns that end in their first run of stars")
+    {
+        auto const inner = [](std::size_t count) {
+            return list_of(count, [](std::size_t index) {
+                return "*x" + std::to_string(index) + "*";
+            });
+        };
+        auto const prefixes = list_of(80U, [](std::size_t index) {
+            return "m.x" + std::to_string(index) + "**";
+        });
+        auto const lists = [](std::string const& types, std::string const& not_types) {
+            return R"({"types":)" + types + R"(,"not_types":)" + not_types + "}";
+        };
+
+        WHEN("16 inner wildcards, or 80 prefixes, are checked")
+        {
+            auto const both = sync::filter_list_cap_problem(lists(inner(8U), inner(8U)));
+            auto const others = sync::filter_list_cap_problem(lists(inner(16U), prefixes));
+
+            THEN("they are accepted")
+            {
+                REQUIRE_FALSE(both.has_value());
+                REQUIRE_FALSE(others.has_value());
+            }
+        }
+
+        WHEN("17 are checked, in one list, over two, and in each event filter of a definition")
+        {
+            auto const over = lists(inner(9U), inner(8U));
+            auto accepted = std::vector<std::string>{};
+            for (auto const& filter :
+                 {over, lists(inner(17U), "[]"), R"({"presence":)" + over + "}", R"({"account_data":)" + over + "}",
+                  R"({"room":{"timeline":)" + over + "}}", R"({"room":{"state":)" + over + "}}",
+                  R"({"room":{"ephemeral":)" + over + "}}", R"({"room":{"account_data":)" + over + "}}"})
+            {
+                if (!sync::filter_list_cap_problem(filter).has_value())
+                {
+                    accepted.push_back(filter);
+                }
+            }
+
+            THEN("each is refused")
+            {
+                REQUIRE(accepted.empty());
+            }
+        }
+    }
+}
+
+// ADR-0922: a client chose how long one pattern is, and each match steps over all of it.
+SCENARIO("the patterns of a filter are kept in a form whose length does not depend on the client",
+         "[sync][filter][security][adr-0922]")
+{
+    GIVEN("patterns with 10000 stars in a row and with more characters than an event type may have")
+    {
+        auto const stars = std::string(10000U, '*');
+        auto const letters = std::string(256U, 'a');
+
+        WHEN("a filter with runs of stars is parsed, as /sync, /messages and /search parse it")
+        {
+            auto const filter = sync::parse_filter_argument(R"({"room":{"state":{"types":["m.)" + stars + "room" + stars +
+                                                            R"("],"not_types":[")" + stars + R"("]}}})");
+            auto const flat = sync::parse_room_event_filter_argument(R"({"types":["m.room)" + stars + R"("]})");
+
+            THEN("each run is one star, and the filter means the same")
+            {
+                REQUIRE(filter.room.state.types == std::vector<std::string>{"m.*room*"});
+                REQUIRE(filter.room.state.not_types == std::vector<std::string>{"*"});
+                auto const& parsed_flat = merovingian::tests::require_value(flat);
+                REQUIRE(parsed_flat.timeline.types == std::vector<std::string>{"m.room*"});
+                REQUIRE(sync::event_passes_filter(parsed_flat.timeline, "m.room.message", "@a:example.org"));
+            }
+        }
+
+        WHEN("patterns that can match no event type are all that types and not_types hold")
+        {
+            auto const only_types = sync::parse_room_event_filter_argument(R"({"types":["*)" + letters + R"(*"]})");
+            auto const only_not_types = sync::parse_room_event_filter_argument(R"({"not_types":["*)" + letters + R"(*"]})");
+            auto const& types_filter = merovingian::tests::require_value(only_types);
+            auto const& not_types_filter = merovingian::tests::require_value(only_not_types);
+            auto const size_of = [](std::vector<std::string> const& list) {
+                return list.empty() ? std::size_t{0U} : list.front().size();
+            };
+            auto const passes = [](sync::RoomFilter const& filter) {
+                auto const scanned = sync::event_passes_filter(filter.timeline, "m.room.message", "@a:example.org");
+                auto const prepared =
+                    sync::PreparedRoomEventFilter{filter}.event_passes("m.room.message", "@a:example.org");
+                REQUIRE(scanned == prepared);
+                return scanned;
+            };
+
+            THEN("their text is gone, the first filter passes nothing and the second everything")
+            {
+                REQUIRE(size_of(types_filter.timeline.types) == 0U);
+                REQUIRE(size_of(not_types_filter.timeline.not_types) == 0U);
+                REQUIRE_FALSE(passes(types_filter));
+                REQUIRE(passes(not_types_filter));
             }
         }
     }

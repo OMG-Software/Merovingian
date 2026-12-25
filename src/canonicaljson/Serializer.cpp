@@ -4,12 +4,15 @@
 #include "merovingian/canonicaljson/Serializer.hpp"
 
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
-#include "merovingian/canonicaljson/SerializeResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/SerializeResult.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 
 #include <algorithm>
 #include <array>
 #include <clocale>
+#include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <string>
@@ -17,16 +20,19 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace merovingian::canonicaljson
 {
 namespace
 {
 
-    struct SerializedMember final
+    // What the output is for, which decides the values it may hold.
+    enum class Purpose : unsigned char
     {
-        std::string key{};
-        std::string value{};
+        signed_data,
+        general,
+        response,
     };
 
     [[nodiscard]] auto hex_digit(unsigned char value) noexcept -> char
@@ -34,6 +40,53 @@ namespace
         constexpr auto digits =
             std::array<char, 16U>{'0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'};
         return digits[value & 0x0FU];
+    }
+
+    // Removes the leading digits of `text`; false when there are none.
+    [[nodiscard]] auto skip_digits(std::string_view& text) noexcept -> bool
+    {
+        auto const digits = std::min(text.find_first_not_of("0123456789"), text.size());
+        text.remove_prefix(digits);
+        return digits != 0U;
+    }
+
+    // RFC 8259, section 6: [ minus ] int [ frac ] [ exp ], and nothing after it. A token is written out as it is, so
+    // anything else could end the number and add JSON of its own.
+    [[nodiscard]] auto is_json_number(std::string_view text) noexcept -> bool
+    {
+        if (text.starts_with('-'))
+        {
+            text.remove_prefix(1U);
+        }
+        if (text.starts_with('0'))
+        {
+            text.remove_prefix(1U);
+        }
+        else if (!skip_digits(text))
+        {
+            return false;
+        }
+        if (text.starts_with('.'))
+        {
+            text.remove_prefix(1U);
+            if (!skip_digits(text))
+            {
+                return false;
+            }
+        }
+        if (text.starts_with('e') || text.starts_with('E'))
+        {
+            text.remove_prefix(1U);
+            if (text.starts_with('+') || text.starts_with('-'))
+            {
+                text.remove_prefix(1U);
+            }
+            if (!skip_digits(text))
+            {
+                return false;
+            }
+        }
+        return text.empty();
     }
 
     auto append_control_escape(std::string& output, unsigned char value) -> void
@@ -87,7 +140,7 @@ namespace
         output.push_back('"');
     }
 
-    [[nodiscard]] auto serialize_value(Value const& value, bool reject_floats) -> SerializeResult;
+    [[nodiscard]] auto append_value(std::string& output, Value const& value, Purpose purpose) -> CanonicalJsonError;
 
     // Shortest decimal representation that round-trips exactly. Escalates
     // %g precision with snprintf/strtod until the formatted text parses back
@@ -152,94 +205,93 @@ namespace
         return normalize_decimal_point(std::string{buffer.data(), static_cast<std::size_t>(written > 0 ? written : 0)});
     }
 
+    // The functions below append to one buffer, so a deep value is not copied again at each level above it.
+
     // JSON arrays recurse through nested values; value tree depth is parser-bounded.
     // NOLINTNEXTLINE(misc-no-recursion)
-    [[nodiscard]] auto serialize_array(Array const& array, bool reject_floats) -> SerializeResult
+    [[nodiscard]] auto append_array(std::string& output, Array const& array, Purpose purpose) -> CanonicalJsonError
     {
-        auto output = std::string{"["};
+        output.push_back('[');
         auto first = true;
         for (auto const& item : array)
         {
-            auto item_result = serialize_value(item, reject_floats);
-            if (item_result.error != CanonicalJsonError::none)
-            {
-                return {{}, item_result.error};
-            }
-
             if (!first)
             {
                 output.push_back(',');
             }
             first = false;
-            output += item_result.output;
+            if (auto const error = append_value(output, item, purpose); error != CanonicalJsonError::none)
+            {
+                return error;
+            }
         }
         output.push_back(']');
-        return {std::move(output), CanonicalJsonError::none};
+        return CanonicalJsonError::none;
     }
 
     // JSON objects recurse through nested values; value tree depth is parser-bounded.
     // NOLINTNEXTLINE(misc-no-recursion)
-    [[nodiscard]] auto serialize_object(Object const& object, bool reject_floats) -> SerializeResult
+    [[nodiscard]] auto append_object(std::string& output, Object const& object, Purpose purpose) -> CanonicalJsonError
     {
         if (object_has_duplicate_keys(object))
         {
-            return {{}, CanonicalJsonError::duplicate_object_key};
+            return CanonicalJsonError::duplicate_object_key;
         }
 
-        auto members = std::vector<SerializedMember>{};
+        auto members = std::vector<ObjectMember const*>{};
         members.reserve(object.size());
         for (auto const& member : object)
         {
             if (member.value == nullptr || !string_is_valid_for_json(member.key))
             {
-                return {{}, CanonicalJsonError::invalid_string};
+                return CanonicalJsonError::invalid_string;
             }
-            auto value_result = serialize_value(*member.value, reject_floats);
-            if (value_result.error != CanonicalJsonError::none)
-            {
-                return {{}, value_result.error};
-            }
-            members.push_back({member.key, std::move(value_result.output)});
+            members.push_back(&member);
         }
 
-        std::sort(members.begin(), members.end(),
-                  [](SerializedMember const& lhs, SerializedMember const& rhs) noexcept {
-                      return lhs.key < rhs.key;
-                  });
+        std::sort(members.begin(), members.end(), [](ObjectMember const* lhs, ObjectMember const* rhs) noexcept {
+            return lhs->key < rhs->key;
+        });
 
-        auto output = std::string{"{"};
+        output.push_back('{');
         auto first = true;
-        for (auto const& member : members)
+        for (auto const* member : members)
         {
             if (!first)
             {
                 output.push_back(',');
             }
             first = false;
-            append_escaped_string(output, member.key);
+            append_escaped_string(output, member->key);
             output.push_back(':');
-            output += member.value;
+            if (auto const error = append_value(output, *member->value, purpose); error != CanonicalJsonError::none)
+            {
+                return error;
+            }
         }
         output.push_back('}');
-        return {std::move(output), CanonicalJsonError::none};
+        return CanonicalJsonError::none;
     }
 
     // Canonical JSON values can be trees; recursion is bounded for parsed inputs.
     // NOLINTNEXTLINE(misc-no-recursion)
-    [[nodiscard]] auto serialize_value(Value const& value, bool reject_floats) -> SerializeResult
+    [[nodiscard]] auto append_value(std::string& output, Value const& value, Purpose purpose) -> CanonicalJsonError
     {
         auto const& storage = value.storage();
         if (std::holds_alternative<std::nullptr_t>(storage))
         {
-            return {"null", CanonicalJsonError::none};
+            output += "null";
+            return CanonicalJsonError::none;
         }
         if (auto const* boolean = std::get_if<bool>(&storage); boolean != nullptr)
         {
-            return {*boolean ? "true" : "false", CanonicalJsonError::none};
+            output += *boolean ? "true" : "false";
+            return CanonicalJsonError::none;
         }
         if (auto const* integer = std::get_if<std::int64_t>(&storage); integer != nullptr)
         {
-            return {std::to_string(*integer), CanonicalJsonError::none};
+            output += std::to_string(*integer);
+            return CanonicalJsonError::none;
         }
         if (auto const* number = std::get_if<double>(&storage); number != nullptr)
         {
@@ -254,40 +306,72 @@ namespace
             // correct shortest-round-tripping representation rather than the
             // previous std::to_string-based one, which silently corrupted
             // small magnitudes (e.g. 1e-7) to "0.0".
-            if (reject_floats)
+            // JSON has no text for an infinity or a NaN, so no path writes one.
+            if (purpose == Purpose::signed_data || !std::isfinite(*number))
             {
-                return {{}, CanonicalJsonError::float_not_allowed};
+                return CanonicalJsonError::float_not_allowed;
             }
-            return {format_double(*number), CanonicalJsonError::none};
+            output += format_double(*number);
+            return CanonicalJsonError::none;
         }
         if (auto const* raw = std::get_if<RawNumber>(&storage); raw != nullptr)
         {
-            if (reject_floats)
+            if (purpose == Purpose::signed_data)
             {
-                return {{}, CanonicalJsonError::float_not_allowed};
+                return CanonicalJsonError::float_not_allowed;
             }
-            return {raw->token, CanonicalJsonError::none};
+            if (!is_json_number(raw->token))
+            {
+                return CanonicalJsonError::invalid_number;
+            }
+            output += raw->token;
+            return CanonicalJsonError::none;
+        }
+        if (auto const* serialized = std::get_if<SerializedJson>(&storage); serialized != nullptr)
+        {
+            if (purpose != Purpose::response)
+            {
+                return CanonicalJsonError::serialized_json_not_allowed;
+            }
+            // Only an object that was moved from is empty. No text here would break the JSON around it.
+            if (serialized->text().empty())
+            {
+                return CanonicalJsonError::invalid_string;
+            }
+            output += serialized->text();
+            return CanonicalJsonError::none;
         }
         if (auto const* string = std::get_if<std::string>(&storage); string != nullptr)
         {
             if (!string_is_valid_for_json(*string))
             {
-                return {{}, CanonicalJsonError::invalid_string};
+                return CanonicalJsonError::invalid_string;
             }
-            auto output = std::string{};
             append_escaped_string(output, *string);
-            return {std::move(output), CanonicalJsonError::none};
+            return CanonicalJsonError::none;
         }
         if (auto const* array = std::get_if<Array>(&storage); array != nullptr)
         {
-            return serialize_array(*array, reject_floats);
+            return append_array(output, *array, purpose);
         }
         if (auto const* object = std::get_if<Object>(&storage); object != nullptr)
         {
-            return serialize_object(*object, reject_floats);
+            return append_object(output, *object, purpose);
         }
 
-        return {{}, CanonicalJsonError::invalid_string};
+        return CanonicalJsonError::invalid_string;
+    }
+
+    [[nodiscard]] auto serialize_for(Value const& value, Purpose purpose, std::size_t reserve_bytes = 0U)
+        -> SerializeResult
+    {
+        auto output = std::string{};
+        output.reserve(reserve_bytes);
+        if (auto const error = append_value(output, value, purpose); error != CanonicalJsonError::none)
+        {
+            return {{}, error};
+        }
+        return {std::move(output), CanonicalJsonError::none};
     }
 
 } // namespace
@@ -304,6 +388,10 @@ auto canonical_json_error_name(CanonicalJsonError error) noexcept -> char const*
         return "invalid_string";
     case CanonicalJsonError::float_not_allowed:
         return "float_not_allowed";
+    case CanonicalJsonError::invalid_number:
+        return "invalid_number";
+    case CanonicalJsonError::serialized_json_not_allowed:
+        return "serialized_json_not_allowed";
     }
 
     return "invalid_string";
@@ -337,12 +425,28 @@ auto object_has_duplicate_keys(Object const& object) -> bool
 
 auto serialize_canonical(Value const& value) -> SerializeResult
 {
-    return serialize_value(value, /*reject_floats=*/false);
+    return serialize_for(value, Purpose::general);
 }
 
 auto serialize_canonical_strict(Value const& value) -> SerializeResult
 {
-    return serialize_value(value, /*reject_floats=*/true);
+    return serialize_for(value, Purpose::signed_data);
+}
+
+auto serialize_response(Value const& value, std::size_t reserve_bytes) -> SerializeResult
+{
+    return serialize_for(value, Purpose::response, reserve_bytes);
+}
+
+auto json_string_bytes(std::string_view text) noexcept -> std::uint64_t
+{
+    auto bytes = std::uint64_t{0U};
+    for (auto const character : text)
+    {
+        // As append_escaped_string; the five control characters with a short form are counted as the others.
+        bytes += static_cast<unsigned char>(character) < 0x20U ? 6U : (character == '"' || character == '\\' ? 2U : 1U);
+    }
+    return bytes;
 }
 
 } // namespace merovingian::canonicaljson

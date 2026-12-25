@@ -1,6 +1,6 @@
 # Every list of a sync filter holds at most one hundred entries
 
-* Status: Accepted
+* Status: Accepted; refined by [ADR-0922](0922-the-context-walks-of-one-search-share-one-budget-and-an-event-filter-holds-at-most-16-inner-wildcard-patterns.md): at most 16 inner-wildcard patterns in one event filter (2026-12-22)
 * Date: 2026-11-12
 
 Technical Story: run-3 audit finding C09 (uncapped type-pattern lists matched per row).

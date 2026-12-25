@@ -8,6 +8,7 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/MasterKey.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "BoundedConnect.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -26,9 +27,10 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
 #include "merovingian/federation/FederationRemoteRuntime.hpp"
-#include "merovingian/federation/RemoteKeyResponse.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/RemoteKeyCache.hpp"
+#include "merovingian/federation/RemoteKeyResponse.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
@@ -36,7 +38,6 @@
 #include "merovingian/homeserver/FederationProxy.hpp"
 #include "merovingian/homeserver/HttpConnectionDispatcher.hpp"
 #include "merovingian/homeserver/HttpServeStats.hpp"
-#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/HttpServer.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/net/ShutdownSignal.hpp"
@@ -847,6 +848,33 @@ SCENARIO("Federation proxy socket HTTP refuses NUL components with a healthy sep
                     auto const worker_still_reached = follow->body.find(component.marker) != std::string::npos;
                     CHECK(worker_still_reached);
                 }
+
+                // The same boundary refuses a component that does not decode to UTF-8 (ADR-0913).
+                for (auto const& component : components)
+                {
+                    auto bad = component.encoded;
+                    bad.insert(3U, "%FF");
+                    INFO(component.name);
+                    auto client = connect_loopback(port);
+                    auto const refused = signed_get(client.get(), component.prefix + bad + component.suffix, keypair);
+                    auto const& answered = merovingian::tests::require_value(refused);
+                    CHECK(answered.status == 400U);
+                    CHECK(answered.keep_alive);
+                    auto const invalid_parameter = answered.body.find("M_INVALID_PARAM") != std::string::npos;
+                    CHECK(invalid_parameter);
+                    auto const names_the_reason = answered.body.find("UTF-8") != std::string::npos;
+                    CHECK(names_the_reason);
+                    auto const follow = signed_get(client.get(), component.control, keypair);
+                    CHECK(merovingian::tests::require_value(follow).status == 200U);
+                }
+                {
+                    // No handler judges the text of a media ID, so only this check refuses one.
+                    auto client = connect_loopback(port);
+                    auto const refused =
+                        signed_get(client.get(), "/_matrix/federation/v1/media/download/m%FF", keypair);
+                    auto const& answered = merovingian::tests::require_value(refused);
+                    CHECK(answered.status == 400U);
+                }
                 guard.stop();
                 CHECK(listener_error == nullptr);
                 CHECK(runtime.homeserver.federation_proxy->healthy());
@@ -861,8 +889,8 @@ SCENARIO("Federation proxy socket HTTP refuses NUL components with a healthy sep
                 REQUIRE(reloaded.ok);
                 auto const durably_unchanged = room_rows(reloaded.store) == durable_before;
                 CHECK(durably_unchanged);
-                CHECK(stats.accepted_connections == 12U);
-                CHECK(stats.completed_requests == 33U);
+                CHECK(stats.accepted_connections == 16U);
+                CHECK(stats.completed_requests == 40U);
                 CHECK(runtime.homeserver.federation.key_resolution_buckets.empty());
                 CHECK(runtime.homeserver.federation.key_resolution_failures.empty());
             }

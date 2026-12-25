@@ -4,6 +4,7 @@
 #include "merovingian/ipc/FederationIpcFrames.hpp"
 
 #include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseResult.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/crypto/Encoding.hpp"
 #include "merovingian/federation/PublicRooms.hpp"
@@ -246,6 +247,24 @@ namespace
         return 0U;
     }
 
+    [[nodiscard]] auto fed_request_of(canonicaljson::Object const& frame) -> homeserver::LocalHttpRequest
+    {
+        auto request = homeserver::LocalHttpRequest{};
+        request.method = get_str(frame, "method");
+        request.target = get_lossless_str(frame, "target");
+        request.remote_addr = get_str(frame, "remote_addr");
+        // #323: the worker receives the verified identity, not the raw credential.
+        request.sig_verified = get_bool(frame, "sig_verified");
+        request.verified_origin = get_str(frame, "verified_origin");
+        request.verified_key_id = get_str(frame, "verified_key_id");
+        request.body = get_lossless_str(frame, "body");
+        if (auto const* headers = get_array(frame, "headers"))
+        {
+            extract_headers(*headers, request.headers);
+        }
+        return request;
+    }
+
 } // namespace
 
 auto ipc_json_str(std::string_view s) -> std::string
@@ -407,28 +426,22 @@ auto serialize_fed_request(homeserver::LocalHttpRequest const& request) -> std::
     return body;
 }
 
-auto deserialize_fed_request(std::string_view json) -> homeserver::LocalHttpRequest
+auto read_worker_request(std::string_view json) -> WorkerRequestFrame
 {
-    auto request = homeserver::LocalHttpRequest{};
+    auto frame = WorkerRequestFrame{};
     auto const parsed = canonicaljson::parse_json(json);
+    frame.memory_refused = parsed.error == canonicaljson::ParseError::memory_unavailable;
     auto const* obj = object_of(parsed.value);
     if (parsed.error != canonicaljson::ParseError::none || obj == nullptr)
     {
-        return request;
+        return frame;
     }
-    request.method = get_str(*obj, "method");
-    request.target = get_lossless_str(*obj, "target");
-    request.remote_addr = get_str(*obj, "remote_addr");
-    // #323: the worker receives the verified identity, not the raw credential.
-    request.sig_verified = get_bool(*obj, "sig_verified");
-    request.verified_origin = get_str(*obj, "verified_origin");
-    request.verified_key_id = get_str(*obj, "verified_key_id");
-    request.body = get_lossless_str(*obj, "body");
-    if (auto const* headers = get_array(*obj, "headers"))
+    frame.type = get_str(*obj, "type");
+    if (frame.type == "fed_request")
     {
-        extract_headers(*headers, request.headers);
+        frame.fed_request = fed_request_of(*obj);
     }
-    return request;
+    return frame;
 }
 
 auto serialize_fed_response(homeserver::LocalHttpResponse const& response) -> std::string
@@ -970,16 +983,15 @@ namespace
         return values;
     }
 
-    [[nodiscard]] auto parsed_object(std::string_view json, std::string_view type, canonicaljson::Value& holder)
+    // The object points into `parsed`, which the caller keeps: with the tree it holds the tree's share of memory.
+    [[nodiscard]] auto parsed_object(canonicaljson::ParseResult const& parsed, std::string_view type)
         -> canonicaljson::Object const*
     {
-        auto parsed = canonicaljson::parse_json(json);
         if (parsed.error != canonicaljson::ParseError::none)
         {
             return nullptr;
         }
-        holder = std::move(parsed.value);
-        auto const* obj = object_of(holder);
+        auto const* obj = object_of(parsed.value);
         // A refusal carries the type it stands in for and a reason: no rows to read.
         if (obj == nullptr || get_str(*obj, "type") != type || find_member(*obj, "refused") != nullptr)
         {
@@ -1422,8 +1434,8 @@ auto serialize_room_list_request(std::uint64_t page) -> std::string
 
 auto deserialize_room_list_request(std::string_view json) -> std::optional<std::uint64_t>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "room_list_request", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "room_list_request");
     return obj != nullptr ? get_u64_text(*obj, "page") : std::nullopt;
 }
 
@@ -1459,8 +1471,8 @@ auto paginate_room_list(std::vector<std::string> const& room_ids, std::size_t pa
 
 auto deserialize_room_list_page(std::string_view json) -> std::optional<RoomListPage>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "room_list_page", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "room_list_page");
     if (obj == nullptr)
     {
         return std::nullopt;
@@ -1487,8 +1499,8 @@ auto serialize_room_snapshot_request(RoomSnapshotPageRequest const& request) -> 
 
 auto deserialize_room_snapshot_request(std::string_view json) -> std::optional<RoomSnapshotPageRequest>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "room_snapshot_request", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "room_snapshot_request");
     if (obj == nullptr)
     {
         return std::nullopt;
@@ -1570,8 +1582,8 @@ auto serialize_worker_store_refusal(std::string_view type, std::string_view reas
 
 auto deserialize_room_snapshot_page(std::string_view json) -> std::optional<RoomSnapshotPage>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "room_snapshot_page", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "room_snapshot_page");
     if (obj == nullptr)
     {
         return std::nullopt;
@@ -1622,8 +1634,8 @@ auto serialize_server_keys_request(std::string_view server_name) -> std::string
 
 auto deserialize_server_keys_request(std::string_view json) -> std::optional<std::string>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "server_keys_request", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "server_keys_request");
     auto server_name = obj != nullptr ? get_required_str(*obj, "server_name") : std::nullopt;
     if (!server_name || !identifier_ok(*server_name))
     {
@@ -1659,8 +1671,8 @@ auto serialize_server_keys_result(std::vector<database::PersistentServerSigningK
 auto deserialize_server_keys_result(std::string_view json)
     -> std::optional<std::vector<database::PersistentServerSigningKey>>
 {
-    auto holder = canonicaljson::Value{};
-    auto const* obj = parsed_object(json, "server_keys_result", holder);
+    auto const parsed = canonicaljson::parse_json(json);
+    auto const* obj = parsed_object(parsed, "server_keys_result");
     auto const* array = obj != nullptr ? get_array(*obj, "keys") : nullptr;
     if (array == nullptr)
     {

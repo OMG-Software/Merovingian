@@ -18,6 +18,7 @@
 #include "merovingian/media/LocalMediaUploadRequest.hpp"
 #include "merovingian/media/LocalMediaUploadResult.hpp"
 #include "merovingian/media/MediaDisposition.hpp"
+#include "merovingian/media/MediaIdSupport.hpp"
 #include "merovingian/media/MediaUploadPolicy.hpp"
 #include "merovingian/media/PendingMediaUpload.hpp"
 #include "merovingian/media/PendingMediaUploadPlan.hpp"
@@ -53,12 +54,6 @@ namespace
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
         observability::log_diagnostic("media_repository", event, fields, severity);
-    }
-
-    [[nodiscard]] auto media_id_is_safe(std::string_view media_id) noexcept -> bool
-    {
-        return !media_id.empty() && media_id.find('/') == std::string_view::npos &&
-               media_id.find("..") == std::string_view::npos && media_id.find(' ') == std::string_view::npos;
     }
 
     [[nodiscard]] auto upload_policy(RuntimeMediaConfig const& config, bool from_remote_fetch) -> MediaUploadPolicy
@@ -1151,7 +1146,10 @@ auto restore_pending_media_uploads(LocalMediaRepository& repository, std::vector
     {
         // A reservation whose content is already stored was completed; the
         // record wins.
-        if (find_record(repository, reservation.media_id) == nullptr && media_id_is_safe(reservation.media_id))
+        // A stored row is judged by its characters alone, not by the length limit (ADR-0940): a row left out here
+        // would never be swept.
+        if (find_record(repository, reservation.media_id) == nullptr &&
+            media_id_has_safe_characters(reservation.media_id))
         {
             auto key = reservation.media_id;
             repository.pending_uploads.insert_or_assign(std::move(key), std::move(reservation));
@@ -1304,7 +1302,8 @@ auto build_federation_media_download_body(std::string_view media_content_type, s
 auto validate_local_media_admin_action(LocalMediaRepository const& repository, std::string_view media_id,
                                        LocalMediaAdminAction action, std::string_view reason) -> LocalMediaAdminResult
 {
-    if (!media_id_is_safe(media_id))
+    // No length limit: an administrator must be able to act on a stored item whatever its ID (ADR-0940).
+    if (!media_id_has_safe_characters(media_id))
     {
         return {false, 400U, {}, LocalMediaState::available, "invalid media id"};
     }

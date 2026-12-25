@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/homeserver/StateEventRefs.hpp"
 #include "merovingian/sync/SlidingSyncHero.hpp"
 
 #include <cstdint>
@@ -55,15 +56,16 @@ struct SlidingSyncRoomResponse final
     // origin_server_ts of the most recent event; 0 if unknown.
     std::uint64_t timestamp{0U};
     std::vector<SlidingSyncHero> heroes{};
-    // Pre-serialised state event JSON objects matching required_state.
-    std::vector<std::string> required_state_json{};
+    // The state events matching required_state, written into the answer without runtime.mutex (ADR-0936). They carry
+    // none of the viewer's own `unsigned` members: those need the store, and a client looks for them in the timeline.
+    homeserver::StateEventRefs required_state{};
     // Pre-serialised timeline event JSON objects (chronological order).
     std::vector<std::string> timeline_json{};
     // Set for a room the user has not joined (invite, knock, rejected invite) in place of every joined-room field: a
     // pre-serialised JSON array of stripped state events, emitted as MSC4186's `stripped_state` and, for clients of the
     // earlier drafts, `invite_state` (ADR-0865).
     std::optional<std::string> invite_state_json{};
-    // User IDs whose m.room.member event was included in required_state_json
+    // User IDs whose m.room.member event was included in required_state
     // because required_state named ["m.room.member","$LAZY"] and that user is
     // relevant to this response (sent or is the subject of a timeline event
     // returned this call). Server-internal bookkeeping only — never
@@ -72,7 +74,7 @@ struct SlidingSyncRoomResponse final
     // member doesn't bypass the delta floor again.
     std::unordered_set<std::string> lazy_members_included{};
     // Server-internal, never serialised. Whether the room's combined required_state named
-    // ["m.room.member","$LAZY"], and the users whose m.room.member event required_state_json holds, whatever pair
+    // ["m.room.member","$LAZY"], and the users whose m.room.member event required_state holds, whatever pair
     // matched it. `add_sticky_sender_members` reads both (MSC4480).
     bool lazy_load_members{false};
     std::unordered_set<std::string> required_state_members{};

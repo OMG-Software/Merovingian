@@ -7,11 +7,15 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/FederationStateResolutionConfig.hpp"
+#include "merovingian/database/PreparedStateGroup.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
+#include "merovingian/events/AuthChainEvents.hpp"
+#include "merovingian/events/AuthChainFacts.hpp"
 #include "merovingian/events/Authorization.hpp"
 #include "merovingian/events/Limits.hpp"
 #include "merovingian/events/StateEventReference.hpp"
 #include "merovingian/events/StateKey.hpp"
+#include "merovingian/events/StateKeyHash.hpp"
 #include "merovingian/events/StateResolution.hpp"
 #include "merovingian/events/StateResolutionRequest.hpp"
 #include "merovingian/homeserver/CurrentStateRecompute.hpp"
@@ -30,6 +34,7 @@
 #include <iterator>
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -67,17 +72,11 @@ namespace
         return nullptr;
     }
 
-    // Parses `json` and builds the events::StateEventReference the state-res v2
-    // auth-chain walk expects.
-    [[nodiscard]] auto parse_state_event_reference(std::string_view event_id, std::string_view json,
-                                                   std::uint64_t depth) -> std::optional<events::StateEventReference>
+    // Builds the events::StateEventReference the state-res v2 auth-chain walk expects; nullopt for no state event.
+    [[nodiscard]] auto state_event_reference(std::string_view event_id, canonicaljson::Value event,
+                                             std::uint64_t depth) -> std::optional<events::StateEventReference>
     {
-        auto const parsed = canonicaljson::parse_lossless(json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return std::nullopt;
-        }
-        auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* obj = std::get_if<canonicaljson::Object>(&event.storage());
         if (obj == nullptr)
         {
             return std::nullopt;
@@ -107,8 +106,18 @@ namespace
             }
         }
         ref.depth = depth;
-        ref.event_json = parsed.value;
+        ref.event_json = std::move(event);
         return ref;
+    }
+
+    // The same, from the event's stored JSON.
+    [[nodiscard]] auto parse_state_event_reference(std::string_view event_id, std::string_view json,
+                                                   std::uint64_t depth) -> std::optional<events::StateEventReference>
+    {
+        auto parsed = canonicaljson::parse_lossless(json);
+        return parsed.error == canonicaljson::ParseError::none
+                   ? state_event_reference(event_id, std::move(parsed.value), depth)
+                   : std::nullopt;
     }
 
     // Converts a state group's stored entries (event_type/state_key -> event_id
@@ -179,7 +188,112 @@ namespace
         return true;
     }
 
+    using EventIdsByKey = std::unordered_map<events::StateKey, std::string, events::StateKeyHash>;
+
+    [[nodiscard]] auto event_ids_by_key(std::vector<database::PersistentStateGroupStateEntry> const& entries)
+        -> EventIdsByKey
+    {
+        auto by_key = EventIdsByKey{};
+        by_key.reserve(entries.size());
+        for (auto const& entry : entries)
+        {
+            by_key.insert_or_assign(events::StateKey{entry.event_type, entry.state_key}, entry.event_id);
+        }
+        return by_key;
+    }
+
+    // Before the ID a group would have: its state rests on a list one peer gave (ADR-0917).
+    constexpr auto asserted_group_prefix = std::string_view{"sa:"};
+    // Before the ID of an unmarked group: the marked group that holds the same state.
+    constexpr auto asserted_copy_prefix = std::string_view{"sa:copy:"};
+
+    // Before the event ID: the group of the state after that event, and the group of the state before it as resolved
+    // from the states after its prev_events (ADR-0694).
+    constexpr auto after_event_prefix = std::string_view{"sg:"};
+    constexpr auto resolved_before_prefix = std::string_view{"sb:"};
+
+    // `wanted`, or the first free ID after it. An event recorded as an outlier can be placed again on another state
+    // when its own server delivers it; its first group stays, because later groups may be deltas of it.
+    [[nodiscard]] auto unused_state_group_id(database::PersistentStore const& store,
+                                             std::string const& wanted) -> std::string
+    {
+        auto candidate = wanted;
+        for (auto number = std::size_t{2U}; store.state_groups.contains(candidate); ++number)
+        {
+            candidate = wanted + '#' + std::to_string(number);
+        }
+        return candidate;
+    }
+
+    // database::prepare_state_group, which reuses the parent when nothing changed, except that a state one peer
+    // asserted always comes to a marked group: where the unmarked parent holds the same state, its one marked copy.
+    [[nodiscard]] auto prepare_group(database::PersistentStore const& store, std::string_view room_id,
+                                     std::string const& group_id, std::optional<std::string> const& parent,
+                                     std::vector<database::PersistentStateGroupStateEntry> const& state, bool asserted)
+        -> std::optional<database::PreparedStateGroup>
+    {
+        if (!asserted)
+        {
+            return database::prepare_state_group(store, room_id, unused_state_group_id(store, group_id), parent, state);
+        }
+        auto marked_id = std::string{asserted_group_prefix} + group_id;
+        auto prepared =
+            database::prepare_state_group(store, room_id, unused_state_group_id(store, marked_id), parent, state);
+        if (!prepared.has_value() || prepared->group.has_value() ||
+            state_group_is_asserted(store, prepared->state_group_id))
+        {
+            return prepared;
+        }
+        auto copy_id = std::string{asserted_copy_prefix} + prepared->state_group_id;
+        if (store.state_groups.contains(copy_id))
+        {
+            auto reused = database::PreparedStateGroup{};
+            reused.state_group_id = std::move(copy_id);
+            return reused;
+        }
+        return database::prepare_state_group(store, room_id, copy_id, std::nullopt, state);
+    }
+
+    // prepare_group, committed and mirrored in memory. The ID of the group that holds the state.
+    [[nodiscard]] auto store_group(database::PersistentStore& store, std::string_view room_id,
+                                   std::string const& group_id, std::optional<std::string> const& parent,
+                                   std::vector<database::PersistentStateGroupStateEntry> const& state, bool asserted)
+        -> std::optional<std::string>
+    {
+        auto const prepared = prepare_group(store, room_id, group_id, parent, state, asserted);
+        if (!prepared.has_value() || !database::commit_persistent_transaction(store, prepared->statements))
+        {
+            return std::nullopt;
+        }
+        database::apply_state_group(store, *prepared);
+        return prepared->state_group_id;
+    }
+
 } // namespace
+
+auto state_group_is_asserted(database::PersistentStore const& store, std::string_view state_group_id) -> bool
+{
+    auto current = state_group_id;
+    for (auto hops = std::size_t{0U}; hops <= events::max_state_group_delta_depth; ++hops)
+    {
+        if (current.starts_with(asserted_group_prefix))
+        {
+            return true;
+        }
+        auto const group = store.state_groups.find(current);
+        if (group == store.state_groups.end())
+        {
+            return false;
+        }
+        auto const& parent = group->parent_state_group_id;
+        if (!parent.has_value())
+        {
+            return false;
+        }
+        current = *parent;
+    }
+    return false;
+}
 
 auto make_store_event_lookup(database::PersistentStore const& store) -> events::EventLookupFn
 {
@@ -221,6 +335,7 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
     {
         return {false, {}, "prev_event " + *foreign + " belongs to another room"};
     }
+    auto asserted = false;
     for (auto const& prev_event_id : prev_event_ids)
     {
         auto const group_id = database::find_event_state_group(store, prev_event_id);
@@ -228,6 +343,7 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
         {
             continue; // The reads below report it.
         }
+        asserted = asserted || state_group_is_asserted(store, *group_id);
         auto const group = database::find_state_group(store, *group_id);
         if (group.has_value() && group->room_id != room_id)
         {
@@ -248,7 +364,9 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
         {
             return {false, {}, "state group " + *group_id + " could not be read"};
         }
-        return {true, std::move(*full_state)};
+        auto result = StateBeforeResult{true, std::move(*full_state)};
+        result.asserted = asserted;
+        return result;
     }
 
     // Each prev_event's group, read once however many prev_events name it. The budget is still charged once per
@@ -285,7 +403,9 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
     if (distinct_group_ids.size() == 1U)
     {
         auto only = std::move(full_states.begin()->second);
-        return {true, std::move(only), {}, distinct_group_ids.front()};
+        auto result = StateBeforeResult{true, std::move(only), {}, distinct_group_ids.front()};
+        result.asserted = asserted;
+        return result;
     }
 
     // An earlier event named exactly these groups, and the group it stored its state before in holds what resolving
@@ -296,7 +416,9 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
     {
         if (auto state = database::read_state_group_full_state(store, *remembered); state.has_value())
         {
-            return {true, std::move(*state), {}, *remembered};
+            auto result = StateBeforeResult{true, std::move(*state), {}, *remembered};
+            result.asserted = asserted;
+            return result;
         }
     }
 
@@ -331,7 +453,113 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
             {},
             std::nullopt,
             std::move(distinct_group_ids),
-            std::move(context)};
+            std::move(context),
+            asserted};
+}
+
+namespace
+{
+
+    // Whether the state of `parent_group`, the delta parent of `own_group`, is for certain the state before `event`.
+    // Another parent only lies near it: a local event's is the state after its first prev_event, which may be an `sb:`
+    // group of an older event. For groups without the mark of a listed state only.
+    [[nodiscard]] auto parent_is_state_before(std::string const& event_id, std::string const& own_group,
+                                              std::string const& parent_group,
+                                              std::vector<std::string> const& prev_groups) -> bool
+    {
+        return own_group == std::string{after_event_prefix} + event_id &&
+               parent_group.starts_with(resolved_before_prefix) &&
+               std::ranges::find(prev_groups, parent_group) == prev_groups.end();
+    }
+
+    // The event ID that the state before `event` holds for the key `event` sets, empty for none; nullopt when the
+    // recorded groups do not tell it for certain.
+    [[nodiscard]] auto recorded_value_before(
+        database::PersistentStore const& store, database::PersistentEvent const& event, std::string const& own_group,
+        database::PersistentStateGroupStateEntry const& own) -> std::optional<std::string>
+    {
+        auto prev_groups = std::vector<std::string>{};
+        auto values = std::unordered_set<std::string_view>{};
+        for (auto const& prev_event_id : event.prev_event_ids)
+        {
+            auto group = database::find_event_state_group(store, prev_event_id);
+            if (!group.has_value())
+            {
+                return std::nullopt;
+            }
+            if (std::ranges::find(prev_groups, *group) != prev_groups.end())
+            {
+                continue;
+            }
+            auto const value = database::find_state_group_state_event_id(store, *group, own.event_type, own.state_key);
+            if (!value.has_value())
+            {
+                return std::nullopt;
+            }
+            values.insert(*value);
+            prev_groups.push_back(std::move(*group));
+        }
+        // One state is the state before. Of several, an event that all of them hold for a key stays its value ("the
+        // unconflicted state map", rooms/v10.md and rooms/v12.md, "Algorithm", last step).
+        if (values.size() == 1U && (prev_groups.size() == 1U || !values.begin()->empty()))
+        {
+            return std::string{*values.begin()};
+        }
+        auto const group = database::find_state_group(store, own_group);
+        if (!group.has_value() || !group->parent_state_group_id.has_value() ||
+            !parent_is_state_before(event.event_id, own_group, *group->parent_state_group_id, prev_groups))
+        {
+            return std::nullopt;
+        }
+        auto const value = database::find_state_group_state_event_id(store, *group->parent_state_group_id,
+                                                                     own.event_type, own.state_key);
+        return value.has_value() ? std::optional<std::string>{*value} : std::nullopt;
+    }
+
+} // namespace
+
+auto recorded_state_before(database::PersistentStore const& store, database::PersistentEvent const& event)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
+{
+    auto const own_group = database::find_event_state_group(store, event.event_id);
+    if (!own_group.has_value())
+    {
+        return std::nullopt;
+    }
+    if (state_group_is_asserted(store, *own_group))
+    {
+        // The event may have been placed on a state that one server listed, or on the one held here in its place, and
+        // not on the state after its prev_events. Only the stored result of resolving those is that state.
+        auto const resolved = std::string{asserted_group_prefix} + std::string{resolved_before_prefix} + event.event_id;
+        auto const group = database::find_state_group(store, *own_group);
+        return *own_group == resolved || (group.has_value() && group->parent_state_group_id == resolved)
+                   ? database::read_state_group_full_state(store, resolved)
+                   : std::nullopt;
+    }
+    auto state = database::read_state_group_full_state(store, *own_group);
+    if (!state.has_value())
+    {
+        return std::nullopt;
+    }
+    auto const own = std::ranges::find(*state, event.event_id, &database::PersistentStateGroupStateEntry::event_id);
+    if (own == state->end())
+    {
+        return state;
+    }
+    auto replaced = recorded_value_before(store, event, *own_group, *own);
+    if (!replaced.has_value())
+    {
+        return std::nullopt;
+    }
+    if (replaced->empty())
+    {
+        state->erase(own);
+    }
+    else
+    {
+        own->event_id = std::move(*replaced);
+    }
+    return state;
 }
 
 auto compute_state_after(std::vector<database::PersistentStateGroupStateEntry> const& state_before,
@@ -358,23 +586,50 @@ auto compute_state_after(std::vector<database::PersistentStateGroupStateEntry> c
     return after;
 }
 
+namespace
+{
+
+    // The group `event_id` already has, when it holds exactly `state` with the same mark: an outlier placed again.
+    [[nodiscard]] auto recorded_group_with_state(database::PersistentStore const& store, std::string_view event_id,
+                                                 std::vector<database::PersistentStateGroupStateEntry> const& state,
+                                                 bool asserted) -> std::optional<std::string>
+    {
+        auto group_id = database::find_event_state_group(store, event_id);
+        if (!group_id.has_value() || state_group_is_asserted(store, *group_id) != asserted)
+        {
+            return std::nullopt;
+        }
+        auto const recorded = database::read_state_group_full_state(store, *group_id);
+        if (!recorded.has_value() || recorded->size() != state.size())
+        {
+            return std::nullopt;
+        }
+        auto const by_key = event_ids_by_key(*recorded);
+        auto const same = std::ranges::all_of(state, [&by_key](database::PersistentStateGroupStateEntry const& entry) {
+            auto const found = by_key.find(events::StateKey{entry.event_type, entry.state_key});
+            return found != by_key.end() && found->second == entry.event_id;
+        });
+        return same ? group_id : std::nullopt;
+    }
+
+} // namespace
+
 auto record_event_state_with_parent(database::PersistentStore& store, std::string_view room_id,
                                     std::string_view event_id,
                                     std::vector<std::string> const& prev_event_ids_for_extremities,
                                     std::optional<std::string> const& parent_group_id,
                                     std::vector<database::PersistentStateGroupStateEntry> const& state_after,
-                                    bool accepted) -> std::optional<std::string>
+                                    bool accepted, bool asserted) -> std::optional<std::string>
 {
-    auto const new_group_id = "sg:" + std::string{event_id};
-    auto const group_id =
-        database::create_or_reuse_state_group(store, room_id, new_group_id, parent_group_id, state_after);
+    auto group_id = recorded_group_with_state(store, event_id, state_after, asserted);
     if (!group_id.has_value())
     {
-        return std::nullopt;
-    }
-    if (!database::set_event_state_group(store, event_id, *group_id))
-    {
-        return std::nullopt;
+        group_id = store_group(store, room_id, std::string{after_event_prefix} + std::string{event_id}, parent_group_id,
+                               state_after, asserted);
+        if (!group_id.has_value() || !database::set_event_state_group(store, event_id, *group_id))
+        {
+            return std::nullopt;
+        }
     }
     if (!database::update_forward_extremities(store, room_id, event_id, prev_event_ids_for_extremities, accepted))
     {
@@ -439,8 +694,8 @@ auto record_event_state(database::PersistentStore& store, std::string_view room_
     {
         // A fresh resolution: keep its result as a group of its own, once, and remember it for the groups resolved,
         // so the next event naming them reads it rather than resolving and storing it again.
-        parent = database::create_or_reuse_state_group(store, room_id, "sb:" + std::string{event_id},
-                                                       state_before_parent(store, state_before), state_before.state);
+        parent = store_group(store, room_id, std::string{resolved_before_prefix} + std::string{event_id},
+                             state_before_parent(store, state_before), state_before.state, state_before.asserted);
         if (!parent.has_value())
         {
             return std::nullopt;
@@ -450,9 +705,14 @@ auto record_event_state(database::PersistentStore& store, std::string_view room_
     }
     if (!parent.has_value())
     {
-        return record_event_state(store, room_id, event_id, prev_event_ids, state_after, accepted);
+        parent = state_before.nearest_group_id;
     }
-    return record_event_state_with_parent(store, room_id, event_id, prev_event_ids, parent, state_after, accepted);
+    if (!parent.has_value() && !prev_event_ids.empty())
+    {
+        parent = database::find_event_state_group(store, prev_event_ids.front());
+    }
+    return record_event_state_with_parent(store, room_id, event_id, prev_event_ids, parent, state_after, accepted,
+                                          state_before.asserted);
 }
 
 namespace
@@ -769,7 +1029,244 @@ namespace
                                               std::max(row_ordering, causing_stream_ordering), std::nullopt};
     }
 
+    [[nodiscard]] auto stored_auth_event_ids(database::PersistentStore const& store, std::string_view event_id)
+        -> std::span<std::string const>
+    {
+        auto const event = store.events.find(event_id);
+        return event == store.events.end() ? std::span<std::string const>{}
+                                           : std::span<std::string const>{event->auth_event_ids};
+    }
+
+    [[nodiscard]] auto state_key_of(canonicaljson::Value const& event) -> std::optional<events::StateKey>
+    {
+        auto const* object = std::get_if<canonicaljson::Object>(&event.storage());
+        auto const* type = object == nullptr ? nullptr : find_string_member(*object, "type");
+        auto const* state_key = object == nullptr ? nullptr : find_string_member(*object, "state_key");
+        return type == nullptr || state_key == nullptr ? std::nullopt
+                                                       : std::optional{
+                                                             events::StateKey{*type, *state_key}
+        };
+    }
+
+    // The keys of the state events the auth rules read for `event`.
+    [[nodiscard]] auto keys_judged_on(canonicaljson::Value const& event, rooms::RoomVersionPolicy const& policy)
+        -> std::vector<events::StateKey>
+    {
+        auto keys = std::vector<events::StateKey>{};
+        auto const* object = std::get_if<canonicaljson::Object>(&event.storage());
+        auto const* type = object == nullptr ? nullptr : find_string_member(*object, "type");
+        auto const* sender = object == nullptr ? nullptr : find_string_member(*object, "sender");
+        if (type == nullptr || sender == nullptr)
+        {
+            return keys;
+        }
+        auto const* state_key = find_string_member(*object, "state_key");
+        for (auto& [event_type, key] : events::permitted_auth_event_keys(
+                 event, policy, *type, *sender, state_key == nullptr ? std::nullopt : std::optional{*state_key},
+                 events::third_party_invite_token(event)))
+        {
+            keys.push_back({std::move(event_type), std::move(key)});
+        }
+        return keys;
+    }
+
+    // Puts each of `events` in the place of the entry for its key, or beside the others, in one pass over `entries`.
+    auto replace_entries(std::vector<database::PersistentStateGroupStateEntry>& entries, EventIdsByKey events) -> void
+    {
+        if (events.empty())
+        {
+            return;
+        }
+        for (auto& entry : entries)
+        {
+            if (auto replacement = events.extract({entry.event_type, entry.state_key}); !replacement.empty())
+            {
+                entry.event_id = std::move(replacement.mapped());
+            }
+        }
+        for (auto& [key, event_id] : events)
+        {
+            entries.push_back({{}, key.event_type, key.state_key, std::move(event_id)});
+        }
+    }
+
+    // Whether the stored event `event_id` has `ancestor` in its auth chain; nullopt when that chain is too long to
+    // tell.
+    [[nodiscard]] auto descends_from(database::PersistentStore const& store, std::string_view event_id,
+                                     std::string_view ancestor) -> std::optional<bool>
+    {
+        return events::auth_chain_has(stored_auth_event_ids(store, event_id), ancestor, [&store](std::string_view id) {
+            return stored_auth_event_ids(store, id);
+        });
+    }
+
+    // Whether the auth chain of `event` can hold a newer fact for a key it is judged on: one for which nothing is held,
+    // or whose held event the chain leads down to without `event` naming it. Reads which events name which and parses
+    // none, so an event that only its sender's own history could help, such as a message of a banned user, costs
+    // little.
+    [[nodiscard]] auto chain_may_have_newer_facts(database::PersistentStore const& store,
+                                                  rooms::RoomVersionPolicy const& policy,
+                                                  canonicaljson::Value const& event,
+                                                  std::vector<std::string> const& auth_event_ids,
+                                                  events::HeldStateFn const& held) -> bool
+    {
+        return std::ranges::any_of(keys_judged_on(event, policy), [&](events::StateKey const& key) {
+            if (!events::names_what_it_replaces(key))
+            {
+                return false;
+            }
+            auto const held_event = held(key);
+            return !held_event.has_value() ||
+                   (!std::ranges::contains(auth_event_ids, *held_event) &&
+                    events::auth_chain_has(auth_event_ids, *held_event, [&store](std::string_view id) {
+                        return stored_auth_event_ids(store, id);
+                    }).value_or(true));
+        });
+    }
+
+    // Events walked back from the room's forward extremities, at most, to find the one a held value came with.
+    constexpr auto max_events_walked_back = std::size_t{1000U};
+
+    // Whether the room's forward extremities descend from the state event `held`, and not only one peer's list says so:
+    // it was accepted, and so placed among them when it was judged, or it is among their ancestors, or in a state this
+    // server computed for one of those.
+    [[nodiscard]] auto tips_descend_from(database::PersistentStore const& store, std::string_view room_id,
+                                         events::StateKey const& key, std::string const& held) -> bool
+    {
+        if (auto const event = store.events.find(held); event != store.events.end() && event->status == "accepted")
+        {
+            return true;
+        }
+        auto queue = database::find_forward_extremities(store, room_id);
+        auto seen = std::unordered_set<std::string>{queue.begin(), queue.end()};
+        for (auto next = std::size_t{0U}; next < queue.size() && next < max_events_walked_back; ++next)
+        {
+            if (queue[next] == held)
+            {
+                return true;
+            }
+            if (auto const group = database::find_event_state_group(store, queue[next]);
+                group.has_value() && !state_group_is_asserted(store, *group))
+            {
+                if (database::find_state_group_state_event_id(store, *group, key.event_type, key.state_key) == held)
+                {
+                    return true;
+                }
+                continue;
+            }
+            auto const event = store.events.find(queue[next]);
+            if (event == store.events.end())
+            {
+                continue;
+            }
+            for (auto const& prev : event->prev_event_ids)
+            {
+                if (seen.insert(prev).second)
+                {
+                    queue.push_back(prev);
+                }
+            }
+        }
+        return false;
+    }
+
+    // Whether `event_id`, an event for `key`, may be older than the one held there, and must then not replace it.
+    // A membership or power-levels event is when the held one descends from it. For any other key the events do not
+    // tell (events::names_what_it_replaces), but the room does: where its forward extremities descend from the held
+    // event, the new one either comes after them or is resolved with them. A held event that only a list named is not
+    // covered so.
+    [[nodiscard]] auto may_be_older_than_held(database::PersistentStore const& store, std::string_view room_id,
+                                              events::StateKey const& key, std::string const& event_id,
+                                              std::string const& held) -> bool
+    {
+        if (held == event_id)
+        {
+            return false;
+        }
+        if (events::names_what_it_replaces(key))
+        {
+            return descends_from(store, held, event_id).value_or(true);
+        }
+        return !tips_descend_from(store, room_id, key, held);
+    }
+
 } // namespace
+
+auto held_state_with_newer_facts(database::PersistentStore const& store, std::string_view room_id,
+                                 rooms::RoomVersionPolicy const& policy, canonicaljson::Value const& event,
+                                 std::string const& event_id, std::vector<std::string> const& auth_event_ids)
+    -> std::optional<StateBeforeResult>
+{
+    auto entries = current_state_entries(store, room_id);
+    auto held = event_ids_by_key(entries);
+    auto const held_event = [&held](events::StateKey const& key) {
+        auto const found = held.find(key);
+        return found == held.end() ? std::nullopt : std::optional<std::string>{found->second};
+    };
+    if (chain_may_have_newer_facts(store, policy, event, auth_event_ids, held_event))
+    {
+        auto const json_size = [&store](std::string const& id) {
+            auto const stored = store.events.find(id);
+            return stored == store.events.end() ? std::size_t{0U} : stored->json.size();
+        };
+        auto chain =
+            events::AuthChainEvents{make_store_event_lookup(store), json_size, events::power_level_encoding(policy)};
+        auto facts = EventIdsByKey{};
+        for (auto& [key, id] : events::newer_facts_of_auth_chain(auth_event_ids, held_event, chain, policy))
+        {
+            held.insert_or_assign(key, id);
+            facts.insert_or_assign(std::move(key), std::move(id));
+        }
+        replace_entries(entries, std::move(facts));
+    }
+    if (auto const own = state_key_of(event); own.has_value())
+    {
+        if (auto const placed = held_event(*own);
+            placed.has_value() && may_be_older_than_held(store, room_id, *own, event_id, *placed))
+        {
+            return std::nullopt;
+        }
+    }
+    auto result = StateBeforeResult{true, std::move(entries)};
+    result.asserted = true;
+    for (auto const& tip : database::find_forward_extremities(store, room_id))
+    {
+        result.nearest_group_id = database::find_event_state_group(store, tip);
+        if (result.nearest_group_id.has_value())
+        {
+            break;
+        }
+    }
+    return result;
+}
+
+auto with_listed_auth_events(database::PersistentStore const& store, rooms::RoomVersionPolicy const& policy,
+                             canonicaljson::Value const& event,
+                             std::vector<database::PersistentStateGroupStateEntry> const& listed,
+                             std::vector<database::PersistentStateGroupStateEntry> held)
+    -> std::vector<database::PersistentStateGroupStateEntry>
+{
+    auto const listed_ids = event_ids_by_key(listed);
+    auto const held_ids = event_ids_by_key(held);
+    auto added = EventIdsByKey{};
+    for (auto& key : keys_judged_on(event, policy))
+    {
+        auto const known = listed_ids.find(key);
+        if (key.event_type == "m.room.create" || known == listed_ids.end())
+        {
+            continue;
+        }
+        auto const here = held_ids.find(key);
+        auto const is_older = here != held_ids.end() && events::names_what_it_replaces(key) &&
+                              descends_from(store, here->second, known->second).value_or(false);
+        if (!is_older)
+        {
+            added.insert_or_assign(std::move(key), known->second);
+        }
+    }
+    replace_entries(held, std::move(added));
+    return held;
+}
 
 auto recompute_current_state(database::PersistentStore& store, std::string_view room_id,
                              rooms::RoomVersionPolicy const& policy, events::StateResolutionLimits const& limits,
@@ -998,7 +1495,7 @@ auto basis_for_new_event(database::PersistentStore const& store, std::string_vie
     auto all = compute_state_before(store, room_id, policy, extremities, limits);
     if (all.ok)
     {
-        return {true, std::move(extremities), std::move(all.state), {}, {}};
+        return {true, std::move(extremities), std::move(all.state), {}, {}, all.asserted};
     }
 
     // ADR-0225: the state across every extremity cannot be computed, so cite
@@ -1032,6 +1529,11 @@ auto basis_for_new_event(database::PersistentStore const& store, std::string_vie
                 continue;
             }
             auto retired = database::find_forward_extremities(store, room_id);
+            // Current state is what the tips came to, so it rests on a peer's list when any of them does.
+            auto const asserted = std::ranges::any_of(retired, [&store](std::string const& tip) {
+                auto const group = database::find_event_state_group(store, tip);
+                return group.has_value() && state_group_is_asserted(store, *group);
+            });
             std::erase(retired, candidate);
             // A room with no current state row is degenerate (every room has its create event);
             // the extremity's own state is all there is to build on.
@@ -1052,7 +1554,7 @@ auto basis_for_new_event(database::PersistentStore const& store, std::string_vie
                     {"reason",       all.reason,                                          false}
             },
                 observability::LogEventSeverity::warning);
-            return {true, {candidate}, std::move(state_before), std::move(retired), {}};
+            return {true, {candidate}, std::move(state_before), std::move(retired), {}, asserted};
         }
     }
 
@@ -1084,8 +1586,9 @@ auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomV
     {
         return {false, "event", "the event, its state row or its membership was refused"};
     }
-    auto const prepared_group = database::prepare_state_group(
-        store, room_id, "sg:" + event_id, bookkeeping.parent_state_group_id, bookkeeping.state_after);
+    auto const prepared_group =
+        prepare_group(store, room_id, std::string{after_event_prefix} + event_id, bookkeeping.parent_state_group_id,
+                      bookkeeping.state_after, bookkeeping.state_is_asserted);
     if (!prepared_group.has_value())
     {
         return {false, "state_group", "the parent of the event's after-state group could not be read"};
@@ -1248,6 +1751,7 @@ auto store_local_event(database::PersistentStore& store, rooms::RoomVersionPolic
     bookkeeping.replaced_extremities = basis.prev_event_ids;
     bookkeeping.replaced_extremities.insert(bookkeeping.replaced_extremities.end(), basis.retired_extremities.begin(),
                                             basis.retired_extremities.end());
+    bookkeeping.state_is_asserted = basis.asserted;
     auto const stored = store_event_with_bookkeeping(store, policy, std::move(event), std::move(state),
                                                      std::move(membership), bookkeeping, limits);
     if (!stored.ok)

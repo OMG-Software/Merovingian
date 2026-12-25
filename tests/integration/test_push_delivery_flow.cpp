@@ -54,6 +54,7 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/push/PushGatewayClient.hpp"
+#include "merovingian/push/PushRetry.hpp"
 #include "merovingian/push/TestForcedPushGatewayResolution.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -3116,6 +3117,332 @@ SCENARIO("a delivery to a gateway host no longer allowed is dropped even while t
             {
                 REQUIRE(homeserver.push_retry_queue_ != nullptr);
                 CHECK(homeserver.push_retry_queue_->size() == 0U);
+            }
+        }
+    }
+}
+
+// Audit finding resource-exhaustion.push-badge.unread-walk-has-no-byte-budget (ADR-0904): a profile change sends to
+// several rooms under one hold of runtime.mutex, so the badges of all those events share one budget.
+SCENARIO("the push badges of one profile change share one byte budget", "[integration][push][push-badge][security]")
+{
+    GIVEN("bob, notified of member events, in three rooms with alice and with 2.4 MB of unread messages")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto& homeserver = started.runtime.homeserver;
+        homeserver.config.server().push.enabled = true;
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto rooms = std::vector<std::string>{};
+        for (auto index = 0; index < 3; ++index)
+        {
+            rooms.push_back(room_with_alice_and_bob(started.runtime, alice, bob));
+        }
+        auto const rule = merovingian::homeserver::handle_client_server_request(
+            started.runtime,
+            {"PUT", "/_matrix/client/v3/pushrules/global/override/members", bob,
+             R"({"conditions":[{"kind":"event_match","key":"type","pattern":"m.room.member"}],"actions":["notify"]})"});
+        REQUIRE(rule.response.status == 200U);
+
+        // An open circuit sends every delivery to the retry queue, where the test reads its count.
+        auto const gateway_host = std::string{"push.localhost.test"};
+        register_http_pusher(started.runtime, bob, "org.matrix.integration", "bob-profile-badge",
+                             "https://" + gateway_host + ":8448/_matrix/push/v1/notify");
+        REQUIRE(homeserver.push_gateway_breaker_ != nullptr);
+        REQUIRE(homeserver.push_retry_queue_ != nullptr);
+        auto const& push_config = homeserver.config.server().push;
+        for (auto failure = 0U; failure < push_config.gateway_failure_threshold; ++failure)
+        {
+            homeserver.push_gateway_breaker_->record(
+                gateway_host + ":8448", false, std::chrono::steady_clock::now(),
+                merovingian::push::GatewayCircuitBreakerPolicy{
+                    push_config.gateway_failure_threshold, std::chrono::seconds{push_config.gateway_cooldown_seconds}});
+        }
+
+        auto& store = homeserver.database.persistent_store;
+        for (auto number = 0; number < 40; ++number)
+        {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = "$large" + std::to_string(number);
+            event.room_id = rooms.front();
+            event.sender_user_id = "@alice:example.org";
+            event.json = R"({"content":{"body":")" + std::string(60000U, 'x') +
+                         R"(","msgtype":"m.text"},"origin_server_ts":1,"room_id":")" + rooms.front() +
+                         R"(","sender":"@alice:example.org","type":"m.room.message"})";
+            event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(homeserver.database);
+            store.events.push_back(std::move(event));
+        }
+
+        WHEN("alice changes her display name")
+        {
+            auto const changed = merovingian::homeserver::handle_client_server_request(
+                started.runtime, {"PUT", "/_matrix/client/v3/profile/%40alice%3Aexample.org/displayname", alice,
+                                  R"({"displayname":"Alice"})"});
+            REQUIRE(changed.response.status == 200U);
+            wait_for_background_tasks(homeserver);
+
+            THEN("bob is notified of all three events, and only the first carries a count")
+            {
+                auto const queued = homeserver.push_retry_queue_->take_due(
+                    std::chrono::steady_clock::now() + std::chrono::hours{1}, 100U);
+                REQUIRE(queued.size() == 3U);
+                REQUIRE(std::ranges::count_if(queued, [](merovingian::push::PushRetry const& retry) {
+                            return retry.notification.counts.unread.has_value();
+                        }) == 1);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// What one walk of GET /notifications, from the newest to the last page, returned.
+struct ListedNotifications final
+{
+    std::vector<std::string> event_ids{};
+    std::vector<bool> read{};
+    std::vector<std::size_t> page_rows{};
+    std::vector<std::size_t> page_bytes{};
+};
+
+[[nodiscard]] auto list_all_notifications(merovingian::homeserver::ClientServerRuntime& runtime,
+                                          std::string const& token, std::size_t limit) -> ListedNotifications
+{
+    auto listed = ListedNotifications{};
+    auto from = std::string{};
+    do
+    {
+        auto const response = merovingian::homeserver::handle_client_server_request(
+            runtime,
+            {"GET", "/_matrix/client/v3/notifications?limit=" + std::to_string(limit) + from, token, std::string{}});
+        REQUIRE(response.response.status == 200U);
+        auto const body = parse_object(response.response.body);
+        auto const* rows = object_member_as_array(body, "notifications");
+        REQUIRE(rows != nullptr);
+        for (auto const& entry : *rows)
+        {
+            auto const* object = std::get_if<merovingian::canonicaljson::Object>(&entry.storage());
+            REQUIRE(object != nullptr);
+            auto const* flag = bool_member(*object, "read");
+            REQUIRE(flag != nullptr);
+            listed.read.push_back(*flag);
+            listed.event_ids.push_back(*string_member(*object_member_as_object(*object, "event"), "event_id"));
+        }
+        listed.page_rows.push_back(rows->size());
+        listed.page_bytes.push_back(response.response.body.size());
+        auto const* next = string_member(body, "next_token");
+        from = next == nullptr ? std::string{} : "&from=" + *next;
+    } while (!from.empty() && listed.page_rows.size() < 100U);
+    return listed;
+}
+
+// Stores an event of bob's with `content` in `room_id`, and a notification of alice for it when `notify`.
+auto store_event_of_bob(merovingian::homeserver::ClientServerRuntime& runtime, std::string const& room_id,
+                        std::string const& event_id, std::string const& content, bool notify) -> void
+{
+    auto& store = runtime.homeserver.database.persistent_store;
+    auto event = merovingian::database::PersistentEvent{};
+    event.event_id = event_id;
+    event.room_id = room_id;
+    event.sender_user_id = "@bob:example.org";
+    event.json = R"({"content":{)" + content + R"(,"msgtype":"m.text"},"origin_server_ts":1,"room_id":")" + room_id +
+                 R"(","sender":"@bob:example.org","type":"m.room.message"})";
+    event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(runtime.homeserver.database);
+    auto const ordering = event.stream_ordering;
+    store.events.push_back(std::move(event));
+    if (notify)
+    {
+        store.notifications.push_back(
+            {"@alice:example.org", room_id, event_id, ordering, 1U, R"(["notify"])", std::string{}, false});
+    }
+}
+
+} // namespace
+
+// ADR-0923: the sender chooses how large an event is, so the rows of a page do not bound what it parses and holds.
+SCENARIO("a page of GET /notifications ends at about two mebibytes of events and says where to go on",
+         "[integration][push][notifications][security][adr-0923]")
+{
+    GIVEN("alice with 100 notifications of messages of 62,000 bytes")
+    {
+        constexpr auto rows = std::size_t{100U};
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+        started.runtime.homeserver.database.persistent_store.notifications.clear();
+        auto newest_first = std::vector<std::string>{};
+        for (auto number = std::size_t{0U}; number < rows; ++number)
+        {
+            auto const event_id = "$large" + std::to_string(number);
+            store_event_of_bob(started.runtime, room_id, event_id, R"("body":")" + std::string(62000U, 'x') + "\"",
+                               true);
+            newest_first.insert(newest_first.begin(), event_id);
+        }
+
+        WHEN("she asks for a thousand at a time and follows next_token")
+        {
+            auto const listed = list_all_notifications(started.runtime, alice, 1000U);
+
+            THEN("each page is small and not empty, and each notification comes once, newest first")
+            {
+                REQUIRE(listed.page_rows.size() == 4U);
+                REQUIRE(std::ranges::min(listed.page_rows) > 0U);
+                REQUIRE(std::ranges::max(listed.page_bytes) < std::size_t{2300000U});
+                REQUIRE(listed.event_ids == newest_first);
+                REQUIRE(std::ranges::count(listed.read, true) == 0);
+            }
+        }
+
+        WHEN("she asks for none")
+        {
+            auto const response = merovingian::homeserver::handle_client_server_request(
+                started.runtime, {"GET", "/_matrix/client/v3/notifications?limit=0", alice, {}});
+
+            THEN("one is returned, because an empty page with a next_token would never end")
+            {
+                REQUIRE(response.response.status == 200U);
+                auto const body = parse_object(response.response.body);
+                REQUIRE(object_member_as_array(body, "notifications")->size() == 1U);
+                REQUIRE(string_member(body, "next_token") != nullptr);
+            }
+        }
+    }
+}
+
+// ADR-0923: the page ends where its bytes cannot settle `read`, so a read event is never listed as unread because the
+// events before it on the page were large.
+SCENARIO("GET /notifications says of large thread events that are read that they are read",
+         "[integration][push][notifications][security][adr-0923]")
+{
+    GIVEN("alice, who read a thread of forty notifications of 60,000 bytes")
+    {
+        constexpr auto replies = std::size_t{40U};
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+        auto& store = started.runtime.homeserver.database.persistent_store;
+        store.notifications.clear();
+        store_event_of_bob(started.runtime, room_id, "$root", R"("body":"root")", false);
+        for (auto number = std::size_t{0U}; number < replies; ++number)
+        {
+            store_event_of_bob(started.runtime, room_id, "$reply" + std::to_string(number),
+                               R"("body":")" + std::string(60000U, 'x') +
+                                   R"(","m.relates_to":{"event_id":"$root","rel_type":"m.thread"})",
+                               true);
+        }
+        store.receipts.push_back(
+            {room_id, "m.read", "@alice:example.org", "$reply" + std::to_string(replies - 1U), 0U, 1U, "$root"});
+
+        WHEN("she lists her notifications")
+        {
+            auto const listed = list_all_notifications(started.runtime, alice, 1000U);
+
+            THEN("all forty come once and all are read")
+            {
+                REQUIRE(listed.event_ids.size() == replies);
+                REQUIRE(std::ranges::count(listed.read, true) == static_cast<std::ptrdiff_t>(replies));
+                REQUIRE(listed.page_rows.size() > 1U);
+            }
+        }
+    }
+}
+
+// ADR-0923: whether a notification is read depends on its thread, and the thread on parents as large as their senders
+// like. The parents count towards the page's bytes, so the page is shorter and its flags are still right.
+SCENARIO("GET /notifications counts the parents that place its events in their threads towards the page",
+         "[integration][push][notifications][security][adr-0923]")
+{
+    GIVEN("alice, who read the main timeline, and sixty replies of bob's, each to a message of 60,000 bytes")
+    {
+        constexpr auto replies = std::size_t{60U};
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto const bob = register_and_login(started.runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(started.runtime, alice, bob);
+        auto& store = started.runtime.homeserver.database.persistent_store;
+        store.notifications.clear();
+        for (auto number = std::size_t{0U}; number < replies; ++number)
+        {
+            store_event_of_bob(started.runtime, room_id, "$parent" + std::to_string(number),
+                               R"("body":")" + std::string(60000U, 'x') + "\"", false);
+        }
+        for (auto number = std::size_t{0U}; number < replies; ++number)
+        {
+            store_event_of_bob(started.runtime, room_id, "$reply" + std::to_string(number),
+                               R"("body":"re","m.relates_to":{"event_id":"$parent)" + std::to_string(number) +
+                                   R"(","rel_type":"m.reference"})",
+                               true);
+        }
+        store.receipts.push_back(
+            {room_id, "m.read", "@alice:example.org", "$reply" + std::to_string(replies - 1U), 0U, 1U, "main"});
+
+        WHEN("alice lists her notifications")
+        {
+            auto const listed = list_all_notifications(started.runtime, alice, 1000U);
+
+            THEN("no page needs more than two mebibytes of parents, and every notification is read")
+            {
+                REQUIRE(listed.event_ids.size() == replies);
+                REQUIRE(std::ranges::max(listed.page_rows) <= 2U * 1024U * 1024U / 60000U);
+                REQUIRE(std::ranges::count(listed.read, true) == static_cast<std::ptrdiff_t>(replies));
+            }
+        }
+    }
+}
+
+// ADR-0923: the rows of the marker reads have a limit for the page as their bytes have, and a page that reaches it ends
+// too.
+SCENARIO("GET /notifications says of a read event that it is read after rooms with many unread events",
+         "[integration][push][notifications][security][adr-0923]")
+{
+    GIVEN("alice, who answered bob in one room, and ninety newer rooms with a thousand unread events each")
+    {
+        constexpr auto rooms = std::size_t{90U};
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto const alice = register_and_login(started.runtime, "alice");
+        auto& store = started.runtime.homeserver.database.persistent_store;
+        store.notifications.clear();
+        auto const answered = std::string{"!answered:example.org"};
+        store_event_of_bob(started.runtime, answered, "$read", R"("body":"q")", true);
+        auto answer = *store.events.find("$read");
+        answer.event_id = "$answer";
+        answer.sender_user_id = "@alice:example.org";
+        answer.stream_ordering = merovingian::homeserver::allocate_stream_ordering(started.runtime.homeserver.database);
+        store.events.push_back(std::move(answer));
+        for (auto number = 0; number < 300; ++number)
+        {
+            store_event_of_bob(started.runtime, answered, "$later" + std::to_string(number), R"("body":"x")", false);
+        }
+        for (auto room = std::size_t{0U}; room < rooms; ++room)
+        {
+            auto const room_id = "!busy" + std::to_string(room) + ":example.org";
+            for (auto number = 0; number < 1000; ++number)
+            {
+                store_event_of_bob(started.runtime, room_id,
+                                   "$busy" + std::to_string(room) + "_" + std::to_string(number), R"("body":"x")",
+                                   number == 999);
+            }
+        }
+
+        WHEN("she lists her notifications")
+        {
+            auto const listed = list_all_notifications(started.runtime, alice, 1000U);
+
+            THEN("the answered event is read, the others are not, and only the one that needs it starts a new page")
+            {
+                REQUIRE(listed.event_ids.size() == rooms + 1U);
+                REQUIRE(listed.event_ids.back() == "$read");
+                REQUIRE(listed.read.back());
+                REQUIRE(std::ranges::count(listed.read, true) == 1);
+                REQUIRE(listed.page_rows.size() <= 3U);
             }
         }
     }

@@ -74,6 +74,8 @@ namespace
         // Set when the email is to be sent.
         std::optional<std::string> recipient{};
         std::uint32_t unread{0U};
+        // The count stopped at a budget, so there may be more than `unread`.
+        bool unread_is_lower_bound{false};
     };
 
     [[nodiscard]] auto email_pusher_registered(database::PersistentStore const& store, push::EmailDigestKey const& key)
@@ -115,21 +117,36 @@ namespace
         }
         auto const ruleset = load_push_ruleset(
             store, key.user_id, static_cast<std::size_t>(runtime.config.server().client_api.max_push_rules_per_user));
-        // One hold of the lock, one badge budget (C15, ADR-0722): the rows the walk visits and the glob steps of every
-        // rule evaluation it runs are bounded together, not per row.
+        // One hold of the lock, one badge budget (C15, ADR-0722, ADR-0904): the rows the walk visits, the glob steps of
+        // every rule evaluation it runs and the event JSON it parses are bounded together, not per row.
+        // The JSON bound is that of a request (24 rooms of 512 KiB) and not that of the badges of one event: a pusher
+        // is sent at most one email per throttle, while every event sent counts badges.
         auto badge_budget = PushBadgeBudget{};
-        auto const counted = push_badge_unread_count(runtime, key.user_id, ruleset, badge_budget);
+        auto joined_rooms = std::size_t{0U};
+        database::for_each_user_membership_row(store, key.user_id,
+                                               [&joined_rooms](database::PersistentMembership const& membership) {
+                                                   joined_rooms += membership.membership == "join" ? 1U : 0U;
+                                               });
+        badge_budget.reads =
+            sync::EventReadBudget{std::max(push_badge_event_byte_budget, sync::unread_pool_bytes(joined_rooms))};
+        auto const counted = count_push_badge(runtime, key.user_id, ruleset, badge_budget);
         if (!counted.has_value())
         {
             // Not reachable with a fresh budget; if it ever is, the digest is tried again later.
-            return PreparedEmail{push::EmailDigestOutcome::failed, std::nullopt, 0U};
+            return PreparedEmail{push::EmailDigestOutcome::failed, std::nullopt, 0U, false};
         }
-        auto const unread = *counted;
-        if (unread == 0U)
+        // A count of 0 says that nothing is unread when it reached every event since the first notification that this
+        // email is about (ADR-0943). One that stopped before that may have met only large events the user's rules
+        // ignore, so any sender could otherwise suppress the email about a direct message (ADR-0904). It is sent
+        // without a number.
+        auto const first_notified = runtime.email_digest_queue_->first_notified(key).value_or(0U);
+        if (counted->unread == 0U && (!counted->capped || counted->counted_above < first_notified))
         {
-            return PreparedEmail{push::EmailDigestOutcome::nothing_unread, std::nullopt, 0U};
+            return PreparedEmail{push::EmailDigestOutcome::nothing_unread, std::nullopt, 0U, false};
         }
-        return PreparedEmail{push::EmailDigestOutcome::sent, std::move(address), unread};
+        auto const saturated = counted->unread >= push_badge_unread_cap;
+        return PreparedEmail{push::EmailDigestOutcome::sent, std::move(address), counted->unread,
+                             counted->capped || saturated};
     }
 
     [[nodiscard]] auto smtp_settings(HomeserverRuntime const& runtime) -> std::optional<email::SmtpSettings>
@@ -200,6 +217,7 @@ namespace
         content.to = *prepared.recipient;
         content.server_name = server_name;
         content.unread_count = prepared.unread;
+        content.count_is_lower_bound = prepared.unread_is_lower_bound;
         content.sent_at = std::chrono::system_clock::now();
         content.message_id_token = std::move(*token);
         auto const message = email::build_unread_notification_email(content);

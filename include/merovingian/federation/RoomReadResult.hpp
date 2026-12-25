@@ -32,6 +32,8 @@ struct RoomReadResult final
         return "malformed";
     case RoomReadStatus::too_large:
         return "too_large";
+    case RoomReadStatus::busy:
+        return "busy";
     case RoomReadStatus::not_found:
         break;
     }
@@ -55,6 +57,10 @@ struct RoomReadResult final
     if (name == "too_large")
     {
         return RoomReadStatus::too_large;
+    }
+    if (name == "busy")
+    {
+        return RoomReadStatus::busy;
     }
     return RoomReadStatus::not_found;
 }

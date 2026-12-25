@@ -17,6 +17,9 @@ struct StateAtEvent final
     // store lacks or a rejected one, a resolution over its budget (ADR-0365). The federation
     // endpoints answer 404. Nothing is ever substituted from a walk of the graph or the current state.
     bool known{false};
+    // The state had to be resolved, and the memory that takes is held by other work now: nothing was parsed for it, and
+    // the same request can succeed later (`RoomReadStatus::busy`).
+    bool busy{false};
     // The state event IDs, in no order. Empty with `known` true only for the room's first event.
     std::vector<std::string> event_ids{};
     // What the answer cost, so a test can show that it does not grow with the room's history: the

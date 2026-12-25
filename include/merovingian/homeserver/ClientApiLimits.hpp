@@ -57,11 +57,15 @@ struct ClientApiLimits final
     // ADR-0606: key backup sessions held across all of a user's versions, and the versions themselves.
     std::uint32_t max_key_backup_sessions_per_user{500000U};
     std::uint32_t max_key_backup_versions_per_user{100U};
+    // ADR-0931: bytes of those sessions, over all versions; a PUT that adds bytes past it -> M_TOO_LARGE.
+    std::uint64_t max_key_backup_bytes_per_user{268435456U};
     std::uint32_t max_filters_per_user{1000U};
     // Security audit run-1 (ADR-0173): global account-data types per user.
     std::uint32_t max_global_account_data_per_user{1000U};
     // Conformance audit R10 (ADR-0197): client-set account-data types per user per room.
     std::uint32_t max_room_account_data_per_room{100U};
+    // ADR-0931: bytes of all of a user's account data; a PUT that makes a row larger past it -> M_TOO_LARGE.
+    std::uint64_t max_account_data_bytes_per_user{8388608U};
     // User-defined push rules per user across all five kinds; over -> M_TOO_LARGE.
     std::uint32_t max_push_rules_per_user{200U};
     // Security audit run-4 F-03 (ADR-0581): room aliases per creating user (an application service is exempt) and

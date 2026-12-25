@@ -177,10 +177,10 @@ SCENARIO("An authorization code is exchanged for a session the client-server API
 
             THEN("the device, both tokens, the OAuth session and its audit row were written in one transaction")
             {
-                // One commit for the grant; the other two are the self device-list change POST /login also records
-                // after its own write (the sync stream position, then the change row). "A grant that cannot be stored
+                // One commit for the grant; the other is the self device-list change POST /login also records after its
+                // own write (the sync stream position with the change row, ADR-0898). "A grant that cannot be stored
                 // leaves nothing ..." shows the grant's rows stand or fall together.
-                CHECK(after - before == 3U);
+                CHECK(after - before == 2U);
                 CHECK(audit_count(rt, "oauth.session.granted") == 1U);
                 REQUIRE(holds_device(rt, oauth_test_device));
                 auto const* row = oauth_row(rt, oauth_test_device);

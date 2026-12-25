@@ -6,10 +6,12 @@
 // uncapped it must equal the sum of the exact per-room counts /sync reports; when capped it must
 // never count more than they would.
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
+#include "merovingian/homeserver/PushBadgeBudget.hpp"
 #include "merovingian/homeserver/PushBadgeCount.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
@@ -19,6 +21,7 @@
 #include "merovingian/push/PushRule.hpp"
 #include "merovingian/push/PushRuleKind.hpp"
 #include "merovingian/push/PushRuleset.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
 #include <catch2/catch_test_macros.hpp>
@@ -287,12 +290,11 @@ SCENARIO("A fully read user's badge stops once every room is settled", "[push][p
         {
             auto const count = badge(runtime);
 
-            THEN("it is exact and zero, and it stopped at her join instead of walking the whole store")
+            THEN("it is exact and zero, and no row was walked: the room is read up to its newest event")
             {
                 REQUIRE_FALSE(count.capped);
                 REQUIRE(count.unread == 0U);
-                REQUIRE(count.rows_visited == 3U);
-                REQUIRE(count.rows_visited < store.events.size());
+                REQUIRE(count.rows_visited == 0U);
             }
         }
     }
@@ -418,8 +420,7 @@ SCENARIO("The push badge saturates at its cap", "[push][push-badge][r15]")
     }
 }
 
-SCENARIO("A capped push badge falls back to the membership row when it did not reach the join",
-         "[push][push-badge][r15]")
+SCENARIO("A capped push badge knows where the join is without walking down to it", "[push][push-badge][r15]")
 {
     GIVEN("alice's join at 1, three unread messages after it, and her membership row at ordering 8")
     {
@@ -439,11 +440,11 @@ SCENARIO("A capped push badge falls back to the membership row when it did not r
         {
             auto const count = badge(runtime, 3U);
 
-            THEN("only events after the row's ordering count, and never more than /sync would")
+            THEN("the events above the last row visited count, and never more than /sync would")
             {
                 REQUIRE(exact == 3U);
                 REQUIRE(count.capped);
-                REQUIRE(count.unread == 1U);
+                REQUIRE(count.unread == 2U);
                 REQUIRE(count.unread <= exact);
             }
         }
@@ -463,10 +464,10 @@ SCENARIO("A capped push badge falls back to the membership row when it did not r
         {
             auto const count = badge(runtime, 2U);
 
-            THEN("the room adds nothing")
+            THEN("the event above the last row visited counts")
             {
                 REQUIRE(count.capped);
-                REQUIRE(count.unread == 0U);
+                REQUIRE(count.unread == 1U);
             }
         }
     }
@@ -517,9 +518,9 @@ SCENARIO("A capped push badge over many rooms reads receipts up front and walks 
         auto one = merovingian::homeserver::HomeserverRuntime{};
         add_rooms_with_old_receipts(one, 1U);
 
-        WHEN("each badge stops before the oldest rows, which hold the receipts' targets")
+        WHEN("each badge stops before the oldest rows: the receipts' targets, and the first room's join")
         {
-            auto const count = badge(many, many.database.persistent_store.events.size() - rooms);
+            auto const count = badge(many, 2U * rooms - 1U);
             auto const single = badge(one, one.database.persistent_store.events.size() - 1U);
             auto const exact = exact_total(many);
 
@@ -752,6 +753,217 @@ SCENARIO("The badge walk of one event stops when its rule evaluations have spent
                 REQUIRE_FALSE(count->capped);
                 REQUIRE(count->unread == 60U);
                 REQUIRE_FALSE(budget.glob.exhausted);
+            }
+        }
+    }
+}
+
+// Audit finding resource-exhaustion.push-badge.unread-walk-has-no-byte-budget (ADR-0904): the rows were bounded, but
+// not the JSON they hold, which the sender chooses.
+SCENARIO("The badge walk of one event parses a bounded number of bytes", "[push][push-badge][security]")
+{
+    GIVEN("alice joined, with two hundred nearly maximum-size unread messages")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        join_room(store, "!r:example.org");
+        add_membership(store, "$r1", "!r:example.org", "join", 1U);
+        for (auto stream = std::uint64_t{10U}; stream < 210U; ++stream)
+        {
+            add_event(store, "$big" + std::to_string(stream), "!r:example.org", bob,
+                      std::string{R"({"type":"m.room.message","sender":")"} + std::string{bob} +
+                          R"(","room_id":"!r:example.org","content":{"msgtype":"m.text","body":")" +
+                          std::string(60000U, 'a') + R"("}})",
+                      stream);
+        }
+        merovingian::tests::record_joined_state_for_room(store, "!r:example.org", alice);
+
+        WHEN("the badge is counted")
+        {
+            auto const count = badge(runtime);
+
+            THEN("the walk ends capped once two mebibytes are spent, and the badge is a lower bound")
+            {
+                REQUIRE(count.capped);
+                REQUIRE(count.unread > 0U);
+                REQUIRE(count.unread * 60000U <= 2U * 1024U * 1024U);
+            }
+        }
+    }
+
+    GIVEN("alice has read two hundred large messages that name her and a membership, and joined before them")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        join_room(store, "!r:example.org");
+        add_membership(store, "$r1", "!r:example.org", "join", 1U);
+        for (auto stream = std::uint64_t{10U}; stream < 210U; ++stream)
+        {
+            add_event(store, "$big" + std::to_string(stream), "!r:example.org", bob,
+                      std::string{R"({"type":"m.room.message","sender":")"} + std::string{bob} +
+                          R"(","room_id":"!r:example.org","content":{"msgtype":"m.text","body":"m.room.member )" +
+                          std::string{alice} + std::string(60000U, 'a') + R"("}})",
+                      stream);
+        }
+        store.receipts.push_back({"!r:example.org", "m.read", std::string{alice}, "$big209", 0U, 1U, {}});
+        merovingian::tests::record_joined_state_for_room(store, "!r:example.org", alice);
+
+        WHEN("the badge is counted")
+        {
+            auto const count = badge(runtime);
+
+            THEN("it is exact and none of them was visited to look for her membership")
+            {
+                REQUIRE_FALSE(count.capped);
+                REQUIRE(count.unread == 0U);
+                REQUIRE(count.rows_visited == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("A badge over many replies to one large message is exact and parses it once", "[push][push-badge][security]")
+{
+    GIVEN("alice joined, three unread large messages related in a chain, and 900 small replies to the last one")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        join_room(store, "!r:example.org");
+        add_membership(store, "$r1", "!r:example.org", "join", 1U);
+        auto const add_related = [&](std::string event_id, std::string const& parent, std::size_t padding,
+                                     std::uint64_t stream) {
+            add_event(store, std::move(event_id), "!r:example.org", bob,
+                      R"({"type":"m.room.message","sender":"@bob:example.org","room_id":"!r:example.org","content":)"
+                      R"({"msgtype":"m.text","body":")" +
+                          std::string(padding, 'a') + R"(","m.relates_to":{"rel_type":"m.reference","event_id":")" +
+                          parent + R"("}}})",
+                      stream);
+        };
+        add_related("$p1", "$unknown", 60000U, 10U);
+        add_related("$p2", "$p1", 60000U, 11U);
+        add_related("$p3", "$p2", 60000U, 12U);
+        for (auto stream = std::uint64_t{13U}; stream < 913U; ++stream)
+        {
+            add_related("$reply" + std::to_string(stream), "$p3", 2U, stream);
+        }
+        merovingian::tests::record_joined_state_for_room(store, "!r:example.org", alice);
+        auto const ruleset = merovingian::homeserver::load_push_ruleset(store, alice, 200U);
+
+        WHEN("the badge is counted")
+        {
+            auto budget = merovingian::homeserver::PushBadgeBudget{};
+            auto const count = merovingian::homeserver::count_push_badge(runtime, alice, ruleset, budget);
+
+            THEN("every message counts, for one parse of each parent")
+            {
+                auto const& badge = merovingian::tests::require_value(count);
+                REQUIRE_FALSE(badge.capped);
+                REQUIRE(badge.unread == 903U);
+                REQUIRE(budget.reads.bytes_spent() < 1024U * 1024U);
+            }
+        }
+    }
+}
+
+SCENARIO("The badges that share a budget share its bytes", "[push][push-badge][security]")
+{
+    GIVEN("alice joined, with sixty nearly maximum-size unread messages")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        join_room(store, "!r:example.org");
+        add_membership(store, "$r1", "!r:example.org", "join", 1U);
+        for (auto stream = std::uint64_t{10U}; stream < 70U; ++stream)
+        {
+            add_event(store, "$big" + std::to_string(stream), "!r:example.org", bob,
+                      std::string{R"({"type":"m.room.message","sender":")"} + std::string{bob} +
+                          R"(","room_id":"!r:example.org","content":{"msgtype":"m.text","body":")" +
+                          std::string(60000U, 'a') + R"("}})",
+                      stream);
+        }
+        merovingian::tests::record_joined_state_for_room(store, "!r:example.org", alice);
+        auto const ruleset = merovingian::homeserver::load_push_ruleset(store, alice, 200U);
+
+        WHEN("sixteen badges draw on one budget, as the sends of one profile change do")
+        {
+            auto budget = merovingian::homeserver::PushBadgeBudget{};
+            auto const first = merovingian::homeserver::count_push_badge(runtime, alice, ruleset, budget);
+            auto later = std::size_t{0U};
+            for (auto badges = 1; badges < 16; ++badges)
+            {
+                later += merovingian::homeserver::push_badge_unread_count(runtime, alice, ruleset, budget).has_value()
+                             ? 1U
+                             : 0U;
+            }
+
+            THEN("the first is a lower bound, and the later ones get no count rather than a wrong one")
+            {
+                auto const& badge = merovingian::tests::require_value(first);
+                REQUIRE(badge.capped);
+                REQUIRE(badge.unread > 0U);
+                REQUIRE(later == 0U);
+                REQUIRE(budget.reads.bytes_spent() <= 2U * 1024U * 1024U);
+            }
+        }
+    }
+}
+
+SCENARIO("A badge that runs out of bytes never counts more than /sync would", "[push][push-badge][security]")
+{
+    GIVEN("a room alice rejoined, where she answered in the main timeline and in a thread")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        auto const in_thread = std::string{R"({"rel_type":"m.thread","event_id":"$m1"})"};
+        auto const on_reply = std::string{R"({"rel_type":"m.reference","event_id":"$t3"})"};
+        auto const add_related = [&](std::string event_id, std::string const& relation, std::uint64_t stream) {
+            add_event(store, std::move(event_id), "!r:example.org", bob,
+                      R"({"type":"m.room.message","sender":"@bob:example.org","room_id":"!r:example.org","content":)"
+                      R"({"msgtype":"m.text","body":"hi","m.relates_to":)" +
+                          relation + "}}",
+                      stream);
+        };
+        store.memberships.push_back({"!r:example.org", std::string{alice}, "join", 12U});
+        add_membership(store, "$j1", "!r:example.org", "join", 1U);
+        add_message(store, "$early", "!r:example.org", 2U);
+        add_membership(store, "$l3", "!r:example.org", "leave", 3U);
+        add_message(store, "$away", "!r:example.org", 4U);
+        add_membership(store, "$j5", "!r:example.org", "join", 5U);
+        add_message(store, "$m1", "!r:example.org", 6U);
+        add_related("$t3", in_thread, 7U);
+        add_related("$r4", on_reply, 8U);
+        add_own_message(store, "$own-thread", "!r:example.org", 9U, on_reply);
+        add_related("$t6", in_thread, 10U);
+        add_own_message(store, "$own-main", "!r:example.org", 11U);
+        add_membership(store, "$profile", "!r:example.org", "join", 12U);
+        add_related("$r8", on_reply, 13U);
+        add_message(store, "$m9", "!r:example.org", 14U);
+        merovingian::tests::record_joined_state_for_room(store, "!r:example.org", alice);
+        auto const ruleset = merovingian::homeserver::load_push_ruleset(store, alice, 200U);
+        auto const exact = exact_total(runtime);
+
+        WHEN("the badge is counted with every byte budget from nothing to more than enough")
+        {
+            auto capped = std::size_t{0U};
+            auto highest = std::uint32_t{0U};
+            for (auto bytes = std::size_t{0U}; bytes <= 6000U; bytes += 10U)
+            {
+                auto budget = merovingian::homeserver::PushBadgeBudget{};
+                budget.reads = merovingian::sync::EventReadBudget{bytes};
+                auto const count = merovingian::homeserver::count_push_badge(runtime, alice, ruleset, budget);
+                auto const& badge = merovingian::tests::require_value(count);
+                INFO("bytes " << bytes << ", badge " << badge.unread << ", exact " << exact);
+                REQUIRE(badge.unread <= exact);
+                REQUIRE((badge.capped || badge.unread == exact));
+                capped += badge.capped ? 1U : 0U;
+                highest = std::max(highest, badge.unread);
+            }
+
+            THEN("small budgets cap the badge and the largest gives the exact count")
+            {
+                REQUIRE(exact == 3U);
+                REQUIRE(capped > 0U);
+                REQUIRE(highest == exact);
             }
         }
     }

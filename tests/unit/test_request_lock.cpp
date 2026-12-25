@@ -19,6 +19,10 @@
 // |  believes, because only the former distinguishes those cases.           |
 // +-------------------------------------------------------------------------+
 
+#include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/ParseMemory.hpp"
+#include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeMutex.hpp"
@@ -27,8 +31,10 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <tuple>
 
@@ -404,6 +410,83 @@ SCENARIO("the runtime mutex reports ownership by the calling thread", "[homeserv
                 mutex.unlock();
                 REQUIRE_FALSE(mutex.held_by_current_thread());
                 REQUIRE(free_to_another_thread(mutex));
+            }
+        }
+    }
+}
+
+// ADR-0944: malloc_trim walks the whole heap. A client may send a body that causes it, so no other request may wait for
+// it.
+SCENARIO("the memory of a large document goes back after the runtime mutex is released",
+         "[homeserver][request-lock][parse-memory][adr-0944]")
+{
+    using merovingian::canonicaljson::memory_returns_on_this_thread;
+
+    GIVEN("a document that needs leave to be parsed")
+    {
+        auto document = std::string{"[0"};
+        for (auto index = 0; index < 250000; ++index)
+        {
+            document += ",0";
+        }
+        document += "]";
+        auto const parse_and_free = [&document] {
+            REQUIRE(merovingian::canonicaljson::parse_json(document).error ==
+                    merovingian::canonicaljson::ParseError::none);
+        };
+        auto const& gate = merovingian::core::ParseMemoryGate::process_wide();
+        auto const mutex = merovingian::homeserver::RuntimeMutex{};
+        auto const before = memory_returns_on_this_thread();
+
+        WHEN("it is parsed twice under a mutex that is held twice")
+        {
+            auto returns_while_held = std::uint64_t{0U};
+            auto held_after_two = std::uint64_t{0U};
+            {
+                auto const outer = RuntimeLock{mutex};
+                {
+                    auto const inner = RuntimeLock{mutex};
+                    parse_and_free();
+                    parse_and_free();
+                }
+                returns_while_held = memory_returns_on_this_thread();
+                held_after_two = gate.held_bytes();
+            }
+
+            THEN("the memory goes back once, after the last unlock, and its share is held until then")
+            {
+                REQUIRE(returns_while_held == before);
+                REQUIRE(held_after_two > merovingian::core::unmetered_parse_cost);
+                REQUIRE(held_after_two < 2U * merovingian::core::unmetered_parse_cost);
+                REQUIRE(memory_returns_on_this_thread() == before + 1U);
+                REQUIRE(gate.held_bytes() == 0U);
+            }
+        }
+
+        WHEN("the mutex is released around slow work after the parse")
+        {
+            auto returns_while_released = std::uint64_t{0U};
+            {
+                auto lock = RuntimeLock{mutex};
+                parse_and_free();
+                auto const released = RuntimeLockRelease{lock};
+                returns_while_released = memory_returns_on_this_thread();
+            }
+
+            THEN("the memory is back before that work")
+            {
+                REQUIRE(returns_while_released == before + 1U);
+                REQUIRE(memory_returns_on_this_thread() == before + 1U);
+            }
+        }
+
+        WHEN("it is parsed with no mutex held")
+        {
+            parse_and_free();
+
+            THEN("the memory goes back at once")
+            {
+                REQUIRE(memory_returns_on_this_thread() == before + 1U);
             }
         }
     }

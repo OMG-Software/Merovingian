@@ -20,6 +20,8 @@ struct EventBookkeeping final
     std::vector<database::PersistentStateGroupStateEntry> state_after{};
     std::optional<std::string> parent_state_group_id{};
     std::vector<std::string> replaced_extremities{};
+    // Whether the state rests on a state one peer listed; its group is then marked (ADR-0917).
+    bool state_is_asserted{false};
 };
 
 } // namespace merovingian::homeserver

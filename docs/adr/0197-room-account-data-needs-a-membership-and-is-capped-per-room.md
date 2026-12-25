@@ -1,6 +1,6 @@
 # Room account data needs a membership in the room and is capped per room
 
-* Status: accepted
+* Status: accepted; `m.tag` is refused past the byte limit of [ADR-0931](0931-one-user-stores-a-limited-number-of-bytes-of-account-data-and-of-key-backups.md) (2026-12-22)
 * Date: 2026-10-22
 
 Technical Story: conformance audit 2026-10-17, R10 (room-scoped account data `GET`/`PUT` absent)

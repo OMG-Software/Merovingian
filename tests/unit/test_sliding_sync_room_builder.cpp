@@ -1,18 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/RequireValue.hpp"
 #include "../support/RoomHistoryFixture.hpp"
+#include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentReceipt.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
+#include "merovingian/homeserver/StateEventRendering.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
+#include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/RoomReadAccess.hpp"
+#include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSyncList.hpp"
+#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 #include "merovingian/sync/SlidingSyncRoomSubscription.hpp"
 #include "merovingian/sync/UnreadEventClassifier.hpp"
 #include "merovingian/sync/UnreadEventOutcome.hpp"
-#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -27,6 +34,22 @@
 
 namespace
 {
+
+// The events of a response's required_state as an answer writes them.
+[[nodiscard]] auto required_state_texts(merovingian::database::PersistentStore const& store,
+                                        merovingian::sync::SlidingSyncRoomResponse const& response)
+    -> std::vector<std::string>
+{
+    auto const batch = merovingian::homeserver::copy_state_event_batch(store, response.required_state, 0U);
+    auto texts = std::vector<std::string>{};
+    for (auto const& stored : merovingian::tests::require_value(batch))
+    {
+        auto const event = merovingian::homeserver::client_event_of(stored);
+        texts.push_back(
+            merovingian::canonicaljson::serialize_response(merovingian::tests::require_value(event)).output);
+    }
+    return texts;
+}
 
 // Alice's m.room.member join at `stream_ordering`: unread counts start after the user's current
 // join (R15, ADR-0205).
@@ -54,12 +77,15 @@ public:
     {
     }
 
-    [[nodiscard]] auto counted_after(std::string_view /*room_id*/) -> std::optional<std::uint64_t> override
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
     {
         return after_;
     }
 
-    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& event)
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& event,
+                                merovingian::sync::EventReadBudget& /*reads*/)
         -> merovingian::sync::UnreadEventOutcome override
     {
         ++calls_;
@@ -84,7 +110,9 @@ public:
         return {is_message, is_message && is_loud};
     }
 
-    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& /*event*/) -> bool override
+    [[nodiscard]] auto visible(merovingian::database::PersistentEvent const& /*event*/,
+                               merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
     {
         return true;
     }
@@ -177,9 +205,9 @@ SCENARIO("Sliding sync room builder includes all matching required_state on init
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 0U, true, store);
 
-            THEN("required_state_json contains both state events")
+            THEN("required_state contains both state events")
             {
-                REQUIRE(resp.required_state_json.size() == 2U);
+                REQUIRE(resp.required_state.refs().size() == 2U);
                 REQUIRE(resp.initial == true);
             }
         }
@@ -208,9 +236,9 @@ SCENARIO("Sliding sync room builder omits required_state that has not changed si
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 10U, false, store);
 
-            THEN("required_state_json is empty because the state predates the pos")
+            THEN("required_state is empty because the state predates the pos")
             {
-                REQUIRE(resp.required_state_json.empty());
+                REQUIRE(resp.required_state.empty());
                 REQUIRE(resp.initial == false);
             }
         }
@@ -244,10 +272,10 @@ SCENARIO("Sliding sync room builder includes only state events that changed afte
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 10U, false, store);
 
-            THEN("required_state_json contains only the topic event (ordering > pos) not the name event")
+            THEN("required_state contains only the topic event (ordering > pos) not the name event")
             {
-                REQUIRE(resp.required_state_json.size() == 1U);
-                REQUIRE(resp.required_state_json.front().find("m.room.topic") != std::string::npos);
+                REQUIRE(resp.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, resp).front().find("m.room.topic") != std::string::npos);
             }
         }
     }
@@ -285,7 +313,7 @@ SCENARIO("Sliding sync room builder produces no updates when nothing changed sin
 
             THEN("the response has no updates: empty required_state, empty timeline, zero counts")
             {
-                REQUIRE(resp.required_state_json.empty());
+                REQUIRE(resp.required_state.empty());
                 REQUIRE(resp.timeline_json.empty());
                 REQUIRE(resp.notification_count.value_or(0U) == 0U);
                 REQUIRE(resp.highlight_count.value_or(0U) == 0U);
@@ -352,10 +380,10 @@ SCENARIO("Sliding sync room builder wildcard required_state includes all matchin
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 10U, false, store);
 
-            THEN("only the name event (ordering=15 > pos=10) appears in required_state_json")
+            THEN("only the name event (ordering=15 > pos=10) appears in required_state")
             {
-                REQUIRE(resp.required_state_json.size() == 1U);
-                REQUIRE(resp.required_state_json.front().find("m.room.name") != std::string::npos);
+                REQUIRE(resp.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, resp).front().find("m.room.name") != std::string::npos);
             }
         }
     }
@@ -400,10 +428,10 @@ SCENARIO("Sliding sync room builder resolves required_state \"$ME\" to the reque
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 0U, true, store);
 
-            THEN("required_state_json contains only alice's own member event")
+            THEN("required_state contains only alice's own member event")
             {
-                REQUIRE(resp.required_state_json.size() == 1U);
-                REQUIRE(resp.required_state_json.front().find("@alice:example.org") != std::string::npos);
+                REQUIRE(resp.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, resp).front().find("@alice:example.org") != std::string::npos);
             }
         }
     }
@@ -461,10 +489,10 @@ SCENARIO("Sliding sync room builder scopes required_state \"$LAZY\" to timeline 
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 0U, true, store);
 
-            THEN("required_state_json contains only bob's member event — not alice's or carol's")
+            THEN("required_state contains only bob's member event — not alice's or carol's")
             {
-                REQUIRE(resp.required_state_json.size() == 1U);
-                REQUIRE(resp.required_state_json.front().find("@bob:example.org") != std::string::npos);
+                REQUIRE(resp.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, resp).front().find("@bob:example.org") != std::string::npos);
             }
 
             THEN("lazy_members_included records bob as newly delivered")
@@ -516,8 +544,8 @@ SCENARIO("Sliding sync room builder's \"$LAZY\" bypasses the delta floor for a m
 
             THEN("dave's old member event is still included, bypassing the since-floor")
             {
-                REQUIRE(resp.required_state_json.size() == 1U);
-                REQUIRE(resp.required_state_json.front().find("@dave:example.org") != std::string::npos);
+                REQUIRE(resp.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, resp).front().find("@dave:example.org") != std::string::npos);
                 REQUIRE(resp.lazy_members_included == std::unordered_set<std::string>{"@dave:example.org"});
             }
         }
@@ -530,7 +558,7 @@ SCENARIO("Sliding sync room builder's \"$LAZY\" bypasses the delta floor for a m
 
             THEN("dave's unchanged member event is not re-sent")
             {
-                REQUIRE(resp.required_state_json.empty());
+                REQUIRE(resp.required_state.empty());
                 REQUIRE(resp.lazy_members_included.empty());
             }
         }
@@ -579,13 +607,14 @@ SCENARIO("Sliding sync room builder resolves \"$LAZY\" and \"$ME\" together, mat
             auto const resp = merovingian::sync::build_room_response(runtime, "!room:example.org", "@alice:example.org",
                                                                      sub, 0U, true, store);
 
-            THEN("required_state_json contains both alice's own member event and bob's lazily-loaded one")
+            THEN("required_state contains both alice's own member event and bob's lazily-loaded one")
             {
-                REQUIRE(resp.required_state_json.size() == 2U);
-                auto const has_alice = std::ranges::any_of(resp.required_state_json, [](std::string const& json) {
+                REQUIRE(resp.required_state.refs().size() == 2U);
+                auto const texts = required_state_texts(store, resp);
+                auto const has_alice = std::ranges::any_of(texts, [](std::string const& json) {
                     return json.find("@alice:example.org") != std::string::npos;
                 });
-                auto const has_bob = std::ranges::any_of(resp.required_state_json, [](std::string const& json) {
+                auto const has_bob = std::ranges::any_of(texts, [](std::string const& json) {
                     return json.find("@bob:example.org") != std::string::npos;
                 });
                 REQUIRE(has_alice);
@@ -1248,6 +1277,74 @@ SCENARIO("A late event the user may not see is not counted as unread", "[sync][r
                 REQUIRE(merovingian::sync::HistoryVisibility{store, "@alice:example.org"}.can_see(
                             store.events.back()) == false);
                 REQUIRE(count == 1U);
+            }
+        }
+    }
+}
+
+// Security audit M-08: the state of a room has no byte limit, so a reader that wants a few of its events takes their
+// type and state key from the recorded state and leaves the JSON of the others alone.
+SCENARIO("A departed room's state is read by its recorded types, and only the events the response uses are parsed",
+         "[sync][sliding-sync][room-builder][departed][room-state-bound][security]")
+{
+    GIVEN("a room alice left, whose recorded state holds a name, a topic and an event of another type")
+    {
+        constexpr auto room = std::string_view{"!room:example.org"};
+        constexpr auto alice = std::string_view{"@alice:example.org"};
+        auto store = merovingian::database::PersistentStore{};
+        append_event(store, "$name", room, R"({"type":"m.room.name","state_key":"","content":{"name":"Real"}})", 1U);
+        append_event(store, "$topic", room, R"({"type":"m.room.topic","state_key":"","content":{"topic":"t"}})", 2U);
+        // The JSON of a stored event never differs from its recorded key. Here it does, so that a reader that parses
+        // the event to learn its type gives itself away.
+        append_event(store, "$pad", room, R"({"type":"m.room.name","state_key":"","content":{"name":"Parsed"}})", 3U);
+        append_event(store, "$leave", room,
+                     R"({"type":"m.room.member","state_key":"@alice:example.org","content":{"membership":"leave"}})",
+                     4U);
+        auto const group = merovingian::database::create_or_reuse_state_group(
+            store, room, "sg:left", std::nullopt,
+            {
+                {std::string{}, "m.room.name",   std::string{},      "$name" },
+                {std::string{}, "m.room.topic",  std::string{},      "$topic"},
+                {std::string{}, "m.room.member", std::string{alice}, "$leave"},
+                {std::string{}, "x.pad",         "k",                "$pad"  },
+        });
+        REQUIRE(
+            merovingian::database::set_event_state_group(store, "$leave", merovingian::tests::require_value(group)));
+        append_state(store, room, "m.room.member", alice, "$leave");
+        auto const access = merovingian::sync::RoomReadAccess{merovingian::sync::RoomReadKind::as_of, "$leave", 4U};
+        auto visibility = merovingian::sync::HistoryVisibility{store, alice};
+
+        WHEN("alice asks for the room's name event")
+        {
+            auto sub = merovingian::sync::SlidingSyncRoomSubscription{};
+            sub.required_state = {
+                {"m.room.name", ""}
+            };
+            auto const response =
+                merovingian::sync::build_departed_room_response(store, room, alice, sub, access, visibility, "DEVICE");
+
+            THEN("the room's name and the one requested event are those of the m.room.name entry")
+            {
+                REQUIRE(response.name == std::optional<std::string>{"Real"});
+                REQUIRE(response.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, response).front().contains("$name"));
+            }
+        }
+
+        WHEN("alice asks for the entry of the other type")
+        {
+            auto sub = merovingian::sync::SlidingSyncRoomSubscription{};
+            sub.required_state = {
+                {"x.pad", "*"}
+            };
+            auto const response =
+                merovingian::sync::build_departed_room_response(store, room, alice, sub, access, visibility, "DEVICE");
+
+            THEN("that entry comes back, and the name does not change")
+            {
+                REQUIRE(response.name == std::optional<std::string>{"Real"});
+                REQUIRE(response.required_state.refs().size() == 1U);
+                REQUIRE(required_state_texts(store, response).front().contains("$pad"));
             }
         }
     }

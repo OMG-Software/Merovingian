@@ -2176,7 +2176,7 @@ until the refresh).
 - **`/state_ids` fallback (ADR-0069, ADR-0070):** when those fetches cannot
   close the gap, the origin is asked for the state at the missing event. Every
   named event is verified before use, and the snapshot is refused if it names
-  an event from another room, a `rejected` event, a non-state event or a
+  an event from another room, an event that fails against its own `auth_events`, a non-state event or a
   duplicate `(type, state_key)`. A snapshot state event with no local
   state-before is verified through `/event_auth` against its own `auth_events`
   only.
@@ -2189,6 +2189,35 @@ until the refresh).
   it must first obtain a verified state at it, or is held as
   `missing_prev_state`. Test: `[event_auth_outlier]` in
   `tests/integration/test_pdu_ingestion_backfill_flow.cpp`.
+- **A list is one server's word (ADR-0917, ADR-0918):** verifying its events proves that they exist, not that the list
+  is complete or current. No list is used when the state can be computed from the events already here. A state that
+  rests on a list is marked on disk, with everything derived from it; an event it denies is never `rejected`, and takes
+  effect only when the state this server holds, with the newer facts of the event's own auth chain, allows it.
+  **Residual risk:** the list still takes part in the resolution of the current state, so what it leaves out (members,
+  encryption, history visibility, server ACL) can be lost from it, and the members concerned are then soft failed until
+  their membership is current again. A former moderator can keep a ban from taking effect with a forged list (CASA gap
+  G12). States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
+- **A demotion can undo an earlier kick or ban (CASA gap G10):** state resolution applies events in reverse topological
+  power ordering. The demotion or removal of a moderator, sent with more power, can be applied before a kick or ban that
+  the moderator made, which then fails authorisation. A remote server with a joined user of power 0 can cause this; it
+  needs no forged list. In a public room (versions 10 to 12), and in an invite-only room of version 12, the removed user
+  then counts as joined again and can read new messages and send, also after a restart. In invite-only rooms of versions
+  10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
+  new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
+  another check, and is not decided.
+- **A join keeps the room's protection or is refused (ADR-0942):** an event of a `send_join` answer is dropped when its
+  signature cannot be checked, for example because its sender's server is down, and with it what rests on that event. When
+  the room's encryption, its server ACL or its history visibility is among these, the join is refused with 502 and nothing
+  of the answer is stored. Earlier releases
+  answered 200 and stored the room without the setting: clients sent plain text, and servers that the ACL denies were
+  accepted. The keys of these settings are asked for with those the join depends on, so other settings cannot use up
+  their time. **Residual risk:** a resident that lies can leave such a setting out of its answer; a room joined by an
+  earlier release stays without it until all users of this server leave and one joins again; while a server that the setting rests on is
+  down, the room cannot be joined from here. That can be the server of a member of power 0 who once invited the member who
+  made the setting, so such a member can keep this server's users from joining by taking it down; and other servers show the refused user as joined until the user
+  joins or is removed.
+- **First mention (ADR-0919):** an event fetched because another event names it is an outlier, and is judged when the
+  server of its sender delivers it. No other server can have it judged.
 - **Residual risk, unchanged by phase C:** the membership-acceptor path
   (`send_join`/`send_leave`/`send_knock`) does not backfill missing
   references yet; a membership PDU with a gap still fails closed as
@@ -2196,22 +2225,37 @@ until the refresh).
   every returned event passes its own checks, but a malicious origin can still
   omit events it is entitled to omit; state resolution against other forks is
   the same residual risk every conformant server accepts.
-- **Retained unresolved PDUs (R03, ADR-0165):** a PDU still unresolved after
-  phase C is kept in `deferred_pdus` and retried instead of being lost. A row is
-  written only by `ingest_pdu_event`, after the sender's signature was verified
-  and for a room this server has current interest in, so a hostile peer cannot
-  plant an unsigned or uninvited event; a retry re-enters ingestion and gets
-  every check again (hash, `auth_events`, state before, current state), so
-  retention confers nothing. The new surface is the table itself: a peer with a
-  valid key can fill a room's 100 slots (1000 overall, 16 MiB of JSON) with PDUs
-  it never lets resolve. The bounds cap the memory, expiry (24 hours or 10
-  retries) frees it, a full set falls back to telling the sender the PDU was not
-  kept, and each retry is itself bounded by the backfill budgets. Residual: until
-  those rows expire the room cannot retain further unresolved PDUs, and a legitimate
-  sender then sees a per-PDU error for them. Waking the retained PDUs of a room after
-  each stored PDU is a lookup in an in-memory index of the events each row is missing
-  (F-18, ADR-0326), so the lock-held cost no longer grows with the bytes a peer
-  retains; it once searched every retained row's JSON as text.
+- **Retained unresolved PDUs (R03, ADR-0165, ADR-0896):** a PDU still unresolved after phase C is kept in
+  `deferred_pdus` and retried instead of being lost. A row is written only by `ingest_pdu_event`, after the sender's
+  signature was verified and for a room this server has current interest in, so a hostile peer cannot plant an unsigned
+  or uninvited event; a retry re-enters ingestion and gets every check again (hash, `auth_events`, state before, current
+  state), so retention confers nothing. The table holds at most 500 PDUs of one room, 2,000 in all and 32 MiB of JSON,
+  and a row expires after 24 hours or 10 retries. At a limit the domain that holds most gives way to one that holds
+  less. A domain's only PDU gives way to none but a server that is known to answer, and what such a domain holds counts
+  an eighth. The job runs four retries at once, in turns of the sending domains, and pauses only the server that did not
+  answer. The server of an event's own sender takes over a PDU that another server sent first. Waking the retained PDUs
+  of a room after each stored PDU is a lookup in an in-memory index of the events each row is missing (F-18, ADR-0326),
+  so the lock-held cost does not grow with the bytes a peer retains. **Residual risk:** 500 domains with one PDU each
+  fill a room, and 2,000 the table. A server that is not known to answer is then refused a further PDU with an error
+  until a row is placed or dropped. No accepted PDU is lost to this.
+- **Recoveries of missing PDU history (ADR-0949, ADR-0950):** a recovery holds a thread for up to
+  `security.federation.backfill.timeout`. A quarter of `federation.worker.relay_threads`, at most 8, run at once for
+  requests and 4 for the retry job, one per registered domain; all servers named by an address share one place. Domains
+  that have not answered lately hold at most half of the places. The PDUs of one transaction share one
+  `backfill.timeout`, and nothing waits for a place: the PDU is retained. The time a worker reports as used can only
+  shorten it. The worker runs the fetches on a pool that no request waits in. **Residual risk:** the first gap of a
+  server not asked before can wait for the turns of unknown domains (measured: up to 85 s with 100 silent domains).
+  A silent server delays the others of its domain, and a server stop waits for the recoveries that run.
+- **Key servers that do not answer, met during a recovery (ADR-0949):** a lookup takes at most 3 s. A server that timed
+  out is not asked again for 1 minute, doubling to 1 hour. The names of one domain that have never given a key cost all
+  recoveries at most 15 s lately. A lookup that a recovery may not wait for is made outside it, by four threads, from a
+  bounded queue that takes turns between domains; the wait is not held against the server that delivered the event.
+  While another delivering domain asks too, in the same window or the one directly before it, one uses at most half of
+  the `key_resolution_*` budget that all recoveries share; alone it may use all of it. **Residual risk:** two or more
+  hostile domains can still use up that budget. While they do, a recovery does not place an event whose key is not
+  stored; gaps that need no new key are still filled. One hostile domain that is alone can have the first try of an
+  honest server refused, as before this limit. In a measurement all such events were placed in the end, the slowest
+  after 506 s.
 
 ### Worker EDU origin substitution (audit FED-12; review/combined pending)
 
@@ -2404,13 +2448,14 @@ membership. No whole-finding or release acceptance is claimed. See proposed
     thumbnail, including the federation-media fallback) before any discovery or outbound
     call. The answer is `404 M_NOT_FOUND`.
   - HTTP-2: every client-triggered outbound call (the routes above plus remote media when
-    enabled) takes a slot in `http::InFlightBudget` before it leaves: 4 in flight overall (half
-    the pool) and 3 per client address by default (`server.http.client_outbound_max_per_client`,
+    enabled) takes a slot in `http::InFlightBudget` before it leaves: 16 in flight overall (half
+    the request pool of 32) and 3 per client address by default (`server.http.client_outbound_max_per_client`,
     ADR-0751; keyed by `rate_limit_client_key`, so `trusted_proxies` applies).
     Over either cap the answer is `429 M_LIMIT_EXCEEDED` with `retry_after_ms` 1000, at once. The
     total deadline, discovery included, is 10 s for directory lookups and 30 s for media, and
     the federation-worker round trip may exceed it by at most 2 s. The slot is an RAII object
-    taken before the runtime lock is released and dropped on every exit path. Tests:
+    taken before the runtime lock is released and dropped on every exit path. Discovery and the request
+    of one outbound call share its time-out, and discovery gets half of it (ADR-0928). Tests:
     `[http-2]` and `[out-7]` in `tests/integration/test_client_outbound_proxy_flow.cpp`,
     `tests/unit/test_http_in_flight_budget.cpp`, `tests/unit/test_client_outbound_proxy.cpp`.
   - ADR-0121: remote media no longer runs on the main pool at all. A cache miss is handed to a
@@ -2427,8 +2472,28 @@ membership. No whole-finding or release acceptance is claimed. See proposed
     local part of the answer is still returned. A join by remote alias takes a slot (`429` when none is
     free) and runs under the 10 s directory deadline. Tests: `[f-17]` in
     `tests/integration/test_client_outbound_proxy_flow.cpp`.
+  - ADR-0927: a remote join, knock, leave or invite rejection takes a slot of the same budget and lasts longer. A join
+    holds it until its last call has ended, at most `join_race_deadline` plus two times `join_timeout` (405 s by
+    default) and one key fetch that is already running; a knock at most `join_race_deadline` (45 s) and one such fetch;
+    a leave two calls of at most `remote_timeout` each. These also take a slot by account, with the per-client number,
+    so an account that comes from many addresses gets no more of them than from one; an application service is limited
+    for each user it acts for. A leave or a rejection that is refused there takes one of a separate reserve: an eighth
+    of the request threads, at least one, and one for each account. The caps of the three budgets a slow peer can fill
+    (client outbound, leave reserve, policy server) add up to seven eighths of the request threads; with fewer than
+    seven threads they add up to all of them.
+  - ADR-0927, ADR-0929: the keys a join depends on are asked for first, then those of the room's other settings, and
+    the whole exchange ends at one deadline. PDUs that arrive during the join share one `backfill.timeout`; what is left is
+    retained for the retry job, and so is what this server had no room to take in. Slow servers in the part a join depends on can use up its time, and the join is then
+    refused. The resident chooses that part, and could as well refuse; a member can do the same to the users that member
+    invites, while the room stays open to everyone else. A user who may set state with an empty state key can delay
+    other settings, but not the encryption, the server ACL and the history visibility (ADR-0942). A user who may make
+    one of these three, or who invited such a user, can stop joins from here with a server that gives no key.
 - **Residual risk:** an attacker holding every slot of the global cap (half the pool) costs the
-  pool that half for up to 10 s (30 s for media) at a time. One address holds up to the
+  pool that half for up to 10 s for a directory lookup, 30 s for media and about 7 minutes for a remote join at a time.
+  With the default numbers that needs several accounts and several addresses; while it lasts, other clients' remote
+  joins and lookups are answered `429`, and leaves go on in their reserve, which as many accounts as it has slots can
+  fill with stalled leaves for about a minute at a time. A stalled join of one user keeps others on this server out of
+  that room for as long. One address holds up to the
   per-client cap, 3 by default (ADR-0751), so filling a global cap of 16 takes 6 addresses
   rather than 16; an operator who sets the per-client cap equal to the global cap lets one
   address fill it. A botnet can keep the slots busy and lock legitimate remote lookups out
@@ -2594,7 +2659,10 @@ Presence disclosure is restricted to current joined peers. Invite, departed, ban
 
 Normal client/federation admission, cache sizes, recovery, push and application-service budgets can be tuned within validated finite ranges. Increasing them trades memory, threads and remote-call work for headroom; no user-count capacity is implied. Larger state-ID lists still use shared per-PDU total calls/deadline, and signature/hash/authorization checks remain mandatory. Requests admitted by HTTP must fit the derived IPC request budget even when the join-response cap is smaller. Both processes derive the same frame ceiling at startup.
 
-Fixed authentication, cryptographic, parser/decoder and sandbox boundaries remain in place. Ordinary PDUs whose missing history cannot be recovered are currently neither applied nor durably retained: larger budgets reduce one failure cause but do not substitute for a persistent retry design. See [operator budgets](user-manual.md#operational-budgets) and [ADR-0109](adr/0109-configure-operational-budgets-with-shared-recovery-bounds.md).
+Fixed authentication, cryptographic, parser/decoder and sandbox boundaries remain in place. An ordinary PDU whose
+missing history cannot be recovered is retained and retried within fixed limits (ADR-0165, ADR-0896). See [operator
+budgets](user-manual.md#operational-budgets) and
+[ADR-0109](adr/0109-configure-operational-budgets-with-shared-recovery-bounds.md).
 
 ### A peer could reset a local user's unread state (0.12.30)
 
@@ -2726,9 +2794,17 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   the port, so they silently missed every event. **Mitigation:** first-`:` splitting everywhere.
 - **Outbound queue starvation.** One dead or hostile peer could fill the shared outbound queue.
   **Mitigation:** each destination holds a bounded share; refusals are counted and logged
-  (ADR-0177). Sixteen or more dead destinations could still fill it together; since 0.12.92 failing destinations hold at
-  most half of it between them and their transactions leave after 24 hours (ADR-0621). Residual risk: a burst to
-  never-seen dead destinations counts as live until each has failed once. Destinations that answer slowly but inside the limit hold at most half of it between them and go after the others (ADR-0720); a first burst to never-seen slow names still fills the queue until each has answered once.
+  (ADR-0177). Destinations that never answered, or whose last attempt failed, and all invites hold at most half of it
+  between them (ADR-0621, ADR-0946), and their transactions leave after 24 hours. Destinations that answer slowly but
+  inside the limit hold at most half of it between them and go after the others (ADR-0720). Places and turns are shared
+  by registered domain, and by network for IP addresses, so invented names count as one owner; a server without a place
+  gets one from whoever holds the most, and what was accepted for a server that answers is not removed for another. Nor
+  is what waits for a failing server removed for names under its domain that never answered (ADR-0946, ADR-0948). The queue counts places of 32 KiB, about 128 MiB of bodies by default, refuses invalid server
+  names and remembers at most 16,384 idle servers (ADR-0947). One `PUT /sendToDevice` names at most 256 servers that
+  share no room with its sender (ADR-0924). **Residual risk:** while others use up the shared half, a transaction to a
+  server never contacted before, or whose last attempt failed, can be refused or wait. An owner of many registered
+  domains can still delay others, by tens of minutes with some hundreds of domains, as can one who fills the domain or
+  network of another server with names (ADR-0946). A to-device message that was accepted and then removed is lost.
 - **Push delivery slots held by gateways the pushers' owners chose.** Gateways answering just inside the prompt
   threshold held the reserved quarter of the delivery budget. **Mitigation:** only an answer within an eighth of the
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share
@@ -2885,7 +2961,16 @@ nothing, all from trusting the worker's view or the hook's transport.
   then sees that summary, the same exposure as any remote room preview.
 - **A client using the hierarchy to make this server call out.** The walk holds one ADR-0079
   client-outbound slot and one 10 s deadline, makes at most 16 calls and asks at most 3 servers per
-  room; a refused slot answers 429. `via` names are validated and this server is never asked.
+  room; a refused slot answers 429. `via` names are validated and this server is never asked. An answer may be at most
+  2 MiB, and is parsed with the runtime lock released (ADR-0902).
+- **One hierarchy request reading an unlimited number of bytes.** A space may link to many large events, and a
+  restricted room's join rule may name one room many times. **Mitigation:** one budget of 1 MiB for a request, charged
+  before each parse; no parsed event is kept; a join rule is judged by its first 32 entries, as a join is, and each
+  named room is read once (ADR-0902). A page ends at its limit, at the budget or at the calls it may make, and its
+  token names a place in the space tree. **Residual risk:** a request may still hold the runtime lock for the parse of
+  about 1 MiB. A federation answer has no pages, so the largest links of a space with more than 1 MiB of links are
+  missing from it with no sign. The page token is not signed: every space it names is judged for the user, and it never
+  holds the ID of a link that was not read. Tests: `[byte-budget]`, `[allow-list]`, `[pagination]`.
 - **Our hierarchy disclosing restricted rooms to other servers.** `GET /_matrix/federation/v1/hierarchy`
   serves a restricted room only to an authenticated origin with a user joined to one of its
   allowed rooms; other known children are listed only by ID in `inaccessible_children`.
@@ -3004,7 +3089,8 @@ nothing, all from trusting the worker's view or the hook's transport.
   (ADR-0344); a page-bounded walk of at most 4096 rooms and a 10000-event, per-room, hash-keyed thread scan
   (ADR-0345); a 2^21-step budget per recipient and event over the first 4096 bytes of the body (ADR-0343); globs on other keys draw from the same budget and refuse a wildcard match on a value over 4096 bytes (ADR-0607).
   **Residual risk:** past those bounds a very large space or busy room is answered from its first rooms or newest
-  events, and `/members` still walks the server-wide `memberships` vector once. Tests: `[f10]`, `[f32]`, `[f33]`,
+  events, and `/members` still walks the server-wide `memberships` vector once. A hierarchy request is also bounded
+  in bytes (ADR-0902, see below). Tests: `[f10]`, `[f32]`, `[f33]`,
   `[f39]`.
 - **A join could be committed and sent on, then its answer lost; an oversized answer pinned threads (audit run-2 F-23).**
   The resident stored and fanned out a `send_join` before it built the answer, and the answer (the room's state and auth
@@ -3061,8 +3147,13 @@ nothing, all from trusting the worker's view or the hook's transport.
   chain is a 404 (or an empty `/context` `state`), and a merge of several `prev_events` is resolved under a lowered
   auth-walk budget (ADR-0365). A request costs one state-group chain and the state returned, never the room's history.
   The auth chain of `/state` and `/state_ids` is bounded at 65536 events and refused with 502 `M_TOO_LARGE`, never cut
-  (ADR-0364). **Residual risk:** a request still costs the size of the room's state (and, for `/state`, parsing every
-  state and auth event); there is no per-origin concurrency share on `local_pool` reads. Tests: `[state-at-event]`.
+  (ADR-0364). An answer that carries events (`/state`, `/event_auth`) holds at most 64 MiB of stored JSON. The sum is
+  taken before one of these events is parsed, each event's tree is freed before the next is parsed, and all such answers
+  share the parser's budget with the documents that other servers send, never the one for this server's users
+  (ADR-0935). The state before an event with several `prev_events` is read as recorded (ADR-0936). Only when it was not
+  recorded is it resolved, with leave from the same budget for the trees, else 503. **Residual risk:** a request still
+  costs the size of the room's state in CPU time; there is no per-origin concurrency share on `local_pool` reads. Tests:
+  `[state-at-event]`.
 
 ### What a joining server takes from a resident's answer (0.12.70, F-45, F-44)
 
@@ -3103,6 +3194,9 @@ nothing, all from trusting the worker's view or the hook's transport.
   shorter deadlines, a backoff for slow successes, and a circuit check before discovery. **Residual risk:** an attacker with many
   server names joined to active rooms can occupy several threads, about 40 s per name per backoff period; an honest peer slower
   than 10 s is throttled until it answers quickly. Tests: `[f20]`.
+- **A refused invite held back a server's other traffic (ADR-0945).** A queued invite now has its own retry state, so
+  a server's transactions wait for one attempt of it at most (up to about 40 s), and it is never sent after the event
+  that withdraws it.
 
 ### An excluded server reached through another server, and one signature covering many event IDs (0.12.71, F-72, F-69, F-57, F-56, F-83)
 
@@ -3253,6 +3347,13 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
 
 - **A remote server's history cost every `/sync` of a joined user.** The timeline, unread counts and read markers read a
   room's whole history under `runtime.mutex`. **Mitigation:** they read the newest rows only, with a fixed budget.
+- **Large events and replies to them made unread counts expensive.** A sender chooses the size of an event, of the
+  parents that place it in a thread and of the state that decides who sees it. **Mitigation:** the unread reads of one
+  request share a budget of bytes and rows (512 KiB for a room, up to 12 MiB for all, and 4 KiB kept back for each
+  room), and the push badges of one event or profile change share 2 MiB; each parse is charged before it is made, and a
+  count that stopped above the first notification of an email never suppresses it (ADR-0904, ADR-0943). **Residual
+  risk:** past the budget counts are lower than the true ones, so a sender of many large events can lower a victim's
+  badge or counts. Each request has a budget of its own, so only the rate limits bound the total.
 - **One user's to-device rows cost every user's send and sync, and one user's queues had no joint bound.**
   **Mitigation:** standing indexes by recipient and user, and per-user limits that evict the oldest row first.
 - **A remote server could store unbounded invites for a local user.** **Mitigation:** limits per user and per origin,
@@ -3260,6 +3361,64 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   remote server cannot starve them.
 - **A resident chose how much a knock stored and how many signatures it cost.** **Mitigation:** the answer is bounded in
   bytes and the list in count and entry size before any signature check.
+
+## Request cost, client-chosen text and stored data (ADR-0897 to ADR-0932)
+
+- **Text that is not UTF-8 in a request target.** A local user could store a value that cannot be serialised, and so
+  stop every sync of another user's device. **Mitigation:** the dispatcher refuses such a target before any handler
+  reads it, and `/sync` leaves out a stored row that it cannot serialise (ADR-0913). Federation served with or without a
+  worker process refuses such a path too.
+- **Short documents under long IDs.** Size limits counted the documents, not the IDs that each row repeats.
+  **Mitigation:** an ID a client chooses is at most 255 bytes before it is stored (ADR-0914), a media ID named in a
+  download included (ADR-0940). A to-device type or sender and a receipt `thread_id` from a peer are checked before
+  they reach a database batch.
+- **Repeated names in a key query** give one document for each distinct device (ADR-0912). **The directory answer of a
+  hostile server** for a join by alias is read up to 1 MiB, without the runtime lock, and only as many server names are
+  kept as a join may try (ADR-0915).
+- **Stored data of an earlier version** may hold values that a peer or a user chose without a limit. They are deleted
+  by SQL before a table is loaded, and the server does not start when that fails (ADR-0899). A peer's signature and
+  reference entries that a row cannot hold are left out of the rows (ADR-0897). The PostgreSQL encoding is a trust
+  assumption that is now checked: UTF8 only (ADR-0900).
+- **Commits under the runtime lock.** A user or a peer chose how many database commits one request made.
+  **Mitigation:** key uploads, key claims, key backup uploads and the EDUs of a request are batches, and one key backup
+  upload holds at most 5,000 sessions (ADR-0901, ADR-0921). A device-list change costs one row (ADR-0898).
+  **Residual risk:** the number of device-list rows for each observer is not bounded.
+- **Search context and notification pages.** The walks around search results had no limit, and the senders of events
+  chose the size of a page of notifications. **Mitigation:** one budget of rows and bytes for the contexts of a search,
+  16 MiB for its scan and at most 16 inner-wildcard patterns in a filter (ADR-0922); a page of notifications ends at
+  2 MiB of event JSON and never guesses `read` (ADR-0923). The state of `include_state` is part of what the answer asks
+  memory for, together with the results. **Residual risk:** bundled aggregations are not limited by it before they are
+  made.
+- **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
+  number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
+  documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before
+  its signature is checked, so this covers senders nobody has authenticated. The server and the federation worker give
+  freed memory back (ADR-0911), and never with `runtime.mutex` held, because that can take long (ADR-0944). **Residual
+  risk:** whoever sends dense bodies without a pause makes other costly documents, such as joins of large rooms, fail
+  and be tried again; ordinary traffic is not affected. Dense events can still make a room too large to join before it
+  reaches `join_response_max_size`.
+- **Spliced text in responses.** A response may carry finished JSON as text. It is made only from the server's own
+  serialiser or from text a parse has accepted, and every canonical and signing path refuses it (ADR-0909).
+- **What one user stores.** Account data and key backups were limited in rows and in the size of a row, not in their
+  product. **Mitigation:** each has a total in bytes for a user (ADR-0931). **Residual risk:** the store keeps these
+  rows in memory, so many accounts still add up, and registration is the limit on their number. One-time keys, key
+  signatures and backup version documents have no byte total for a user.
+- **Answers with stored data.** They were trees of up to 40 times the text, built under the runtime lock.
+  **Mitigation:** the lock is held while text is copied; large answers share 384 MiB, and one answer too large for that
+  has a budget of 512 MiB (ADR-0932). One that finds no memory is answered 429. **Residual risk:** an account that reads
+  a large answer slowly keeps its share until the response's deadline (ADR-0937), and others with large answers can get
+  429 for that long. All these budgets together can pass 4 GiB (ADR-0932).
+- **Reading a room's state (ADR-0936, ADR-0937).** Every reader of a room's events parsed all of them into trees with
+  the runtime lock held, and a sync that began at a merge of branches resolved their whole states. **Mitigation:** a
+  reader takes the state as recorded and chooses references under the lock, asks once for memory from the budget that
+  all answers share, and writes one event at a time without the lock. No limit is set on the state a room may hold:
+  honest rooms have more than the attack needs, and a write limit could be filled to shut out the moderators. A response
+  has one deadline for its body, 60 s and 1 s for each 128 KiB, and a user has at most two answers in progress that need
+  a permit, at most one of them over 64 MiB (ADR-0937). **Residual risk:** choosing events and making those of timelines
+  still takes CPU time under the lock: in a measurement a page of about 12 MB made another user wait about 0.6 s. An
+  event that merges branches still has the state before it calculated once when it is stored, under the lock and without
+  a budget: 1.2 s and 1.3 GiB for 200 state events of 55 KB with two branches. Several accounts can fill the budget with
+  answers they read slowly, each until the deadline.
 
 ## OAuth 2.0 API (1.1.0, ADR-0766 to ADR-0817)
 

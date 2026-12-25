@@ -872,9 +872,10 @@ Before any receipt check, `ingest_pdu_event` looks the event ID up in the room i
 any status (accepted, soft-failed, rejected, outlier) means this server handled the PDU when it first
 arrived, so the answer is `PduIngestionStatus::already_stored`: no error entry in the `/send` response
 (spec "PDU Processing Result"), no re-verification, re-authorisation or second store, no stream ordering,
-and a rejected copy stays rejected. The `/send` handler and main's `pdu_ingest` relay ask even earlier,
-before the sender's signature is checked. The check inside `ingest_pdu_event` is repeated under the room
-stripe so two transactions racing with one PDU store it once.
+and a rejected copy stays rejected. One exception: an `outlier` in a resident room that is not the current state of its
+key is judged when the server of its sender delivers it (ADR-0919). The `/send` handler and main's `pdu_ingest` relay
+ask even earlier, before the sender's signature is checked. The check inside `ingest_pdu_event` is repeated under the
+room stripe so two transactions racing with one PDU store it once.
 
 ### Phase B2: the receipt-order auth checks themselves (ADR-0064)
 
@@ -1074,16 +1075,21 @@ fetches them from that origin before retrying the PDU.
   verification only if it is the very event already stored under its
   `"event_id"` field (equal reference hash); a matching field alone proves
   nothing, since the origin writes it. The snapshot is refused if it
-  names an event from another room, a `rejected` event, a non-state event, or
-  a duplicate `(type, state_key)`. The missing event is then authorised against
-  the verified snapshot as its state-before.
+  names an event from another room, an event that fails against its own `auth_events`, a non-state event, or
+  a duplicate `(type, state_key)`. No list is used when the state can be computed from the events already here
+  (ADR-0917). The missing event is then authorised against the verified snapshot as its state-before.
 * An event verified only against its own `auth_events` has an unknown
   state-before, so it is stored as an outlier **with no state group**
   (ADR-0070). A PDU that names it as a `prev_event` therefore triggers the
   `/state_ids` fallback at that event rather than being authorised against a
   state derived from the event's `auth_events`. Once a verified state before a
   stored group-less event is known and the event passes auth against it, it
-  gains a state group and keeps its status.
+  gains a state group and keeps its status (until its own server delivers it, ADR-0919).
+* A list is one server's word (ADR-0917, ADR-0918). A state that rests on one is marked by the `sa:` prefix of its state
+  group ID, as is everything derived from it, and an event is never rejected for it. An event such a state denies is
+  judged again on what this server holds and on the newer memberships and power levels of the event's own auth chain;
+  if that does not allow it either it is soft failed. An event the state denies that this server computed itself is
+  rejected as before.
 * If references remain missing after the capped attempt, the original PDU is not applied (and
   not stored in `events`), but it is no longer forgotten: see "Retention of unresolved PDUs"
   below. Fail-closed is preserved; backfill only turns a *resolvable* gap into accepted
@@ -1111,18 +1117,21 @@ status is `PduIngestionStatus::deferred`. The pending-federated-join queue
   `pdu_missing_prev`) and audited (`federation.pdu_deferred`,
   `federation.pdu_missing_prev_state`). The worker relay carries `deferred` as a string
   over IPC both ways.
-* **Bounds.** 100 retained PDUs per room, 1000 in total, 16 MiB of JSON in total; a PDU is
-  dropped after 24 hours or 10 retries that did not place it
-  (`federation.pdu_deferral_expired`). See `docs/database-persistence.md`.
-* **Retry.** `homeserver::retry_deferred_pdus` (`src/homeserver/DeferredPduRetry.cpp`),
-  run by `DeferredPduRetryJob` (a `PeriodicJob`, started in `main.cpp` after the dispatcher),
-  rebuilds each due PDU's envelope (`federation::rebuild_inbound_pdu_envelope`, with the
-  room version the room resolves to now) and sends it through the production PDU sink.
-  Accepted, soft-failed, rejected and invalid outcomes remove the row (the first three
-  store the event); anything else counts an attempt and schedules the next from 30 s,
-  doubling to 1 h. No lock is held across the call. Accepting a PDU makes due the retained
-  PDUs of that room whose JSON names it and wakes the job
-  (`HomeserverRuntime::deferred_pdu_retry_wake`).
+* **Recovery permit.** A recovery needs a place (`PduRecoveryPermit`), given at once or refused: a quarter of
+  `federation.worker.relay_threads`, at most 8, for requests and 4 for the retry job, one per registered domain. Without
+  one the PDU is retained and nothing is fetched. The PDUs of one request share one `backfill.timeout` (ADR-0949).
+* **Bounds.** 500 retained PDUs per room, 2,000 in total, 32 MiB of JSON in total. At a limit the domain that holds most
+  gives way to one that holds less, and the server of an event's sender takes over a PDU another server sent first
+  (ADR-0896). A PDU is dropped after 24 hours or 10 retries that did not place it (`federation.pdu_deferral_expired`).
+  See `docs/database-persistence.md`.
+* **Retry.** `homeserver::retry_deferred_pdus` (`src/homeserver/DeferredPduRetry.cpp`), run by `DeferredPduRetryJob`
+  (four threads of its own, started in `main.cpp` after the dispatcher), rebuilds each due PDU's envelope
+  (`federation::rebuild_inbound_pdu_envelope`, with the room version the room resolves to now) and sends it through the
+  production PDU sink. The sending domains take turns, and a server that did not answer is passed over while it is
+  paused. Accepted, soft-failed, rejected and invalid outcomes remove the row (the first three store the event). A retry
+  that this server had no room for costs no attempt; anything else counts one and schedules the next from 30 s, doubling
+  to 1 h. No lock is held across the call. Accepting a PDU makes due the retained PDUs of that room whose JSON names it
+  and wakes the job (`HomeserverRuntime::deferred_pdu_retry_wake`).
 * **Signatures.** The sender's signature was verified before the row was written, and a
   retry re-enters after that step. The table is written only by `ingest_pdu_event`.
 
@@ -1149,7 +1158,8 @@ or a rejected one, or a resolution over its budget is answered `404 M_NOT_FOUND`
 server doesn't know about the state at that event"). The cost of a request is the state
 groups on at most two chains plus the size of the state, not the length of the room's history. The
 auth chain is bounded at `max_state_auth_chain_events` (65536) and a longer one is refused
-with `502 M_TOO_LARGE`, never cut (ADR-0364).
+with `502 M_TOO_LARGE`, never cut (ADR-0364). An answer over 64 MiB of stored event JSON
+(`max_state_answer_event_bytes`) is refused in the same way, and so is `/event_auth` (ADR-0935).
 When `event_id` is absent the handler rejects the request with
 `400 M_MISSING_PARAM`; an `event_id` that is unknown, or that belongs to another
 room, answers `404 M_NOT_FOUND` (there is no fallback to the current state, 0.12.15).
@@ -1180,18 +1190,17 @@ with no state group (an outlier) or a broken group chain is redacted. `/state`,
 authorisation and a joining or catching-up server needs them whole to compute state and
 authorise events. The `origin_may_read_room` gate still runs first.
 
-The client-server `GET /rooms/{roomId}/context/{eventId}` endpoint populates its `state`
-field (`federation::resolve_state_event_ids_at()`) with the room state at the last event
-the response actually returns, rather than the room's current state, per CS API: "The
-state of the room at the last event returned." That is the event's *own* recorded group
-(ADR-0363), the state after it: a state event's own change is in it, a rejected event's is
-not. An event with no recorded group, or a group that cannot be served whole, gives an
-empty `state` (never a walk, never current state). It reads one group chain under
-`runtime.mutex` and resolves nothing.
-`GET /rooms/{roomId}/messages` was not
-changed: its `state` field is spec'd around chunk-relevance/lazy-loading, not
-a DAG position, so this reconstruction does not apply to it in the same way;
-see `docs/todos/capability-gaps.md` for that tracked divergence.
+The client-server `GET /rooms/{roomId}/context/{eventId}` endpoint populates its `state` field
+(`federation::resolve_state_entries_at()`, which gives the type and state key of each event, so that
+a reader need not parse it) with the room state at the last event the response actually returns,
+rather than the room's current state, per CS API: "The state of the room at the last event
+returned." That is the event's *own* recorded group (ADR-0363), the state after it: a state event's
+own change is in it, a rejected event's is not. An event with no recorded group, or a group that
+cannot be served whole, gives an empty `state` (never a walk, never current state). It reads one
+group chain under `runtime.mutex` and resolves nothing. `GET /rooms/{roomId}/messages` was not
+changed: its `state` field is spec'd around chunk-relevance/lazy-loading, not a DAG position, so
+this reconstruction does not apply to it in the same way; see `docs/todos/capability-gaps.md` for
+that tracked divergence.
 
 ## Redaction
 

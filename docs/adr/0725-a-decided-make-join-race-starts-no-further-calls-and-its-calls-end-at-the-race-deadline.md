@@ -70,3 +70,6 @@ Chosen option: the third. All of it lives in `MakeJoinRaceState` (its own header
 ## Links
 
 * Refines [ADR-0079](0079-client-triggered-outbound-proxying-runs-under-a-bounded-in-flight-budget.md)
+* Refined by [ADR-0927](0927-a-federated-join-holds-its-outbound-slot-to-the-end-and-has-one-deadline.md) (2026-12-22): the
+  race holds a share of the slot and the request another, so the slot also covers `send_join` and all that follows it. Above,
+  the race took the only slot. With no race deadline the calls now end with the join's own deadline.

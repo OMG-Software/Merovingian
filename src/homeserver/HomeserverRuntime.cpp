@@ -532,6 +532,8 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , room_typing_stream_id(std::move(other.room_typing_stream_id))
     , last_create_event_ts_ms(other.last_create_event_ts_ms)
     , client_outbound_budget(std::move(other.client_outbound_budget))
+    , membership_exchange_budget(std::move(other.membership_exchange_budget))
+    , leave_reserve_budget(std::move(other.leave_reserve_budget))
     , policy_server_budget(std::move(other.policy_server_budget))
     , policy_decision_cache(std::move(other.policy_decision_cache))
     , client_outbound_proxy_policy(other.client_outbound_proxy_policy)
@@ -600,6 +602,8 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     room_typing_stream_id = std::move(other.room_typing_stream_id);
     last_create_event_ts_ms = other.last_create_event_ts_ms;
     client_outbound_budget = std::move(other.client_outbound_budget);
+    membership_exchange_budget = std::move(other.membership_exchange_budget);
+    leave_reserve_budget = std::move(other.leave_reserve_budget);
     policy_server_budget = std::move(other.policy_server_budget);
     policy_decision_cache = std::move(other.policy_decision_cache);
     client_outbound_proxy_policy = other.client_outbound_proxy_policy;

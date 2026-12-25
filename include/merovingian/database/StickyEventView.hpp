@@ -6,6 +6,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 
 #include <cstdint>
+#include <optional>
 #include <string_view>
 
 namespace merovingian::database
@@ -24,6 +25,12 @@ namespace merovingian::database
 // keeping what `unsigned` already holds. Otherwise does nothing: an expired or unknown event gets neither field.
 auto attach_sticky_remaining(PersistentStore const& store, std::string_view event_id,
                              canonicaljson::Object& client_event) -> void;
+
+// The two halves of it, for an answer that is made without the lock of the store (ADR-0936): the milliseconds
+// `event_id` stays sticky, nullopt when it is not sticky now; and the two fields themselves.
+[[nodiscard]] auto sticky_remaining_of(PersistentStore const& store,
+                                       std::string_view event_id) -> std::optional<std::int64_t>;
+auto attach_sticky_remaining(std::int64_t remaining_ms, canonicaljson::Object& client_event) -> void;
 
 // True when `client_event` is an object whose `unsigned` holds `sticky_duration_remaining_ms`: the event was still
 // sticky when it was serialized. A sync section that may carry only sticky events (MSC4354, MSC4480) keeps an event

@@ -4,6 +4,7 @@
 
 #include "merovingian/canonicaljson/ObjectMember.hpp"
 #include "merovingian/canonicaljson/RawNumber.hpp"
+#include "merovingian/canonicaljson/SerializedJson.hpp"
 
 #include <cstdint>
 #include <string>
@@ -21,7 +22,8 @@ using Object = std::vector<ObjectMember>;
 class Value final
 {
 public:
-    using Storage = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object, RawNumber>;
+    using Storage =
+        std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object, RawNumber, SerializedJson>;
 
     Value() = default;
     explicit Value(std::nullptr_t value);
@@ -32,6 +34,7 @@ public:
     explicit Value(Array value);
     explicit Value(Object value);
     explicit Value(RawNumber value);
+    explicit Value(SerializedJson value);
 
     Value(Value&& other) noexcept = default;
     auto operator=(Value&& other) noexcept -> Value& = default;

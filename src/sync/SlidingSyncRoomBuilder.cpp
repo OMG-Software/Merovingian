@@ -9,6 +9,7 @@
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
+#include "merovingian/database/PersistentStateGroupStateEntry.hpp"
 #include "merovingian/database/RedactionView.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
@@ -584,65 +585,104 @@ namespace
 auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
                             ReadMarkers const& markers, UnreadEventClassifier& unread) -> ThreadNotificationCounts
 {
+    auto budget = EventReadBudget{};
+    return count_unread_by_thread(store, room_id, user, markers, unread, budget);
+}
+
+auto count_unread_by_thread(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
+                            ReadMarkers const& markers, UnreadEventClassifier& unread, EventReadBudget& budget)
+    -> ThreadNotificationCounts
+{
     auto counts = ThreadNotificationCounts{};
-    auto const counted_after = unread.counted_after(room_id);
-    if (!counted_after.has_value())
+    // Newest first, down to the marker or the start of the join, for at most the budget of rows (ADR-0617): nothing
+    // at or below that floor can be unread, and the room's history is never read. Nor is anything counted where the
+    // user's own events were not all read, since one of them may have read it (ADR-0904).
+    auto const rows = store.events.room_in_stream_order(room_id);
+    auto const read_up_to = std::max(markers.unthreaded, markers.incomplete_up_to);
+    if (rows.empty() || (*std::ranges::prev(rows.end())).stream_ordering <= read_up_to)
+    {
+        // Nothing newer: the start of the join need not be read either.
+        return counts;
+    }
+    // Sender-sized events are parsed in full and followed through up to three parents each, so the rows alone do not
+    // bound the work: every parse, the classifier's own included, is charged first (ADR-0655, ADR-0904).
+    budget.begin_room_walk(room_id);
+    auto const counted_after = unread.counted_after(room_id, read_up_to, budget);
+    if (!counted_after.has_value() || budget.refused())
     {
         return counts;
     }
-    // Newest first, down to the marker or the start of the join, for at most the budget of rows (ADR-0617): nothing
-    // at or below that floor can be unread, and the room's history is never read.
-    auto const rows = store.events.room_in_stream_order(room_id);
-    auto const floor = std::ranges::upper_bound(rows, std::max(markers.unthreaded, *counted_after), {},
+    auto const floor = std::ranges::upper_bound(rows, std::max(read_up_to, *counted_after), {},
                                                 &database::PersistentEvent::stream_ordering);
-    auto examined = std::size_t{0U};
-    // The JSON bytes this count may still parse (ADR-0655): sender-sized events are parsed in full and followed through
-    // up to three parents each, so the rows alone do not bound the work.
-    auto bytes_left = max_unread_bytes_parsed;
-    for (auto row = rows.end(); row > floor && examined < max_unread_rows_examined;)
+    for (auto row = rows.end(); row > floor;)
     {
         --row;
-        ++examined;
+        if (!budget.spend_row())
+        {
+            break;
+        }
         auto const& ev = *row;
         store.sync_unread_rows_examined.add(1U);
         if (ev.status != "accepted" || ev.sender_user_id == user)
         {
             continue;
         }
-        // Counted only if the timeline would show it: a backfilled event stored after the join is
-        // judged by the state at the event, as /sync's timeline judges it.
-        if (!unread.visible(ev))
-        {
-            continue;
-        }
-        if (ev.json.size() > bytes_left)
+        auto const read = read_in_main_timeline(markers, ev, budget);
+        if (budget.refused())
         {
             break;
         }
-        bytes_left -= ev.json.size();
-        auto const parsed = canonicaljson::parse_lossless(ev.json);
-        if (parsed.error != canonicaljson::ParseError::none)
+        if (read)
         {
             continue;
         }
-        auto const* root = as_object(parsed.value);
+        // Counted only if the timeline would show it: a backfilled event stored after the join is
+        // judged by the state at the event, as /sync's timeline judges it.
+        auto const visible = unread.visible(ev, budget);
+        if (budget.refused())
+        {
+            break;
+        }
+        if (!visible)
+        {
+            continue;
+        }
+        auto const parsed = budget.parse(ev);
+        if (!parsed.has_value())
+        {
+            break;
+        }
+        auto const* root = as_object(parsed.value());
         if (root == nullptr)
         {
             continue;
         }
-        auto const outcome = unread.classify(room_id, parsed.value);
+        auto const outcome = unread.classify(room_id, parsed.value(), budget);
+        if (budget.refused())
+        {
+            break;
+        }
         if (!outcome.notify)
         {
             continue;
         }
-        auto thread_id = event_thread_id(store, *root, &bytes_left);
-        if (markers.covers(ev.stream_ordering, thread_id))
+        auto const thread_id = event_thread_id(store, *root, budget);
+        if (!thread_id.has_value())
+        {
+            // Not known to be unread: in the wrong thread it could be counted although the user has read it.
+            break;
+        }
+        if (markers.covers(ev.stream_ordering, *thread_id))
         {
             continue;
         }
-        auto& thread = counts.threads[std::move(thread_id)];
-        ++thread.notification_count;
-        thread.highlight_count += outcome.highlight ? 1U : 0U;
+        auto thread = counts.threads.find(*thread_id);
+        if (thread == counts.threads.end())
+        {
+            thread = counts.threads.try_emplace(std::string{*thread_id}).first;
+        }
+        ++thread->second.notification_count;
+        thread->second.highlight_count += outcome.highlight ? 1U : 0U;
     }
     return counts;
 }
@@ -812,8 +852,8 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
     // #417: counts are relative to the user's last READ RECEIPT, not the sync
     // position — "events the user hasn't read", not "events the client hasn't
     // synced".
-    auto const unread_counts =
-        count_unread_by_thread(store, room_id, user, lookups->read_markers(room_id), unread).total();
+    // Counted once per request: a list sorted by_notification_count has asked for the same number (ADR-0904).
+    auto const unread_counts = lookups->unread_counts(room_id, unread);
     resp.notification_count = unread_counts.notification_count;
     resp.highlight_count = unread_counts.highlight_count;
 
@@ -1039,13 +1079,10 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
                 {
                     break; // spec: invites from ignored users are not sent
                 }
-                if (auto client_json = client_event_json(store, ev, viewer_unsigned); !client_json.empty())
+                resp.required_state.add(store, ev, se.event_type, se.state_key);
+                if (se.event_type == "m.room.member")
                 {
-                    resp.required_state_json.push_back(std::move(client_json));
-                    if (se.event_type == "m.room.member")
-                    {
-                        resp.required_state_members.insert(se.state_key);
-                    }
+                    resp.required_state_members.insert(se.state_key);
                 }
                 if (lazy_load_room_members && se.event_type == "m.room.member" &&
                     timeline_membership.contains(se.state_key))
@@ -1068,7 +1105,7 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
 auto add_sticky_sender_members(database::PersistentStore const& store, std::string_view room_id, std::string_view user,
                                std::unordered_set<std::string> const& senders,
                                std::unordered_set<std::string> const& lazy_members_already_sent,
-                               std::unordered_set<std::string> const& ignored_senders, ViewerEventUnsigned& viewer,
+                               std::unordered_set<std::string> const& ignored_senders,
                                SlidingSyncRoomResponse& room) -> std::size_t
 {
     if (!room.lazy_load_members)
@@ -1102,13 +1139,10 @@ auto add_sticky_sender_members(database::PersistentStore const& store, std::stri
         {
             continue;
         }
-        if (auto client_json = client_event_json(store, ev, viewer); !client_json.empty())
-        {
-            room.required_state_json.push_back(std::move(client_json));
-            room.required_state_members.insert(sender);
-            room.lazy_members_included.insert(sender);
-            ++added;
-        }
+        room.required_state.add(store, ev, "m.room.member", sender);
+        room.required_state_members.insert(sender);
+        room.lazy_members_included.insert(sender);
+        ++added;
     }
     return added;
 }
@@ -1148,16 +1182,16 @@ namespace
         return found == store.events.end() ? nullptr : &*found;
     }
 
-    // Whether the combined room config asks for a state entry of a departed room: a pair, a config, or a lazily loaded
-    // member. MSC4186 "Lazy loaded memberships": the senders of the timeline's events and the targets of its membership
-    // events, so `lazy_members` holds the user (every event in it is their own membership) and whoever sent each kept
-    // event: the kicker or banner, whose member event is read from the departure's state like the rest.
-    [[nodiscard]] auto departed_state_requested(SlidingSyncRoomSubscription const& sub, std::string_view user,
+    // Whether the combined room config asks for a state entry of a departed room: a pair (`pairs` is
+    // `sub.required_state` resolved for the user), a config, or a lazily loaded member. MSC4186 "Lazy loaded
+    // memberships": the senders of the timeline's events and the targets of its membership events, so `lazy_members`
+    // holds the user (every event in it is their own membership) and whoever sent each kept event: the kicker or
+    // banner, whose member event is read from the departure's state like the rest.
+    [[nodiscard]] auto departed_state_requested(SlidingSyncRoomSubscription const& sub,
+                                                std::vector<std::pair<std::string, std::string>> const& pairs,
                                                 std::unordered_set<std::string> const& lazy_members,
                                                 std::string_view event_type, std::string_view state_key) -> bool
     {
-        auto const pairs = resolve_required_state(sub.required_state, user, lazy_members,
-                                                  /*scope_lazy_to_timeline=*/true);
         if (state_event_matches_any(pairs, event_type, state_key))
         {
             return true;
@@ -1172,42 +1206,17 @@ namespace
                lazy_members.contains(std::string{state_key});
     }
 
-    // What a departed room's state event says of itself: its type, state key and, for the room's name or avatar,
-    // the value, read from one parse of its JSON.
-    struct DepartedStateEntry
-    {
-        std::string type{};
-        std::string state_key{};
-        std::optional<std::string> name_or_avatar{};
-    };
-
-    [[nodiscard]] auto departed_state_entry(std::string const& event_json) -> std::optional<DepartedStateEntry>
+    // The non-empty string at `content.<key>` of a stored event, or nullopt.
+    [[nodiscard]] auto non_empty_content_string(std::string const& event_json, std::string_view key)
+        -> std::optional<std::string>
     {
         auto const parsed = canonicaljson::parse_lossless(event_json);
         auto const* root = parsed.error == canonicaljson::ParseError::none ? as_object(parsed.value) : nullptr;
-        auto const* type_val = root == nullptr ? nullptr : find_member(*root, "type");
-        auto const* key_val = root == nullptr ? nullptr : find_member(*root, "state_key");
-        auto const* type = type_val == nullptr ? nullptr : as_string(*type_val);
-        auto const* key = key_val == nullptr ? nullptr : as_string(*key_val);
-        if (type == nullptr || key == nullptr)
-        {
-            return std::nullopt;
-        }
-        auto entry = DepartedStateEntry{*type, *key, std::nullopt};
-        auto const is_name = *type == "m.room.name";
-        if ((!is_name && *type != "m.room.avatar") || !key->empty())
-        {
-            return entry;
-        }
-        auto const* content_val = find_member(*root, "content");
+        auto const* content_val = root == nullptr ? nullptr : find_member(*root, "content");
         auto const* content = content_val == nullptr ? nullptr : as_object(*content_val);
-        auto const* value = content == nullptr ? nullptr : find_member(*content, is_name ? "name" : "url");
+        auto const* value = content == nullptr ? nullptr : find_member(*content, key);
         auto const* text = value == nullptr ? nullptr : as_string(*value);
-        if (text != nullptr && !text->empty())
-        {
-            entry.name_or_avatar = *text;
-        }
-        return entry;
+        return text == nullptr || text->empty() ? std::nullopt : std::optional<std::string>{*text};
     }
 
     // An event's `origin_server_ts`, or 0.
@@ -1268,27 +1277,29 @@ auto build_departed_room_response(database::PersistentStore const& store, std::s
         lazy_members.insert(ev->sender_user_id);
     }
     // The state as of the departure, never later (RoomReadAccess, ADR-0084): a lazily loaded kicker's member event too.
-    for (auto const& event_id :
-         room_state_event_ids(store, room_id, access, std::nullopt).value_or(std::vector<std::string>{}))
+    // The recorded entries say each event's type and state key, so only an event the response uses is parsed: the
+    // state has no byte limit (security audit M-08).
+    auto const* const anchor = state_anchor_event(store, room_id, access, std::nullopt);
+    auto const state = (anchor == nullptr ? std::nullopt : state_entries_after(store, *anchor))
+                           .value_or(std::vector<database::PersistentStateGroupStateEntry>{});
+    auto const pairs = resolve_required_state(sub.required_state, user, lazy_members, /*scope_lazy_to_timeline=*/true);
+    for (auto const& entry : state)
     {
-        auto const found = store.events.find(event_id);
-        auto const entry = found == store.events.end() ? std::nullopt : departed_state_entry(found->json);
-        if (!entry.has_value())
+        auto const found = store.events.find(entry.event_id);
+        if (found == store.events.end())
         {
             continue;
         }
-        if (entry->name_or_avatar.has_value())
+        auto const is_name = entry.event_type == "m.room.name";
+        if ((is_name || entry.event_type == "m.room.avatar") && entry.state_key.empty())
         {
-            (entry->type == "m.room.name" ? resp.name : resp.avatar) = entry->name_or_avatar;
+            (is_name ? resp.name : resp.avatar) = non_empty_content_string(found->json, is_name ? "name" : "url");
         }
-        if (!departed_state_requested(sub, user, lazy_members, entry->type, entry->state_key))
+        if (!departed_state_requested(sub, pairs, lazy_members, entry.event_type, entry.state_key))
         {
             continue;
         }
-        if (auto json = client_event_json(store, *found, viewer); !json.empty())
-        {
-            resp.required_state_json.push_back(std::move(json));
-        }
+        resp.required_state.add(store, *found, entry.event_type, entry.state_key);
     }
     for (auto const* const ev : kept)
     {
@@ -1317,6 +1328,12 @@ auto read_receipt_markers(homeserver::HomeserverRuntime const& /*rt*/, database:
                           std::string_view room_id, std::string_view user) -> ReadMarkers
 {
     return read_markers_for(store, room_id, user);
+}
+
+auto read_receipt_markers(homeserver::HomeserverRuntime const& /*rt*/, database::PersistentStore const& store,
+                          std::string_view room_id, std::string_view user, EventReadBudget& budget) -> ReadMarkers
+{
+    return read_markers_for(store, room_id, user, budget);
 }
 
 } // namespace merovingian::sync

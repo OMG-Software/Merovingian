@@ -7,7 +7,7 @@ Built only when `-Dbuild_fuzz=true` is passed to Meson.
 
 | File | Surface |
 |---|---|
-| `fuzz_canonicaljson.cpp` | Canonical JSON parser |
+| `fuzz_canonicaljson.cpp` | Canonical JSON parser and serialisers; aborts if accepted `SerializedJson` breaks the response around it or a canonical serialiser takes it |
 | `fuzz_http_request.cpp` | HTTP request parser |
 | `fuzz_sync_filter.cpp` | Sync filter argument parser (`parse_filter_argument`) |
 | `fuzz_config_parser.cpp` | Key-value config parser (`parse_key_value_config`) |

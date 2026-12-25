@@ -1,6 +1,6 @@
 # A PDU whose event ID is already stored is answered as handled, before it is verified
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0918](0918-an-event-is-never-rejected-for-a-state-that-one-server-listed.md) and [ADR-0919](0919-an-outlier-is-judged-when-its-own-server-delivers-it.md)
 * Date: 2026-10-30
 
 Technical Story: Complement run 12 (`TestUnrejectRejectedEvents`, `TestSync/parallel/sync_should_succeed_even_if_the_sync_token_points_to_a_redaction_of_an_unknown_event`)
@@ -39,6 +39,10 @@ arrived and nothing about the second delivery needs to be done.
   no stream ordering or sync stream ID, no appservice queueing, no fan-out, no push, no membership projection.
   A stored copy is never re-judged: rejection depends only on the event's own auth events and state before it,
   which its event ID fixes, and `rejected` is stored only when those were resolvable.
+  (Note of 2026-12-22: this reason is wrong. The event ID fixes the event's `auth_events` and `prev_events`, but not
+  what this server took for the state before it, which can be a list one server gave. A verdict is not given again on a
+  re-send because a re-send brings nothing new. Since ADR-0918 a listed state never rejects, and a list that names a
+  rejected event has that event judged again by its own `auth_events`.)
 * The look-up is made at three points. `FederationRuntimeState::pdu_already_stored` is asked by the `/send`
   handler after the room ACL check and before signature verification (no key lookup for a re-send). Main's
   side of a worker's `pdu_ingest` relay asks `pdu_event_already_stored` before re-verifying the relayed
@@ -63,6 +67,8 @@ arrived and nothing about the second delivery needs to be done.
 
 * An outlier stored by `send_join` state or backfill that later arrives as a real timeline event is also
   answered as handled, and is not re-placed by `/send`. Placing an outlier is a separate path.
+  (Note of 2026-12-22: no such path existed, so a ban fetched before its own server delivered it never took effect.
+  Since ADR-0919 an outlier is judged when the server of its sender delivers it.)
 * A forged copy of a stored event ID (possible only for room versions 1 and 2, whose IDs are not derived from
   the content) is answered "handled" without a signature check. Nothing happens for it, so nothing is gained.
 

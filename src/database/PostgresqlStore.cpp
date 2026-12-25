@@ -24,6 +24,7 @@
 #include "merovingian/database/SchemaTableDefinition.hpp"
 #include "merovingian/database/SnapshotReaderConnections.hpp"
 #include "merovingian/database/StickyEventRowText.hpp"
+#include "merovingian/database/StoredRowRepair.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -2138,6 +2139,24 @@ auto open_postgresql_connection(std::string_view conninfo) -> PostgresqlConnecti
         return {false, reason, redacted, {}};
     }
 
+    // The server keeps Matrix text, which is UTF-8. Under SQL_ASCII the database checks nothing, so bytes that are not
+    // text are stored and break the answers they reach; under another encoding it converts or refuses what a user may
+    // write (ADR-0900). libpq has the value from the connection's start.
+    if (auto const* encoding = PQparameterStatus(connection.get(), "server_encoding");
+        encoding == nullptr || std::string_view{encoding} != "UTF8")
+    {
+        auto reason = "the PostgreSQL database encoding must be UTF8, but it is " +
+                      std::string{encoding == nullptr ? "unknown" : encoding} +
+                      "; see \"PostgreSQL database encoding\" in the user manual";
+        log_diagnostic("connection.rejected",
+                       {
+                           {"conninfo", redacted, false},
+                           {"reason",   reason,   false}
+        },
+                       observability::LogEventSeverity::error);
+        return {false, std::move(reason), redacted, {}};
+    }
+
     // Pin the bytea text output form: load_result_rows decodes bytea columns
     // from the `\x` hex form, and a role or database default of `escape` would
     // otherwise change what the server sends. Refuse the connection rather than
@@ -2208,6 +2227,78 @@ auto migrate_postgresql_schema_to(std::string_view conninfo, std::uint32_t targe
     }
     return {true, {}, std::move(*migrated)};
 }
+
+namespace
+{
+
+    // Deletes the stored rows that harm the server when they are loaded (ADR-0899). False when it could not: loading
+    // the rows then would be the harm, so the store is not opened.
+    [[nodiscard]] auto repair_stored_rows(PostgresqlConnection& connection) -> bool
+    {
+        auto const run = [&connection](PreparedStatement const& statement) {
+            auto result = connection.execute(statement);
+            if (!result.ok)
+            {
+                log_diagnostic("store.repair_failed",
+                               {
+                                   {"statement", statement.name, false},
+                                   {"reason",    result.error,   false}
+                },
+                               observability::LogEventSeverity::error);
+            }
+            return result;
+        };
+        auto const now_ms = static_cast<std::uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count());
+        // Counted first, so a database with nothing to delete is only read.
+        auto needed = std::vector<std::pair<PreparedStatement, std::string>>{};
+        for (auto& [count, remove] : stored_row_repairs(PersistentStoreBackend::postgresql, now_ms))
+        {
+            auto const counted = run(count);
+            if (!counted.ok || counted.rows.size() != 1U || counted.rows.front().empty())
+            {
+                return false;
+            }
+            if (auto const& rows = counted.rows.front().front(); rows != "0")
+            {
+                needed.emplace_back(std::move(remove), rows);
+            }
+        }
+        if (needed.empty())
+        {
+            return true;
+        }
+        if (!run({"postgresql_repair_begin", "BEGIN", {}}).ok)
+        {
+            return false;
+        }
+        for (auto const& [remove, rows] : needed)
+        {
+            if (!run(remove).ok)
+            {
+                std::ignore = run({"postgresql_repair_rollback", "ROLLBACK", {}});
+                return false;
+            }
+        }
+        if (!run({"postgresql_repair_commit", "COMMIT", {}}).ok)
+        {
+            return false;
+        }
+        // The number of rows, never what they held.
+        for (auto const& [remove, rows] : needed)
+        {
+            log_diagnostic("store.rows_repaired",
+                           {
+                               {"statement", remove.name, false},
+                               {"rows",      rows,        false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        return true;
+    }
+
+} // namespace
 
 auto open_postgresql_persistent_store(std::string_view conninfo, std::string_view runtime_role,
                                       std::string_view migration_role, TableLoadProfile profile)
@@ -2363,6 +2454,13 @@ auto open_postgresql_persistent_store(std::string_view conninfo, std::string_vie
                                              {"reason", "unable to assume runtime role", false}
         });
         return {false, "unable to assume PostgreSQL runtime role", {}};
+    }
+    if (profile == TableLoadProfile::full && !repair_stored_rows(connection))
+    {
+        log_diagnostic("store.rejected", {
+                                             {"reason", "unable to remove unusable stored rows", false}
+        });
+        return {false, "unable to remove unusable stored rows from the PostgreSQL database", {}};
     }
     if (!load_persistent_rows(connection, store, profile))
     {

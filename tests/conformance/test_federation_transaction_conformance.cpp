@@ -590,7 +590,8 @@ SCENARIO("Federation send transaction answers a PDU already stored as handled, n
         };
         // The probe lets the transaction handler answer without ever calling the sink, which fails if it is reached.
         runtime.pdu_already_stored = []([[maybe_unused]] std::string_view room_id,
-                                        [[maybe_unused]] std::string_view event_id) {
+                                        [[maybe_unused]] std::string_view event_id,
+                                        [[maybe_unused]] std::string_view delivered_by) {
             return true;
         };
 
@@ -624,7 +625,8 @@ SCENARIO("Federation send transaction answers a PDU already stored as handled, n
             return {merovingian::federation::PduIngestionStatus::internal_error, "must not be reached", {}};
         };
         runtime.pdu_already_stored = []([[maybe_unused]] std::string_view room_id,
-                                        [[maybe_unused]] std::string_view event_id) {
+                                        [[maybe_unused]] std::string_view event_id,
+                                        [[maybe_unused]] std::string_view delivered_by) {
             return true;
         };
         // Only lookups for the third server are counted; the origin's own key is still resolved normally.

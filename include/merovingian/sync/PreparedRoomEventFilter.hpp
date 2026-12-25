@@ -31,6 +31,10 @@ public:
     [[nodiscard]] auto room_passes(std::string_view room_id) const noexcept -> bool;
     [[nodiscard]] auto event_passes(std::string_view event_type, std::string_view sender) const noexcept -> bool;
 
+    // The patterns of `types` and `not_types` together that have a '*' before their last character. They are the only
+    // entries that event_passes tries one by one, so a request that brings many must be refused (ADR-0922).
+    [[nodiscard]] auto inner_wildcard_patterns() const noexcept -> std::size_t;
+
 private:
     struct StringHash final
     {

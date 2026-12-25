@@ -41,14 +41,12 @@ current in-process runtime path.
   and is quarantined. `X-Content-Type-Options: nosniff` is set on every
   response regardless (see `docs/http-transport.md`), which independently
   stops a browser from executing it as markup.
-- `media_id` validation is unified across every gate (issues #443/#444):
-  `Security.cpp`'s `media_id_is_valid()` (used for remote-fetch requests) now
-  rejects embedded spaces exactly like `LocalMediaRepository.cpp`'s stricter
-  `media_id_is_safe()` (used at the storage boundary), and the download/
-  thumbnail route parser (`local_media_download_parts()` in
-  `LocalHttpRouter.cpp`) rejects `..` and embedded spaces in the
-  `media_id` path segment before it ever reaches the repository layer,
-  matching the check the admin media routes already applied.
+- A media ID has one rule, in `include/merovingian/media/MediaIdSupport.hpp` (issues #443/#444, ADR-0940):
+  `media_id_is_safe()` refuses an empty ID, `/`, `..`, a space and more than 255 bytes. The repository, the remote
+  fetch policy and the download/thumbnail route parser (`local_media_download_parts()` in `LocalHttpRouter.cpp`)
+  use it, so the route refuses such an ID before any repository call or remote request.
+  `media_id_has_safe_characters()` is the same without the length, for rows already stored and for an
+  administrator's quarantine, release and removal.
 - `GET /_matrix/media/v3/config` reports `m.upload.size` from
   `security.media.max_upload_size`, so client upload hints match the policy
   enforced by the repository.

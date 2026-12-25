@@ -12,6 +12,7 @@ This module is security-critical. Changes here affect the server's attack surfac
 | `LandlockHardening.cpp` | ADR-0062 part 3: builds and installs the federation worker's Linux Landlock filesystem ruleset (`apply_worker_landlock`); real syscalls sit behind an injectable `LandlockHardeningOps` table, mirroring `media::DecoderHardeningOps` |
 | `LandlockHardeningOps.cpp` | The `LandlockHardeningOps` default constructor: the raw `::syscall` wrappers for the Landlock calls and the kernel ABI structs they pass (Linux only) |
 | `SignalHardening.cpp` | `ignore_sigpipe()`: `sigaction(SIGPIPE, SIG_IGN)`, called first in every executable's `main()` (HTTP-5) |
+| `AllocatorThresholds.cpp` | Fixes glibc's trim and mapping thresholds at 1 MiB, called first in `main()` of the server and the federation worker (ADR-0911) |
 | `HardeningSelfCheck.cpp` | Verifies that hardening controls are active; aborts if a required control failed |
 | `ElfProbe.cpp` | Checks ELF binary properties (PIE, stack canaries, RELRO, NX) at startup |
 | `FileMetadataSupport.cpp` | Safe file metadata helpers that avoid TOCTOU races, and the one secret-file reader, which logs each load (ADR-0888) |

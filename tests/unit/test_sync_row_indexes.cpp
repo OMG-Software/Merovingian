@@ -7,6 +7,7 @@
 //
 // Spec: client-server-api.md, GET /sync (`device_lists`, `presence`), and "Filtering".
 
+#include "../support/SqliteCloser.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/database/PersistentDeviceListChange.hpp"
@@ -15,18 +16,24 @@
 #include "merovingian/database/PersistentPresence.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentStoreOpenResult.hpp"
+#include "merovingian/database/PreparedStatement.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/push/PushRuleset.hpp"
 #include "merovingian/sync/DeviceListDelta.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
+#include <sqlite3.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -66,6 +73,26 @@ namespace db = merovingian::database;
         rows.push_back(row);
     });
     return rows;
+}
+
+// The detail lines of SQLite's plan for `sql`.
+[[nodiscard]] auto query_plan(std::filesystem::path const& path, std::string const& sql) -> std::string
+{
+    auto* raw = static_cast<sqlite3*>(nullptr);
+    auto const status = sqlite3_open(path.string().c_str(), &raw);
+    auto const connection = std::unique_ptr<sqlite3, merovingian::tests::SqliteCloser>{raw};
+    REQUIRE(status == SQLITE_OK);
+    auto* statement = static_cast<sqlite3_stmt*>(nullptr);
+    REQUIRE(sqlite3_prepare_v2(raw, ("EXPLAIN QUERY PLAN " + sql).c_str(), -1, &statement, nullptr) == SQLITE_OK);
+    auto plan = std::string{};
+    while (sqlite3_step(statement) == SQLITE_ROW)
+    {
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
+        plan += reinterpret_cast<char const*>(sqlite3_column_text(statement, 3));
+        plan += '\n';
+    }
+    REQUIRE(sqlite3_finalize(statement) == SQLITE_OK);
+    return plan;
 }
 
 } // namespace
@@ -128,6 +155,164 @@ SCENARIO("device-list changes are read and replaced through the observer index",
                 REQUIRE(delta.left == std::vector<std::string>{"@subject1:example.org"});
                 REQUIRE(delta.changed.size() == 2U);
                 REQUIRE(store.device_list_rows_examined.value() - examined == 3U);
+            }
+        }
+    }
+}
+
+SCENARIO("replacing one pair's change does not read the observer's other rows", "[sync][index][device-lists][adr-0898]")
+{
+    GIVEN("a SQLite store with an observer who holds a change about each of ten thousand users")
+    {
+        auto const path = unique_sqlite_path();
+        auto opened = db::open_sqlite_persistent_store(path.string());
+        REQUIRE(opened.ok);
+        auto& store = opened.store;
+        auto rows = std::vector<db::PersistentDeviceListChange>{};
+        for (auto index = std::size_t{0U}; index < 10000U; ++index)
+        {
+            rows.push_back(change("@alice:example.org", "@peer" + std::to_string(index) + ":remote.example.org"));
+        }
+        auto const recorded = db::record_device_list_changes(store, std::move(rows));
+        REQUIRE(recorded);
+        db::enable_statement_capture(store, 16U);
+
+        WHEN("one of them changes again, and then leaves")
+        {
+            auto const type = std::string{GENERATE("changed", "left")};
+            auto const examined = store.device_list_rows_examined.value();
+            auto const commits = db::committed_transaction_count(store);
+            REQUIRE(db::record_device_list_change(store,
+                                                  change("@alice:example.org", "@peer5000:remote.example.org", type)));
+
+            THEN("one row was looked at, in one transaction, and the pair holds its new row only")
+            {
+                REQUIRE(store.device_list_rows_examined.value() - examined == 1U);
+                REQUIRE(db::committed_transaction_count(store) - commits == 1U);
+                REQUIRE(store.device_list_changes.size() == 10000U);
+                REQUIRE(store.device_list_observer_index.in_step(10000U));
+                REQUIRE(store.device_list_pair_index.in_step(10000U));
+                REQUIRE(std::ranges::count_if(store.device_list_changes, [&type](auto const& row) {
+                            return row.subject_user_id == "@peer5000:remote.example.org" && row.change_type == type &&
+                                   row.stream_id == 2U;
+                        }) == 1);
+                REQUIRE(rows_of(store, "@alice:example.org").size() == 10000U);
+            }
+
+            THEN("SQLite finds the replaced row by its whole primary key, not by reading the table")
+            {
+                auto const removal = std::ranges::find(
+                    store.captured_statements, std::string{"delete_device_list_change"}, &db::PreparedStatement::name);
+                REQUIRE(removal != store.captured_statements.end());
+                auto const plan = query_plan(path, removal->sql);
+                INFO(plan);
+                REQUIRE(plan.contains("SEARCH device_list_changes"));
+                REQUIRE(plan.contains("stream_id=? AND observer_user_id=? AND subject_user_id=?"));
+                REQUIRE_FALSE(plan.contains("SCAN"));
+            }
+
+            THEN("a store loaded again holds the same rows")
+            {
+                opened = {};
+                auto const reloaded = db::open_sqlite_persistent_store(path.string());
+                REQUIRE(reloaded.ok);
+                REQUIRE(reloaded.store.device_list_changes.size() == 10000U);
+                REQUIRE(reloaded.store.next_sync_stream_id >= 2U);
+            }
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+SCENARIO("a pair that an old database holds twice is left with one row", "[sync][index][device-lists][adr-0898]")
+{
+    GIVEN("a SQLite store loaded from rows that name one pair at two positions")
+    {
+        auto const path = unique_sqlite_path();
+        {
+            auto opened = db::open_sqlite_persistent_store(path.string());
+            REQUIRE(opened.ok);
+            REQUIRE(db::commit_persistent_transaction(
+                opened.store, {
+                                  {"seed_first",
+                                   "INSERT INTO device_list_changes VALUES ('3', '@a:example.org', '@s:example.org', "
+                                   "'changed')", {}},
+                                  {"seed_second",
+                                   "INSERT INTO device_list_changes VALUES ('4', '@a:example.org', '@s:example.org', "
+                                   "'changed')", {}}
+            }));
+        }
+        auto opened = db::open_sqlite_persistent_store(path.string());
+        REQUIRE(opened.ok);
+        REQUIRE(opened.store.device_list_changes.size() == 2U);
+
+        WHEN("the pair changes")
+        {
+            REQUIRE(db::record_device_list_change(opened.store, change("@a:example.org", "@s:example.org", "left")));
+
+            THEN("both old rows are gone, in memory and in the file")
+            {
+                REQUIRE(opened.store.device_list_changes.size() == 1U);
+                opened = {};
+                auto const reloaded = db::open_sqlite_persistent_store(path.string());
+                REQUIRE(reloaded.ok);
+                REQUIRE(reloaded.store.device_list_changes.size() == 1U);
+                REQUIRE(reloaded.store.device_list_changes.front().change_type == "left");
+            }
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+SCENARIO("storing a state event does not read the state of other rooms", "[state][index][adr-0344]")
+{
+    GIVEN("a store with two thousand state rows of other rooms and one room of the writer")
+    {
+        auto opened = db::open_persistent_store();
+        REQUIRE(opened.ok);
+        auto& store = opened.store;
+        auto const store_topic = [&store](std::string const& room_id, std::string const& event_id) {
+            auto event = db::PersistentEvent{};
+            event.event_id = event_id;
+            event.room_id = room_id;
+            event.sender_user_id = "@alice:example.org";
+            event.json = R"({"type":"m.room.topic","state_key":""})";
+            event.depth = 1U;
+            return db::store_event_with_state(store, std::move(event),
+                                              db::PersistentStateEvent{room_id, "m.room.topic", "", event_id});
+        };
+        for (auto index = std::size_t{0U}; index < 2000U; ++index)
+        {
+            auto const suffix = std::to_string(index);
+            REQUIRE(store_topic("!other" + suffix + ":example.org", "$other" + suffix));
+        }
+
+        WHEN("a new key is written, and then replaced")
+        {
+            auto const before = store.state_rows_examined.value();
+            REQUIRE(store_topic("!room:example.org", "$first"));
+            REQUIRE(store_topic("!room:example.org", "$second"));
+
+            THEN("each write looked its own key up, and the room holds the second event")
+            {
+                // Two lookups for each event: one prepares the statement, one changes the row.
+                REQUIRE(store.state_rows_examined.value() - before <= 4U);
+                REQUIRE(db::find_current_state_event_id(store, "!room:example.org", "m.room.topic", "") == "$second");
+                REQUIRE(store.state.size() == 2001U);
+            }
+        }
+
+        WHEN("a stored event is made current without a new event")
+        {
+            REQUIRE(store_topic("!room:example.org", "$first"));
+            REQUIRE(store_topic("!room:example.org", "$second"));
+            auto const before = store.state_rows_examined.value();
+            REQUIRE(db::store_state(store, {"!room:example.org", "m.room.topic", "", "$first"}));
+
+            THEN("it looked its own key up")
+            {
+                REQUIRE(store.state_rows_examined.value() - before <= 2U);
+                REQUIRE(db::find_current_state_event_id(store, "!room:example.org", "m.room.topic", "") == "$first");
             }
         }
     }
@@ -354,7 +539,8 @@ SCENARIO("the push-rule classifier reads the user's rooms and no server-wide tab
             auto const parsed = merovingian::canonicaljson::parse_lossless(
                 R"({"type":"m.room.message","sender":"@bob:example.org","content":{"msgtype":"m.text","body":"hi"}})");
             auto classifier = merovingian::homeserver::PushRuleUnreadClassifier{store, alice, 200U};
-            std::ignore = classifier.classify("!mine1:x", parsed.value);
+            auto reads = merovingian::sync::EventReadBudget{};
+            std::ignore = classifier.classify("!mine1:x", parsed.value, reads);
 
             THEN("only the user's rows and the user's rooms' rows were read")
             {

@@ -57,3 +57,5 @@ A future `unsigned` field a client should be given is added to the computed set,
 ## Links
 
 * Refines [ADR-0258](0258-unsigned-transaction-id-goes-to-the-sending-device.md): sliding sync now carries `transaction_id` for the sending device
+* Refined by [ADR-0936](0936-an-answer-chooses-its-events-under-the-mutex-and-writes-them-without-it.md): `required_state` of sliding sync
+  carries none of the viewer's own values

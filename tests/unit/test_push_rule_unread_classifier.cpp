@@ -13,6 +13,7 @@
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/push/PushRuleset.hpp"
 #include "merovingian/push/PushRules.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -119,19 +120,20 @@ SCENARIO("The unread classifier decides each room by that room's own push-rule f
 
         WHEN("one message is classified in the first room")
         {
-            std::ignore = classifier.classify("!high:x", plain);
+            auto reads = merovingian::sync::EventReadBudget{};
+            std::ignore = classifier.classify("!high:x", plain, reads);
             auto const walks_for_one_room = classifier.table_walks();
 
             AND_WHEN("messages are classified in every room")
             {
-                auto const high = classifier.classify("!high:x", room_mention);
-                auto const low = classifier.classify("!low:x", room_mention);
-                auto const v5 = classifier.classify("!v5:x", room_mention);
-                auto const named_ally = classifier.classify("!named:x", says_ally);
-                auto const named_prof = classifier.classify("!named:x", says_prof);
-                auto const profile_prof = classifier.classify("!profile:x", says_prof);
-                auto const trio = classifier.classify("!trio:x", plain);
-                auto const solo = classifier.classify("!low:x", plain);
+                auto const high = classifier.classify("!high:x", room_mention, reads);
+                auto const low = classifier.classify("!low:x", room_mention, reads);
+                auto const v5 = classifier.classify("!v5:x", room_mention, reads);
+                auto const named_ally = classifier.classify("!named:x", says_ally, reads);
+                auto const named_prof = classifier.classify("!named:x", says_prof, reads);
+                auto const profile_prof = classifier.classify("!profile:x", says_prof, reads);
+                auto const trio = classifier.classify("!trio:x", plain, reads);
+                auto const solo = classifier.classify("!low:x", plain, reads);
 
                 THEN("a room mention highlights only where the sender's power level, read by the room's version, "
                      "allows it")
@@ -192,9 +194,10 @@ SCENARIO("The unread classifier finds each room's join start without walking the
 
         WHEN("each room's counting start is asked for")
         {
-            auto const first = classifier.counted_after("!a:x");
-            auto const second = classifier.counted_after("!b:x");
-            auto const unknown = classifier.counted_after("!c:x");
+            auto reads = merovingian::sync::EventReadBudget{};
+            auto const first = classifier.counted_after("!a:x", 0U, reads);
+            auto const second = classifier.counted_after("!b:x", 0U, reads);
+            auto const unknown = classifier.counted_after("!c:x", 0U, reads);
 
             THEN("they match current_join_start, and no room walked the table (ADR-0617)")
             {

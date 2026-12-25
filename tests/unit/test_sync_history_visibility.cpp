@@ -618,10 +618,10 @@ SCENARIO("room_read_access_for grants current, as-of-departure or no read access
     }
 }
 
-SCENARIO("room_state_event_ids is bounded by what the access entitles the user to", "[sync][room-read-access][csaz-2]")
+SCENARIO("room_state_entries is bounded by what the access entitles the user to", "[sync][room-read-access][csaz-2]")
 {
     using merovingian::sync::room_read_access_for;
-    using merovingian::sync::room_state_event_ids;
+    using merovingian::sync::room_state_entries;
 
     GIVEN("a room whose state changes at ordering 10 (before bob leaves at 20) and 30 (after)")
     {
@@ -651,14 +651,15 @@ SCENARIO("room_state_event_ids is bounded by what the access entitles the user t
         auto const current = merovingian::sync::RoomReadAccess{RoomReadKind::current, {}, 0U};
         auto const none = merovingian::sync::RoomReadAccess{};
 
-        auto const contains = [](std::optional<std::vector<std::string>> const& ids, std::string_view id) {
-            return ids.has_value() && std::ranges::find(*ids, id) != ids->end();
+        auto const contains = [](auto const& entries, std::string_view id) {
+            return entries.has_value() &&
+                   std::ranges::contains(*entries, id, &PersistentStateGroupStateEntry::event_id);
         };
 
         WHEN("a departed user asks, with and without an at position past their departure")
         {
-            auto const without_at = room_state_event_ids(store, room, as_of, std::nullopt);
-            auto const far_future = room_state_event_ids(store, room, as_of, 9999U);
+            auto const without_at = room_state_entries(store, room, as_of, std::nullopt);
+            auto const far_future = room_state_entries(store, room, as_of, 9999U);
 
             THEN("both stop at the event that ended their join")
             {
@@ -671,9 +672,9 @@ SCENARIO("room_state_event_ids is bounded by what the access entitles the user t
 
         WHEN("a joined user asks for the current state, and for the state at an earlier position")
         {
-            auto const now = room_state_event_ids(store, room, current, std::nullopt);
-            auto const earlier = room_state_event_ids(store, room, current, 15U);
-            auto const before_everything = room_state_event_ids(store, room, current, 5U);
+            auto const now = room_state_entries(store, room, current, std::nullopt);
+            auto const earlier = room_state_entries(store, room, current, 15U);
+            auto const before_everything = room_state_entries(store, room, current, 5U);
 
             THEN("each is the state at that point")
             {
@@ -689,7 +690,7 @@ SCENARIO("room_state_event_ids is bounded by what the access entitles the user t
         {
             THEN("there is no state to read")
             {
-                REQUIRE_FALSE(room_state_event_ids(store, room, none, std::nullopt).has_value());
+                REQUIRE_FALSE(room_state_entries(store, room, none, std::nullopt).has_value());
             }
         }
 
@@ -699,7 +700,7 @@ SCENARIO("room_state_event_ids is bounded by what the access entitles the user t
 
             THEN("the state cannot be determined, so nothing is returned")
             {
-                REQUIRE_FALSE(room_state_event_ids(store, room, as_of, std::nullopt).has_value());
+                REQUIRE_FALSE(room_state_entries(store, room, as_of, std::nullopt).has_value());
             }
         }
     }

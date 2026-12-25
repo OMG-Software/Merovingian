@@ -85,15 +85,26 @@ namespace
         return out;
     }
 
+    // The entries of a `types` or `not_types` list, each in the form whose cost is bounded (ADR-0922).
+    [[nodiscard]] auto extract_type_patterns(canonicaljson::Value const& value) -> std::vector<std::string>
+    {
+        auto patterns = extract_strings(value);
+        for (auto& pattern : patterns)
+        {
+            pattern = normalised_type_pattern(pattern);
+        }
+        return patterns;
+    }
+
     auto populate_event_filter(EventTypeFilter& target, canonicaljson::Object const& source) -> void
     {
         if (auto const* types = find_member(source, "types"); types != nullptr)
         {
-            target.types = extract_strings(*types);
+            target.types = extract_type_patterns(*types);
         }
         if (auto const* not_types = find_member(source, "not_types"); not_types != nullptr)
         {
-            target.not_types = extract_strings(*not_types);
+            target.not_types = extract_type_patterns(*not_types);
         }
         if (auto const* senders = find_member(source, "senders"); senders != nullptr)
         {
@@ -447,7 +458,23 @@ namespace
 namespace
 {
 
-    // Names the first of `keys` in `object` that is a list over the cap.
+    // How many entries of the list `object[key]` have a `*` that something other than a `*` follows.
+    [[nodiscard]] auto inner_wildcard_patterns(canonicaljson::Object const& object, std::string_view key) -> std::size_t
+    {
+        auto const* member = find_member(object, key);
+        auto const* array = member == nullptr ? nullptr : std::get_if<canonicaljson::Array>(&member->storage());
+        if (array == nullptr)
+        {
+            return 0U;
+        }
+        return static_cast<std::size_t>(std::ranges::count_if(*array, [](canonicaljson::Value const& entry) {
+            auto const* text = as_string(entry);
+            auto const star = text == nullptr ? std::string::npos : text->find('*');
+            return star != std::string::npos && text->find_first_not_of('*', star) != std::string::npos;
+        }));
+    }
+
+    // Names the first of `keys` in `object` that is a list over the cap, or the patterns that are too many.
     [[nodiscard]] auto oversize_list(canonicaljson::Object const& object, std::string_view where)
         -> std::optional<std::string>
     {
@@ -460,6 +487,12 @@ namespace
                 return std::string{where} + key + " must hold at most " + std::to_string(max_filter_list_entries) +
                        " entries";
             }
+        }
+        if (inner_wildcard_patterns(object, "types") + inner_wildcard_patterns(object, "not_types") >
+            max_inner_wildcard_patterns)
+        {
+            return std::string{where} + "types and not_types may hold at most " +
+                   std::to_string(max_inner_wildcard_patterns) + " patterns with a '*' before their last character";
         }
         return std::nullopt;
     }

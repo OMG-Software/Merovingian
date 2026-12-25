@@ -1266,6 +1266,15 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
                 {std::string{key}, "must be a positive byte size no greater than " + std::to_string(maximum)});
         }
     };
+    // What one user may store (ADR-0931). Below 1 MiB, the default size of one request, ordinary clients would fail.
+    auto const validate_byte_total = [&findings](std::string_view key, std::uint64_t value, std::uint64_t maximum) {
+        constexpr auto minimum = std::uint64_t{1048576U};
+        if (value < minimum || value > maximum)
+        {
+            findings.push_back({std::string{key}, "must be between " + std::to_string(minimum) + " and " +
+                                                      std::to_string(maximum) + " bytes"});
+        }
+    };
     validate_count("server.delayed_events.max_scheduled_per_user",
                    config.server().delayed_events.max_scheduled_per_user, max_delayed_events_per_user);
     validate_count("server.delayed_events.max_finalised_per_user",
@@ -1441,11 +1450,15 @@ auto validate(Config const& config) -> std::vector<ConfigValidationFinding>
                    config.server().client_api.max_key_backup_sessions_per_user, 100000000U);
     validate_count("server.client_api.max_key_backup_versions_per_user",
                    config.server().client_api.max_key_backup_versions_per_user, 10000U);
+    validate_byte_total("server.client_api.max_key_backup_bytes_per_user",
+                        config.server().client_api.max_key_backup_bytes_per_user, 1073741824U);
     validate_count("server.client_api.max_filters_per_user", config.server().client_api.max_filters_per_user, 100000U);
     validate_count("server.client_api.max_global_account_data_per_user",
                    config.server().client_api.max_global_account_data_per_user, 100000U);
     validate_count("server.client_api.max_room_account_data_per_room",
                    config.server().client_api.max_room_account_data_per_room, 100000U);
+    validate_byte_total("server.client_api.max_account_data_bytes_per_user",
+                        config.server().client_api.max_account_data_bytes_per_user, 134217728U);
     validate_count("server.client_api.max_push_rules_per_user", config.server().client_api.max_push_rules_per_user,
                    10000U);
     validate_count("server.client_api.max_room_aliases_per_user", config.server().client_api.max_room_aliases_per_user,

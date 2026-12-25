@@ -1,6 +1,6 @@
 # Key backup sessions are indexed and capped per user, counting only what a request adds
 
-* Status: accepted
+* Status: accepted; a user's sessions are also bounded in bytes by [ADR-0931](0931-one-user-stores-a-limited-number-of-bytes-of-account-data-and-of-key-backups.md), which can refuse a replacement that is larger (2026-12-22)
 * Deciders: James Chapman
 * Date: 2026-11-11
 

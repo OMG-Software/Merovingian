@@ -14,7 +14,10 @@ This is the largest and most complex module — read this file carefully before 
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
 | `HomeserverRuntime.cpp` | `HomeserverRuntime` — holds all live service references and runtime state; passed by reference to every handler |
-| `RuntimeMutex.cpp` | The recursive mutex guarding `HomeserverRuntime` (ADR-0002) |
+| `AnswerCost.cpp` | `AnswerCost`: what an answer with stored JSON will take at its peak, and the size to expect of its body (ADR-0932, ADR-0936) |
+| `AnswerMemory.cpp` | `acquire_answer_memory`, `keep_memory_of_body`, `answer_memory_refusal`: the permit an answer with stored JSON needs, and how many of them one user may hold (ADR-0932, ADR-0936, ADR-0937) |
+| `StateEventRefs.cpp`, `StateEventRendering.cpp` | The events an answer has chosen, and `append_state_events`, which writes them in batches without `runtime.mutex` (ADR-0936) |
+| `RuntimeMutex.cpp` | The recursive mutex guarding `HomeserverRuntime` (ADR-0002). Its last unlock gives back the memory of large documents freed under it (ADR-0944) |
 | `RequestLockScope.cpp` | `RequestLockScope`: publishes the mutex of the request's runtime lock on its thread (see below) |
 | `RuntimeLockRelease.cpp` | `RuntimeLockRelease`: releases the runtime lock around blocking calls (see below) |
 | `AuthService.cpp` | Login, session grant, token issuance and revocation, admin bootstrap (delegates primitives to `src/auth/`) |
@@ -58,12 +61,19 @@ This is the largest and most complex module — read this file carefully before 
 | `LoginTokenStore.cpp` | `LoginTokenStore`: the in-memory, bounded, single-use login tokens `POST /login/get_token` mints (CS8, ADR-0548). Hash only, constant-time scan, never evicts; guarded by `runtime.mutex` |
 | `SlidingSyncPosBinding.cpp` | `bind_sliding_sync_pos` / `unbind_sliding_sync_pos`: a sliding sync `pos` on the wire carries a keyed hash of a domain label, the user, the device and the position (the pagination token key), checked in constant time; one that does not unbind is `M_UNKNOWN_POS` (ADR-0866) |
 | `SessionTable.cpp` | `SessionTable`: `LocalDatabase::sessions` with an index of token-hash digests, so `find_session` does not scan (ADR-0488), and an index by (user ID, device ID) behind `erase_device` (F-08), which a login on a held device and a refresh call after their database commit (ADR-0590); `rows_examined()` counts the sessions it visits |
-| `DeferredPduRetry.cpp` | Retains federation PDUs that could not yet be placed (`deferred_pdus`) and retries them: `retry_deferred_pdus`, `DeferredPduRetryJob` (R03, ADR-0165). A retry holds no lock across `ingest_pdu_event`; `ingest_pdu_event` writes rows only after signature verification |
+| `DeferredPduRetry.cpp` | Retains federation PDUs that could not yet be placed (`deferred_pdus`) and retries them: `retry_deferred_pdus`, `DeferredPduRetryJob` (R03, ADR-0165). A retry holds no lock across `ingest_pdu_event`; `ingest_pdu_event` writes rows only after signature verification. The domains that sent them take turns, four at a time (ADR-0896) |
+| `DeferredPduShares.cpp` | Which retained PDUs give way when a limit is reached (ADR-0896) |
+| `PduRecoveryLedger.cpp` | For whom a recovery may run now, by what its domain has shown; in memory, bounded (ADR-0949) |
+| `PduRecoveryPermit.cpp` | A place among the recoveries of missing PDU history, for the process; never waits; reports how the recovery ended (ADR-0949) |
+| `PduRecoveryScope.cpp` | The time a request has left for its recoveries, for the calling thread (ADR-0949) |
+| `WaitingKeyLookups.cpp` | Makes the lookups in `federation::RecoveryKeyQueue`, on the threads of `DeferredPduRetryJob`; never under `runtime.mutex` (ADR-0949) |
 | `RedactionService.cpp` | Applies redactions (judge, overwrite the target's stored JSON, withhold unapplied redactions from clients) and checks a local client's redaction |
 | `RemoteDeviceListScope.cpp` | `remote_users_sharing_a_room_with_local_users`: which remote users' device lists may be cached (ADR-0560), from two passes over the memberships |
 | `StateContentCheck.cpp` | `state_content_refusal`: the `m.room.canonical_alias` and `m.room.encryption` content checks (F-19, ADR-0588). Called by `send_event_as_user` (so `PUT /state`, `PUT /send` and `POST /send` with a `state_key`) after the power check, and by `create_room` for `m.room.canonical_alias` entries of `initial_state`; never copy the checks into a route |
 | `RoomPowerJudge.cpp` | A room's power judged by current state, read once: `may_send_state_event`, and `holds_room_power` (may ban or change the power levels), whose senders are exempt from the joint tip cap (ADR-0695) |
 | `RoomPower.cpp` | `may_send_state_event()`: whether a user may send a state event of a type in a room's current state, judged as the auth rules judge it (CSAZ-12) |
+| `SearchContextReader.cpp` | `SearchContextReader`: the events around the results of one `POST /search`, from one budget of rows and bytes, each event judged once (ADR-0922) |
+| `RemoteAliasLookup.cpp` | `look_up_remote_alias`: the room and at most `join_max_candidates` servers of a remote directory's answer, for a join by alias; asked and parsed with `runtime.mutex` released, at most 1 MiB (ADR-0915) |
 | `SearchRoomIndex.cpp` | `SearchRoomIndex`: the timelines of the rooms a `POST /search` page's matches are in, from one pass over the events, for `event_context` (F-31, ADR-0333) |
 | `UserDirectorySearch.cpp` | `matching_directory_profiles`: the profiles `POST /user_directory/search` matches, deactivated accounts read in one pass (F-50, ADR-0334) |
 | `PublicRooms.cpp` | The published room directory listing behind the client and federation `publicRooms` (ADR-0460): `public_rooms_response_json`, `public_rooms_scope`, `serve_federation_public_rooms`. Reads state by index, and bounds a page in rooms and bytes, and a filtered or searched request in the bytes of state it parses (`max_public_rooms_examined_bytes`, ADR-0724) |
@@ -73,11 +83,11 @@ This is the largest and most complex module — read this file carefully before 
 | `SendJoinAnswerAuthorization.cpp` | `authorize_send_join_answer`: the auth rules over a resident's `send_join` answer, in dependency order, from the answer's own events, with `runtime.mutex` released (F-45, ADR-0369) |
 | `RestrictedJoin.cpp` | `decide_restricted_join()`: as the resident, whether a user meets a restricted room's allow conditions and which local user authorises the join (R04, ADR-0185) |
 | `RemoteTimestampEvent.cpp` | Asking other servers for `GET /rooms/{roomId}/timestamp_to_event` (ADR-0299): `timestamp_to_event_candidate_servers`, `parse_timestamp_to_event_answer`, `timestamp_is_closer`, `acquire_closer_timestamp_event` (the loop over at most 3 servers; releases `runtime.mutex` for each exchange and for the verified fetch, `fetch_remote_event_into_store` in `LocalHttpRouter.cpp`) |
-| `SpaceHierarchy.cpp` | `GET /_matrix/client/v1/rooms/{roomId}/hierarchy` (a child room this server holds no state for is asked for over federation, see "Client requests that call another server") and the answer to `GET /_matrix/federation/v1/hierarchy/{roomId}`, judged for the authenticated requesting server; also `handle_client_room_summary` (`GET /_matrix/client/v1/room_summary/{roomIdOrAlias}`; a room held locally is answered from local state, one not held is asked for from the `via` servers over federation `GET /hierarchy`, ADR-0556; a request with no token is answered before the auth gate in `ClientServerRuntime.cpp` and may see only a public, knock or world-readable room) |
+| `SpaceHierarchy.cpp` | `GET /_matrix/client/v1/rooms/{roomId}/hierarchy` (a child room this server holds no state for is asked for over federation, see "Client requests that call another server") and the answer to `GET /_matrix/federation/v1/hierarchy/{roomId}`, judged for the authenticated requesting server; also `handle_client_room_summary` (`GET /_matrix/client/v1/room_summary/{roomIdOrAlias}`; a room held locally is answered from local state, one not held is asked for from the `via` servers over federation `GET /hierarchy`, ADR-0556; a request with no token is answered before the auth gate in `ClientServerRuntime.cpp` and may see only a public, knock or world-readable room). Every state event is charged to one `ReadBudget` before it is parsed, and the answer is put together from JSON text (ADR-0902) |
 | `DefaultPushRuleset.cpp` | The server-default push ruleset (`homeserver::default_push_ruleset`) |
 | `StoredPushRules.cpp` | `load_user_push_rules` / `load_push_ruleset`: a user's push rules from their `m.push_rules` account data over the defaults (ADR-0204) |
 | `PushRoomFacts.cpp` | `push_room_facts`, `room_member_display_name`, `push_evaluation_context`: the evaluation context push delivery and unread counting share |
-| `PushBadgeCount.cpp` | `count_push_badge`: the Push Gateway `counts.unread` from one walk of the events, newest first in stream order, that stops once every room is settled, at most 10000 rows (ADR-0207) |
+| `PushBadgeCount.cpp` | `count_push_badge`: the Push Gateway `counts.unread` from one walk of the events, newest first in stream order, that stops once every room is settled, at most 10000 rows (ADR-0207) and 2 MiB of event JSON (ADR-0904) |
 | `PushRuleUnreadClassifier.cpp` | `PushRuleUnreadClassifier`: counts unread events by the user's push rules, from the start of their current join (R15, ADR-0205) |
 | `PresenceService.cpp` | Presence (CS API "Presence", SS API `m.presence`): `read_presence` (GET), `apply_sync_presence` (the `/sync` `set_presence` parameter), `build_sync_presence_events` (`presence.events`), `accept_inbound_presence` (the EDU sink's presence case) and `record_presence`, the one place a presence row is stored. `expire_idle_presence` (the idle sweep, ADR-0492). `presence_limit_clock_ms`, the clock of `AccountPresenceTracker`. `presence.enabled=false` turns every entry point into a no-op. Sending the EDU stays in `ClientServerRuntime.cpp` (`broadcast_presence_edu`), beside the other outbound EDUs |
 | `PushRetry.cpp` | `attempt_push_delivery` (every push attempt: circuit breaker, rejected pushkeys, scheduling retries) and `PushRetryJob`, the one thread that sends retries (R14, ADR-0206); a run is bounded by a time budget, takes retries one recipient at a time in turn and sends with a shorter timeout (ADR-0410), and a slow answer counts against the gateway's circuit (ADR-0409) |
@@ -89,7 +99,7 @@ This is the largest and most complex module — read this file carefully before 
 | `LiveKitRequestFields.cpp` | Module-internal: the request-body readers and refusal shared by `LiveKitTokenService.cpp` and `LiveKitDelegations.cpp` (`read_livekit_call_members`, `read_livekit_string`, `livekit_member_of`, `livekit_refusal`). Not public API |
 | `LiveKitNames.cpp` | `livekit_room_name` and `livekit_participant_identity`: MSC4195's `base64nopad(SHA-256(canonical JSON [a, b]))`, with the legacy slot `m.call#ROOM` hashed as `m.call#room` (ADR-0829). Never send a Matrix ID or room ID to LiveKit any other way |
 | `TurnCredentials.cpp` | `make_turn_credentials`: the coturn REST API username and password for `GET /voip/turnServer` (ADR-0480). The route logs through `log_turn_diagnostic` in `ClientServerRuntime.cpp`, under the `turn` module, never `client_server` (ADR-0871). No field carries credential text, never the username, the password or the secret: `user_id` on every line, `credential`, `ttl_seconds` and `uri_count` on `turn.credentials_issued`, and a fixed `reason` on `turn.credentials_unavailable` |
-| `EmailPush.cpp` | Kind `"email"` pushers (ADR-0219, ADR-0220): `owned_email_pusher_address` (the pushkey must be the account's own email 3PID), `remove_email_pushers_for_address`, and `EmailPushJob`, the one thread that sends due digests through `send_due_email_notifications`. It re-reads the pusher, the 3PID, the account and the badge count under `runtime.mutex` (one hold, one `PushBadgeBudget`: rows and glob steps bounded together, ADR-0722), then sends with the mutex released |
+| `EmailPush.cpp` | Kind `"email"` pushers (ADR-0219, ADR-0220): `owned_email_pusher_address` (the pushkey must be the account's own email 3PID), `remove_email_pushers_for_address`, and `EmailPushJob`, the one thread that sends due digests through `send_due_email_notifications`. It re-reads the pusher, the 3PID, the account and the badge count under `runtime.mutex` (one hold, one `PushBadgeBudget`: rows, bytes and glob steps bounded together, ADR-0722, ADR-0904; a count of 0 drops the email only when it reached the first notification the email is about, ADR-0943), then sends with the mutex released |
 | `RuntimeSigningKeyStore.cpp` | Production `SigningKeyStore` over the persisted server signing-key rows |
 | `FederationProxy.cpp` | Forwards inbound federation requests to the out-of-process federation worker over encrypted IPC; `GET /_matrix/key/v2/server` stays local. A room whose reload failed is served by main, and so are its reads while a reload is pending (`federation_room_request_served_by_main`, ADR-0748); so is every request for a room the worker has never loaded (`RoomSyncStatus::held`, ADR-0756), and a `/send` is checked for every room it names (`federation_request_room_ids`), each on the copy held by the shard it is sent to (`room_sync_status(shard, room)`). Every shard reloads every changed room (ADR-0758). Main serves a request only for the selected shard's copy of a room it names (failed, pending read, or never loaded); never route a request to main because its rooms belong to different shards, which a remote server chooses (ADR-0131) |
 | `FederationRequestRouting.cpp` | Extracts the room ID from an inbound federation request for worker shard routing |
@@ -385,8 +395,15 @@ key is verified against the accompanying master key or the held one (`400 M_MISS
 M_INVALID_SIGNATURE` for a missing or wrong signature, ADR-0421). The three keys are then written by
 `database::store_cross_signing_keys` in one transaction, so a failed write leaves the previous set. `PUT /room_keys/keys` is
 refused whole (`room_key_batch_refusal`, 400 `M_BAD_JSON`) for a missing or non-object `rooms`, room, `sessions` or
-session, and writes its sessions with `database::store_key_backup_sessions` in one transaction; a failed write is a 500,
-never a 200 with an etag. Do not skip a malformed entry or ignore a write result.
+session, and so is the `PUT` of one room for a missing or non-object `sessions`. Each writes its sessions with
+`database::store_key_backup_sessions` in one transaction; a failed write is a 500, never a 200 with an etag. Do not skip a
+malformed entry or ignore a write result.
+
+A handler reads its body once and gives that tree to every check and to the store step (`handle_put_key_backup_sessions`,
+`handle_upload_signatures`, `handle_key_query`, `handle_key_claim`). Never parse the body again in a check: one parse can be
+refused for want of memory and the next succeed (ADR-0910), and a check that saw nothing lets everything through.
+`parsed_json_object` and `json_embed_raw` throw in that case, and the dispatcher answers 429; around a call that does not
+tell why it found nothing, use `require_no_parse_refusal_since`. Do so before anything is stored, sent or acknowledged.
 
 The upload asks for User-Interactive Authentication only when it changes a held key (spec v1.11 "Cross-signing", ADR-0794):
 `cross_signing_upload_is_uia_exempt` exempts an application service, a user with no master key, and an upload whose
@@ -475,7 +492,8 @@ the main pool's threads for the round trip. Every such call therefore:
    `RuntimeLockRelease` scope opens;
 2. runs under one `OutboundDeadline` (10 s directory lookups via `perform_bounded_outbound_call`,
    30 s media), which discovery and every request draw from, never longer than
-   `remote_timeout`;
+   `remote_timeout`. `perform_outbound_call` makes a deadline of `timeout_seconds` when its caller gives none, and
+   discovery and the request share it (ADR-0928);
 3. for media, is checked against `security.media.remote_fetch_enabled` and `allow_remote` before
    anything else (`remote_media_refusal`): 404 `M_NOT_FOUND`, counted but not audited.
 
@@ -511,11 +529,12 @@ own stored `origin_server_ts`, never the number the remote server sent.
 
 The space hierarchy (`handle_client_space_hierarchy`) is the same kind of request: a child room not held locally is asked
 for from the `via` servers of its link, so the walk takes one slot at its first such call (`RemoteHierarchy` in
-`SpaceHierarchy.cpp`, held until the walk ends), draws every call from one `OutboundDeadline`, makes at most 16 calls and
-asks at most 3 servers per room, and answers `429 M_LIMIT_EXCEEDED` when the slot is refused. A remote answer is untrusted:
-only spec fields are copied, only rooms the requested space's `children_state` names are cached from `children`, local
-state beats the remote answer, and a room is shown to the user only if the user may see it by the remote summary's own
-`join_rule` / `world_readable` / `allowed_room_ids`.
+`SpaceHierarchy.cpp`, held until the walk ends), draws every call from one `OutboundDeadline`, makes at most 16 calls
+(each answer at most 2 MiB, parsed with the runtime lock released; a room past the calls ends the page and is not
+absent, ADR-0902) and asks at most 3 servers per room, and answers `429 M_LIMIT_EXCEEDED` when the slot is refused. A
+remote answer is untrusted: only spec fields are copied, only rooms the requested space's `children_state` names are
+cached from `children`, local state beats the remote answer, and a room is shown to the user only if the user may see it
+by the remote summary's own `join_rule` / `world_readable` / `allowed_room_ids`.
 
 `GET /room_summary/{roomIdOrAlias}?via=` is the same kind of request for a room held locally nowhere (`remote_room_summary`, ADR-0556): it reuses `RemoteHierarchy` for one room, so it takes its slot with `admit_client_outbound_proxy` (never the waiting form; a request with no token answers 429 at once too), one deadline, at most 3 servers and `OutboundAnswerTrust::unverified`. A malformed `via` (any of the first 8 not a server name) is `400 M_INVALID_PARAM` before anything is looked up, and this server's own name is never a target. Local state always wins and is never replaced by the remote answer; a remote answer is shown only by its own `join_rule` / `world_readable` / `allowed_room_ids` (an unauthenticated caller: `public`, `knock`, `knock_restricted` or `world_readable` only). An alias is resolved in this server's directory only.
 
@@ -531,7 +550,11 @@ destination through `runtime.cached_discovery` with `DiscoveryCachePolicy::succe
 It uses the cache only while the cache wraps `runtime.discovery_network` (compared by address; a test
 that swaps the network falls back to the raw network), and it must never serve a remembered failure
 (a retried join after the peer recovers is not refused). Keep the lookup inside the
-`RuntimeLockRelease` scope.
+`RuntimeLockRelease` scope. A server found although its `.well-known` request
+ran out of time is kept for calls that would give that request no more seconds, where more than 10 count as 10; a
+failure that can be due to the time is not kept (`CachedServerDiscovery::discover_until`). A 2xx answer with a JSON
+object over main's own connection makes the entry good for every call (`confirm`); one through the worker does not
+(ADR-0928).
 
 The global cap derives from the main request pool size (`server.http.request_threads`) and the
 per-client cap is `server.http.client_outbound_max_per_client` (default 3), clamped to the global cap;
@@ -573,10 +596,15 @@ The `make_join` race of `perform_federated_join` runs as at most `join_paralleli
 `orphan_futures_` when the caller stops waiting), never one thread per candidate. Their shared state is `MakeJoinRaceState`:
 a worker takes the next candidate with `next_candidate()` when it has finished the last, and is handed none once a winner
 exists or `cancel()` has been called (the caller calls it as soon as its wait ends); every call carries the race deadline as
-its `BoundedOutboundLimits` when `join_race_deadline_seconds` is set. The request's client-outbound slot is passed to
-`perform_federated_join` (`outbound_slot`) and moved into the race state with `adopt_slot()`: the last worker to end
-(`worker_finished()`, run by `MakeJoinWorkerExit` on every way out) releases it, so the client's budget counts the join while
-any of its calls runs, after the request has returned (C33, ADR-0725). A new task started for a client request that
+its `BoundedOutboundLimits`, or the join's deadline when `join_race_deadline_seconds` is 0. The request's client-outbound
+slot is an `OutboundSlotShare`: `join_room` keeps a share until it returns, and the race state takes another with
+`adopt_slot()`, which the last worker to end gives up (`worker_finished()`, run by `MakeJoinWorkerExit` on every way
+out). The slot goes back when both are gone, so the client's budget counts the join during `send_join`, the key fetches,
+the store and the parked PDUs, and while any call of a loser runs (C33, ADR-0725, ADR-0927). The race, `send_join` and
+the key fetches end at one `federated_join_deadline`. A new exchange that changes a user's membership through another
+server takes its slots with `admit_membership_exchange`, or `admit_leave_exchange` if it ends a membership, not
+`admit_client_outbound_proxy` (ADR-0927). A new kind of event a join must not lose gets its turn in
+`send_join_key_turns` (ADR-0927). A new task started for a client request that
 outlives the request is bounded the same way: a fixed number of workers, no work started after the request ended, and the
 request's slot held until the last one ends.
 
@@ -792,10 +820,12 @@ type. Do not add a worker-to-main frame that signs caller-supplied bytes.
 ## A re-sent PDU (ADR-0285)
 
 `ingest_pdu_event` answers `PduIngestionStatus::already_stored` for an event ID this store holds in the PDU's
-room, in any status, before it parses, allocates a stream ordering or sync stream ID, or judges anything
+room, in any status but one, before it parses, allocates a stream ordering or sync stream ID, or judges anything
 (`answer_for_stored_pdu`). The check is made again, with the room stripe and `runtime.mutex` held, after any
 missing-history fetch and before the ordering is reserved; that one is the race-proof one, because an ingest
-applies its event to the in-memory store before it releases the stripe. Keep nothing between that check and
+applies its event to the in-memory store before it releases the stripe. The exception: an `outlier` in a resident room
+that is not the current state of its key is judged when the server of its sender delivers it
+(`awaits_its_own_delivery`, ADR-0919). Keep nothing between that check and
 `prepare_store_event_with_state` that releases either lock.
 
 The lock order is the room stripe, then `runtime.mutex` (ADR-0848). `ingest_pdu_event` releases and re-takes
@@ -804,6 +834,12 @@ The lock order is the room stripe, then `runtime.mutex` (ADR-0848). `ingest_pdu_
 room. Call it, or `federation.pdu_sink`, inside a `RuntimeLockRelease` scope, as every production caller does. Never make
 it release the caller's lock itself. `pdu_event_already_stored` takes `runtime.mutex`
 itself, for the `/send` handler's probe and for `handle_pdu_ingest_request`.
+
+## A state that one server listed (ADR-0917, ADR-0918)
+
+Only `StateBookkeeping.cpp` writes or tests the `sa:` prefix of a state group ID. A new path that makes a
+`StateBeforeResult`, `NewEventBasis` or `EventBookkeeping` must carry `asserted`. Judge an event on a room state only
+through `judge_on_room_state`; never store `rejected` for a state with `asserted` set.
 
 ## A join sent by another user is refused at receipt (ADR-0612)
 
@@ -815,7 +851,8 @@ as the spec writes them. So every path that admits a remote event asks `events::
 ## Recovering a PDU whose history is missing (A8)
 
 `backfill_missing_pdu_references` (`LocalHttpRouter.cpp`) asks the sending server for what a PDU lacks, using
-only endpoints the spec requires and the origin may be asked for:
+only endpoints the spec requires and the origin may be asked for. A recovery needs a `PduRecoveryPermit`: without one
+the PDU is retained and nothing is fetched. All PDUs of one request share `backfill.timeout` (ADR-0949).
 
 - `POST /get_missing_events`: `latest_events` is the PDU itself (the spec: the events to retrieve the previous events
   for; the origin does not return them) and `earliest_events` is this room's forward extremities, at most ten. Never
@@ -913,15 +950,20 @@ client, sender or remote server controls, and per-user rows that requests scan m
   type the user already holds (ADR-0173). `PUT /user/{userId}/rooms/{roomId}/account_data/{type}`
   is written only for a room the user holds a membership row in, and refuses a new type past
   `max_room_account_data_per_room` per room the same way (ADR-0197). Server-written rows (`m.tag`,
-  `m.fully_read`) go through `set_account_data` and are never refused by the type cap, but every account-data row,
-  theirs included, is refused past `database::max_account_data_row_bytes` (256 KiB, ADR-0339). `PUT .../tags/{tag}`
+  `m.fully_read`, `m.push_rules`) are never refused by the type cap, but every account-data row, theirs included, is
+  refused past `database::max_account_data_row_bytes` (256 KiB, ADR-0339). A row a client can make larger is also refused
+  with `400 M_TOO_LARGE` when it would grow the user's rows past `max_account_data_bytes_per_user` (ADR-0931): write it
+  with `set_account_data_within_bytes` or a capped writer. Only `m.fully_read`, one short row per room, uses
+  `set_account_data`. `PUT .../tags/{tag}`
   refuses a tag name over 255 bytes (400 `M_INVALID_PARAM`), a value over `max_tag_value_bytes` and a new tag past
   `max_tags_per_room` (400 `M_TOO_LARGE`).
 - `PUT /sendToDevice` names at most `ClientApiLimits::max_send_to_device_deliveries` (1000) local devices, a `*`
   counting one per device, and every message is at most `max_to_device_message_bytes`: over either is 413
   `M_TOO_LARGE` with nothing queued (ADR-0335, ADR-0336). The devices of the named users come from one pass over
   `store.devices`; never scan the device table per entry. The database layer reads a batch's recipient users through
-  the per-user index (`index_to_device_recipients`, ADR-0618) and never walks the queue per message.
+  the per-user index (`index_to_device_recipients`, ADR-0618) and never walks the queue per message. It names at most
+  256 remote servers that share no room with the sender (ADR-0924). Send the EDUs of a request through one
+  `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921).
 - The invite handler asks `database::invite_is_over_store_caps` before it signs and again on the signed record, and answers
   403 `M_FORBIDDEN` past the limits (ADR-0619). `knock_room` asks it before the exchange. What a knock keeps of the
   resident's answer goes through `bounded_knock_room_state` before any signature check (ADR-0620); it keeps one entry
@@ -949,6 +991,24 @@ client, sender or remote server controls, and per-user rows that requests scan m
   an algorithm is judged against it. Any new per-device key material gets a cap the same way.
 - `POST /keys/signatures/upload` stores its signatures with `database::store_key_signatures` (one transaction) and counts the signer's rows with `for_each_signer_key_signature`; the merge into a published key reads `key_signatures_for_target_key` (run-3 C14, ADR-0672).
 - `PUT /room_keys/keys[...]` refuses a session over `max_uploaded_key_document_bytes` (16 KiB) with `400 M_TOO_LARGE` before the session-count check, and the backup's `etag` is `key_backup_etag`, a hash of the version and `database::key_backup_content_digest`; never rehash the sessions (run-3 C22, ADR-0673).
+- The same PUTs refuse, before any write, a request that adds bytes and would leave the user above
+  `max_key_backup_bytes_per_user` over all versions. One that only replaces held sessions may take a sixteenth more, so
+  that a better copy of a key is never refused for a few bytes; each refusal logs `key_backup.upload_refused` once, with
+  no key material (`key_backup_put_cap_refusal`, ADR-0931).
+- An answer with a user's stored account data or backup sessions is made in three steps: ask `acquire_answer_memory` for
+  the bytes of the rows, copy their text with `runtime.mutex` held, let the mutex go and only then make the JSON, one row's
+  tree at a time, as `SerializedJson`. Null is answered with `answer_memory_refusal` (429) before any state of the request is
+  recorded, the presence of a sync included: `apply_presence_of_served_sync` runs once nothing can refuse the sync any more. Once the
+  body is made and the tree is gone, `keep_memory_of_body` leaves the size of the body in the permit, which goes into
+  `LocalHttpResponse::memory` and is given back when the answer has been sent. A row that is not JSON is an empty value,
+  never an empty body (ADR-0932, ADR-0937).
+- An answer with a room's state chooses its events under `runtime.mutex` as `StateEventRefs`, by the type, state key and
+  sender of the rows and never by parsing. It asks `acquire_answer_memory` once, for everything it carries and before it
+  changes anything, lets the mutex go (`RuntimeLockRelease`) and writes them with `append_state_events`. After the release
+  use no reference, iterator or view into the runtime. Never keep the parsed trees of more than one event: append each to a
+  `SerializedArrayWriter`, or keep it as `SerializedJson` where several parts share it (`SearchContextParts`). False from
+  `append_state_events` is a 500. Nothing in the main process may remove a row of the event table while an answer can name
+  it (ADR-0936).
 - `POST /keys/query` is refused whole with `413 M_TOO_LARGE` over the same cap and reads each requested local user's device keys with `database::for_each_user_device_key`, never by looping `device_keys` (run-3 C19, ADR-0671).
 - `POST /keys/claim` is refused whole with `413 M_TOO_LARGE` when it names more than `federation::max_key_request_entries` users plus devices, before any key is claimed, and merges a remote answer through a hash set of the users the response holds (run-3 C13, ADR-0670).
 - `POST /keys/claim` keeps a remote server's answer only for the users and devices asked of it
@@ -1024,6 +1084,15 @@ client, sender or remote server controls, and per-user rows that requests scan m
   `record_event_state`, so the state before is kept as a group and remembered for its distinct prev groups
   (`StateBeforeMemo`, ADR-0694); a rejected or non-state event then adds no state rows. Never chain an event's
   after-state off its first prev_event's group when the state before was resolved.
+- A read asks `recorded_state_before` for the state before an event with several `prev_events`, never
+  `compute_state_before`: that parses the whole state after each of them and keeps the trees (ADR-0936). A client's read
+  has a fallback for nullopt; federation resolves with a permit. Only `StateBookkeeping.cpp` reads meaning from the prefix
+  of a group ID.
+- A state group with the mark of a listed state (ADR-0917) is not the state before its event, not even a message's,
+  unless it is the event's own stored resolution. A client's fallback (`state_entries_at_timeline_start`) gives such a
+  group only as the room's own state corrects it: the one at the position of the answer, for a user who left the one at
+  the leave. What decides is whether the room's event is in the timeline that is sent, not whether it is older: the user
+  may not see it there. Never pass the group on as it is, and never correct a left room by the current state (ADR-0936).
 - A local event's depth comes from `depth_after_prev_events` over the `prev_events` it was built on (ADR-0314).
   Never derive it from every row of a room: rejected rows keep the depth their sender chose.
 - `GET /rooms/{roomId}/timestamp_to_event` and the federation `timestamp_to_event` provider seek the per-room
@@ -1044,7 +1113,8 @@ client, sender or remote server controls, and per-user rows that requests scan m
   on client text) and refuse a term over `core::max_search_term_bytes` (1024) with `400 M_TOO_LARGE` at parse time, before
   any work (ADR-0330). `/search` resolves `keys` to a bit mask and builds one `sync::PreparedRoomEventFilter` in
   `parse_search_request` (ADR-0332): never scan `filter.rooms`, `senders`, `types` or `keys` per event. A result's
-  `context` exists only when the request had `event_context`, and comes from one `SearchRoomIndex` per page (ADR-0333);
+  `context` exists only when the request had `event_context`, and comes from one `SearchRoomIndex` per page (ADR-0333)
+  and the request's one `SearchContextReader` (ADR-0922; never walk a timeline for a result without it);
   never walk `store.events` per match. The user directory reads `store.users` once (`matching_directory_profiles`) and
   returns at most `max_user_directory_results` (100) users (ADR-0334).
 - `expire_typing` groups the typing table by room in a fixed number of passes and hands each
@@ -1055,8 +1125,12 @@ client, sender or remote server controls, and per-user rows that requests scan m
   rule past `max_push_rules_per_user` with `400 M_TOO_LARGE` and bounds each rule (ADR-0204);
   `m.push_rules` cannot be set through the account-data API (405).
 - `GET /rooms/{roomId}/hierarchy` reads state through `database::find_current_state_event_id` and
-  `for_each_room_state_row` (ADR-0344), parses each child event once, and stops its walk at the end of the page
-  plus one room, or at `max_hierarchy_walk_visits` (ADR-0345). Never filter `store.state` for one key or one room.
+  `for_each_room_state_row` (ADR-0344), as do `/room_summary` and the federation hierarchy, charges each event to one
+  `ReadBudget` of `max_hierarchy_state_bytes` before the parse, and never keeps a parsed event (ADR-0902). A page ends
+  at its limit, at the budget, or at `max_hierarchy_walk_visits` rooms over all pages (ADR-0345); its token is the path
+  to the next room, each space whose links are read through a token is judged for the user first, and the token never
+  holds the ID of a link not read yet. A row of a `/notifications` page is charged to `page_reads` before it is built,
+  and the page ends when its `read` flag is not known (ADR-0923). Never filter `store.state` for one key or one room.
 - Composing a local event (`compose_signed_event`, `build_auth_event_map`, `current_membership_of`) and `createRoom`'s
   remote-invite step read the room's state by key through `database::find_current_state_event_id` (run-3 C35): their
   cost under the lock is the keys the event names, never every room's state. `[create_room][state-index]` in
@@ -1106,6 +1180,10 @@ client, sender or remote server controls, and per-user rows that requests scan m
   its notification omits `unread` (never a made-up count, which would overwrite the client's real badge).
   Recipients draw from `push_badge_draw_start(stream_ordering, n)`, so the skipped ones rotate. Never give each recipient a budget of its own.
   Every rule evaluation of those badges draws from the budget's one `push::PushEvaluationBudget` (`PushBadgeBudget::glob`, 2^21 glob steps for the whole event, ADR-0722); when it is spent the walk ends `capped` and the row that spent it is not counted. A new evaluation in the badge path takes the same budget, never a fresh one.
+  Every parse and text search of an event in the badge path is charged first to `PushBadgeBudget::reads` (2 MiB,
+  ADR-0904), which keeps parsed events for the event's other recipients; once it refuses, the count is not sent. An
+  operation that sends several events in one hold of `runtime.mutex` (`walk_rooms_for_profile`) lends one
+  `PushBadgeBudget` to all its `send_event_as_user` calls.
 
 ### A profile change sends a fixed share, and a job sends the rest (F-11, ADR-0353)
 
@@ -1350,7 +1428,8 @@ The routes (`ClientServerRuntime.cpp`, ADR-0823) only parse a request and call t
   stored JSON is read back so an event a redaction already reached is judged redacted. A rejected, soft-failed or
   outlier event gets no row, and an event stored by any other path (`verify_and_store_backfilled_event`, which stores
   `outlier`, `soft_failed` or `rejected`; send_join state; the membership acceptor, state events only) never does:
-  a stored copy is answered `already_stored` and never judged again, so a backfilled event is never recorded later. The
+  a stored copy is answered `already_stored` and never judged again (an outlier its own server delivers excepted,
+  ADR-0919), so a backfilled event is never recorded later. The
   federation worker decides nothing and the relay envelope carries no sticky field. The per-sender and per-room caps
   apply to a remote sender (ADR-0857). A false return is logged as `sticky_event.record_failed` (room and event ID
   only).

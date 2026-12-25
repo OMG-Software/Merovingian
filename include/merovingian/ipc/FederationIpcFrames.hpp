@@ -15,6 +15,7 @@
 #include "merovingian/ipc/RoomSnapshotPage.hpp"
 #include "merovingian/ipc/RoomSnapshotPageRequest.hpp"
 #include "merovingian/ipc/RoomSnapshotPagination.hpp"
+#include "merovingian/ipc/WorkerRequestFrame.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -40,8 +41,9 @@ namespace merovingian::ipc
 // Serializes a LocalHttpRequest into the JSON body of a fed_request IPC frame.
 [[nodiscard]] auto serialize_fed_request(homeserver::LocalHttpRequest const& request) -> std::string;
 
-// Deserializes the JSON body of a fed_request IPC frame into a LocalHttpRequest.
-[[nodiscard]] auto deserialize_fed_request(std::string_view json) -> homeserver::LocalHttpRequest;
+// Reads the type of a request frame and, of a fed_request, the request, with one parse. A second parse of a large frame
+// could be refused the memory that the first one had.
+[[nodiscard]] auto read_worker_request(std::string_view json) -> WorkerRequestFrame;
 
 // Serializes a LocalHttpResponse into the JSON body of a fed_response IPC frame.
 [[nodiscard]] auto serialize_fed_response(homeserver::LocalHttpResponse const& response) -> std::string;

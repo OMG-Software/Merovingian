@@ -154,7 +154,106 @@ struct SqliteStatementFinalizer final
     return lengths;
 }
 
+// A media ID over the limit cannot be uploaded, so a row that holds one is made by renaming a stored row.
+auto rename_stored_media(std::filesystem::path const& path, std::string const& from, std::string const& to) -> void
+{
+    sqlite3* raw_connection = nullptr;
+    auto const opened = sqlite3_open_v2(path.string().c_str(), &raw_connection, SQLITE_OPEN_READWRITE, nullptr);
+    auto const connection = std::unique_ptr<sqlite3, SqliteHandleCloser>{raw_connection};
+    REQUIRE(opened == SQLITE_OK);
+    auto const statement = "UPDATE media SET media_id = '" + to + "' WHERE media_id = '" + from + "'";
+    REQUIRE(sqlite3_exec(connection.get(), statement.c_str(), nullptr, nullptr, nullptr) == SQLITE_OK);
+    REQUIRE(sqlite3_changes(connection.get()) == 1);
+}
+
 } // namespace
+
+SCENARIO("An administrator can act on a stored media item with a long ID", "[media][database][security][restart]")
+{
+    GIVEN("a stored item whose media ID is 256 bytes long")
+    {
+        auto const path = unique_sqlite_path();
+        auto const config = sqlite_media_test_config(path);
+        auto const long_id = std::string(256U, 'a');
+        auto token = std::string{};
+        {
+            auto started = merovingian::homeserver::start_runtime(config);
+            REQUIRE(started.started);
+            token = register_and_login_admin(started.runtime);
+            auto const upload = merovingian::homeserver::handle_local_http_request(
+                started.runtime, {"POST", "/_matrix/media/v3/upload", token, "text/plain|text/plain|clean|hello"});
+            REQUIRE(upload.status == 200U);
+            rename_stored_media(path, media_id_from_upload_response(upload.body), long_id);
+        }
+        auto restarted = merovingian::homeserver::start_runtime(config);
+        REQUIRE(restarted.started);
+        merovingian::tests::step_up_admin_token_on_runtime(restarted.runtime, token);
+
+        WHEN("the administrator quarantines, releases and removes it")
+        {
+            auto const act = [&](std::string const& action, std::string const& body) {
+                return merovingian::homeserver::handle_local_http_request(
+                    restarted.runtime, {"POST", "/_merovingian/admin/media/" + action + "/" + long_id, token, body});
+            };
+            auto const quarantined = act("quarantine", "abuse");
+            auto const released = act("release", "");
+            auto const removed = act("remove", "abuse");
+
+            THEN("each action is carried out (ADR-0940)")
+            {
+                REQUIRE(quarantined.status == 200U);
+                REQUIRE(released.status == 200U);
+                REQUIRE(removed.status == 200U);
+            }
+        }
+
+        std::filesystem::remove(path);
+    }
+}
+
+SCENARIO("A download of a media ID over 255 bytes is refused by the route, before any remote fetch",
+         "[media][integration][security][remote]")
+{
+    GIVEN("a running homeserver and a user")
+    {
+        auto started = merovingian::homeserver::start_runtime(media_test_config());
+        REQUIRE(started.started);
+        auto runtime = std::move(started.runtime);
+        auto const token = register_and_login_admin(runtime);
+        auto const get = [&](std::string const& route, std::string const& media_id) {
+            return merovingian::homeserver::handle_local_http_request(
+                runtime, {"GET", route + "remote.example.org/" + media_id, token, {}});
+        };
+
+        WHEN("each download and thumbnail route is asked for 256 bytes")
+        {
+            auto const rejections = runtime.media_repository.metrics.remote_fetch_rejections;
+
+            THEN("the route is not found, as for a forbidden character, and nothing was tried")
+            {
+                for (auto const* route : {"/_matrix/client/v1/media/download/", "/_matrix/client/v1/media/thumbnail/",
+                                          "/_matrix/media/v3/download/", "/_matrix/media/v3/thumbnail/"})
+                {
+                    INFO(route);
+                    auto const refused = get(route, std::string(256U, 'a'));
+                    REQUIRE(refused.status == 404U);
+                    REQUIRE(refused.body == "route not found");
+                }
+                REQUIRE(runtime.media_repository.metrics.remote_fetch_rejections == rejections);
+            }
+        }
+
+        WHEN("255 bytes are asked for")
+        {
+            auto const answered = get("/_matrix/client/v1/media/download/", std::string(255U, 'a'));
+
+            THEN("the request reaches the media repository")
+            {
+                REQUIRE(answered.body != "route not found");
+            }
+        }
+    }
+}
 
 SCENARIO("Removed media can be re-uploaded durably and erased again", "[med-3][media][database][restart]")
 {

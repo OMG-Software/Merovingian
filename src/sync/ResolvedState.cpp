@@ -26,7 +26,7 @@ namespace
 } // namespace
 
 auto resolved_state_at(database::PersistentStore const& store, std::string_view room_id, std::uint64_t position)
-    -> std::optional<std::vector<std::string>>
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
 {
     auto const& log = store.state_change_log;
     if (!log.covers(room_id, position))
@@ -39,17 +39,17 @@ auto resolved_state_at(database::PersistentStore const& store, std::string_view 
     {
         restored.try_emplace(StateKey{change->event_type, change->state_key}, change->previous_event_id);
     }
-    auto ids = std::vector<std::string>{};
+    auto entries = std::vector<database::PersistentStateGroupStateEntry>{};
     database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& row) {
         auto const found = restored.find(StateKey{row.event_type, row.state_key});
         if (found == restored.end())
         {
-            ids.push_back(row.event_id);
+            entries.push_back({{}, row.event_type, row.state_key, row.event_id});
             return;
         }
         if (!found->second.empty())
         {
-            ids.push_back(found->second);
+            entries.push_back({{}, row.event_type, row.state_key, found->second});
         }
         restored.erase(found);
     });
@@ -58,10 +58,10 @@ auto resolved_state_at(database::PersistentStore const& store, std::string_view 
     {
         if (!event_id.empty())
         {
-            ids.push_back(std::move(event_id));
+            entries.push_back({{}, key.first, key.second, std::move(event_id)});
         }
     }
-    return ids;
+    return entries;
 }
 
 auto resolved_state_event_at(database::PersistentStore const& store, std::string_view room_id,
@@ -84,17 +84,18 @@ auto resolved_state_event_at(database::PersistentStore const& store, std::string
 }
 
 auto resolved_state_changes(database::PersistentStore const& store, std::string_view room_id, std::uint64_t since,
-                            std::uint64_t position) -> std::optional<std::vector<std::string>>
+                            std::uint64_t position)
+    -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
 {
     auto const& log = store.state_change_log;
     if (!log.covers(room_id, since))
     {
         return std::nullopt;
     }
-    auto ids = std::vector<std::string>{};
+    auto entries = std::vector<database::PersistentStateGroupStateEntry>{};
     if (position <= since)
     {
-        return ids;
+        return entries;
     }
     auto keys = std::map<StateKey, KeyValues>{};
     for (auto const* change : log.changes_after(room_id, since))
@@ -118,10 +119,10 @@ auto resolved_state_changes(database::PersistentStore const& store, std::string_
         // A key with no value at `position` cannot be sent: `state_after` has no way to remove one.
         if (!at_position.empty() && at_position != values.at_since)
         {
-            ids.push_back(at_position);
+            entries.push_back({{}, key.first, key.second, at_position});
         }
     }
-    return ids;
+    return entries;
 }
 
 } // namespace merovingian::sync

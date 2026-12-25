@@ -53,7 +53,8 @@ enum class PduIngestionStatus : std::uint8_t
     // PDU when it first arrived. Spec: server-server-api.md "PDU Processing Result" -- a PDU with no
     // error "can be considered successfully handled". It is answered as handled (no error entry) and
     // is NOT verified, authorised or stored again: no stream ordering, push, fan-out or membership
-    // projection. A stored copy is never re-judged, whatever its status (ADR-0285).
+    // projection. A stored copy is never re-judged, whatever its status (ADR-0285), except an outlier
+    // that its own server delivers and that has no effect yet (ADR-0919).
     already_stored,
     // F-24 (ADR-0359): main judged the PDU against its own room m.room.server_acl and the transport origin
     // or the sender's server is denied. Spec: server-server-api.md "Server Access Control Lists (ACLs)" --

@@ -112,3 +112,7 @@ dropped and logged, as push deliveries past their caps are (ADR-0028).
   (the in-memory, one-job delivery shape).
 * Same drop policy as [ADR-0028](0028-drop-push-deliveries-at-the-concurrency-cap.md).
 * Transport: [ADR-0220](0220-smtp-goes-through-libcurl-with-tls-required-except-to-a-loopback-literal.md)
+* Refined by [ADR-0904](0904-the-unread-reads-of-one-request-share-one-byte-budget.md) (2026-12-22): a count that
+  stopped at its budget is not "nothing unread". The email is sent and says "at least N", or gives no number.
+* Refined by [ADR-0943](0943-an-event-read-in-the-main-timeline-costs-no-parse-and-an-email-is-about-what-came-since.md)
+  (2026-12-24): it is not sent when the count got as far as the first notification it is about and found nothing unread

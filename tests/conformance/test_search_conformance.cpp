@@ -1170,3 +1170,133 @@ SCENARIO("very long filter and keys lists give the same results as short ones", 
         }
     }
 }
+
+// ── Bounded work ─────────────────────────────────────────────────────────────
+
+// ADR-0922: a pattern with a '*' before its last character is tried against every event a search judges. /messages,
+// /context and /sync have the same limit.
+SCENARIO("a search filter holds at most 16 patterns with an inner wildcard",
+         "[search][conformance][security][adr-0922]")
+{
+    GIVEN("a room holding a message")
+    {
+        auto started = merovingian::homeserver::start_client_server(search_config());
+        REQUIRE(started.started);
+        auto& rt = started.runtime;
+        auto const alice = register_and_login(rt, "alice");
+        auto const room_id = create_room(rt, alice, "public_chat");
+        auto const event_id = send_text_message(rt, alice, room_id, "t1", "a lone pulsar");
+        // A JSON array of `count` patterns such as "*x7*".
+        auto const patterns = [](int count, std::string const& extra = {}) {
+            auto out = std::string{"["};
+            for (auto i = 0; i < count; ++i)
+            {
+                out += (i == 0 ? "\"*x" : ",\"*x") + std::to_string(i) + "*\"";
+            }
+            return out + extra + "]";
+        };
+        auto const filter = [](std::string const& types, std::string const& not_types) {
+            return "\"event_context\":{},\"filter\":{\"types\":" + types + ",\"not_types\":" + not_types + "}";
+        };
+
+        WHEN("types holds 17 such patterns")
+        {
+            auto const response = raw_search(rt, alice, body_for_term("pulsar", filter(patterns(17), "[]")));
+
+            THEN("the search is refused with 400 M_INVALID_PARAM")
+            {
+                REQUIRE(response.response.status == 400U);
+                REQUIRE(response.response.body.find("M_INVALID_PARAM") != std::string::npos);
+            }
+        }
+
+        WHEN("types and not_types hold 17 such patterns between them")
+        {
+            auto const response =
+                raw_search(rt, alice, body_for_term("pulsar", filter(patterns(9, ",\"m.room.message\""), patterns(8))));
+
+            THEN("the search is refused with 400 M_INVALID_PARAM")
+            {
+                REQUIRE(response.response.status == 400U);
+                REQUIRE(response.response.body.find("M_INVALID_PARAM") != std::string::npos);
+            }
+        }
+
+        WHEN("they hold 16 such patterns, and exact types and prefixes besides")
+        {
+            auto const lists = filter(patterns(8, R"(,"m.room.message","org.*")"), patterns(8, R"(,"a","b*")"));
+            auto const room_events = search(rt, alice, body_for_term("pulsar", lists));
+
+            THEN("the message is found")
+            {
+                REQUIRE(*int_member(room_events, "count") == 1);
+                REQUIRE(results_contain_event(*object_member_as_array(room_events, "results"), event_id));
+            }
+        }
+    }
+}
+
+// ADR-0922: a search reads a bounded number of bytes under the runtime lock. Spec: `next_batch` is "Token that can be
+// used to get the next batch of results", and a context's `start` and `end` are pagination tokens.
+SCENARIO("a search among large events stops within its byte budgets and says where to go on",
+         "[search][conformance][security][adr-0922]")
+{
+    GIVEN("a room with a matching message, 300 events of 60000 bytes after it, and a second matching message")
+    {
+        auto started = merovingian::homeserver::start_client_server(search_config());
+        REQUIRE(started.started);
+        auto& rt = started.runtime;
+        auto& database = rt.homeserver.database;
+        auto const alice = register_and_login(rt, "alice");
+        auto const room_id = create_room(rt, alice, "public_chat");
+        auto const old_match = send_text_message(rt, alice, room_id, "t1", "a lone pulsar");
+        for (auto index = 0; index < 300; ++index)
+        {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = "$large" + std::to_string(index);
+            event.room_id = room_id;
+            event.sender_user_id = "@alice:example.org";
+            event.json = R"({"content":{"k":")" + std::string(60000U, 'x') + R"("},"origin_server_ts":1,"room_id":")" +
+                         room_id + R"(","sender":"@alice:example.org","type":"org.example.large"})";
+            event.stream_ordering = merovingian::homeserver::allocate_stream_ordering(database);
+            database.persistent_store.events.push_back(std::move(event));
+        }
+        auto const new_match = send_text_message(rt, alice, room_id, "t2", "another pulsar");
+        auto const ordering_of = [&database](std::string const& event_id) {
+            return database.persistent_store.events.find(event_id)->stream_ordering;
+        };
+        auto const body = body_for_term(
+            "pulsar", "\"event_context\":{\"before_limit\":5},\"filter\":{\"types\":[\"m.room.message\"]}");
+
+        WHEN("alice searches, and follows next_batch to the end")
+        {
+            auto const first = search(rt, alice, body);
+            auto const* const next = string_member(first, "next_batch");
+            REQUIRE(next != nullptr);
+            auto const second = search(rt, alice, body, "?next_batch=" + *next);
+
+            THEN("the first page has only the new match, and the second has the old one")
+            {
+                auto const* const first_results = object_member_as_array(first, "results");
+                REQUIRE(first_results->size() == 1U);
+                REQUIRE(results_contain_event(*first_results, new_match));
+                auto const* const second_results = object_member_as_array(second, "results");
+                REQUIRE(second_results->size() == 1U);
+                REQUIRE(results_contain_event(*second_results, old_match));
+                REQUIRE(string_member(second, "next_batch") == nullptr);
+            }
+
+            THEN("the context of the new match ends at the last row its budget allowed")
+            {
+                auto const* const entry = find_result(*object_member_as_array(first, "results"), new_match);
+                REQUIRE(entry != nullptr);
+                auto const* const context = object_member_as_object(*entry, "context");
+                REQUIRE(context != nullptr);
+                REQUIRE(object_member_as_array(*context, "events_before")->empty());
+                auto const start = std::stoull(*string_member(*context, "start"));
+                REQUIRE(start < ordering_of(new_match));
+                REQUIRE(start > ordering_of(old_match));
+            }
+        }
+    }
+}

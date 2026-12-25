@@ -6,6 +6,8 @@
 #include "merovingian/canonicaljson/SerializeResult.hpp"
 #include "merovingian/canonicaljson/Value.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <string_view>
 #include <vector>
 
@@ -24,6 +26,8 @@ namespace merovingian::canonicaljson
 // serialized with a correct, shortest round-tripping representation) because
 // this is also used for ordinary, never-signed JSON responses that
 // legitimately contain floats (e.g. the m.tag `order` field, account data).
+// A tree holding a SerializedJson fails with serialized_json_not_allowed: its
+// text is not canonicalised, and this output is also stored and compared.
 [[nodiscard]] auto serialize_canonical(Value const& value) -> SerializeResult;
 // Signing/hashing-path serialization. Identical to serialize_canonical
 // except a Value tree containing any double fails closed with
@@ -33,5 +37,15 @@ namespace merovingian::canonicaljson
 // EventSigner.cpp, EventId.cpp, and any other code producing bytes that
 // will be hashed or Ed25519-signed.
 [[nodiscard]] auto serialize_canonical_strict(Value const& value) -> SerializeResult;
+// The body of a response, and nothing else. Identical to serialize_canonical,
+// except that a SerializedJson is written out byte for byte. The result is
+// valid JSON but not canonical, so it must never be hashed or signed.
+// `reserve_bytes` is the size the caller expects, for a large body: without it
+// the text grows by doubling. It never changes the result.
+[[nodiscard]] auto serialize_response(Value const& value, std::size_t reserve_bytes = 0U) -> SerializeResult;
+
+// How many bytes `text` takes as a JSON string, without the quotation marks: at most, for the count is one for all
+// control characters. An ID may hold them, and one byte of those is six in an answer (ADR-0931, ADR-0932).
+[[nodiscard]] auto json_string_bytes(std::string_view text) noexcept -> std::uint64_t;
 
 } // namespace merovingian::canonicaljson

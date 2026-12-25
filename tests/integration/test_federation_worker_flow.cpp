@@ -10,13 +10,16 @@
 
 #include "../FederationSigningTestSupport.hpp"
 #include "../support/EduRelayContext.hpp"
+#include "../support/FreeParseMemory.hpp"
 #include "../support/IngestedStateFixture.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/LiveKitTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/MembershipFixtureSupport.hpp"
 #include "../support/RemoteRoomFixture.hpp"
+#include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
+#include "../support/TlsMockServer.hpp"
 #include "BoundedConnect.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
@@ -34,7 +37,10 @@
 #include "merovingian/config/SecurityConfig.hpp"
 #include "merovingian/config/ServerConfig.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
+#include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/crypto/Ed25519.hpp"
 #include "merovingian/crypto/Ed25519Keypair.hpp"
 #include "merovingian/crypto/IpcAuthKey.hpp"
@@ -51,11 +57,14 @@
 #include "merovingian/database/PersistentUser.hpp"
 #include "merovingian/federation/EduDispositionResult.hpp"
 #include "merovingian/federation/EduDispositionStatus.hpp"
+#include "merovingian/federation/EduType.hpp"
 #include "merovingian/federation/InboundEduEnvelope.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
 #include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
+#include "merovingian/federation/PduIngestionResult.hpp"
+#include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/federation/WorkerRelayBinding.hpp"
 #include "merovingian/federation/WorkerRelayKind.hpp"
@@ -75,6 +84,7 @@
 #include "merovingian/homeserver/LocalRoom.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
+#include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
 #include "merovingian/homeserver/WorkerPool.hpp"
 #include "merovingian/homeserver/WorkerSupervisor.hpp"
 #include "merovingian/http/OutboundRequest.hpp"
@@ -84,9 +94,13 @@
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/net/ThreadPool.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
+#include "merovingian/trust_safety/PolicyAction.hpp"
+#include "merovingian/trust_safety/PolicyServerHook.hpp"
+#include "merovingian/trust_safety/PolicySurface.hpp"
 
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sodium.h>
@@ -124,6 +138,15 @@
 
 #ifdef __linux__
 #include <sys/types.h>
+#endif
+
+// Resident memory says nothing about the allocator under a sanitizer, which keeps freed memory on purpose.
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define MEROVINGIAN_TEST_SANITIZED 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || __has_feature(memory_sanitizer)
+#define MEROVINGIAN_TEST_SANITIZED 1
+#endif
 #endif
 
 namespace
@@ -4623,7 +4646,7 @@ public:
             channels_.server->send_response(id, response);
         });
         channels_.client->set_request_handler([this](std::uint64_t id, std::string frame) {
-            auto const request = merovingian::ipc::deserialize_fed_request(frame);
+            auto const request = merovingian::ipc::read_worker_request(frame).fed_request;
             auto guard = std::lock_guard{mutex_};
             if (releasing_)
             {
@@ -5441,6 +5464,689 @@ SCENARIO("A federation worker on a SQLite server opens no database and cannot bl
                 // Listed only where they can be (root, on Linux); the WHEN above skips visibly elsewhere.
                 CHECK((!naming_database.has_value() || *naming_database == 0U));
                 CHECK(reloaded > loaded);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+using merovingian::tests::take_free_parse_memory;
+
+// A main process that hosts a room, and a signed transaction for it from a remote member: one PDU, a typing EDU, and
+// a room key for a local device in an EDU so long that reading it, or a frame that carries it, needs a permit.
+class CostlyTransaction final
+{
+public:
+    explicit CostlyTransaction(std::string_view name)
+        : directory_{unique_temp_dir("merovingian-memory-refusal-")}
+        , cleanup_{directory_}
+        , m_config{make_config(directory_)}
+        , m_config_path{(directory_ / "worker.conf").string()}
+        , m_room_id{"!" + std::string{name} + ":" + merovingian::tests::remote_room::local_server}
+        , m_target{"/_matrix/federation/v1/send/" + std::string{name}}
+        , m_started(merovingian::homeserver::start_client_server(m_config))
+    {
+        using namespace merovingian;
+        using namespace merovingian::tests::remote_room;
+        write_worker_config(m_config_path, m_config);
+        REQUIRE(m_started.started);
+        auto& store = runtime().database.persistent_store;
+        homeserver::wire_federation_callbacks(runtime());
+        fed10_persist_remote_room(runtime(), m_room_id);
+        auto const sender = std::string{"@relay:"} + origin;
+        REQUIRE(database::store_membership(store, {m_room_id, sender, "join"}) ==
+                database::MembershipStoreResult::stored);
+        auto user = database::PersistentUser{};
+        user.user_id = recipient;
+        store.users.push_back(std::move(user));
+        auto device = database::PersistentDevice{};
+        device.user_id = recipient;
+        device.device_id = "DEVICE1";
+        store.devices.push_back(std::move(device));
+
+        auto relay = remote_runtime();
+        relay.server_name = origin;
+        relay.signing_key.server_name = origin;
+        relay.discovery.server_name = origin;
+        relay.discovery.resolved_host = origin;
+        relay.discovery.resolved_addresses = {origin};
+        REQUIRE(database::store_server_signing_key(
+            store,
+            {origin, relay.signing_key.key_id, events::matrix_base64_from_bytes(relay.signing_key.public_key_bytes),
+             relay.signing_key.valid_until_ts}));
+        runtime().federation.remotes = {relay};
+        runtime().federation.remote_key_resolver = genuine_key_resolver();
+
+        auto const pdu =
+            make_remote_message_json(m_room_id, {m_room_id + ":member"},
+                                     {m_room_id + ":create", m_room_id + ":pl", m_room_id + ":member:bob"}, 4, 50);
+        m_body = std::string{R"({"origin":")"} + origin + R"(","origin_server_ts":50,"pdus":[)" + pdu +
+                 R"(],"edus":[{"edu_type":"m.typing","content":{"room_id":")" + m_room_id + R"(","user_id":")" +
+                 sender + R"(","typing":true}},{"edu_type":"m.direct_to_device","content":)" + room_key_content() +
+                 "}]}";
+        auto call = federation::OutboundCall{};
+        call.transaction = federation::make_outbound_transaction(local_server, "PUT", m_target, origin, m_body);
+        call.key_id = remote_key_id;
+        call.secret_key = federation::test::secret_key_buffer(federation::test::keypair_from_seed(remote_key_seed));
+        auto const outbound = federation::build_outbound_request(call);
+        auto const found = std::ranges::find_if(outbound.headers, [](auto const& header) {
+            return header.name == "Authorization";
+        });
+        REQUIRE(found != outbound.headers.end());
+        m_authorization = found->value;
+    }
+    CostlyTransaction(CostlyTransaction const&) = delete;
+    auto operator=(CostlyTransaction const&) -> CostlyTransaction& = delete;
+    ~CostlyTransaction() = default;
+
+    [[nodiscard]] auto runtime() -> merovingian::homeserver::HomeserverRuntime&
+    {
+        return m_started.runtime.homeserver;
+    }
+
+    [[nodiscard]] auto config() -> Config&
+    {
+        return m_config;
+    }
+
+    [[nodiscard]] auto config_path() const -> std::string const&
+    {
+        return m_config_path;
+    }
+
+    [[nodiscard]] auto room_id() const -> std::string const&
+    {
+        return m_room_id;
+    }
+
+    // As main's listener hands it to the proxy.
+    [[nodiscard]] auto request() const -> LocalHttpRequest
+    {
+        auto result = make_fed_request("PUT", m_target, m_body);
+        result.access_token = m_authorization;
+        return result;
+    }
+
+    [[nodiscard]] static auto room_key_content() -> std::string
+    {
+        return std::string{R"({"message_id":"m1","messages":{")"} + recipient +
+               R"(":{"DEVICE1":{"session_id":"s1"}}},"pad":")" + std::string(std::size_t{6U} * 1024U * 1024U, 'x') +
+               R"(","sender":"@relay:)" + origin + R"(","type":"m.room_key"})";
+    }
+
+    [[nodiscard]] auto room_keys_stored() -> std::size_t
+    {
+        auto const guard = std::lock_guard{runtime().mutex};
+        return static_cast<std::size_t>(
+            std::ranges::count_if(runtime().database.persistent_store.to_device_messages, [](auto const& message) {
+                return message.target_user_id == recipient && message.message_type == "m.room_key";
+            }));
+    }
+
+    [[nodiscard]] auto failures_charged() -> std::uint32_t
+    {
+        auto const guard = runtime().federation.mutex.acquire();
+        return runtime().federation.remotes.front().trust.consecutive_failures;
+    }
+
+    static constexpr auto origin = "203.0.113.20";
+    static constexpr auto recipient = "@alice:local.example.org";
+
+private:
+    [[nodiscard]] static auto make_config(std::filesystem::path const& directory) -> Config
+    {
+        auto result = make_federation_worker_config(directory);
+        result.server().server_name = merovingian::tests::remote_room::local_server;
+        result.federation_worker().shards = 1U;
+        return result;
+    }
+
+    std::filesystem::path directory_;
+    Fed10TempDirectory cleanup_;
+    Config m_config;
+    std::string m_config_path;
+    std::string m_room_id;
+    std::string m_target;
+    merovingian::homeserver::ClientServerStartResult m_started;
+    std::string m_body{};
+    std::string m_authorization{};
+};
+
+} // namespace
+
+// ADR-0910: a room key that main had no memory to read is not lost. Main says so, and nothing about it is recorded that
+// would stop the retry.
+SCENARIO("handle_edu_ingest_request asks for a retry while other documents hold the parse memory",
+         "[integration][federation-worker][edu][to-device][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("a room key in an EDU that needs a permit to be read, and other documents that hold the whole memory")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto server = CostlyTransaction{"edu-ingest-memory"};
+        auto& runtime = server.runtime();
+        auto const content = CostlyTransaction::room_key_content();
+        auto const relay = std::string{R"({"type":"edu_ingest","edu_type":"m.direct_to_device","origin":")"} +
+                           CostlyTransaction::origin + R"(","content_json":)" + ipc_escape_json_string(content) + "}";
+        auto const digest = tests::require_value(federation::edu_relay_digest("m.direct_to_device", content));
+        auto others = std::optional<core::ParseMemoryPermit>{};
+        REQUIRE(take_free_parse_memory(others));
+
+        WHEN("a worker relays it, and relays it again twice, for retries, when the memory is free")
+        {
+            auto channels = tests::make_edu_relay_channels();
+            auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+            // One parent stands for the three transactions, so it admits the EDU three times.
+            REQUIRE(context.establish(CostlyTransaction::origin, {digest, digest, digest}));
+            auto const relayed = context.wrap(relay);
+            auto const refused = homeserver::handle_edu_ingest_request(runtime, relayed, *channels.main);
+            auto const stored_when_refused = server.room_keys_stored();
+            others.reset();
+            auto const retried = homeserver::handle_edu_ingest_request(runtime, relayed, *channels.main);
+            auto const repeated = homeserver::handle_edu_ingest_request(runtime, relayed, *channels.main);
+            REQUIRE(context.finish());
+
+            THEN("the first answer is a shortage of memory, and the room key is delivered once")
+            {
+                CHECK(refused.find(R"("status":"memory_unavailable")") != std::string::npos);
+                CHECK(stored_when_refused == 0U);
+                CHECK(retried.find(R"("status":"accepted")") != std::string::npos);
+                CHECK(repeated.find(R"("status":"accepted")") != std::string::npos);
+                CHECK(server.room_keys_stored() == 1U);
+            }
+        }
+
+        WHEN("main's own sink is given it")
+        {
+            auto envelope = federation::InboundEduEnvelope{};
+            envelope.type = federation::EduType::direct_to_device;
+            envelope.edu_type = "m.direct_to_device";
+            envelope.origin = CostlyTransaction::origin;
+            envelope.content_json = content;
+            auto const refused = runtime.federation.edu_sink(envelope);
+
+            THEN("the sink does not call it accepted")
+            {
+                CHECK(refused.status == federation::EduDispositionStatus::memory_unavailable);
+                CHECK(server.room_keys_stored() == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("A real worker's transaction is tried again when main cannot read one of its EDUs",
+         "[integration][federation][worker][send][to-device][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("one actual worker, and a main process whose parse memory is taken while it serves the transaction")
+    {
+        auto server = CostlyTransaction{"edu-relay-memory"};
+        auto& runtime = server.runtime();
+        auto held = std::optional<core::ParseMemoryPermit>{};
+        auto held_mutex = std::mutex{};
+        auto shortage = std::atomic<bool>{true};
+        auto whole_budget_held = std::atomic<bool>{false};
+        // True: the memory goes while main handles the typing EDU, so the frame with the room key is refused and the
+        // worker gets no answer to it. False: it goes when the frame has been read, so main's sink refuses.
+        auto const frame_refused = GENERATE(true, false);
+        CAPTURE(frame_refused);
+        auto real_edu_sink = runtime.federation.edu_sink;
+        REQUIRE(static_cast<bool>(real_edu_sink));
+        runtime.federation.edu_sink = [&, real_edu_sink](auto const& edu) {
+            auto const at_this_edu = frame_refused == (edu.type == federation::EduType::typing);
+            if (shortage.load() && at_this_edu)
+            {
+                auto const guard = std::lock_guard{held_mutex};
+                whole_budget_held = take_free_parse_memory(held) &&
+                                    core::ParseMemoryGate::process_wide().held_bytes() == core::parse_memory_budget;
+            }
+            return real_edu_sink(edu);
+        };
+        runtime.federation_proxy = std::make_unique<FederationProxy>(
+            server.config().federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path());
+        [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
+        REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{15}));
+
+        WHEN("the transaction is sent, sent again when the memory is free, and sent a third time")
+        {
+            auto const refused = runtime.federation_proxy->handle(server.request());
+            auto const stored_when_refused = server.room_keys_stored();
+            auto const healthy_after = runtime.federation_proxy->healthy();
+            shortage = false;
+            {
+                auto const guard = std::lock_guard{held_mutex};
+                held.reset();
+            }
+            auto const retried = runtime.federation_proxy->handle(server.request());
+            auto const repeated = runtime.federation_proxy->handle(server.request());
+
+            THEN("the first answer is 503, the worker stays, and the retry delivers the room key exactly once")
+            {
+                CAPTURE(refused.body, retried.body);
+                CHECK(whole_budget_held.load());
+                CHECK(refused.status == 503U);
+                CHECK(stored_when_refused == 0U);
+                CHECK(healthy_after);
+                CHECK(retried.status == 200U);
+                CHECK(repeated.status == 200U);
+                CHECK(server.room_keys_stored() == 1U);
+                CHECK(server.failures_charged() == 0U);
+            }
+        }
+    }
+}
+
+SCENARIO("WorkerPool::handle asks for a retry when it cannot read the EDUs of a transaction",
+         "[integration][federation-worker][send][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("a healthy worker, a transaction main has verified, and other documents that hold the whole memory")
+    {
+        auto server = CostlyTransaction{"pool-memory"};
+        auto& runtime = server.runtime();
+        auto deliveries = std::atomic<std::size_t>{0U};
+        auto real_edu_sink = runtime.federation.edu_sink;
+        runtime.federation.edu_sink = [&deliveries, real_edu_sink](auto const& edu) {
+            ++deliveries;
+            return real_edu_sink(edu);
+        };
+        auto pool = WorkerPool{server.config().federation_worker(), runtime, std::string{worker_binary_path()},
+                               server.config_path()};
+        REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
+        auto request = server.request();
+        request.access_token.clear();
+        request.verified_origin = CostlyTransaction::origin;
+        request.verified_key_id = tests::remote_room::remote_key_id;
+        request.sig_verified = true;
+        auto others = std::optional<core::ParseMemoryPermit>{};
+        REQUIRE(take_free_parse_memory(others));
+
+        WHEN("the pool is given the transaction, and given it again when the memory is free")
+        {
+            auto refused = LocalHttpResponse{};
+            CHECK_NOTHROW(refused = pool.handle(request, server.room_id()));
+            auto const delivered_when_refused = deliveries.load();
+            others.reset();
+            auto const retried = pool.handle(request, server.room_id());
+
+            THEN("the first answer is a temporary error that reached no worker, and the retry is accepted")
+            {
+                CAPTURE(refused.body, retried.body);
+                CHECK(refused.status == 503U);
+                CHECK(refused.body.find("busy with other large requests") != std::string::npos);
+                CHECK(delivered_when_refused == 0U);
+                CHECK(server.failures_charged() == 0U);
+                CHECK(retried.status == 200U);
+                CHECK(server.room_keys_stored() == 1U);
+            }
+        }
+        pool.stop();
+    }
+}
+
+SCENARIO("A real worker's transaction is tried again when main is at its in-flight cap",
+         "[integration][federation-worker][send][to-device][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("one actual worker whose relayed PDUs hold every in-flight slot that main allows it")
+    {
+        // More than one slot, so that the frames of the worker's start-up do not meet the cap.
+        constexpr auto cap = std::uint32_t{4U};
+        auto server = CostlyTransaction{"edu-relay-cap"};
+        auto& runtime = server.runtime();
+        auto slots_held = std::atomic<std::uint32_t>{0U};
+        auto released = std::atomic<bool>{false};
+        auto const wait_until = [](std::chrono::seconds limit, auto const& done) {
+            auto const give_up = std::chrono::steady_clock::now() + limit;
+            while (!done() && std::chrono::steady_clock::now() < give_up)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds{5});
+            }
+            return done();
+        };
+        // The sink is called without the runtime lock, so only the slot is held. It is held for longer than the first
+        // room key can take: a slot given back early would let that room key in.
+        runtime.federation.pdu_sink = [&](auto const&) -> federation::PduIngestionResult {
+            ++slots_held;
+            std::ignore = wait_until(std::chrono::seconds{120}, [&] {
+                return released.load();
+            });
+            return {federation::PduIngestionStatus::main_overloaded, "held by the test"};
+        };
+        auto worker_config = server.config().federation_worker();
+        worker_config.ipc_max_in_flight_requests = cap;
+        auto pool = WorkerPool{worker_config, runtime, std::string{worker_binary_path()}, server.config_path()};
+        REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
+        auto const send = [&](std::string const& name, std::string const& pdus, std::string const& edus) {
+            auto request =
+                make_fed_request("PUT", "/_matrix/federation/v1/send/" + name,
+                                 std::string{R"({"origin":")"} + CostlyTransaction::origin +
+                                     R"(","origin_server_ts":50,"pdus":[)" + pdus + R"(],"edus":[)" + edus + "]}");
+            request.verified_origin = CostlyTransaction::origin;
+            request.verified_key_id = tests::remote_room::remote_key_id;
+            request.sig_verified = true;
+            return pool.handle(request, server.room_id());
+        };
+        auto holders = tests::JoiningThreads{};
+        for (auto index = std::uint32_t{0U}; index < cap; ++index)
+        {
+            // Built on this thread: the helper asserts, and Catch2 takes assertions of one thread at a time.
+            auto const& room = server.room_id();
+            auto pdu = tests::remote_room::make_remote_message_json(
+                room, {room + ":member"}, {room + ":create", room + ":pl", room + ":member:bob"}, 4, 50 + index);
+            holders.emplace_back([&send, index, pdu = std::move(pdu)] {
+                std::ignore = send("holder" + std::to_string(index), pdu, "");
+            });
+        }
+        REQUIRE(wait_until(std::chrono::seconds{60}, [&] {
+            return slots_held.load() == cap;
+        }));
+
+        WHEN("a transaction with a room key is sent, sent again when the slots are free, and sent a third time")
+        {
+            auto const room_key = std::string{R"({"edu_type":"m.direct_to_device","content":)"} +
+                                  CostlyTransaction::room_key_content() + "}";
+            auto const refused = send("room-key", "", room_key);
+            auto const stored_when_refused = server.room_keys_stored();
+            released = true;
+            holders.join();
+            auto const retried = send("room-key", "", room_key);
+            auto const repeated = send("room-key", "", room_key);
+
+            THEN("the first answer is 503, and the retry delivers the room key exactly once")
+            {
+                CAPTURE(refused.body, retried.body);
+                CHECK(refused.status == 503U);
+                CHECK(refused.body.find("try again later") != std::string::npos);
+                CHECK(stored_when_refused == 0U);
+                CHECK(retried.status == 200U);
+                CHECK(repeated.status == 200U);
+                CHECK(server.room_keys_stored() == 1U);
+                CHECK(server.failures_charged() == 0U);
+            }
+        }
+        released = true;
+        holders.join();
+        pool.stop();
+    }
+}
+
+#if defined(__GLIBC__) && !defined(MEROVINGIAN_TEST_SANITIZED)
+// ADR-0911: glibc would keep tens of MiB in the arena of every relay thread that has read a large transaction.
+SCENARIO("A real worker gives the memory of large transactions back to the system",
+         "[integration][federation-worker][send][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("one actual worker that has answered a small transaction")
+    {
+        auto server = CostlyTransaction{"memory-back"};
+        auto pool = WorkerPool{server.config().federation_worker(), server.runtime(), std::string{worker_binary_path()},
+                               server.config_path()};
+        REQUIRE(wait_for_worker(pool, std::chrono::seconds{15}));
+        auto const status_kib = [&pool](std::string const& name) {
+            auto status = std::ifstream{"/proc/" + std::to_string(pool.worker_pid(0U)) + "/status"};
+            auto word = std::string{};
+            auto kibibytes = std::size_t{0U};
+            while (status >> word)
+            {
+                if (word == name)
+                {
+                    status >> kibibytes;
+                    break;
+                }
+            }
+            return kibibytes;
+        };
+        auto const send = [&](std::string const& name, std::size_t values) {
+            auto body = std::string{R"({"origin":")"} + CostlyTransaction::origin +
+                        R"(","origin_server_ts":50,"pdus":[],"edus":[{"edu_type":"m.typing","content":{"room_id":")" +
+                        server.room_id() + R"(","user_id":"@relay:)" + CostlyTransaction::origin +
+                        R"(","typing":true,"x":[0)";
+            for (auto index = std::size_t{1U}; index < values; ++index)
+            {
+                body += ",0";
+            }
+            auto request = make_fed_request("PUT", "/_matrix/federation/v1/send/" + name, body + "]}}]}");
+            request.verified_origin = CostlyTransaction::origin;
+            request.verified_key_id = tests::remote_room::remote_key_id;
+            request.sig_verified = true;
+            return pool.handle(request, server.room_id()).status;
+        };
+        REQUIRE(send("small", 1U) == 200U);
+        auto const before = status_kib("VmRSS:");
+        REQUIRE(before != 0U);
+
+        WHEN("it answers sixteen transactions of two million values, one after the other")
+        {
+            auto accepted = std::size_t{0U};
+            for (auto index = 0U; index < 16U; ++index)
+            {
+                accepted += send("large" + std::to_string(index), 2'000'000U) == 200U ? 1U : 0U;
+            }
+            auto const highest = status_kib("VmHWM:");
+            // The last thread may still be freeing its request.
+            auto after = status_kib("VmRSS:");
+            constexpr auto most_kept_kib = std::size_t{12U} * 1024U;
+            auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            while (after > before + most_kept_kib && std::chrono::steady_clock::now() < give_up)
+            {
+                std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                after = status_kib("VmRSS:");
+            }
+
+            THEN("it took a lot of memory and has given it back")
+            {
+                CAPTURE(before, highest, after);
+                CHECK(accepted == 16U);
+                CHECK(highest > before + std::size_t{100U} * 1024U);
+                CHECK(after < before + most_kept_kib);
+            }
+        }
+        pool.stop();
+    }
+}
+#endif
+
+SCENARIO("FederationProxy does not route a transaction whose rooms it cannot read",
+         "[integration][federation-proxy][send][memory-gate]")
+{
+    using namespace merovingian;
+    GIVEN("a policy server, one actual worker, and a transaction whose signature main can still check")
+    {
+        auto server = CostlyTransaction{"proxy-memory"};
+        auto& runtime = server.runtime();
+        runtime.config.security().trust_safety.enabled = true;
+        // Never dialled: the hook below stands in for it.
+        runtime.config.security().trust_safety.policy_server_url = "https://policy.example.org/check";
+        auto held = std::optional<core::ParseMemoryPermit>{};
+        auto policy_asked = std::atomic<std::size_t>{0U};
+        // The policy server is asked after the routing and before the worker. The memory is free again from then on, so
+        // a transaction routed without its rooms would go to a worker and be answered.
+        runtime.trust_safety_policy_server = [&](trust_safety::PolicySurface, std::string_view) {
+            ++policy_asked;
+            held.reset();
+            auto hook = trust_safety::PolicyServerHook{};
+            hook.enabled = true;
+            hook.decision_received = true;
+            hook.action = trust_safety::PolicyAction::allow;
+            return hook;
+        };
+        runtime.federation_proxy = std::make_unique<FederationProxy>(
+            server.config().federation_worker(), runtime, std::string{worker_binary_path()}, server.config_path());
+        [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
+        REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{15}));
+
+        WHEN("the memory is taken between the signature check and the routing, and the transaction is sent again later")
+        {
+            // The proxy takes runtime.mutex between the two. Holding it here stops the request at that place.
+            auto runtime_lock = std::unique_lock{runtime.mutex};
+            auto answer = std::async(std::launch::async, [&] {
+                return runtime.federation_proxy->handle(server.request());
+            });
+            auto const& gate = core::ParseMemoryGate::process_wide();
+            // The permit of the signature check comes and goes. If it is missed, the wait is long enough anyway, and a
+            // refusal by the check itself has another errcode than the one asked for below.
+            auto const deadline = std::chrono::steady_clock::now() + std::chrono::seconds{10};
+            auto seen = false;
+            while ((!seen || gate.held_bytes() != 0U) && std::chrono::steady_clock::now() < deadline)
+            {
+                seen = seen || gate.held_bytes() != 0U;
+                std::this_thread::yield();
+            }
+            auto const memory_taken = take_free_parse_memory(held);
+            runtime_lock.unlock();
+            auto const refused = answer.get();
+            auto const asked_when_refused = policy_asked.load();
+            held.reset();
+            auto const retried = runtime.federation_proxy->handle(server.request());
+
+            THEN("it is refused as a temporary error before any worker is chosen, and the retry is accepted")
+            {
+                CAPTURE(refused.body, retried.body);
+                CHECK(memory_taken);
+                CHECK(refused.status == 503U);
+                CHECK(refused.body.find("M_UNAVAILABLE") != std::string::npos);
+                CHECK(asked_when_refused == 0U);
+                CHECK(server.failures_charged() == 0U);
+                CHECK(retried.status == 200U);
+                CHECK(policy_asked.load() == 1U);
+                CHECK(server.room_keys_stored() == 1U);
+            }
+        }
+    }
+}
+
+// ADR-0949, ADR-0950: a transaction holds a relay thread of the worker while main recovers the missing history of its
+// PDU, and main sends the fetches for it back to the same worker. With the fetches on the relay pool, a pool full of
+// such transactions waited for itself: no fetch started, and every recovery ended only at its timeout.
+SCENARIO("A recovery's fetches start although the transaction it serves holds the worker's only relay thread",
+         "[integration][federation][worker][send][pdu_recovery][security]")
+{
+    using namespace merovingian;
+    using namespace merovingian::tests::remote_room;
+    GIVEN("a real worker with one relay thread, and a server whose two PDUs name parents this server lacks")
+    {
+        auto const tmp = unique_temp_dir("merovingian-recovery-pool-");
+        auto cleanup = Fed10TempDirectory{tmp};
+        auto config = make_federation_worker_config(tmp);
+        config.server().server_name = local_server;
+        config.federation_worker().shards = 1U;
+        config.federation_worker().relay_threads = 1U;
+        config.federation_worker().request_timeout_seconds = 60U;
+        auto const config_path = tmp / "worker.conf";
+        write_worker_config(config_path, config);
+        auto started = homeserver::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime.homeserver;
+        homeserver::wire_federation_callbacks(runtime);
+        // Short, because the sending server uses all of it.
+        runtime.federation.config.backfill_timeout_seconds = 2U;
+        auto const room_id = std::string{"!recovery-pool:"} + local_server;
+        fed10_persist_remote_room(runtime, room_id);
+        // The sending server is an address literal, which the worker resolves without a network.
+        auto const sending_server = std::string{"203.0.113.21"};
+        REQUIRE(database::store_membership(runtime.database.persistent_store,
+                                           {room_id, "@relay:" + sending_server, "join"}) ==
+                database::MembershipStoreResult::stored);
+        auto sender = remote_runtime();
+        sender.server_name = sending_server;
+        sender.signing_key.server_name = sending_server;
+        sender.discovery.server_name = sending_server;
+        sender.discovery.resolved_host = sending_server;
+        sender.discovery.resolved_addresses = {sending_server};
+        REQUIRE(database::store_server_signing_key(
+            runtime.database.persistent_store, {sending_server, sender.signing_key.key_id,
+                                                events::matrix_base64_from_bytes(sender.signing_key.public_key_bytes),
+                                                sender.signing_key.valid_until_ts}));
+        runtime.federation.remotes = {sender};
+        runtime.federation.remote_key_resolver = genuine_key_resolver();
+
+        // The sending server accepts connections and never answers, so each recovery is one connection that lasts until
+        // the recovery's time is up.
+        auto acceptor = net::TcpAcceptor{};
+        REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+        runtime.test_forced_outbound_resolution[sending_server] =
+            homeserver::TestOnlyForcedOutboundResolution{"localhost", acceptor.bound_port(), {"127.0.0.1"}, {}};
+        auto connections = std::atomic<std::size_t>{0U};
+        auto stop = std::atomic<bool>{false};
+        auto peer = tests::JoiningThreads{};
+        class StopPeer final
+        {
+        public:
+            explicit StopPeer(std::atomic<bool>& stop) noexcept
+                : m_stop{stop}
+            {
+            }
+            ~StopPeer() noexcept
+            {
+                m_stop.store(true);
+            }
+
+        private:
+            std::atomic<bool>& m_stop;
+        };
+        auto const stop_peer = StopPeer{stop};
+        peer.emplace_back([&acceptor, &connections, &stop] {
+            auto held = std::vector<core::SocketHandle>{};
+            while (!stop.load())
+            {
+                auto connection = core::SocketHandle{tests::tls_mock::accept_loopback(acceptor, 50)};
+                if (connection.valid())
+                {
+                    held.push_back(std::move(connection));
+                    ++connections;
+                }
+            }
+        });
+
+        // How many connections there were when main had ingested each PDU. The transaction still holds the relay thread
+        // then; once it is answered, a fetch that was queued behind it runs too.
+        auto connections_after_pdu = std::vector<std::size_t>{};
+        auto counts_mutex = std::mutex{};
+        runtime.federation.pdu_sink = [&, real_sink = runtime.federation.pdu_sink](auto const& pdu) {
+            auto result = real_sink(pdu);
+            auto const lock = std::lock_guard{counts_mutex};
+            connections_after_pdu.push_back(connections.load());
+            return result;
+        };
+
+        runtime.federation_proxy = std::make_unique<FederationProxy>(
+            config.federation_worker(), runtime, std::string{worker_binary_path()}, config_path.string());
+        [[maybe_unused]] auto const proxy_lifetime = Fed10ProxyLifetime{runtime};
+        REQUIRE(wait_for_healthy(*runtime.federation_proxy, std::chrono::seconds{30}));
+
+        auto const pdu_after = [&room_id](char missing_parent) {
+            return make_remote_message_json(room_id, {"$" + std::string(43U, missing_parent)},
+                                            {room_id + ":create", room_id + ":pl", room_id + ":member:bob"}, 9, 60);
+        };
+        auto const body = std::string{R"({"origin":")"} + sending_server + R"(","origin_server_ts":50,"pdus":[)" +
+                          pdu_after('A') + "," + pdu_after('B') + "]}";
+        auto const target = std::string{"/_matrix/federation/v1/send/recovery-pool-1"};
+        auto call = federation::OutboundCall{};
+        call.transaction = federation::make_outbound_transaction(local_server, "PUT", target, sending_server, body);
+        call.key_id = remote_key_id;
+        call.secret_key = federation::test::secret_key_buffer(federation::test::keypair_from_seed(remote_key_seed));
+        auto const outbound = federation::build_outbound_request(call);
+        auto const authorization = std::ranges::find_if(outbound.headers, [](auto const& header) {
+            return header.name == "Authorization";
+        });
+        REQUIRE(authorization != outbound.headers.end());
+        auto request = make_fed_request("PUT", target, body);
+        request.access_token = authorization->value;
+
+        WHEN("the transaction is sent through the worker")
+        {
+            auto const response = runtime.federation_proxy->handle(request);
+            auto const lock = std::lock_guard{counts_mutex};
+
+            THEN("the first PDU's recovery reached the sending server, and it used the time of both")
+            {
+                INFO(response.body);
+                CHECK(response.status == 200U);
+                CHECK(connections_after_pdu == std::vector<std::size_t>{1U, 1U});
+                CHECK(runtime.database.persistent_store.deferred_pdus.size() == 2U);
             }
         }
     }

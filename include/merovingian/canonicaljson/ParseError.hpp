@@ -22,6 +22,10 @@ enum class ParseError : std::uint8_t
     duplicate_object_key,
     nesting_too_deep,
     too_many_object_members,
+    too_many_values,
+    // The document may be fine: other large documents hold the memory for it now (core::ParseMemoryGate). Answer with a
+    // temporary error, so that the sender tries again.
+    memory_unavailable,
 };
 
 } // namespace merovingian::canonicaljson

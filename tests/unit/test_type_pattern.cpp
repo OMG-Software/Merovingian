@@ -12,7 +12,10 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <cstddef>
 #include <string>
+#include <string_view>
+#include <vector>
 
 using merovingian::sync::type_pattern_matches;
 
@@ -106,6 +109,74 @@ SCENARIO("Event types are filtered by a wildcard anywhere in types and not_types
                 REQUIRE(merovingian::sync::event_passes_filter(filter, "m.room.name", "@a:x"));
                 REQUIRE_FALSE(merovingian::sync::event_passes_filter(filter, "m.room.x.secret", "@a:x"));
                 REQUIRE_FALSE(merovingian::sync::event_passes_filter(filter, "m.reaction", "@a:x"));
+            }
+        }
+    }
+}
+
+// ADR-0922: what a client's pattern becomes before anything is matched with it.
+SCENARIO("A normalised type pattern matches what the pattern matched and has a bounded length",
+         "[sync][filter][type_pattern][security][adr-0922]")
+{
+    using merovingian::sync::normalised_type_pattern;
+
+    GIVEN("patterns over a small alphabet and the types that can tell them apart")
+    {
+        // Every string of up to `length` characters of "a", "b" and "*".
+        auto const strings_of = [](std::string_view alphabet, std::size_t length) {
+            auto out = std::vector<std::string>{""};
+            for (auto start = std::size_t{0U}, step = std::size_t{0U}; step < length; ++step)
+            {
+                auto const end = out.size();
+                for (; start < end; ++start)
+                {
+                    for (auto const character : alphabet)
+                    {
+                        out.push_back(out[start] + character);
+                    }
+                }
+            }
+            return out;
+        };
+        auto const patterns = strings_of("ab*", 6U);
+        auto const types = strings_of("ab", 6U);
+
+        WHEN("each pattern and its normalised form are matched against each type")
+        {
+            auto differences = std::size_t{0U};
+            auto with_star_runs = std::size_t{0U};
+            for (auto const& pattern : patterns)
+            {
+                auto const normalised = normalised_type_pattern(pattern);
+                with_star_runs += normalised.find("**") == std::string::npos ? 0U : 1U;
+                for (auto const& type : types)
+                {
+                    differences += type_pattern_matches(pattern, type) == type_pattern_matches(normalised, type) ? 0U : 1U;
+                }
+            }
+
+            THEN("the answers are the same and no run of stars is left")
+            {
+                REQUIRE(differences == 0U);
+                REQUIRE(with_star_runs == 0U);
+            }
+        }
+    }
+
+    GIVEN("a pattern with as many characters as the longest event type, and one with a character more")
+    {
+        auto const longest = std::string(merovingian::sync::max_event_type_bytes, 'a');
+
+        WHEN("they are normalised")
+        {
+            auto const kept = normalised_type_pattern(longest + "***");
+            auto const unmatchable = normalised_type_pattern("*" + longest + "b");
+
+            THEN("the first keeps its characters and the second becomes the empty pattern, which matches no type")
+            {
+                REQUIRE(kept == longest + "*");
+                REQUIRE(unmatchable.empty());
+                REQUIRE_FALSE(type_pattern_matches(unmatchable, "a"));
             }
         }
     }

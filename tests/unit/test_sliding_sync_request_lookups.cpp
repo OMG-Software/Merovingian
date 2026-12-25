@@ -12,14 +12,22 @@
 #include "merovingian/database/PersistentRoom.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
+#include "merovingian/sync/SlidingSyncList.hpp"
 #include "merovingian/sync/SlidingSyncRequestLookups.hpp"
+#include "merovingian/sync/SlidingSyncRoomList.hpp"
+#include "merovingian/sync/UnreadEventClassifier.hpp"
+#include "merovingian/sync/UnreadEventOutcome.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
+#include <optional>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -407,6 +415,140 @@ SCENARIO("A request's lookups find a joined space's children without listing the
             THEN("it names no room")
             {
                 REQUIRE(children.empty());
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// Every message of another user notifies.
+class EveryMessageNotifies final : public sync::UnreadEventClassifier
+{
+public:
+    [[nodiscard]] auto counted_after(std::string_view /*room_id*/, std::uint64_t /*floor*/,
+                                     merovingian::sync::EventReadBudget& /*reads*/)
+        -> std::optional<std::uint64_t> override
+    {
+        return 0U;
+    }
+
+    [[nodiscard]] auto visible(db::PersistentEvent const& /*event*/, merovingian::sync::EventReadBudget& /*reads*/)
+        -> bool override
+    {
+        return true;
+    }
+
+    [[nodiscard]] auto classify(std::string_view /*room_id*/, merovingian::canonicaljson::Value const& /*event*/,
+                                merovingian::sync::EventReadBudget& /*reads*/)
+        -> sync::UnreadEventOutcome override
+    {
+        return {true, false};
+    }
+};
+
+// A room alice and bob are joined to, holding `messages` of bob's whose JSON is `size` bytes each.
+auto add_room_with_unread(db::PersistentStore& store, std::string const& room_id, std::size_t messages,
+                          std::size_t size) -> void
+{
+    store.rooms.push_back(db::PersistentRoom{room_id, "@bob:example.org", false});
+    store.memberships.push_back(db::PersistentMembership{room_id, alice, "join", 1U});
+    auto const head = std::string{R"({"content":{"body":")"};
+    auto const tail = std::string{R"("},"sender":"@bob:example.org","type":"m.room.message"})"};
+    REQUIRE(size > head.size() + tail.size());
+    for (auto number = std::size_t{0U}; number < messages; ++number)
+    {
+        auto event = db::PersistentEvent{};
+        event.event_id = "$" + std::to_string(number) + room_id;
+        event.room_id = room_id;
+        event.sender_user_id = "@bob:example.org";
+        event.json = head + std::string(size - head.size() - tail.size(), 'x') + tail;
+        event.stream_ordering = store.events.size() + 1U;
+        store.events.push_back(std::move(event));
+    }
+}
+
+} // namespace
+
+// Audit finding resource-exhaustion.sliding-sync.notification-sort-key-recomputed-per-list (ADR-0904): a request holds
+// up to 100 lists, so work per list and room is multiplied by both.
+SCENARIO("A request counts a room's unread events once, however many lists sort by them",
+         "[sync][sliding-sync][unread][security][unit]")
+{
+    GIVEN("two rooms with fifty and sixty unread messages, and a list sorted by the notification count")
+    {
+        auto store = db::PersistentStore{};
+        add_room_with_unread(store, "!fifty:example.org", 50U, 200U);
+        add_room_with_unread(store, "!sixty:example.org", 60U, 200U);
+        auto list = sync::SlidingSyncList{};
+        list.ranges = {
+            {0U, 1U}
+        };
+        list.sort = {"by_notification_count"};
+
+        WHEN("one list, and then a hundred lists of another request, are computed")
+        {
+            auto const rows_for = [&](std::size_t lists) {
+                auto lookups = sync::SlidingSyncRequestLookups{store, alice};
+                auto classifier = EveryMessageNotifies{};
+                auto const before = store.sync_unread_rows_examined.value();
+                for (auto computed = std::size_t{0U}; computed < lists; ++computed)
+                {
+                    auto const result = sync::compute_room_list(alice, list, {}, store, classifier, lookups);
+                    REQUIRE(result.windowed_room_ids ==
+                            std::vector<std::string>{"!sixty:example.org", "!fifty:example.org"});
+                }
+                return store.sync_unread_rows_examined.value() - before;
+            };
+            auto const one = rows_for(1U);
+            auto const hundred = rows_for(100U);
+
+            THEN("both requests read the same event rows")
+            {
+                REQUIRE(one > 0U);
+                REQUIRE(hundred == one);
+            }
+        }
+    }
+}
+
+SCENARIO("The unread counts of one sliding sync request share one byte budget",
+         "[sync][sliding-sync][unread][security][unit]")
+{
+    GIVEN("sixty rooms with ten large unread messages each, and a list sorted by the notification count")
+    {
+        auto store = db::PersistentStore{};
+        for (auto number = std::size_t{0U}; number < 60U; ++number)
+        {
+            add_room_with_unread(store, room_name(number), 10U, 60000U);
+        }
+        auto list = sync::SlidingSyncList{};
+        list.ranges = {
+            {0U, 59U}
+        };
+        list.sort = {"by_notification_count"};
+
+        WHEN("the list is computed and every room's counts are read again for the response")
+        {
+            auto lookups = sync::SlidingSyncRequestLookups{store, alice};
+            auto classifier = EveryMessageNotifies{};
+            auto const result = sync::compute_room_list(alice, list, {}, store, classifier, lookups);
+            auto const after_list = lookups.unread_bytes_spent();
+            auto counts = std::vector<std::uint64_t>{};
+            for (auto const& room_id : result.windowed_room_ids)
+            {
+                counts.push_back(lookups.unread_counts(room_id, classifier).notification_count);
+            }
+
+            THEN("the request parses no more than its budget, once, and the rooms are in the order of the counts sent")
+            {
+                // 12 MiB, and 4 KiB for each room (ADR-0904).
+                REQUIRE(after_list <= (12U * 1024U + 60U * 4U) * 1024U);
+                REQUIRE(lookups.unread_bytes_spent() == after_list);
+                REQUIRE(counts.size() == 60U);
+                REQUIRE(counts.front() == 8U);
+                REQUIRE(std::ranges::is_sorted(counts, std::ranges::greater{}));
             }
         }
     }

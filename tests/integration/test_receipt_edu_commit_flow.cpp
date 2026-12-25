@@ -121,3 +121,39 @@ SCENARIO("a receipt EDU is committed in one transaction whatever the receipt tab
         }
     }
 }
+
+SCENARIO("a receipt whose thread_id is neither main nor an event ID is dropped alone",
+         "[receipts][federation][security]")
+{
+    GIVEN("a room with four users of the sending server")
+    {
+        auto started = merovingian::homeserver::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.homeserver.database.persistent_store;
+        join_remote_users(runtime, "!busy:example.org", 4U);
+        auto const receipt = [](std::string_view user, std::string_view thread_id) {
+            return "\"@" + std::string{user} + R"(:remote.example.org":{"data":{"ts":1,"thread_id":")" +
+                   std::string{thread_id} + R"("},"event_ids":["$ev1"]})";
+        };
+
+        WHEN("one EDU carries main, an event ID, a NUL and another string")
+        {
+            auto const content = std::string{R"({"!busy:example.org":{"m.read":{)"} + receipt("u0", R"(\u0000)") + ',' +
+                                 receipt("u1", "not-an-event") + ',' + receipt("u2", "main") + ',' +
+                                 receipt("u3", "$root") + "}}}";
+            auto const result = deliver(runtime, content);
+
+            THEN("the EDU is accepted and only the two well-formed receipts are stored")
+            {
+                REQUIRE(result.status == merovingian::federation::EduDispositionStatus::accepted);
+                auto const stored = db::receipts_in_room(store, "!busy:example.org");
+                REQUIRE(stored.size() == 2U);
+                for (auto const& row : stored)
+                {
+                    REQUIRE((row->thread_id == "main" || row->thread_id == "$root"));
+                }
+            }
+        }
+    }
+}

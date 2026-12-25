@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/http/ResponseWrite.hpp"
+
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -30,6 +32,10 @@ struct HttpServeTuning final
     // the next response carries Connection: close.
     std::uint32_t max_requests_per_connection{1000U};
     std::chrono::seconds max_connection_lifetime{3600};
+    // The time a peer has to take a response: this, and more by its size
+    // (http::response_write_allowance, ADR-0937).
+    std::chrono::milliseconds response_write_grace{http::default_response_write_grace};
+    std::uint64_t response_min_bytes_per_second{http::default_response_min_bytes_per_second};
 };
 
 } // namespace merovingian::homeserver

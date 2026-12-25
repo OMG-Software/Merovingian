@@ -10,6 +10,7 @@
 #include "merovingian/database/PersistentStateEvent.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
+#include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -518,8 +519,27 @@ auto SlidingSyncRequestLookups::read_markers(std::string_view room_id) -> ReadMa
         return found->second;
     }
     // Only the user's own rows in this room, through the receipt index (ADR-0737): never a pass over the table.
-    auto markers = read_markers_for(*m_store, room_id, m_user);
+    auto markers = read_markers_for(*m_store, room_id, m_user, m_unread_reads);
     return m_markers.emplace(key, std::move(markers)).first->second;
+}
+
+auto SlidingSyncRequestLookups::unread_counts(std::string_view room_id, UnreadEventClassifier& unread)
+    -> NotificationCounts
+{
+    auto const key = std::string{room_id};
+    if (auto const found = m_unread_counts.find(key); found != m_unread_counts.end())
+    {
+        return found->second;
+    }
+    auto const counts =
+        count_unread_by_thread(*m_store, room_id, m_user, read_markers(room_id), unread, m_unread_reads).total();
+    m_unread_counts.emplace(key, counts);
+    return counts;
+}
+
+auto SlidingSyncRequestLookups::unread_bytes_spent() const noexcept -> std::uint64_t
+{
+    return static_cast<std::uint64_t>(m_unread_reads.bytes_spent());
 }
 
 auto SlidingSyncRequestLookups::recency(std::string_view room_id, std::vector<std::string> const& bump_types)

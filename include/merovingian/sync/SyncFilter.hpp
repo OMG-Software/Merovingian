@@ -57,10 +57,17 @@ struct SyncFilter final
 // multiplies the cost of every sync that uses the filter.
 inline constexpr std::size_t max_filter_list_entries = 100U;
 
+// The most patterns with a `*` before their last character that `types` and `not_types` of one event filter may hold
+// together (ADR-0922). Every other entry costs a comparison for each event. Such a pattern can cost two microseconds
+// against an event type made for it, and a hostile room can hold any number of those. We know of no client that sends
+// more than one or two; nobody has surveyed them.
+inline constexpr std::size_t max_inner_wildcard_patterns = 16U;
+
 // The first list of a filter (an uploaded or inline `Filter`, or a flat `RoomEventFilter`) that holds more than
-// max_filter_list_entries entries, as a reason for a 400 `M_INVALID_PARAM`; `std::nullopt` when every list is within
-// the cap or the text is not a JSON object (other checks answer that). Looks at the lists the parse functions read, so
-// it also covers a filter stored before the cap.
+// max_filter_list_entries entries, or the first event filter with more than max_inner_wildcard_patterns of those
+// patterns, as a reason for a 400 `M_INVALID_PARAM`; `std::nullopt` when all is within the caps or the text is not a
+// JSON object (other checks answer that). Looks at the lists the parse functions read, so it also covers a filter
+// stored before the cap.
 [[nodiscard]] auto filter_list_cap_problem(std::string_view filter_json) -> std::optional<std::string>;
 
 // Checks a `Filter` definition uploaded with `POST /user/{userId}/filter` against the spec's

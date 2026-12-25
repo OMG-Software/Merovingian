@@ -996,6 +996,105 @@ SCENARIO("merovingian-server writes a redirect with its reason phrase and one Co
     }
 }
 
+// A large body is written from where it is, after its head (ADR-0937), and a small one together with its head.
+SCENARIO("merovingian-server writes large and small bodies whole over plain and TLS, one after the other",
+         "[homeserver][http][listener][tls][integration][response-write][adr-0937]")
+{
+    GIVEN("a logged-in user with a large and a small row of account data, and a plain and a TLS listener")
+    {
+        auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                            certificate.private_key_file);
+        REQUIRE(tls_context.ok());
+        auto runtime_result = merovingian::homeserver::start_client_server(registration_enabled_config());
+        REQUIRE(runtime_result.started);
+        auto runtime = std::move(runtime_result.runtime);
+        auto const call = [&](std::string method, std::string target, std::string token, std::string body) {
+            return merovingian::homeserver::handle_client_server_request(
+                       runtime, {std::move(method), std::move(target), std::move(token), std::move(body)})
+                .response;
+        };
+        REQUIRE(call("POST", "/_matrix/client/v3/register", {},
+                     merovingian::tests::registration_json("alice", "CorrectHorse7!"))
+                    .status == 200U);
+        auto const login = call(
+            "POST", "/_matrix/client/v3/login", {},
+            R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"alice"},"password":"CorrectHorse7!"})");
+        REQUIRE(login.status == 200U);
+        auto const key = std::string{R"("access_token":")"};
+        auto const token_at = login.body.find(key) + key.size();
+        auto const token = login.body.substr(token_at, login.body.find('"', token_at) - token_at);
+        auto const path = std::string{"/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/"};
+        auto const large = R"({"k":")" + std::string(200000U, 'x') + "\"}";
+        auto const small = std::string{R"({"k":"y"})"};
+        REQUIRE(call("PUT", path + "org.large", token, large).status == 200U);
+        REQUIRE(call("PUT", path + "org.small", token, small).status == 200U);
+        auto const get = [&](std::string_view type) {
+            return "GET " + path + std::string{type} + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " +
+                   token + "\r\n\r\n";
+        };
+
+        auto plain_acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(plain_acceptor.bind("127.0.0.1", 0U).ok);
+        auto tls_acceptor = merovingian::net::TcpAcceptor{};
+        REQUIRE(tls_acceptor.bind("127.0.0.1", 0U).ok);
+        auto shutdown = merovingian::net::ShutdownSignal{};
+        auto plain_stats = merovingian::homeserver::HttpServeStats{};
+        auto tls_stats = merovingian::homeserver::HttpServeStats{};
+        auto plain_pool = merovingian::net::ThreadPool{2U};
+        auto tls_pool = merovingian::net::ThreadPool{2U};
+
+        WHEN("a client asks for the large, the small and the large one again on one connection to each")
+        {
+            auto plain_thread = std::thread{[&]() {
+                merovingian::homeserver::serve_http(plain_acceptor, runtime, shutdown, plain_stats,
+                                                    merovingian::homeserver::HttpDispatchMode::client_server,
+                                                    plain_pool);
+            }};
+            auto const plain_stop = ServerStop{shutdown, plain_thread, plain_pool};
+            auto tls_thread = std::thread{[&]() {
+                merovingian::homeserver::serve_tls_http(
+                    *tls_context.context, tls_acceptor, runtime, shutdown, tls_stats,
+                    merovingian::homeserver::HttpDispatchMode::client_server, tls_pool);
+            }};
+            auto const tls_stop = ServerStop{shutdown, tls_thread, tls_pool};
+
+            auto plain_socket = merovingian::core::SocketHandle{connect_loopback(plain_acceptor.bound_port())};
+            REQUIRE(plain_socket.native_handle() >= 0);
+            auto client_context = std::unique_ptr<SSL_CTX, SslContextDeleter>{SSL_CTX_new(TLS_client_method())};
+            REQUIRE(client_context != nullptr);
+            SSL_CTX_set_verify(client_context.get(), SSL_VERIFY_NONE, nullptr);
+            auto tls_socket = merovingian::core::SocketHandle{connect_loopback(tls_acceptor.bound_port())};
+            REQUIRE(tls_socket.native_handle() >= 0);
+            auto client_tls = std::unique_ptr<SSL, SslDeleter>{SSL_new(client_context.get())};
+            REQUIRE(client_tls != nullptr);
+            REQUIRE(SSL_set_fd(client_tls.get(), tls_socket.native_handle()) == 1);
+            REQUIRE(SSL_connect(client_tls.get()) == 1);
+            auto plain_reader = PlainResponseReader{};
+            auto tls_reader = TlsResponseReader{};
+            auto bodies = std::vector<std::string>{};
+            for (auto const* type : {"org.large", "org.small", "org.large"})
+            {
+                REQUIRE(send_all(plain_socket.native_handle(), get(type)));
+                REQUIRE(send_all_tls(*client_tls, get(type)));
+                for (auto const& response : {receive_response(plain_socket.native_handle(), plain_reader),
+                                             receive_tls_response(*client_tls, tls_reader)})
+                {
+                    REQUIRE(response.starts_with("HTTP/1.1 200 OK\r\n"));
+                    bodies.push_back(response.substr(response.find("\r\n\r\n") + 4U));
+                }
+            }
+
+            THEN("every body arrives whole")
+            {
+                // Compared as a truth value: a failure would print the bodies.
+                auto const whole = bodies == std::vector<std::string>{large, large, small, small, large, large};
+                REQUIRE(whole);
+            }
+        }
+    }
+}
+
 SCENARIO("merovingian-server routes client listener traffic through the Matrix JSON adapter",
          "[homeserver][http][listener][client-server][integration]")
 {

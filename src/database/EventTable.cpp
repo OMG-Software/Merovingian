@@ -538,6 +538,7 @@ auto EventTable::erase_marked(std::vector<bool> const& removed) -> std::size_t
     }
     auto const removed_count = rows_.size() - kept;
     rows_.resize(kept);
+    ++removals_;
 
     std::erase_if(by_id_, [&remap](auto const& entry) {
         return remap[entry.second] == gone;
@@ -617,6 +618,7 @@ auto EventTable::extract() -> std::vector<PersistentEvent>
 
 auto EventTable::clear() noexcept -> void
 {
+    ++removals_;
     rows_.clear();
     by_id_.clear();
     stream_order_.clear();

@@ -1900,3 +1900,59 @@ SCENARIO("A user at their byte quota is refused alike for bytes held by others a
         }
     }
 }
+
+SCENARIO("The media repository takes a media ID of at most 255 bytes", "[media][repository][security][boundary]")
+{
+    GIVEN("a repository and media IDs of 255 and 256 bytes")
+    {
+        auto repository = test_repository();
+        auto const longest = std::string(255U, 'a');
+        auto const too_long = std::string(256U, 'a');
+
+        WHEN("each is downloaded")
+        {
+            auto const known_shape = merovingian::media::resolve_local_media_download(repository, longest);
+            auto const refused = merovingian::media::resolve_local_media_download(repository, too_long);
+
+            THEN("255 bytes are looked up, and 256 are an invalid media ID (ADR-0940)")
+            {
+                REQUIRE(known_shape.status == 404U);
+                REQUIRE(refused.status == 400U);
+                REQUIRE(refused.reason == "invalid media id");
+            }
+        }
+
+        WHEN("an administrator acts on a stored item under 256 bytes")
+        {
+            auto const uploaded = merovingian::media::upload_local_media(
+                repository, "example.org", {"@alice:example.org", "text/plain", "text/plain", "hello", true});
+            REQUIRE(uploaded.ok);
+            auto record = repository.records.front();
+            record.media_id = too_long;
+            repository.records.push_back(record);
+            auto const quarantined = merovingian::media::quarantine_local_media(repository, too_long, "abuse");
+            auto const released = merovingian::media::release_local_media(repository, too_long);
+            auto const removed = merovingian::media::remove_local_media(repository, too_long, "abuse");
+
+            THEN("it can be quarantined, released and removed (ADR-0940)")
+            {
+                REQUIRE(quarantined.status == 200U);
+                REQUIRE(released.status == 200U);
+                REQUIRE(removed.status == 200U);
+            }
+        }
+
+        WHEN("a stored reservation under 256 bytes is loaded at start-up")
+        {
+            merovingian::media::restore_pending_media_uploads(repository,
+                                                              {
+                                                                  {too_long, "@alice:example.org", 1U, 1000U}
+            });
+
+            THEN("it is loaded as before, so that it is still swept when it expires")
+            {
+                REQUIRE(repository.pending_uploads.contains(too_long));
+            }
+        }
+    }
+}

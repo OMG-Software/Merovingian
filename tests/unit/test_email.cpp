@@ -6,10 +6,11 @@
 // Spec: ../../docs/matrix-v1.19-spec/client-server-api.md, POST /_matrix/client/v3/pushers/set —
 // kind "email" "makes a pusher that emails the user with unread notifications".
 
-#include "merovingian/email/SmtpEndpoint.hpp"
-#include "merovingian/email/UnreadNotificationEmail.hpp"
+#include "../support/RequireValue.hpp"
 #include "merovingian/email/MailboxAddress.hpp"
 #include "merovingian/email/NotificationEmail.hpp"
+#include "merovingian/email/SmtpEndpoint.hpp"
+#include "merovingian/email/UnreadNotificationEmail.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -236,6 +237,7 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             auto const message = build_unread_notification_email(email);
 
+            // SMTP allows CR and LF only as a pair, and servers differ in how they read a lone one.
             THEN("it is a US-ASCII message whose every line ends in CRLF")
             {
                 REQUIRE(message.has_value());
@@ -278,6 +280,45 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         }
     }
 
+    // ADR-0904: a count that stopped early is not the number of unread notifications.
+    GIVEN("a count of three that stopped early")
+    {
+        auto email = sample_email(3U);
+        email.count_is_lower_bound = true;
+        auto const message = build_unread_notification_email(email);
+
+        WHEN("the subject and body are read")
+        {
+            THEN("both say that there are at least three")
+            {
+                auto const& email_text = merovingian::tests::require_value(message);
+                REQUIRE(header_block(email_text).find("Subject: At least 3 unread notifications on example.org\r\n") !=
+                        std::string::npos);
+                REQUIRE(body_of(email_text).find("You have at least 3 unread notifications on example.org.") !=
+                        std::string::npos);
+            }
+        }
+    }
+
+    GIVEN("a count that stopped early at none")
+    {
+        auto email = sample_email(0U);
+        email.count_is_lower_bound = true;
+        auto const message = build_unread_notification_email(email);
+
+        WHEN("the subject and body are read")
+        {
+            THEN("neither gives a number")
+            {
+                auto const& email_text = merovingian::tests::require_value(message);
+                REQUIRE(header_block(email_text).find("Subject: Unread notifications on example.org\r\n") !=
+                        std::string::npos);
+                REQUIRE(body_of(email_text).find("You may have unread notifications on example.org.") !=
+                        std::string::npos);
+            }
+        }
+    }
+
     GIVEN("exactly one unread notification")
     {
         auto const message = build_unread_notification_email(sample_email(1U));
@@ -302,6 +343,7 @@ SCENARIO("A notification email reports an unread count and nothing a user was se
         {
             auto const message = build_unread_notification_email(email);
 
+            // A colon may not stand in the domain part of a Message-ID that is written as a plain name.
             THEN("the Message-ID names the host without the port")
             {
                 REQUIRE(message.has_value());
