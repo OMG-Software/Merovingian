@@ -949,6 +949,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
   transaction has its own transaction ID. Never discard `DispatchWorker::enqueue`'s result.**
   Why: one dead or hostile peer filled the shared queue and starved every other peer; a shared
   transaction ID collapsed a fan-out into one durable row (CWE-400; ADR-0177).
+  EDUs go through one `OutboundEduBatch` for each request or pass of a job, and what changes nothing sends nothing. "It
+  is stored already" does not prove that others were told (ADR-0319): ask `AnnouncedDeviceChanges` too (ADR-0962).
   Source: `src/federation/AGENTS.md`.
 
 - **Never store a received PDU's `unsigned`, and never build a client's `unsigned` from a stored copy.**

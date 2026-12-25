@@ -233,6 +233,8 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    of slots between them, refused at enqueue and never shed, and `next_ready_locked` offers their oldest row only
    when nothing else is ready (ADR-0720). `next_ready_locked` alone decides which class goes next (`DispatchTurn`,
    ADR-0946).
+   A `replaceable` entry (a `/send` of typing, receipts, presence or device lists only) may take three quarters of the
+   queue, of its destination's share and of the unproven share; the rest is for events (ADR-0963).
    A failing destination's transaction past `max_failing_transaction_age_ms` is deleted by `sweep_aged_locked`. An event's destinations go through `enqueue_batch` (ADR-0441): one durable commit, all or none on a failed commit. Never discard `enqueue`'s result: log a refusal. Give
    every destination its own transaction ID: it is the durable `federation_transactions` key.
    A failure's backoff runs from the end of the attempt (`finished_at`, `perform_outbound_transaction`'s

@@ -654,12 +654,10 @@ namespace
     // `current` (sorted). Every typing change (local, federated or expired) passes through here, so this is the one
     // place appservices that receive ephemeral data are told (R08, ADR-0190).
     auto advance_room_typing_stream_id(HomeserverRuntime& rt, std::string_view room_id,
-                                       std::vector<std::string> const& current) -> std::uint64_t
+                                       std::vector<std::string> const& current, std::uint64_t new_id) -> void
     {
-        auto const new_id = database::allocate_sync_stream_id(rt.database.persistent_store);
         rt.room_typing_stream_id[std::string{room_id}] = new_id;
         queue_appservice_typing(rt, room_id, current);
-        return new_id;
     }
 
 } // namespace
@@ -672,7 +670,9 @@ namespace
     {
         return room_typing_stream_id_for(rt, room_id);
     }
-    return advance_room_typing_stream_id(rt, room_id, current);
+    auto const new_id = database::allocate_sync_stream_id(rt.database.persistent_store);
+    advance_room_typing_stream_id(rt, room_id, current, new_id);
+    return new_id;
 }
 
 [[nodiscard]] auto expire_typing(HomeserverRuntime& rt, std::chrono::steady_clock::time_point now) -> TypingExpiry
@@ -723,10 +723,13 @@ namespace
             expiry.next_expiry = entry.expires_at;
         }
     }
-    for (auto& [room_id, remaining] : remaining_by_room)
+    // The positions of all rooms are one commit (ADR-0962). Past the counter's ceiling a room keeps its last one.
+    auto const ids = database::allocate_sync_stream_ids(rt.database.persistent_store, remaining_by_room.size());
+    for (auto id = ids.begin(); auto& [room_id, remaining] : remaining_by_room)
     {
         std::ranges::sort(remaining);
-        std::ignore = advance_room_typing_stream_id(rt, room_id, remaining);
+        auto const new_id = id == ids.end() ? room_typing_stream_id_for(rt, room_id) : *id++;
+        advance_room_typing_stream_id(rt, room_id, remaining, new_id);
     }
     return expiry;
 }

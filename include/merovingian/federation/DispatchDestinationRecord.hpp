@@ -27,6 +27,8 @@ struct DispatchDestinationRecord final
     // Slots of the transactions queued or in flight, by kind.
     std::size_t send_slots{0U};
     std::size_t invite_slots{0U};
+    // Those of `send_slots` whose transactions are `replaceable` (ADR-0963).
+    std::size_t replaceable_slots{0U};
     // Durable rows waiting for a place in the queue, by kind. They hold no slot.
     std::size_t parked_sends{0U};
     std::size_t parked_invites{0U};
@@ -65,6 +67,12 @@ struct DispatchDestinationRecord final
     [[nodiscard]] auto limited_slots() const noexcept -> std::size_t
     {
         return proven() ? invite_slots : held_slots();
+    }
+
+    // Those of limited_slots() whose transactions are `replaceable`.
+    [[nodiscard]] auto limited_replaceable_slots() const noexcept -> std::size_t
+    {
+        return proven() ? 0U : replaceable_slots;
     }
 
     // The slots that count against the slow destinations' share.

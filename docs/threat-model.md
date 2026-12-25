@@ -2812,6 +2812,12 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   server never contacted before, or whose last attempt failed, can be refused or wait. An owner of many registered
   domains can still delay others, by tens of minutes with some hundreds of domains, as can one who fills the domain or
   network of another server with names (ADR-0946). A to-device message that was accepted and then removed is lost.
+- **One user filling the shared outbound queue.** Typing, receipts, presence and device changes were one transaction for
+  each server, device and request, also when they changed nothing, so other users' events found no place and were lost.
+  **Mitigation:** the EDUs of a request or of a job's pass share one transaction for each server, what changes nothing
+  is not sent, and repeated typing is sent every 10 seconds (ADR-0962). Such transactions may take three quarters of the
+  queue and of each share of it; the rest is for events and to-device messages (ADR-0963). **Residual risk:** real
+  changes still take a place each, bounded by the request limits, and to-device messages can still fill the queue.
 - **Push delivery slots held by gateways the pushers' owners chose.** Gateways answering just inside the prompt
   threshold held the reserved quarter of the delivery budget. **Mitigation:** only an answer within an eighth of the
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share

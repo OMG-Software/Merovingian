@@ -285,3 +285,106 @@ SCENARIO("a stored federation transaction is found by its ID, replaced in place 
         }
     }
 }
+
+// GHSA-vc68-4w8q-825x, ADR-0963. One user's typing, receipts and device changes go to every server of their rooms. They
+// used to fill the whole queue, and an event of another user that then found no place was never sent.
+SCENARIO("Typing, receipts and device changes leave a quarter of the queue to events and to-device messages",
+         "[federation][dispatch-worker][batch][security][adr-0963]")
+{
+    using namespace merovingian;
+    auto const edus_for = [](std::string id, std::string destination) {
+        auto transaction = batch_transaction(std::move(id), std::move(destination));
+        transaction.body = R"({"edus":[{}],"origin":"origin.example.org","origin_server_ts":1,"pdus":[]})";
+        return transaction;
+    };
+    auto const event_for = [](std::string id, std::string destination) {
+        auto transaction = batch_transaction(std::move(id), std::move(destination));
+        transaction.body = R"({"edus":[],"origin":"origin.example.org","origin_server_ts":1,"pdus":[{}]})";
+        return transaction;
+    };
+
+    auto const room_key_for = [](std::string id, std::string destination) {
+        auto transaction = batch_transaction(std::move(id), std::move(destination));
+        transaction.body = R"({"edus":[{"content":{},"edu_type":"m.direct_to_device"}],"origin":"origin.example.org",)"
+                           R"("origin_server_ts":1,"pdus":[]})";
+        return transaction;
+    };
+    // Its content only looks like a to-device message.
+    auto const disguised_for = [](std::string id, std::string destination) {
+        auto transaction = batch_transaction(std::move(id), std::move(destination));
+        transaction.body = R"({"edus":[{"content":{"keys":{"edu_type":"m.direct_to_device"}},)"
+                           R"("edu_type":"m.device_list_update"}],"origin":"origin.example.org",)"
+                           R"("origin_server_ts":1,"pdus":[]})";
+        return transaction;
+    };
+
+    GIVEN("a queue of 64 places, and 100 servers that answered last time")
+    {
+        auto opened = database::open_persistent_store();
+        REQUIRE(opened.ok);
+        for (auto index = 0; index < 100; ++index)
+        {
+            REQUIRE(database::store_federation_destination(
+                opened.store, {"server" + std::to_string(index) + ".org", "ok", 0U, 1000U, 0U}));
+        }
+        auto client = http::OutboundClient{};
+        auto config = batch_config();
+        config.max_queue_depth = 64U;
+        config.max_pending_per_destination = 16U;
+        auto worker = federation::DispatchWorker{std::move(config),
+                                                 client,
+                                                 federation::DispatchResolver{[](std::string_view) {
+                                                     return std::optional<federation::ServerDiscoveryResult>{};
+                                                 }},
+                                                 {},
+                                                 {},
+                                                 &opened.store};
+
+        // The worker learns here which servers answered.
+        REQUIRE(worker.replay_pending() == 0U);
+
+        WHEN("one user's EDUs are offered for all of the servers, and then another user's event for twenty")
+        {
+            auto edus = std::vector<federation::OutboundTransaction>{};
+            for (auto index = 0; index < 100; ++index)
+            {
+                edus.push_back(edus_for("edu-" + std::to_string(index), "server" + std::to_string(index) + ".org"));
+            }
+            auto events = std::vector<federation::OutboundTransaction>{};
+            for (auto index = 0; index < 20; ++index)
+            {
+                events.push_back(
+                    event_for("event-" + std::to_string(index), "server" + std::to_string(99 - index) + ".org"));
+            }
+            auto const edus_taken = std::ranges::count(worker.enqueue_batch(std::move(edus)), true);
+            auto const events_taken = std::ranges::count(worker.enqueue_batch(std::move(events)), true);
+
+            THEN("the EDUs get three quarters of the queue, and the events the rest")
+            {
+                CHECK(edus_taken == 48);
+                CHECK(events_taken == 16);
+                CHECK(worker.summary().pending == 64U);
+            }
+        }
+
+        WHEN("one server is offered more EDUs than its share, and then an event")
+        {
+            auto taken = 0;
+            for (auto index = 0; index < 20; ++index)
+            {
+                taken += worker.enqueue(edus_for("edu-" + std::to_string(index), "server0.org")) ? 1 : 0;
+            }
+            auto const event = worker.enqueue(event_for("event", "server0.org"));
+            auto const disguised = worker.enqueue(disguised_for("disguised", "server0.org"));
+            auto const room_key = worker.enqueue(room_key_for("key", "server0.org"));
+
+            THEN("the EDUs get three quarters of its share, and the event and a room key are taken")
+            {
+                CHECK(taken == 12);
+                CHECK(event);
+                CHECK_FALSE(disguised);
+                CHECK(room_key);
+            }
+        }
+    }
+}

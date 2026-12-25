@@ -63,6 +63,7 @@ homeserver_sources = files(
   'OperatorAdmin.cpp',
   'UrlPreviewService.cpp',
   'PeriodicJob.cpp',
+  'AnnouncedDeviceChanges.cpp',
   'PresenceService.cpp',
   'ToDeviceDeliveryBudget.cpp',
   'PushBadgeCount.cpp',

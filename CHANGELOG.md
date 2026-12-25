@@ -154,6 +154,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   to a server that named them in a rejected event's `auth_events` (ADR-0960).
 * To-device deliveries are charged to their sender, a user or a whole server: past about 12,000 a minute the request or
   transaction gets 429 and can be repeated (ADR-0961).
+* The typing, receipts, presence and device changes of a request take one place in the outbound queue for each server,
+  and none when they change nothing (ADR-0962).
+* Typing, receipts, presence and device lists leave a quarter of the outbound queue to events and to-device messages
+  (ADR-0963).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers

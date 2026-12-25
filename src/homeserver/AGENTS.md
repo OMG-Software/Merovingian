@@ -92,6 +92,7 @@ This is the largest and most complex module — read this file carefully before 
 | `PushRuleUnreadClassifier.cpp` | `PushRuleUnreadClassifier`: counts unread events by the user's push rules, from the start of their current join (R15, ADR-0205) |
 | `PresenceService.cpp` | Presence (CS API "Presence", SS API `m.presence`): `read_presence` (GET), `apply_sync_presence` (the `/sync` `set_presence` parameter), `build_sync_presence_events` (`presence.events`), `accept_inbound_presence` (the EDU sink's presence case) and `record_presence`, the one place a presence row is stored. `expire_idle_presence` (the idle sweep, ADR-0492). `presence_limit_clock_ms`, the clock of `AccountPresenceTracker`. `presence.enabled=false` turns every entry point into a no-op. Sending the EDU stays in `ClientServerRuntime.cpp` (`broadcast_presence_edu`), beside the other outbound EDUs |
 | `ToDeviceDeliveryBudget.cpp` | Counts the to-device deliveries of each sender in a minute (ADR-0961) |
+| `AnnouncedDeviceChanges.cpp` | The device keys, signatures and names of local users that were announced last (ADR-0962) |
 | `PushRetry.cpp` | `attempt_push_delivery` (every push attempt: circuit breaker, rejected pushkeys, scheduling retries) and `PushRetryJob`, the one thread that sends retries (R14, ADR-0206); a run is bounded by a time budget, takes retries one recipient at a time in turn and sends with a shorter timeout (ADR-0410), and a slow answer counts against the gateway's circuit (ADR-0409) |
 | `PasswordReset.cpp` | Password reset by email (ADR-0481): `make_password_reset_token` (8 characters, 40 bits), `normalize_password_reset_token`, `send_password_reset_email` (a background task parked in `orphan_futures_`, at most 8 in flight, no lock held while it sends). The endpoints are in `ClientServerRuntime.cpp` before the auth gate; `reset_local_user_password` is in `AuthService.cpp` |
 | `ClientServerRuntime.cpp` (MatrixRTC) | `GET /_matrix/client/v1/rtc/transports` and `GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports` advertise `server.rtc.livekit.service_url` as `{"type":"livekit","livekit_service_url":...}` (`livekit_transport_json`): `transports` and `[]` when none on the stable path, `rtc_transports` and `{}` on the unstable one; both flags `org.matrix.msc4143` and `org.matrix.msc4143.stable` are always in `/versions`, and the well-known document gains `org.matrix.msc4143.rtc_foci` only with a URL (ADR-0822). With the built-in token service instead (`server.rtc.livekit.url`, ADR-0829) they list `{"type":"livekit","url":...}` (`livekit_sfu_transport_json`), the stable path `m.livekit` after it, and `org.matrix.msc4195` and `.stable` are true; `rtc_foci` stays for the external service only. `voip/turnServer` returns `server.turn.server` or, when that is empty, each `server.turn.uris` entry in order (ADR-0821) |
@@ -980,7 +981,12 @@ client, sender or remote server controls, and per-user rows that requests scan m
   `store.devices`; never scan the device table per entry. The database layer reads a batch's recipient users through
   the per-user index (`index_to_device_recipients`, ADR-0618) and never walks the queue per message. It names at most
   256 remote servers that share no room with the sender (ADR-0924). Send the EDUs of a request through one
-  `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921).
+  `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921). The batch puts all EDUs for one server
+  into one transaction, so use one for a whole job pass too (ADR-0962). Its local deliveries are charged to the sender
+  in `HomeserverRuntime::to_device_deliveries`, as are those of a remote server in the EDU sink (ADR-0961).
+- A device change that is repeated is announced again unless it is both stored and in
+  `HomeserverRuntime::announced_device_changes`; note it there only after the record and the broadcast succeeded
+  (ADR-0319, ADR-0962).
 - The invite handler asks `database::invite_is_over_store_caps` before it signs and again on the signed record, and answers
   403 `M_FORBIDDEN` past the limits (ADR-0619). `knock_room` asks it before the exchange. What a knock keeps of the
   resident's answer goes through `bounded_knock_room_state` before any signature check (ADR-0620); it keeps one entry
@@ -1464,10 +1470,13 @@ The routes (`ClientServerRuntime.cpp`, ADR-0823) only parse a request and call t
 Sending a message does not end the sender's typing (ADR-0298): typing ends only on the client's
 `typing: false`, the timeout, or the expiry job. Do not add a clear-on-send path.
 
+Other servers are told when a local user starts or stops, and every `typing_announcement_interval` while a client repeats
+`typing: true`, because they forget it by themselves (`announced_at`, ADR-0962).
+
 Every path that sets a typing entry to `typing: true` sets its `expires_at`: the client's
 `timeout` (default `default_typing_timeout`, at most `max_typing_timeout`), or
 `federation_typing_timeout` from an inbound EDU. `expire_typing_notifications` removes expired
-entries, advances the room's typing stream position and sends `typing: false` for local users; it
+entries, advances the typing stream positions of the rooms (one commit) and sends `typing: false` for local users; it
 runs on the "typing-expiry" `PeriodicJob` in `main.cpp`. A new path that adds a typing entry must
 set `expires_at`, or it never expires, and call `wake_typing_expiry` so an earlier deadline than the
 job's current sleep is not missed. The inbound typing case of `edu_sink` ignores (accepts, changes nothing) an EDU

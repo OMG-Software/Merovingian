@@ -19,8 +19,9 @@
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AccountSessionStore.hpp"
-#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
+#include "merovingian/homeserver/AdminStepUpTable.hpp"
+#include "merovingian/homeserver/AnnouncedDeviceChanges.hpp"
 #include "merovingian/homeserver/AppserviceDeliveryBackoff.hpp"
 #include "merovingian/homeserver/AppserviceEphemeralQueue.hpp"
 #include "merovingian/homeserver/AppservicePendingEphemeral.hpp"
@@ -161,6 +162,9 @@ constexpr auto max_inbound_direct_to_device_device_keys = std::size_t{4096U};
 constexpr auto default_typing_timeout = std::chrono::milliseconds{30'000};
 constexpr auto max_typing_timeout = std::chrono::milliseconds{120'000};
 constexpr auto federation_typing_timeout = std::chrono::milliseconds{60'000};
+// While a local user types, the other servers are told again at most this often, however often the client repeats it
+// (ADR-0962). Each server forgets a typing user by itself after 30 seconds or more, so this must stay well below that.
+constexpr auto typing_announcement_interval = std::chrono::milliseconds{10'000};
 
 // RAII scope guard that wires the active `LocalDatabase` into the
 // audit sink on construction and *clears* the install on destruction
@@ -416,6 +420,8 @@ struct HomeserverRuntime final
     // The to-device deliveries that local users and remote servers asked for in this minute (ADR-0961). Guarded by
     // `mutex`.
     ToDeviceDeliveryBudget to_device_deliveries{};
+    // The device changes of local users that were announced last (ADR-0962). Guarded by `mutex`.
+    AnnouncedDeviceChanges announced_device_changes{};
     // Device lists of remote users who share a joined room with a local user (G14, ADR-0560, ADR-0561).
     // Guarded by `mutex`.
     federation::RemoteDeviceListCache remote_device_lists{};

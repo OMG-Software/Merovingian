@@ -6205,6 +6205,22 @@ auto rebuild_key_signature_index(PersistentStore& store) -> void
     return store_key_signatures(store, std::vector<PersistentKeySignature>{std::move(signature)});
 }
 
+[[nodiscard]] auto holds_key_signatures(PersistentStore const& store,
+                                        std::span<PersistentKeySignature const> signatures) -> bool
+{
+    if (!key_signature_indexes_in_step(store))
+    {
+        return signatures.empty();
+    }
+    return std::ranges::all_of(signatures, [&store](PersistentKeySignature const& signature) {
+        auto const key = key_signature_key_of(signature);
+        auto const held = store.key_signature_key_index.find(key);
+        return held.has_value() && *held < store.key_signatures.size() &&
+               key_signature_key_of(store.key_signatures[*held]) == key &&
+               store.key_signatures[*held].json == signature.json;
+    });
+}
+
 [[nodiscard]] auto store_key_signatures(PersistentStore& store, std::vector<PersistentKeySignature> signatures) -> bool
 {
     auto all_accepted = true;
@@ -8434,7 +8450,13 @@ namespace
 
 [[nodiscard]] auto has_receipt(PersistentStore const& store, PersistentReceipt const& key) -> bool
 {
-    return find_receipt_position(store, key).has_value();
+    return find_receipt(store, key) != nullptr;
+}
+
+[[nodiscard]] auto find_receipt(PersistentStore const& store, PersistentReceipt const& key) -> PersistentReceipt const*
+{
+    auto const position = find_receipt_position(store, key);
+    return position.has_value() ? &store.receipts[*position] : nullptr;
 }
 
 [[nodiscard]] auto remove_receipt(PersistentStore& store, PersistentReceipt const& receipt) -> bool
@@ -9509,6 +9531,17 @@ auto restore_sync_stream_id(PersistentStore& store) -> void
     // restart. A failed write is logged and the id is still issued (ADR-0540): most callers allocate after their own
     // commit, so refusing here would answer an error for work that is done.
     return SyncPositions{store}.take();
+}
+
+[[nodiscard]] auto allocate_sync_stream_ids(PersistentStore& store, std::size_t count) -> std::vector<std::uint64_t>
+{
+    auto const left = max_sync_stream_id - std::min(max_sync_stream_id, store.next_sync_stream_id);
+    auto ids = std::vector<std::uint64_t>(static_cast<std::size_t>(std::min<std::uint64_t>(count, left)));
+    auto positions = SyncPositions{store};
+    std::ranges::generate(ids, [&positions] {
+        return positions.take();
+    });
+    return ids;
 }
 
 [[nodiscard]] auto persist_event_stream_watermark(PersistentStore& store, std::uint64_t watermark) -> bool

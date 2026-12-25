@@ -1418,6 +1418,9 @@ auto for_each_key_backup_session(PersistentStore const& store, std::string_view 
 // fails, none is. A row with an empty target key or an empty payload is refused and the rest are still written; the
 // result is false when any row was refused. An empty list succeeds and writes nothing. Run-3 C14 (ADR-0672).
 [[nodiscard]] auto store_key_signatures(PersistentStore& store, std::vector<PersistentKeySignature> signatures) -> bool;
+// Whether each of `signatures` is stored exactly so. True for none.
+[[nodiscard]] auto holds_key_signatures(PersistentStore const& store,
+                                        std::span<PersistentKeySignature const> signatures) -> bool;
 // Calls `visit` with the (target user, target key) of each signature `signer_user_id` holds; stops when it returns
 // false. Reads the signer's rows only, counted in `key_rows_examined`.
 auto for_each_signer_key_signature(PersistentStore const& store, std::string_view signer_user_id,
@@ -1608,6 +1611,8 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
                                   std::size_t max_rows = 0U) -> bool;
 // Whether a row with `key`'s (room, type, user, thread) identity is stored, through the receipt index.
 [[nodiscard]] auto has_receipt(PersistentStore const& store, PersistentReceipt const& key) -> bool;
+// That row, or nullptr. Valid until the next receipt write.
+[[nodiscard]] auto find_receipt(PersistentStore const& store, PersistentReceipt const& key) -> PersistentReceipt const*;
 // The receipt rows of one room, or of one user in one room, read through the receipt indexes (ADR-0737), in no
 // particular order. The pointers are valid until the next receipt write.
 [[nodiscard]] auto receipts_in_room(PersistentStore const& store, std::string_view room_id)
@@ -1928,6 +1933,9 @@ inline constexpr auto sync_stream_write_reserve = std::uint64_t{1U} << 20U;
 [[nodiscard]] auto sync_stream_has_write_reserve(PersistentStore const& store) -> bool;
 
 [[nodiscard]] auto allocate_sync_stream_id(PersistentStore& store) -> std::uint64_t;
+// `count` positions for things that no row holds, ascending, with one commit for all of them (ADR-0962). Fewer when the
+// counter reaches its ceiling (ADR-0315).
+[[nodiscard]] auto allocate_sync_stream_ids(PersistentStore& store, std::size_t count) -> std::vector<std::uint64_t>;
 // Persists `watermark` (the highest allocated timeline stream_ordering) to
 // the `event_stream_watermark` singleton and mirrors it into
 // `store.event_stream_watermark`. Every stream_ordering allocation must

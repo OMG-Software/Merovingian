@@ -53,9 +53,16 @@ namespace
     constexpr auto destination_full = std::string_view{"destination queue share reached"};
     constexpr auto queue_full = std::string_view{"queue depth limit reached"};
     constexpr auto domain_full = std::string_view{"domain's queue share reached"};
+    constexpr auto replaceable_share_full = std::string_view{"the share of replaceable transactions is reached"};
     constexpr auto domain_unproven_full =
         std::string_view{"domain's share of the unproven destinations' share reached"};
     constexpr auto unproven_share_full = std::string_view{"unproven destinations' share reached"};
+
+    // What `replaceable` transactions may take of a bound: all but a quarter, which stays for events (ADR-0963).
+    [[nodiscard]] constexpr auto replaceable_share_of(std::size_t bound) noexcept -> std::size_t
+    {
+        return bound - bound / 4U;
+    }
 
     // How long a class of transactions waits while others go before its turn comes (ADR-0946). An event for every
     // server of a large room is delivered well within it, so ordinary load keeps the order of DispatchTurn.
@@ -480,11 +487,15 @@ auto DispatchWorker::change_record_locked(DispatchDestinationRecord& record, Cha
     auto& domain = domains_[record.domain];
     limited_slots_ -= record.limited_slots();
     slow_slots_ -= record.slow_slots();
+    replaceable_slots_ -= record.replaceable_slots;
+    limited_replaceable_slots_ -= record.limited_replaceable_slots();
     domain.limited_slots -= record.limited_slots();
     domain.slots -= record.held_slots();
     std::invoke(change, record);
     limited_slots_ += record.limited_slots();
     slow_slots_ += record.slow_slots();
+    replaceable_slots_ += record.replaceable_slots;
+    limited_replaceable_slots_ += record.limited_replaceable_slots();
     domain.limited_slots += record.limited_slots();
     domain.slots += record.held_slots();
     if (domain.slots == 0U)
@@ -498,6 +509,7 @@ auto DispatchWorker::take_slots_locked(DispatchQueueEntry const& entry) -> void
 {
     change_record_locked(record_locked(entry.transaction.destination), [&entry](DispatchDestinationRecord& changed) {
         (entry.send ? changed.send_slots : changed.invite_slots) += entry.slots;
+        changed.replaceable_slots += entry.replaceable ? entry.slots : 0U;
     });
     queued_slots_ += entry.slots;
 }
@@ -512,6 +524,7 @@ auto DispatchWorker::release_slots_locked(DispatchQueueEntry const& entry) -> vo
     change_record_locked(found->second, [&entry](DispatchDestinationRecord& changed) {
         auto& held = entry.send ? changed.send_slots : changed.invite_slots;
         held -= std::min(held, entry.slots);
+        changed.replaceable_slots -= entry.replaceable ? std::min(changed.replaceable_slots, entry.slots) : 0U;
         changed.slow = changed.slow && changed.send_slots > 0U;
     });
 }
@@ -635,6 +648,16 @@ auto DispatchWorker::admission_refusal_locked(DispatchQueueEntry const& entry, s
         return destination_full;
     }
     auto const limited = invite || !record.proven();
+    // The typing, receipts, presence and device changes of one user go to hundreds of servers. An event that finds no
+    // place is not sent again, so other users' events must find one whatever these take (ADR-0963). No room is made for
+    // one past this: it would take the place of an older transaction.
+    if (entry.replaceable &&
+        (record.replaceable_slots >= replaceable_share_of(destination_share) ||
+         (config_.max_queue_depth != 0U && replaceable_slots_ >= replaceable_share_of(config_.max_queue_depth)) ||
+         (limited && limited_replaceable_slots_ >= replaceable_share_of(limited_share))))
+    {
+        return replaceable_share_full;
+    }
     // Past its backoff a destination that has answered before is due a try, and only a try can show it has recovered.
     // One that has a transaction queued gets its try from that. An invite does not count: it may be waiting for this.
     auto const due_a_try =

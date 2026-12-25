@@ -1747,7 +1747,8 @@ and direct rooms with `default_for_new_rooms`.
 | `security.federation.max_transaction_size` | `20MiB` | Inbound `/send` body cap, enforced at HTTP admission as well as federation parsing. Positive and at most `64MiB`. |
 
 The default of `outbound_queue_capacity` holds at most about 128 MiB of transaction bodies. Servers that never answered,
-or whose last attempt failed, share at most half of the places (ADR-0946, ADR-0947).
+or whose last attempt failed, share at most half of the places (ADR-0946, ADR-0947). Typing, receipts, presence and
+device lists take at most three quarters, so that events find a place (ADR-0963).
 
 Remote lookups that a client triggers (`GET`/`POST /publicRooms?server=` and a
 room-alias lookup for a remote alias) are not governed by
