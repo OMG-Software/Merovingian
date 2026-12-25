@@ -3,9 +3,17 @@
 
 #include "merovingian/homeserver/RemoteMediaDecision.hpp"
 
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+
 #include <algorithm>
-#include <cctype>
+#include <array>
+#include <charconv>
 #include <cstddef>
+#include <cstdint>
+#include <span>
+#include <system_error>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -15,6 +23,57 @@ namespace merovingian::homeserver
 {
 namespace
 {
+
+    // The usual text of an IPv4 address, or nullopt for a host that a resolver does not read as one. Read as the
+    // resolver does: it also takes fewer than four parts, leading zeros and other bases (PduRecoveryLedger does too).
+    [[nodiscard]] auto ipv4_text(std::string const& host) -> std::optional<std::string>
+    {
+        auto address = in_addr{};
+        auto text = std::array<char, INET_ADDRSTRLEN>{};
+        if (::inet_aton(host.c_str(), &address) == 0 ||
+            ::inet_ntop(AF_INET, &address, text.data(), socklen_t{INET_ADDRSTRLEN}) == nullptr)
+        {
+            return std::nullopt;
+        }
+        return std::string{text.data()};
+    }
+
+    // The usual text of the address in an IPv6 literal, in brackets, or that of the IPv4 address it only wraps. A
+    // literal that is no address is kept as it is.
+    [[nodiscard]] auto ipv6_literal_text(std::string const& literal) -> std::string
+    {
+        auto bytes = std::array<unsigned char, 16U>{};
+        if (literal.size() < 2U ||
+            ::inet_pton(AF_INET6, literal.substr(1U, literal.size() - 2U).c_str(), bytes.data()) != 1)
+        {
+            return literal;
+        }
+        constexpr auto mapped = std::array<unsigned char, 12U>{0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0U, 0xffU, 0xffU};
+        auto text = std::array<char, INET6_ADDRSTRLEN>{};
+        if (std::ranges::equal(std::span{bytes}.first<12U>(), mapped))
+        {
+            auto const* const written =
+                ::inet_ntop(AF_INET, std::span{bytes}.last<4U>().data(), text.data(), socklen_t{INET6_ADDRSTRLEN});
+            return written == nullptr ? literal : std::string{written};
+        }
+        auto const* const written = ::inet_ntop(AF_INET6, bytes.data(), text.data(), socklen_t{INET6_ADDRSTRLEN});
+        return written == nullptr ? literal : '[' + std::string{written} + ']';
+    }
+
+    // What follows the host, ":" and a port, as this server writes it: a port is a number, and 8448 is what a name
+    // without one means. Text that is no port is kept: no server is contacted under such a name.
+    [[nodiscard]] auto port_suffix(std::string_view suffix) -> std::string
+    {
+        constexpr auto default_federation_port = std::uint16_t{8448U};
+        auto port = std::uint16_t{0U};
+        auto const digits = suffix.starts_with(':') ? suffix.substr(1U) : std::string_view{};
+        auto const parsed = std::from_chars(digits.data(), digits.data() + digits.size(), port);
+        if (digits.empty() || parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size())
+        {
+            return std::string{suffix};
+        }
+        return port == default_federation_port ? std::string{} : ':' + std::to_string(port);
+    }
 
     [[nodiscard]] auto rule_entity(std::string_view server_name, std::string_view media_id) -> std::string
     {
@@ -35,20 +94,71 @@ namespace
                 std::string{reason}};
     }
 
+    // The ID that the rule `rule_id` has under the canonical name of its server. The ID of another scope is returned as
+    // it is.
+    [[nodiscard]] auto canonical_rule_id(std::string_view rule_id) -> std::string
+    {
+        auto const slash = rule_id.rfind('/');
+        if (!rule_id.starts_with(std::string{remote_media_rule_scope} + ':') || slash == std::string_view::npos)
+        {
+            return std::string{rule_id};
+        }
+        auto const server_at = remote_media_rule_scope.size() + 1U;
+        return rule_id_for(rule_entity(rule_id.substr(server_at, slash - server_at), rule_id.substr(slash + 1U)));
+    }
+
+    // ADR-0982: gives each rule the ID that lookups ask for, when an earlier version wrote the server name in another
+    // form. A removal wins over a quarantine of the same file. The new rule is stored before the old one goes, so a
+    // start that is cut short leaves the file blocked and the next start continues. False when the store fails.
+    [[nodiscard]] auto write_rules_under_canonical_names(database::PersistentStore& store) -> bool
+    {
+        auto outdated = std::vector<database::PersistentPolicyRule>{};
+        for (auto const& rule : store.policy_rules)
+        {
+            if (rule.scope == remote_media_rule_scope && canonical_rule_id(rule.rule_id) != rule.rule_id)
+            {
+                outdated.push_back(rule);
+            }
+        }
+        return std::ranges::all_of(outdated, [&store](database::PersistentPolicyRule const& rule) {
+            auto renamed = rule;
+            renamed.rule_id = canonical_rule_id(rule.rule_id);
+            renamed.entity = renamed.rule_id.substr(remote_media_rule_scope.size() + 1U);
+            auto const held =
+                std::ranges::find(store.policy_rules, renamed.rule_id, &database::PersistentPolicyRule::rule_id);
+            auto const needed = held == store.policy_rules.end() ||
+                                (rule.action == remote_media_removal_action && held->action != rule.action);
+            return (!needed || database::store_policy_rule(store, std::move(renamed))) &&
+                   database::delete_policy_rule(store, rule.rule_id);
+        });
+    }
+
 } // namespace
 
 auto canonical_media_server_name(std::string_view server_name) -> std::string
 {
-    auto canonical = std::string{server_name};
-    std::ranges::transform(canonical, canonical.begin(), [](unsigned char c) {
-        return static_cast<char>(std::tolower(c));
+    auto lowered = std::string{server_name};
+    std::ranges::transform(lowered, lowered.begin(), [](char character) {
+        return character >= 'A' && character <= 'Z' ? static_cast<char>(character - 'A' + 'a') : character;
     });
-    constexpr auto default_port_suffix = std::string_view{":8448"};
-    if (canonical.size() > default_port_suffix.size() && canonical.ends_with(default_port_suffix))
+    if (lowered.starts_with('['))
     {
-        canonical.resize(canonical.size() - default_port_suffix.size());
+        auto const close = lowered.find(']');
+        if (close == std::string::npos)
+        {
+            return lowered;
+        }
+        return ipv6_literal_text(lowered.substr(0U, close + 1U)) +
+               port_suffix(std::string_view{lowered}.substr(close + 1U));
     }
-    return canonical;
+    auto host = lowered.substr(0U, lowered.find(':'));
+    auto const suffix = port_suffix(std::string_view{lowered}.substr(host.size()));
+    // The dot of the DNS root: with and without it, the name is the same host.
+    if (host.size() > 1U && host.ends_with('.'))
+    {
+        host.pop_back();
+    }
+    return ipv4_text(host).value_or(host) + suffix;
 }
 
 auto find_remote_media_decision(database::PersistentStore const& store, std::string_view server_name,
@@ -76,6 +186,10 @@ auto remote_media_rule_for_copy(database::PersistentStore const& store, std::str
 
 auto keep_earlier_remote_media_decisions(database::PersistentStore& store) -> bool
 {
+    if (!write_rules_under_canonical_names(store))
+    {
+        return false;
+    }
     auto moderated = std::unordered_map<std::string_view, std::string_view>{};
     for (auto const& media : store.local_media)
     {
@@ -90,7 +204,7 @@ auto keep_earlier_remote_media_decisions(database::PersistentStore& store) -> bo
         return true;
     }
     auto quarantined_by_admin = std::unordered_set<std::string_view>{};
-    auto settled = std::unordered_set<std::string_view>{};
+    auto settled = std::unordered_set<std::string>{};
     for (auto const& action : store.admin_actions)
     {
         if (action.action == "media.quarantine")
@@ -99,7 +213,7 @@ auto keep_earlier_remote_media_decisions(database::PersistentStore& store) -> bo
         }
         else if (action.action == "trust_safety.policy_rule.delete")
         {
-            settled.insert(action.target);
+            settled.insert(canonical_rule_id(action.target));
         }
     }
     for (auto const& rule : store.policy_rules)

@@ -307,6 +307,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   paced, and one client causes at most three (ADR-0973).
 * An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of
   the cached copy and however the server name is written (ADR-0974).
+* That covers a server name with a dot at the end, a port with leading zeros and each form of an IP address too, and
+  rules stored under such a name are renamed at the start (ADR-0982).
 * Sliding sync state is counted whole and limited to 128 MiB for each user and 1 GiB in total: the longest unused
   connections make room. It ends with the device, and a subscription must name a room ID (ADR-0975).
 * A page of the public room list is made from at most 4 MiB of state events, for clients and for federation: before, a

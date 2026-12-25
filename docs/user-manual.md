@@ -2111,7 +2111,9 @@ remove a remote file yourself, it stays blocked until you end the decision, also
 its stored copy is gone. Release it by its media ID while the copy is held. For a
 removed file, or when the copy is gone, find its rule in
 `GET /_matrix/client/v3/admin/safety/policy_rules` (scope `remote_media`) and delete it
-with `DELETE /_matrix/client/v3/admin/safety/policy_rules/remote_media/{server}%2F{mediaId}`.
+with `DELETE /_matrix/client/v3/admin/safety/policy_rules/remote_media/{server}%2F{mediaId}`,
+with the server name as the list shows it: in lower case, without `:8448` or a dot at the end, and an IP
+address in its usual form.
 Media bytes live only in
 the database and are read for each request, so memory use does not grow with stored
 media.

@@ -1955,7 +1955,9 @@ threats they represent, and the mitigations now in place:
 - **A remote file came back after an administrator had blocked it (security audit run-1).** The quarantine or removal was
   stored with the cached copy and ended with it, after a day at the latest, and another spelling of the server name was
   never blocked. Mitigation: the decision is a policy rule for the canonical server name and the media ID, asked before the
-  cache and before any fetch (ADR-0974). Residual: the origin can offer the same bytes under a new media ID.
+  cache and before any fetch (ADR-0974). The canonical name covers every spelling that leads to the same server: case, a
+  dot at the end, the default port, leading zeros and the forms of an address (ADR-0982). Residual: the origin can offer
+  the same bytes under a new media ID or under another server name.
 - **One account could fill the server's memory with sliding sync state (security audit run-1).** The budgets counted the
   list definitions, not the windows, the rooms sent or the names of subscriptions, and signing out freed nothing.
   Mitigation: all of it is counted, a user keeps at most 128 MiB and all users 1 GiB, the connections unused for the

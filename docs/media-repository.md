@@ -81,7 +81,8 @@ current in-process runtime path.
   `security.media.remote_media_cache_ttl_seconds` are answered from the stored record without
   contacting the origin: its bytes when available, `451` when quarantined. An administrator's decision on a remote file is
   not part of the copy: it is a policy rule of the scope `remote_media`, asked before the cache and before any fetch, and
-  it lasts until an administrator ends it (ADR-0974). A
+  it lasts until an administrator ends it (ADR-0974). It holds for every spelling of the server name, such as
+  `peer.example.org.` or `peer.example.org:08448` (`canonical_media_server_name`, ADR-0982). A
   re-fetch after the TTL replaces the stored copy, and when `security.media.remote_media_cache_max_entries`
   is reached the least recently used remote copy is deleted, so stored remote media stays bounded. Each cache
   entry carries its file's size, so planning an admission is one pass over the cache, and an admission also

@@ -286,7 +286,10 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
 
             WHEN("the server is asked under another spelling of the same server name")
             {
-                for (auto const* name : {"PEER.example.org", "peer.example.org:8448"})
+                auto const spellings = std::array{
+                    "PEER.example.org",  "peer.example.org:8448",  "peer.example.org:08448", "peer.example.org.",
+                    "Peer.Example.org.", "peer.example.org.:8448", "peer.example.org.:08448"};
+                for (auto const* name : spellings)
                 {
                     runtime.homeserver.test_forced_outbound_resolution[name] =
                         runtime.homeserver.test_forced_outbound_resolution["peer.example.org"];
@@ -297,6 +300,12 @@ SCENARIO("An administrator's decision on a remote file outlives the copy it was 
                     CHECK(fetch(runtime, token, "held", "PEER.example.org") == 451U);
                     CHECK(fetch(runtime, token, "held", "peer.example.org:8448") == 451U);
                     CHECK(fetch(runtime, token, "gone", "peer.example.org:8448") == 404U);
+                    for (auto const* name : spellings)
+                    {
+                        INFO(name);
+                        CHECK(fetch(runtime, token, "held", name) == 451U);
+                        CHECK(fetch(runtime, token, "gone", name) == 404U);
+                    }
                     peer.finish();
                     CHECK(peer.captured.size() == 3U);
                 }
@@ -408,6 +417,54 @@ SCENARIO("Decisions on remote files that an earlier version stored only with the
                 CHECK(fetch(runtime, token, "held") == 451U);
                 CHECK(fetch(runtime, token, "gone") == 404U);
                 CHECK(fetch(runtime, token, "ended") == 200U);
+            }
+        }
+
+        std::filesystem::remove(path);
+    }
+}
+
+// ADR-0982: a version before it kept the port as written and the dot of the DNS root.
+SCENARIO("Decisions stored under an earlier form of the server name are still found",
+         "[media][remote][security][integration][remote-moderation]")
+{
+    GIVEN("a database with rules under the names 'peer.example.org.' and 'peer.example.org:08448'")
+    {
+        auto peer = RunningOrigin{3U};
+        auto const path = database_path();
+        auto const config = sqlite_remote_media_config(path, {});
+        {
+            auto started = hs::start_client_server(config);
+            REQUIRE(started.started);
+            std::ignore = prepare(started.runtime, peer.origin, true);
+            auto& store = started.runtime.homeserver.database.persistent_store;
+            for (auto const& [entity, action] : std::array{
+                     std::pair{std::string{"peer.example.org./held"},      std::string{"quarantine"}},
+                     std::pair{std::string{"peer.example.org:08448/gone"}, std::string{"deny"}      },
+                     std::pair{std::string{"peer.example.org/both"},       std::string{"quarantine"}},
+                     std::pair{std::string{"peer.example.org./both"},      std::string{"deny"}      }
+            })
+            {
+                REQUIRE(merovingian::database::store_policy_rule(
+                    store, {"remote_media:" + entity, "remote_media", entity, action, "abuse"}));
+            }
+        }
+
+        WHEN("this version starts on it")
+        {
+            auto restarted = hs::start_client_server(config);
+            REQUIRE(restarted.started);
+            auto& runtime = restarted.runtime;
+            auto const token = prepare(runtime, peer.origin, false);
+
+            THEN("they hold, a removal before a quarantine, and an administrator ends one under the usual name")
+            {
+                CHECK(fetch(runtime, token, "held") == 451U);
+                CHECK(fetch(runtime, token, "gone") == 404U);
+                CHECK(fetch(runtime, token, "both") == 404U);
+                CHECK(runtime.homeserver.database.persistent_store.policy_rules.size() == 3U);
+                CHECK(end_decision(runtime, token, "held") == 200U);
+                CHECK(fetch(runtime, token, "held") == 200U);
             }
         }
 

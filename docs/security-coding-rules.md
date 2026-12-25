@@ -1695,7 +1695,8 @@ media-fetch-pool task.
 ## Media
 
 - **A moderation decision is never stored only with data that expires.** An administrator's decision on a remote file is a
-  `remote_media` policy rule, and every path that serves or stores remote media asks for it.
+  `remote_media` policy rule, and every path that serves or stores remote media asks for it. The rule names the server by
+  `canonical_media_server_name`, which gives one name to every spelling that leads to the same server (ADR-0982).
   Why: a removed file was fetched and served again when its cached copy expired (CWE-672; security audit run-1). ADR-0974.
   Source: `src/media/AGENTS.md`.
 

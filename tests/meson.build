@@ -698,6 +698,7 @@ shell = find_program('sh')
       'unit/test_persistent_store_copy.cpp',
       'unit/test_remote_media_fetch.cpp',
       'unit/test_sync_receipt_visibility.cpp',
+      'unit/test_remote_media_decision.cpp',
       'unit/test_sync_room_access.cpp',
       'unit/test_tcp_acceptor.cpp',
       'unit/test_net_connection_parker.cpp',

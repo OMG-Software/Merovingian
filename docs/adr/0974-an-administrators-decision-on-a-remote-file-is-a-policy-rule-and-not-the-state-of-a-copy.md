@@ -1,6 +1,6 @@
 # An administrator's decision on a remote file is a policy rule and not the state of a copy
 
-* Status: accepted; amends [ADR-0119](0119-media-bytes-live-in-the-database-and-are-read-on-demand.md) (a cached copy does not answer for a moderated file) and [ADR-0500](0500-the-policy-rule-api-accepts-only-scopes-something-reads.md) (a scope that is listed and deleted through the API, but not written)
+* Status: accepted; amends [ADR-0119](0119-media-bytes-live-in-the-database-and-are-read-on-demand.md) (a cached copy does not answer for a moderated file) and [ADR-0500](0500-the-policy-rule-api-accepts-only-scopes-something-reads.md) (a scope that is listed and deleted through the API, but not written); amended by [ADR-0982](0982-a-decision-on-a-remote-file-holds-for-every-spelling-of-the-server-it-names.md) (the canonical server name)
 * Deciders: James Chapman
 * Date: 2026-12-25
 
