@@ -110,6 +110,13 @@ namespace
         return join_start_from(std::move(transitions));
     }
 
+    // `ruleset` with the ignore list `user` stored.
+    [[nodiscard]] auto recipient_rules(database::PersistentStore const& store, std::string_view user,
+                                       push::PushRuleset ruleset) -> PushRecipientRules
+    {
+        return {std::move(ruleset), trust_safety::resolve_ignored_users(store, user)};
+    }
+
 } // namespace
 
 auto member_transition(database::PersistentEvent const& event, std::string_view room_id, std::string_view user)
@@ -159,25 +166,23 @@ auto join_start_from(std::vector<std::pair<std::uint64_t, bool>> transitions) ->
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    std::size_t max_user_rules)
-    : store_{
-          store
-}
+    : store_{store}
     , user_{user}
-    , owned_rules_{PushRecipientRules{load_push_ruleset(store, user, max_user_rules),
-                                      trust_safety::resolve_ignored_users(store, user)}},
-    rules_{*owned_rules_}, owned_visibility_{std::in_place, store, user}, visibility_{*owned_visibility_}
+    , owned_rules_{recipient_rules(store, user, load_push_ruleset(store, user, max_user_rules))}
+    , rules_{*owned_rules_}
+    , owned_visibility_{std::in_place, store, user}
+    , visibility_{*owned_visibility_}
 {
 }
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    std::size_t max_user_rules, sync::HistoryVisibility& visibility)
-    : store_{
-          store
-}
+    : store_{store}
     , user_{user}
-    , owned_rules_{PushRecipientRules{load_push_ruleset(store, user, max_user_rules),
-                                      trust_safety::resolve_ignored_users(store, user)}},
-    rules_{*owned_rules_}, owned_visibility_{}, visibility_{visibility}
+    , owned_rules_{recipient_rules(store, user, load_push_ruleset(store, user, max_user_rules))}
+    , rules_{*owned_rules_}
+    , owned_visibility_{}
+    , visibility_{visibility}
 {
 }
 
@@ -205,12 +210,12 @@ auto PushRuleUnreadClassifier::visible(database::PersistentEvent const& event, s
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    push::PushRuleset ruleset)
-    : store_{
-          store
-}
+    : store_{store}
     , user_{user}
-    , owned_rules_{PushRecipientRules{std::move(ruleset), trust_safety::resolve_ignored_users(store, user)}},
-    rules_{*owned_rules_}, owned_visibility_{std::in_place, store, user}, visibility_{*owned_visibility_}
+    , owned_rules_{recipient_rules(store, user, std::move(ruleset))}
+    , rules_{*owned_rules_}
+    , owned_visibility_{std::in_place, store, user}
+    , visibility_{*owned_visibility_}
 {
 }
 
