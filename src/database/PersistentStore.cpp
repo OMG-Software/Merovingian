@@ -9520,6 +9520,7 @@ namespace
     {
         if (auto* const current = find_mutable_presence_state(store, state.user_id); current != nullptr)
         {
+            state.stored_active_at_ms.reset();
             *current = std::move(state);
             continue;
         }

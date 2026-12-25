@@ -36,7 +36,11 @@ is not in force.
 * **When the commit fails** nothing is stored, so nothing is claimed. `/send` retains the PDU and tries again
   ([ADR-0165](0165-retain-unresolved-federation-pdus-and-retry-them.md)); when it cannot retain it either, the whole
   transaction is answered with an error and the sender repeats it. `send_*` answers 500. Before, the event counted as
-  accepted.
+  accepted. One case remains in which `/send` loses the event: the database takes writes, but the retained PDUs are at
+  their limit and none may give way to this one
+  ([ADR-0896](0896-retained-pdus-are-retried-in-turns-of-the-domains-that-sent-them.md)). The PDU then gets an error in
+  an answer with status 200, and its sender does not send it again. A 503 is not the answer to that: an event that this
+  database can never take would hold up everything its server sends, for as long as the limit is reached.
 * **The lock.** [ADR-0696](0696-an-ingest-that-writes-a-current-state-row-commits-under-the-runtime-lock.md) stays: a
   commit that writes a row a local send may write as well keeps `runtime.mutex`. All others, such as that of a message,
   release it. Now that the bookkeeping is in the same commit, a local send can come between its preparation and its
@@ -48,6 +52,8 @@ is not in force.
 
 * A message that raced a local send in its room costs a second commit.
 * A failure in any part now refuses the whole event, where before the event was kept without the part.
+* An event is lost if its commit fails while the retained PDUs are at their limit, until a later event names it and its
+  history is fetched.
 * Removing content that was stored damaged (`complete_stored_copy`) stays a commit of its own before this one. It can be
   repeated and decides nothing.
 

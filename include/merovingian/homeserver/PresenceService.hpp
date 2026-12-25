@@ -168,7 +168,7 @@ auto note_local_message_activity(HomeserverRuntime& runtime, std::string_view us
 //     peer cannot make this server keep rows for users it has no use for.
 // Only the first max_inbound_presence_entries entries are looked at. The last entry of a user counts, an entry that
 // says what is stored already is not written again, and the rest is one commit (ADR-0958). With presence off the EDU is
-// dropped. The caller wakes the sync notifier.
+// dropped. Wakes the sync notifier when it stored a row, so a caller does not.
 [[nodiscard]] auto accept_inbound_presence(HomeserverRuntime& runtime, std::string_view origin,
                                            std::string_view content_json) -> federation::EduDispositionResult;
 

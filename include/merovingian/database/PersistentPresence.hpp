@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <optional>
 #include <string>
 
 namespace merovingian::database
@@ -24,6 +25,9 @@ struct PersistentPresence final
     // lets a read report "how long ago" up to date rather than as of the write. Never persisted: a
     // row loaded from the database has 0 and reports `last_active_ago` as stored.
     std::int64_t observed_at_ms{0};
+    // The last activity (milliseconds since the Unix epoch) that this row was stored with, once a newer one is known in
+    // memory only (ADR-0958). Never persisted, and unset again when the row is stored.
+    std::optional<std::int64_t> stored_active_at_ms{};
 };
 
 } // namespace merovingian::database

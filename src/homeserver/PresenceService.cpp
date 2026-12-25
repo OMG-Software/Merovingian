@@ -643,6 +643,13 @@ namespace
         return result;
     }
 
+    // When the user of `row` was last active, in milliseconds since the Unix epoch.
+    [[nodiscard]] auto presence_active_at_ms(database::PersistentPresence const& row, std::int64_t now_ms) noexcept
+        -> std::int64_t
+    {
+        return std::max(std::int64_t{0}, now_ms - presence_last_active_ago(row, now_ms));
+    }
+
     // Whether `reported` differs from `held` in something a client is told of. The time of the last activity moves on
     // while the state stays the same: a server that reports a user's activity again and again would otherwise cost a
     // row and wake every sync each time. It counts once it is off by `presence_activity_step_ms`, and never while the
@@ -659,13 +666,15 @@ namespace
         {
             return false;
         }
-        // Neither is negative, so the difference cannot overflow.
-        auto const difference = presence_last_active_ago(held, now_ms) - reported.last_active_ago;
+        // From the stored row, not from what the entries since then said: small steps add up to one that counts. A time
+        // before 1970 counts as 1970, so nothing here can overflow.
+        auto const stored_at = held.stored_active_at_ms.value_or(presence_active_at_ms(held, now_ms));
+        auto const difference = presence_active_at_ms(reported, now_ms) - stored_at;
         return difference >= presence_activity_step_ms || difference <= -presence_activity_step_ms;
     }
 
     // Leaves in `rows` those that change what is stored. Of the others only the time of the last activity is kept, in
-    // memory, as `note_local_message_activity` does for a local user.
+    // memory, as `note_local_message_activity` does for a local user, beside the time that the stored row has.
     auto keep_presence_changes(database::PersistentStore& store, std::vector<database::PersistentPresence>& rows)
         -> void
     {
@@ -675,6 +684,10 @@ namespace
             if (held == nullptr || presence_differs(*held, row, now_ms))
             {
                 return false;
+            }
+            if (!held->stored_active_at_ms.has_value())
+            {
+                held->stored_active_at_ms = presence_active_at_ms(*held, now_ms);
             }
             held->last_active_ago = row.last_active_ago;
             held->observed_at_ms = now_ms;
@@ -750,6 +763,11 @@ auto accept_inbound_presence(HomeserverRuntime& runtime, std::string_view origin
                          {"rows",   std::to_string(kept), false}
         },
                      observability::LogEventSeverity::warning);
+    }
+    else if (kept != 0U && runtime.sync_notifier != nullptr)
+    {
+        // Only for a stored row: an EDU that changed nothing has nothing to tell a waiting sync (ADR-0958).
+        runtime.sync_notifier->publish(visible_stream_position(runtime.database), store.next_sync_stream_id);
     }
     if (entries.refusal.has_value())
     {

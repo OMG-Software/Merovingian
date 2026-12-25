@@ -17,12 +17,14 @@
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
+#include "merovingian/sync/SyncNotifier.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -120,9 +122,11 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
             }
         }
 
-        WHEN("an EDU says again what is stored")
+        WHEN("an EDU says again what is stored, while a sync waits")
         {
             std::ignore = deliver(runtime, entry_for_each(100U, "online", 60'000));
+            REQUIRE(runtime.homeserver.sync_notifier != nullptr);
+            auto const cursor = runtime.homeserver.sync_notifier->observe("@alice:example.org");
             auto const commits = db::committed_transaction_count(store);
             auto const position = store.next_sync_stream_id;
             auto const result = deliver(runtime, entry_for_each(100U, "online", 40'000));
@@ -135,6 +139,43 @@ SCENARIO("a presence EDU is one commit, however many entries it has", "[integrat
                 auto const* row = db::find_presence_state(store, remote_user_name(3U));
                 REQUIRE(row != nullptr);
                 REQUIRE(row->last_active_ago == 40'000);
+                REQUIRE_FALSE(runtime.homeserver.sync_notifier->moved_since(cursor));
+            }
+        }
+
+        WHEN("the last activity moves on in steps of less than a minute")
+        {
+            constexpr auto start = std::int64_t{600'000};
+            constexpr auto step = std::int64_t{25'000};
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", start));
+            auto const position = store.next_sync_stream_id;
+            auto const cursor = runtime.homeserver.sync_notifier->observe("@alice:example.org");
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", start - step));
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", start - 2 * step));
+            auto const after_two = store.next_sync_stream_id;
+            auto const told_after_two = runtime.homeserver.sync_notifier->moved_since(cursor);
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", start - 3 * step));
+
+            THEN("they are one change once they add up to a minute")
+            {
+                CHECK(after_two == position);
+                CHECK_FALSE(told_after_two);
+                CHECK(store.next_sync_stream_id == position + 1U);
+                CHECK(runtime.homeserver.sync_notifier->moved_since(cursor));
+            }
+        }
+
+        WHEN("an EDU says three times that a user was active longer ago than there is time")
+        {
+            constexpr auto longest = std::numeric_limits<std::int64_t>::max();
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", longest));
+            auto const position = store.next_sync_stream_id;
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", longest));
+            std::ignore = deliver(runtime, entry(remote_user_name(1U), "online", "here", longest));
+
+            THEN("the repeats are no change")
+            {
+                CHECK(store.next_sync_stream_id == position);
             }
         }
 

@@ -17,7 +17,10 @@ to 100 accounts.
 * An EDU gives one row for each user at most, with the last state it names for them.
 * An entry with the stored state, status and `currently_active` is no change, unless its last activity is a minute or
   more from the stored one. The newer activity is kept in memory only, as for a local user's message, so `/presence`
-  still answers with it. No row, no stream position and no `/sync` wake-up.
+  still answers with it. No row, no stream position and no `/sync` wake-up: `accept_inbound_presence` wakes the waiting
+  requests itself, and only when it stored a row.
+* The minute is counted from the activity in the stored row (`PersistentPresence::stored_active_at_ms`), not from the one
+  that memory holds. Otherwise a server that reports every 30 seconds would never cause a row.
 * When an entry speaks for a user of another server the EDU is refused, and the entries before it are kept, as before.
 * **Rule.** Code with more than one presence row calls `record_presence_batch`, never `record_presence` in a loop.
 

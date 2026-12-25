@@ -2389,19 +2389,11 @@ namespace
                 }
                 return {federation::EduDispositionStatus::accepted, {}};
             }
-            case federation::EduType::presence: {
-                // The sink runs without runtime.mutex. Binding each entry to the sending origin,
-                // the bounds, the interest check and the row writes (under the mutex) are all in
-                // accept_inbound_presence; this case only wakes long-polling syncs.
-                auto const result = accept_inbound_presence(*rt, envelope.origin, envelope.content_json);
-                if (presence_enabled(*rt) && rt->sync_notifier != nullptr)
-                {
-                    auto const guard = RuntimeLock{rt->mutex};
-                    rt->sync_notifier->publish(visible_stream_position(rt->database),
-                                               rt->database.persistent_store.next_sync_stream_id);
-                }
-                return result;
-            }
+            case federation::EduType::presence:
+                // The sink runs without runtime.mutex. Binding each entry to the sending origin, the bounds, the
+                // interest check, the row writes and the wake-up of waiting syncs (both under the mutex) are all in
+                // accept_inbound_presence.
+                return accept_inbound_presence(*rt, envelope.origin, envelope.content_json);
             case federation::EduType::direct_to_device: {
                 auto const enqueue_result =
                     enqueue_direct_to_device_messages(*rt, envelope.origin, envelope.content_json);
@@ -6287,9 +6279,10 @@ namespace
     };
 
     // ADR-0952: nothing of the event was stored, because the database did not commit it. This server's fault, so the
-    // PDU is not answered with an error, after which its sender would never send it again: it is retained and retried.
-    // Where not even that can be written the database takes nothing, and the sender is told to send the transaction
-    // again. Not so while the database works: one PDU it can never take would then hold up its server for ever.
+    // PDU is retained and retried. Where not even that can be written the database takes nothing, and the sender is
+    // told to send the transaction again. Where the retained PDUs are at their limit (`refused`) the PDU is answered
+    // with an error, and its sender does not send it again: to ask for that would let one PDU that this database can
+    // never take hold up its server for ever.
     auto const not_committed = [&]() -> federation::PduIngestionResult {
         log_event_not_stored("The database did not commit a received event; event_id=" + envelope.event_id +
                              " room_id=" + room_id);
