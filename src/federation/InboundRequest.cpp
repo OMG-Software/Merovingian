@@ -612,9 +612,13 @@ namespace
             if (cause.kind == KeyLookupCause::Kind::server)
             {
                 auto& by_domain = runtime.key_resolutions_in_flight_by_domain;
-                if (auto const held = by_domain.find(cause.domain); held != by_domain.end() && --held->second == 0U)
+                if (auto const held = by_domain.find(cause.domain); held != by_domain.end())
                 {
-                    by_domain.erase(held);
+                    --held->second;
+                    if (held->second == 0U)
+                    {
+                        by_domain.erase(held);
+                    }
                 }
             }
             if (runtime.key_resolutions_in_flight > 0U)

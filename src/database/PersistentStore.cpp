@@ -1324,11 +1324,11 @@ namespace
         auto origin_held = ledger.servers_of(domain).bytes_of(origin);
         auto domain_held = ledger.domains().bytes_of(domain);
         auto total_held = ledger.total();
-        auto const held_origin =
-            held == nullptr ? std::string{} : invite_origin_group_of(store.local_server_name, *held);
-        if (!held_origin.empty())
+        if (held != nullptr)
         {
-            auto const replaced = invite_bytes(*held);
+            // Empty for an invite of this server, which the ledger does not count.
+            auto const held_origin = invite_origin_group_of(store.local_server_name, *held);
+            auto const replaced = held_origin.empty() ? std::uint64_t{0U} : invite_bytes(*held);
             total_held -= std::min(total_held, replaced);
             domain_held -= core::destination_domain(held_origin) == domain ? std::min(domain_held, replaced) : 0U;
             origin_held -= held_origin == origin ? std::min(origin_held, replaced) : 0U;

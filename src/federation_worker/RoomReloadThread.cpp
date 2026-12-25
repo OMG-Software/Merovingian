@@ -90,7 +90,9 @@ auto RoomReloadThread::take_next() -> std::optional<std::string>
         }
         if (m_queue.empty())
         {
-            m_changed.wait(lock);
+            m_changed.wait(lock, [this] {
+                return m_stopping || !m_queue.empty();
+            });
             continue;
         }
         // Every room in the queue rests, so the wait ends with the first of the rests.
