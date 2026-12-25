@@ -6471,18 +6471,23 @@ namespace
         });
         return make_operation_result(false, {}, "unauthenticated", 401U);
     }
-    // Spec "Account suspension": a suspended user joins no room. The dispatcher refuses the join endpoints by their
-    // path; here no path can hide a join behind another action.
-    if (account_state_for_user(runtime, *user_id) == auth::AccountState::suspended)
+    // Spec "Account locking" and "Account suspension": a locked or suspended user joins no room. The dispatcher refuses
+    // the join endpoints by their path; here no path can hide a join behind another action. An account that is both is
+    // locked.
+    if (auto const state = account_state_for_user(runtime, *user_id);
+        state == auth::AccountState::locked || state == auth::AccountState::suspended)
     {
+        auto const locked = state == auth::AccountState::locked;
         log_diagnostic("room.join.rejected", {
-                                                 {"room_id", std::string{room_id}, false},
-                                                 {"user_id", *user_id,             false},
-                                                 {"status",  "403",                false},
-                                                 {"reason",  "account suspended",  false}
+                                                 {"room_id", std::string{room_id},                            false},
+                                                 {"user_id", *user_id,                                        false},
+                                                 {"status",  locked ? "401" : "403",                          false},
+                                                 {"reason",  locked ? "account locked" : "account suspended", false}
         });
-        auto refused = make_operation_result(false, {}, "You cannot perform this action while suspended.", 403U);
-        refused.errcode = "M_USER_SUSPENDED";
+        auto refused = locked
+                           ? make_operation_result(false, {}, "This account has been locked", 401U)
+                           : make_operation_result(false, {}, "You cannot perform this action while suspended.", 403U);
+        refused.errcode = locked ? "M_USER_LOCKED" : "M_USER_SUSPENDED";
         return refused;
     }
     if (auto refused = membership_exchange_refusal(runtime, room_id, *user_id); refused.has_value())

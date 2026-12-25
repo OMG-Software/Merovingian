@@ -28,8 +28,14 @@ struct PasswordResetAddress final
 
     // Whether another mail may go to the address now, asked for by `client_key`: a minute after the last one, at most
     // password_reset_mails_per_client of a day for one client, at most password_reset_mail_burst before the mails are
-    // password_reset_mail_spacing_ms apart, and password_reset_address_daily_cap in a day.
+    // password_reset_mail_spacing_ms apart, and password_reset_address_daily_cap in a day. A mail that never left this
+    // server counts for the minute only.
     [[nodiscard]] auto may_mail(std::uint64_t now_ms, std::string_view client_key) const -> bool;
+
+    // Adds a mail that may_mail allowed. It takes the place of those that never left, and the wrong guesses made at
+    // their codes count against its own: so the record stays within password_reset_address_daily_cap mails, and a relay
+    // that is down gives nobody more guesses.
+    auto add(PasswordResetMail mail, std::uint64_t now_ms) -> void;
 
     // The account a code typed by `client_key` proves the address for, or nullopt for a wrong one. A correct code is
     // spent. A wrong one counts against every code that is still good; a code that has had its share of guesses, from

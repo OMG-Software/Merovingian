@@ -51,9 +51,16 @@ Chosen options: 3 and 4.
 * **Guesses are counted with the code.** One client gets 10 wrong guesses at a code, and all clients together 5120. That
   is the total that ADR-0685 accepted, and for one client it was 80. Over a limit the answer is the one to a wrong code,
   so the limits tell nobody that a code exists. The chance to guess a code of an address stays below 5 in 10^8 a day.
-* **The mails of a day are paced.** The first four may go a minute apart, and each later one 3.5 hours after the one
-  before. This never gives more than ten in 24 hours. One client causes at most three, so a single client cannot stop
-  the owner's own request from being mailed.
+* **The mails of a day are paced.** The first five may go a minute apart, and each later one 4 hours after the one
+  before. This never gives more than ten in 24 hours. One client causes at most three. That leaves two of the five, so a
+  single client cannot make an owner wait who was mailed once that day.
+* **A mail that never left this server takes no place.** When the relay was not handed a byte of the message, the mail
+  counts only for the minute between two. The next mail takes its place in the record and also its count of wrong
+  guesses, so a relay that is down gives nobody more guesses at a code. When the connection breaks later, the relay may
+  have taken the mail, and it counts.
+* **A locked account is sent no mail and gets no new password.** An administrator locks an account that somebody else may
+  hold. The answer to `requestToken` is the usual one. A suspended user may reset the password: they stay signed in, and
+  may still secure the account.
 * **Registration and third-party address sessions keep refusing.** Each has its own pool now. An identity server has
   mailed a code for each of those sessions, so one that is dropped is a loss. When such a pool is full, the client that
   holds the most gives up its oldest session, if it holds at least two more than the one that asks. A client with one
@@ -69,7 +76,7 @@ the two apart, take the limit from data that is the same for both.
 
 ### Negative Consequences
 
-* A stranger with two or more client addresses can still spend the four quick mails. The owner then waits up to 3.5
+* A stranger with two or more client addresses can still spend the five quick mails. The owner then waits up to 4
   hours for the next one, and it may be mailed when the owner is not looking. Option 5 would close this gap. It needs the
   owner of the project to accept a longer life for a code.
 * A stranger with 512 client addresses can use up the 5120 guesses at one code before its owner types it.
@@ -78,3 +85,5 @@ the two apart, take the limit from data that is the same for both.
 * Strangers with many client addresses and a token for a trusted identity server can still fill the pools for
   registration and third-party addresses. It takes 1024 client addresses now and not 64.
 * The codes are lost when the server restarts, as before.
+* An expired code stays in memory, where nothing accepts it, until the next request for a reset mail or with a code, for
+  any address. A job that wipes it earlier would protect a code that is good for nothing.

@@ -4,12 +4,12 @@
 
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Random.hpp"
-#include "merovingian/email/PasswordResetEmail.hpp"
-#include "merovingian/email/SmtpSendResult.hpp"
 #include "merovingian/email/NotificationEmail.hpp"
+#include "merovingian/email/PasswordResetEmail.hpp"
 #include "merovingian/email/SmtpClient.hpp"
-#include "merovingian/homeserver/HomeserverRuntime.hpp"
+#include "merovingian/email/SmtpSendResult.hpp"
 #include "merovingian/homeserver/EmailPush.hpp"
+#include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 
@@ -19,6 +19,7 @@
 #include <chrono>
 #include <exception>
 #include <future>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -110,17 +111,18 @@ auto normalize_password_reset_token(std::string_view typed) -> std::string
     return normalized;
 }
 
-auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient, std::string token) -> bool
+auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient, std::string token)
+    -> std::shared_ptr<PasswordResetMailFate const> // SHARED_PTR: reviewed — see PasswordResetMail::fate
 {
     auto settings = email_smtp_settings(runtime);
     if (!settings.has_value())
     {
-        return false;
+        return nullptr;
     }
     auto id = crypto::secure_random_hex(16U);
     if (!id.has_value())
     {
-        return false;
+        return nullptr;
     }
     auto content = email::PasswordResetEmail{};
     content.from = settings->from;
@@ -136,8 +138,9 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
     {
         log_reset("password_reset.mail_unbuildable", "message could not be built safely",
                   observability::LogEventSeverity::warning);
-        return false;
+        return nullptr;
     }
+    auto fate = std::make_shared<PasswordResetMailFate>();
     try
     {
         auto permit = SendPermit::acquire(runtime.password_reset_sends_in_flight_, password_reset_max_sends_in_flight);
@@ -145,7 +148,7 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
         {
             log_reset("password_reset.mail_dropped", "too many sends in flight",
                       observability::LogEventSeverity::warning);
-            return false;
+            return nullptr;
         }
         auto const orphan_lock = std::lock_guard{runtime.orphan_futures_mutex_};
         reap_completed_futures(runtime.orphan_futures_);
@@ -153,25 +156,27 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
         // would wait on the running task while this request owns runtime.mutex. (The permit is released by its
         // destructor if this throws.)
         runtime.orphan_futures_.reserve(runtime.orphan_futures_.size() + 1U);
-        auto send =
-            std::async(std::launch::async, [settings = std::move(*settings), recipient = std::move(recipient),
-                                            message = std::move(*message), permit = std::move(*permit)]() mutable {
-                // The slot goes back when the send ends, not when the future's retained closure is destroyed.
-                auto const completion = std::move(permit);
-                auto const outcome = email::send_smtp_message(settings, recipient, message);
-                if (outcome.result != email::SmtpSendResult::sent)
-                {
-                    log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
-                }
-            });
+        auto send = std::async(std::launch::async, [settings = std::move(*settings), recipient = std::move(recipient),
+                                                    message = std::move(*message), permit = std::move(*permit),
+                                                    fate]() mutable {
+            // The slot goes back when the send ends, not when the future's retained closure is destroyed.
+            auto const completion = std::move(permit);
+            auto const outcome = email::send_smtp_message(settings, recipient, message);
+            if (outcome.result != email::SmtpSendResult::sent)
+            {
+                // Before the slot goes back: who sees the send ended also sees this.
+                fate->never_left.store(!outcome.message_offered, std::memory_order_relaxed);
+                log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
+            }
+        });
         runtime.orphan_futures_.push_back(std::move(send));
     }
     catch (std::exception const&)
     {
         log_reset("password_reset.mail_dropped", "could not start the send", observability::LogEventSeverity::warning);
-        return false;
+        return nullptr;
     }
-    return true;
+    return fate;
 }
 
 } // namespace merovingian::homeserver

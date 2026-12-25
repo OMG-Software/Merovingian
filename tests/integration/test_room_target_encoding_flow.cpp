@@ -262,6 +262,25 @@ SCENARIO("A suspended user does not join a room through the redaction endpoint",
             }
         }
 
+        WHEN("the account is locked, suspended as well or not, and the join is asked of the room service itself")
+        {
+            for (auto const suspended : {false, true})
+            {
+                REQUIRE(hs::set_local_user_moderation(runtime.homeserver, remote_room::local_admin, mallory.value,
+                                                      suspended, true, "moderation.test", "test")
+                            .ok);
+                auto const joined = hs::join_room(runtime.homeserver, login.value, public_room);
+                CHECK_FALSE(joined.ok);
+                CHECK(joined.status == 401U);
+                CHECK(joined.errcode == "M_USER_LOCKED");
+            }
+
+            THEN("it refuses each time, and the user is not in the room")
+            {
+                REQUIRE_FALSE(is_joined(runtime, public_room, mallory.value));
+            }
+        }
+
         WHEN("the user redacts it in its own room")
         {
             auto const answer =

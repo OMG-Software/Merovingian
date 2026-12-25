@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <tuple>
@@ -28,7 +29,22 @@ constexpr auto day_ms = std::uint64_t{86'400'000U};
 [[nodiscard]] auto mail(std::string code, std::uint64_t sent_at_ms, std::string client = "owner")
     -> hs::PasswordResetMail
 {
-    return {std::move(code), "@alice:example.org", std::move(client), sent_at_ms};
+    auto made = hs::PasswordResetMail{};
+    made.code = std::move(code);
+    made.user_id = "@alice:example.org";
+    made.requested_by = std::move(client);
+    made.sent_at_ms = sent_at_ms;
+    return made;
+}
+
+// A mail the relay was never handed.
+[[nodiscard]] auto lost_mail(std::string code, std::uint64_t sent_at_ms, std::string client) -> hs::PasswordResetMail
+{
+    auto made = mail(std::move(code), sent_at_ms, std::move(client));
+    auto fate = std::make_shared<hs::PasswordResetMailFate>();
+    fate->never_left.store(true);
+    made.fate = std::move(fate);
+    return made;
 }
 
 } // namespace
@@ -67,7 +83,8 @@ SCENARIO("The reset mails of a day are paced", "[homeserver][password-reset][sec
                     }
                 }
                 REQUIRE(longest_wait == hs::password_reset_mail_spacing_ms);
-                REQUIRE(sent[hs::password_reset_mail_burst - 1U] - sent[0] == 3U * minute_ms);
+                REQUIRE(sent[hs::password_reset_mail_burst - 1U] - sent[0] ==
+                        (hs::password_reset_mail_burst - 1U) * minute_ms);
             }
         }
     }
@@ -183,6 +200,83 @@ SCENARIO("A mailed reset code is good for its lifetime, once, and against a capp
                     REQUIRE_FALSE(address.accept(typed, "owner", start_ms).has_value());
                 }
                 REQUIRE(address.mails.empty());
+            }
+        }
+    }
+}
+
+SCENARIO("A stranger leaves an owner who was mailed that day a mail", "[homeserver][password-reset][security]")
+{
+    GIVEN("an address its owner was mailed at in the morning, and a stranger who then causes every mail one client may")
+    {
+        auto address = hs::PasswordResetAddress{};
+        address.add(mail("AAAAAAAA", start_ms, "owner"), start_ms);
+        auto now = start_ms + 180U * minute_ms;
+        auto by_stranger = std::size_t{0U};
+        for (auto minute = 0; minute < 60; ++minute, now += minute_ms)
+        {
+            if (address.may_mail(now, "stranger"))
+            {
+                address.add(mail("BBBBBBBB", now, "stranger"), now);
+                ++by_stranger;
+            }
+        }
+
+        WHEN("the owner asks")
+        {
+            THEN("the owner is mailed at once")
+            {
+                REQUIRE(by_stranger == hs::password_reset_mails_per_client);
+                REQUIRE(address.may_mail(now, "owner"));
+            }
+        }
+    }
+}
+
+SCENARIO("A reset mail that never left the server takes no place of the day's",
+         "[homeserver][password-reset][security]")
+{
+    GIVEN("an address, and a relay that has been down for an hour of requests")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto address = hs::PasswordResetAddress{};
+        auto now = start_ms;
+        for (auto minute = 0; minute < 60; ++minute, now += minute_ms)
+        {
+            REQUIRE(address.may_mail(now, "owner"));
+            address.add(lost_mail("AAAAAAAA", now, "owner"), now);
+            REQUIRE_FALSE(address.may_mail(now + minute_ms - 1U, "owner"));
+            REQUIRE(address.mails.size() == 1U);
+        }
+
+        WHEN("the relay is up again and the owner asks")
+        {
+            auto const allowed = address.may_mail(now, "owner");
+            address.add(mail("BBBBBBBB", now, "owner"), now);
+
+            THEN("the mail goes out, and only its code is good")
+            {
+                REQUIRE(allowed);
+                REQUIRE_FALSE(address.accept("AAAAAAAA", "owner", now).has_value());
+                REQUIRE(address.accept("BBBBBBBB", "owner", now).has_value());
+            }
+        }
+
+        WHEN("wrong codes are typed between the lost mails")
+        {
+            for (auto guess = std::uint32_t{0U}; guess < hs::password_reset_max_guesses_per_client; ++guess)
+            {
+                REQUIRE_FALSE(address.accept("ZZZZZZZZ", "stranger", now).has_value());
+            }
+            address.add(lost_mail("CCCCCCCC", now, "owner"), now);
+            address.add(mail("BBBBBBBB", now + minute_ms, "owner"), now + minute_ms);
+
+            THEN("they count against the mail that comes after, so a relay that is down gives nobody more guesses")
+            {
+                REQUIRE(address.mails.size() == 1U);
+                REQUIRE(address.mails.front().wrong_guesses == hs::password_reset_max_guesses_per_client);
+                REQUIRE_FALSE(address.accept("BBBBBBBB", "stranger", now + minute_ms).has_value());
+                REQUIRE(address.accept("BBBBBBBB", "owner", now + minute_ms).has_value());
             }
         }
     }

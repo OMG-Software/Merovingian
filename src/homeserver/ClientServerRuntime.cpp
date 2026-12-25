@@ -2519,7 +2519,8 @@ namespace
     }
 
     // The record of the mails sent to the address with this hash, or nullptr. Clears every record's expired codes on
-    // the way, at most once a minute, so a code outlives its use by a minute at most however quiet its address is.
+    // the way, at most once a minute. Nothing else does, so an expired code stays in memory, where it is good for
+    // nothing (PasswordResetAddress::accept), until a reset mail is due or a code is typed for any address.
     [[nodiscard]] auto find_password_reset_address(ClientServerRuntime& rt, std::string const& address_hash,
                                                    std::uint64_t now_ms) -> PasswordResetAddress*
     {
@@ -18441,7 +18442,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     // ---- Password reset by email (ADR-0481) --------------------------------------------------------------------
     // Spec: POST /account/password/email/requestToken ("Requires authentication: No") "may" answer
     // M_THREEPID_NOT_FOUND for an address no account holds. This server never does: it answers every well-formed
-    // request alike, 200 with a fresh `sid`, and emails the code only when an active account holds the address, so
+    // request alike, 200 with a fresh `sid`, and emails the code only when password_may_be_reset for its holder, so
     // the endpoint tells a caller nothing about who has an account. The SMTP exchange runs in a background task, off
     // this thread; building the message and starting the task still happen only for an address with an account
     // (a small local difference, and requestToken is rate limited). PasswordResetAddress::may_mail paces the mails of
@@ -18477,7 +18478,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return binding.is_account_threepid() && binding.medium == "email" && binding.address == address;
         });
         auto const owner =
-            holder != store.account_threepids.end() && asserted_user_is_active(rt.homeserver, holder->user_id)
+            holder != store.account_threepids.end() && password_may_be_reset(rt.homeserver, holder->user_id)
                 ? std::optional<std::string>{holder->user_id}
                 : std::nullopt;
         auto const now_ms = wall_clock_milliseconds();
@@ -18534,14 +18535,27 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             if (record == nullptr || record->may_mail(now_ms, client_key))
             {
                 auto token = make_password_reset_token();
-                if (token.has_value() && send_password_reset_email(rt.homeserver, address, *token))
+                auto fate = token.has_value() ? send_password_reset_email(rt.homeserver, address, *token) : nullptr;
+                if (fate != nullptr)
                 {
                     session->user_id = owner;
+                    auto mail = PasswordResetMail{};
+                    mail.code = std::move(*token);
+                    mail.user_id = *owner;
+                    mail.requested_by = client_key;
+                    mail.sent_at_ms = now_ms;
+                    mail.fate = std::move(fate);
                     auto& mailed = rt.password_reset_addresses[*address_hash];
                     mailed.address = address;
-                    mailed.forget_expired(now_ms);
-                    mailed.mails.push_back({std::move(*token), *owner, client_key, now_ms});
+                    mailed.add(std::move(mail), now_ms);
                 }
+            }
+            else
+            {
+                // For the operator only: the answer must not tell that the address has an account.
+                log_diagnostic("password_reset.mail_paced", {
+                                                                {"user_id", *owner, false}
+                });
             }
         }
 

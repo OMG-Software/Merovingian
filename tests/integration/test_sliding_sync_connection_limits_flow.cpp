@@ -7,6 +7,7 @@
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/sync/SlidingSyncConnectionKey.hpp"
@@ -155,10 +156,13 @@ SCENARIO("The sliding sync connections of a device end with it",
         auto const laptop = login(rt, "alice", "LAPTOP");
         auto const tablet = login(rt, "alice", "TABLET");
         auto const other = login(rt, "bob", "PHONE");
-        for (auto const& token : {phone, laptop, tablet, other})
+        for (auto const& token : {phone, laptop, tablet})
         {
             REQUIRE(sync_once(rt, token, many_lists("c", 1U)).status == 200U);
         }
+        auto const other_first = sync_once(rt, other, many_lists("c", 1U));
+        REQUIRE(other_first.status == 200U);
+        auto const other_pos = member_of(other_first.body, "pos");
         auto const& connections = rt.homeserver.sliding_sync_connections;
         REQUIRE(connections.size() == 4U);
 
@@ -211,6 +215,47 @@ SCENARIO("The sliding sync connections of a device end with it",
             THEN("this device keeps its connection and the other two lose theirs")
             {
                 REQUIRE(connections.size() == 2U);
+            }
+        }
+        // The other user's connection is still known: a request that names its position goes on from there.
+        auto const other_goes_on = [&] {
+            return sync_once(rt, other, many_lists("c", 1U), other_pos).status == 200U;
+        };
+        WHEN("a refresh token that was used before is used again")
+        {
+            auto const first = hs::issue_refresh_token_for_session(rt.homeserver, "@alice:example.org", "PHONE");
+            REQUIRE(first.ok);
+            auto const second = hs::refresh_local_session(rt.homeserver, first.value);
+            REQUIRE(second.ok);
+            // The answer may have been lost while the new pair is unused, so it is used first.
+            REQUIRE(hs::refresh_local_session(rt.homeserver, second.refresh_token).ok);
+            REQUIRE(connections.size() == 4U);
+            REQUIRE_FALSE(hs::refresh_local_session(rt.homeserver, first.value).ok);
+
+            THEN("the device's connection is gone and the others are not")
+            {
+                REQUIRE(connections.size() == 3U);
+                REQUIRE(other_goes_on());
+            }
+        }
+        WHEN("the account is deactivated")
+        {
+            REQUIRE(hs::deactivate_local_user(rt.homeserver, phone).ok);
+
+            THEN("only the other user's connection is left")
+            {
+                REQUIRE(connections.size() == 1U);
+                REQUIRE(other_goes_on());
+            }
+        }
+        WHEN("the password is set without a session, and the devices are signed out")
+        {
+            REQUIRE(hs::reset_local_user_password(rt.homeserver, "@alice:example.org", "BrandNewPass9!", true).ok);
+
+            THEN("only the other user's connection is left")
+            {
+                REQUIRE(connections.size() == 1U);
+                REQUIRE(other_goes_on());
             }
         }
     }

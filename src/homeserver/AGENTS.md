@@ -150,8 +150,8 @@ is `declared_mime|sniffed_mime|scanner_clean|bytes` — the pipe-delimited wrapp
 
 `ClientServerRuntime.cpp` answers some routes by building a second target for `LocalHttpRouter.cpp`, which decodes it
 again. Encode every value that goes into one with `core::percent_encode_path_component`, a room ID that this server
-already knows included: another server may have chosen it. `join_room` refuses a suspended user itself, so that no
-target can carry a join past the suspension gate.
+already knows included: another server may have chosen it. `join_room` refuses a locked or suspended user itself, so
+that no target can carry a join past the account gate.
 
 ## Adding a new client-server endpoint
 
@@ -327,10 +327,13 @@ and no access token are answered before the authentication gate. Rules for chang
   Drawing a code, building the message and starting the task do run only for an address with an account (a small local
   difference, bounded by the rate limit); do not add more work there.
 - **What an address was mailed is in its `PasswordResetAddress` (`ClientServerRuntime::password_reset_addresses`,
-  ADR-0973), never in a session.** It paces the mails (`may_mail`: a minute apart, four before the 3.5-hour spacing,
+  ADR-0973), never in a session.** It paces the mails (`may_mail`: a minute apart, five before the 4-hour spacing,
   three for one client, `password_reset_address_daily_cap` (10) a day) and judges a typed code (`accept`) against every
   code of the last 15 minutes, whichever session asked for it. Nothing a caller does to a session may take a code away.
   Wrong guesses are capped with the code, for each client and in all; over a cap the answer is that to a wrong code.
+  Add a mail with `add`, never to `mails`: a mail that never left the server (`PasswordResetMail::never_left`) takes no
+  place, but its wrong guesses go to the next one.
+- **`password_may_be_reset` decides whether a password may be set without a session**: not for a locked account.
 - **The reset pool never refuses.** `admit_password_reset_session` drops the oldest open session of a client at its cap,
   or of a full pool, and `find_or_restore_password_reset_session` makes it again from its `sid` (`PasswordResetSid.cpp`,
   a MAC under the pagination token key). Every step that a caller can see, the reset of the tries by a higher
@@ -349,7 +352,8 @@ and no access token are answered before the authentication gate. Rules for chang
   secret. A session takes five wrong codes (`password_reset_max_token_attempts`) and is then over; its code is not.
 - A session is spent only by a successful reset (or when its address has left the account), never by a refusal such as a
   weak password. A spent session stays, marked, until it ages out: without it the `sid` would open the session again.
-- The code is never logged and never put in a response; `PasswordResetAddress` wipes it when it is used or expires.
+- The code is never logged and never put in a response; `PasswordResetAddress` wipes it when it is used, or at the first
+  reset request after it expired.
 - The unauthenticated form of `POST /account/password` is served only with no access token and only when
   `server.email.smtp_url` is set; otherwise the request reaches the authenticated handler and its `M_MISSING_TOKEN`.
 

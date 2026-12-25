@@ -397,9 +397,10 @@ quickly finding everything a given `AGENTS.md` file contributed.
   Source: `src/homeserver/AGENTS.md`.
 
 - **A gate that reads the path of a request is not the only check.** The service that acts refuses too: `join_room`
-  refuses a suspended user, and a suspended user's redaction names an event of their own in the room of the request.
-  Why: the suspension gate lets the redaction endpoint through, and that endpoint could be made to join a room.
-  Source: `src/homeserver/AGENTS.md`.
+  refuses a locked and a suspended user, and a suspended user's redaction names an event of their own in the room of
+  the request. A password reset has no session, so no gate sees it: `password_may_be_reset` is asked before the mail
+  and before the write. Why: the suspension gate lets the redaction endpoint through, and that endpoint could be made
+  to join a room. Source: `src/homeserver/AGENTS.md`.
 
 - **Always check the UIAA stage list from config before accepting an auth attempt.**
   Why: skipping a configured interactive-auth stage is a straightforward authentication

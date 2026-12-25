@@ -56,6 +56,7 @@ auto PasswordResetAddress::may_mail(std::uint64_t now_ms, std::string_view clien
     auto in_window = std::size_t{0U};
     auto by_client = std::size_t{0U};
     auto since_last = password_reset_address_window_ms;
+    auto since_attempt = password_reset_address_window_ms;
     for (auto const& mail : mails)
     {
         auto const elapsed = elapsed_ms(mail.sent_at_ms, now_ms);
@@ -63,13 +64,37 @@ auto PasswordResetAddress::may_mail(std::uint64_t now_ms, std::string_view clien
         {
             continue;
         }
+        since_attempt = std::min(since_attempt, elapsed);
+        if (mail.never_left())
+        {
+            continue;
+        }
         ++in_window;
         by_client += mail.requested_by == client_key ? 1U : 0U;
         since_last = std::min(since_last, elapsed);
     }
-    return since_last >= password_reset_address_interval_ms &&
+    return since_attempt >= password_reset_address_interval_ms &&
            (in_window < password_reset_mail_burst || since_last >= password_reset_mail_spacing_ms) &&
            in_window < password_reset_address_daily_cap && by_client < password_reset_mails_per_client;
+}
+
+auto PasswordResetAddress::add(PasswordResetMail mail, std::uint64_t now_ms) -> void
+{
+    forget_expired(now_ms);
+    std::erase_if(mails, [&mail](PasswordResetMail& earlier) {
+        if (!earlier.never_left())
+        {
+            return false;
+        }
+        mail.wrong_guesses += earlier.wrong_guesses;
+        for (auto const& [client, guesses] : earlier.wrong_guesses_by_client)
+        {
+            mail.wrong_guesses_by_client[client] += guesses;
+        }
+        wipe_code(earlier);
+        return true;
+    });
+    mails.push_back(std::move(mail));
 }
 
 auto PasswordResetAddress::accept(std::string_view typed, std::string_view client_key, std::uint64_t now_ms)

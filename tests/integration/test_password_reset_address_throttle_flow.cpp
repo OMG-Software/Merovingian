@@ -15,11 +15,14 @@
 #include "../support/RegistrationToken.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentThreePidBinding.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/LocalUser.hpp"
 #include "merovingian/homeserver/PasswordReset.hpp"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <sodium.h>
 
 #include <algorithm>
@@ -27,6 +30,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -55,7 +59,7 @@ constexpr auto submit_path = "/_matrix/client/unstable/org.merovingian/account/p
 }
 
 // A relay nothing listens on: the code is queued for it and the send fails in the background; the tests read the code
-// from the session that holds it.
+// from the record of the address. `request_token` makes the mails count as sent all the same, unless told otherwise.
 auto prepare(hs::ClientServerRuntime& runtime) -> void
 {
     auto& email = runtime.homeserver.config.server().email;
@@ -78,8 +82,8 @@ auto prepare(hs::ClientServerRuntime& runtime) -> void
 }
 
 [[nodiscard]] auto request_token(hs::ClientServerRuntime& runtime, std::string const& secret, int attempt,
-                                 std::string const& client = {}, std::string const& mailbox = address)
-    -> hs::DispatchResult
+                                 std::string const& client = {}, std::string const& mailbox = address,
+                                 bool relay_takes_mails = true) -> hs::DispatchResult
 {
     auto request = hs::LocalHttpRequest{"POST",
                                         "/_matrix/client/v3/account/password/email/requestToken",
@@ -87,7 +91,18 @@ auto prepare(hs::ClientServerRuntime& runtime) -> void
                                         R"({"client_secret":")" + secret + R"(","email":")" + mailbox +
                                             R"(","send_attempt":)" + std::to_string(attempt) + "}"};
     request.remote_addr = client;
-    return hs::handle_client_server_request(runtime, request);
+    auto answer = hs::handle_client_server_request(runtime, request);
+    if (relay_takes_mails)
+    {
+        for (auto& [hash, record] : runtime.password_reset_addresses)
+        {
+            for (auto& mail : record.mails)
+            {
+                mail.fate = nullptr;
+            }
+        }
+    }
+    return answer;
 }
 
 // The mails sent to the address in the last day (ADR-0973), oldest first. It is the only address these tests mail.
@@ -379,6 +394,107 @@ SCENARIO("The record of an address that was mailed a day ago is forgotten when a
             {
                 REQUIRE(runtime.password_reset_addresses.size() == 1U);
                 REQUIRE(runtime.password_reset_addresses.begin()->second.address == other);
+            }
+        }
+    }
+}
+
+SCENARIO("Reset mails that never left the server do not make the owner wait",
+         "[password-reset][security][integration][reset-pace]")
+{
+    GIVEN("an account with an address, and a relay that nothing listens on")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = hs::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        prepare(runtime);
+
+        WHEN("the owner asks more often than the day's mails would allow")
+        {
+            auto codes = std::vector<std::string>{};
+            for (auto attempt = 1; attempt <= static_cast<int>(hs::password_reset_address_daily_cap) + 2; ++attempt)
+            {
+                REQUIRE(request_token(runtime, "owner", attempt, "203.0.113.9", address, false).response.status ==
+                        200U);
+                REQUIRE(reset_sends_drained(runtime));
+                REQUIRE(mails(runtime).size() == 1U);
+                REQUIRE(mails(runtime).front().never_left());
+                codes.push_back(mails(runtime).front().code);
+                let_a_minute_pass(runtime);
+            }
+
+            THEN("each request tried to send a new code")
+            {
+                std::ranges::sort(codes);
+                REQUIRE(std::ranges::adjacent_find(codes) == codes.end());
+            }
+        }
+    }
+}
+
+SCENARIO("A locked account is sent no reset mail and gets no new password",
+         "[password-reset][security][integration][account-lock]")
+{
+    GIVEN("an account with an address, and an administrator")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = hs::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        prepare(runtime);
+        REQUIRE(hs::bootstrap_admin_user(runtime.homeserver, "admin", "CorrectHorse7!").ok);
+        auto const moderate = [&runtime](bool suspended, bool locked) {
+            REQUIRE(hs::set_local_user_moderation(runtime.homeserver, "@admin:example.org", "@alice:example.org",
+                                                  suspended, locked, "moderation.test", "test")
+                        .ok);
+        };
+        auto const password_hash = [&runtime] {
+            auto const& users = runtime.homeserver.database.users;
+            return std::ranges::find(users, std::string_view{"@alice:example.org"}, &hs::LocalUser::user_id)
+                ->password_hash;
+        };
+
+        WHEN("the account is locked, suspended as well or not, and a reset is asked for")
+        {
+            auto const suspended = GENERATE(false, true);
+            moderate(suspended, true);
+            auto const locked = request_token(runtime, "owner", 1, "203.0.113.9");
+            auto const unknown = request_token(runtime, "nobody", 1, "203.0.113.9", "nobody@example.net");
+
+            THEN("no mail is sent, and the answer is the one an unknown address gets")
+            {
+                REQUIRE(runtime.password_reset_addresses.empty());
+                REQUIRE(locked.response.status == 200U);
+                REQUIRE(unknown.response.status == 200U);
+                REQUIRE(locked.response.body.size() == unknown.response.body.size());
+            }
+        }
+
+        WHEN("the account is locked after the code was typed")
+        {
+            REQUIRE(request_token(runtime, "owner", 1).response.status == 200U);
+            REQUIRE(submit(runtime, "owner", mails(runtime).back().code).status == 200U);
+            auto const before = password_hash();
+            moderate(false, true);
+            auto const refused = reset_password(runtime, "owner");
+
+            THEN("the password stays as it was")
+            {
+                REQUIRE(refused.status == 403U);
+                REQUIRE(password_hash() == before);
+            }
+        }
+
+        WHEN("the account is only suspended")
+        {
+            moderate(true, false);
+            REQUIRE(request_token(runtime, "owner", 1).response.status == 200U);
+            REQUIRE(submit(runtime, "owner", mails(runtime).back().code).status == 200U);
+
+            THEN("its owner may still set a new password")
+            {
+                REQUIRE(reset_password(runtime, "owner").status == 200U);
             }
         }
     }

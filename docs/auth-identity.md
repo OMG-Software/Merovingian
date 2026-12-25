@@ -593,7 +593,7 @@ so it has its own, deliberately separate, lifecycle:
   `max_openid_tokens_per_user` (32) in one transaction.
   See `docs/database-persistence.md`.
 - **Password reset mail (C17, ADR-0685, ADR-0973).** One mail per address per 60 seconds and ten per day, across every
-  session and caller: after four, one each 3.5 hours, and at most three for one client. The codes are kept with the address
+  session and caller: after five, one each 4 hours, and at most three for one client. The codes are kept with the address
   (`PasswordResetAddress`), so every session of it is judged against each code of the last 15 minutes, a used code is
   gone for all of them, and no session can void one. A full pool drops the oldest open session and refuses nobody: the
   `sid` carries a MAC, so a dropped session is made again when it comes back.

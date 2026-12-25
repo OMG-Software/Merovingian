@@ -2769,6 +2769,12 @@ auto change_local_user_password(HomeserverRuntime& runtime, std::string_view acc
     return make_operation_result(true, std::string{user_id});
 }
 
+auto password_may_be_reset(HomeserverRuntime const& runtime, std::string_view user_id) -> bool
+{
+    return asserted_user_is_active(runtime, user_id) &&
+           account_state_for_user(runtime, user_id) != auth::AccountState::locked;
+}
+
 namespace
 {
 
@@ -2788,7 +2794,7 @@ namespace
                                                        std::string_view new_password, bool logout_devices,
                                                        DevicelessPasswordAudit const& audit) -> OperationResult
     {
-        if (!asserted_user_is_active(runtime, user_id))
+        if (!password_may_be_reset(runtime, user_id))
         {
             return make_operation_result(false, {}, "account is not active", 403U);
         }
@@ -2818,8 +2824,7 @@ namespace
         // The lock is held again: write nothing unless the account is still active and still holds the hash this
         // reset set out to replace (a concurrent change or deactivation altered it).
         auto const* const user_now = find_user(runtime.database, user_id);
-        if (user_now == nullptr || user_now->password_hash != hash_replaced ||
-            !asserted_user_is_active(runtime, user_id))
+        if (user_now == nullptr || user_now->password_hash != hash_replaced || !password_may_be_reset(runtime, user_id))
         {
             return make_operation_result(false, {}, "password changed concurrently", 403U);
         }
