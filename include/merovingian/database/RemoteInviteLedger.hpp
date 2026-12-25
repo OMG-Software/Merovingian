@@ -20,7 +20,6 @@ class RemoteInviteLedger final
 public:
     auto charge(std::string_view server, std::uint64_t bytes) -> void;
     auto release(std::string_view server, std::uint64_t bytes) -> void;
-    auto clear() -> void;
 
     [[nodiscard]] auto total() const noexcept -> std::uint64_t;
     [[nodiscard]] auto domains() const noexcept -> ByteHolders const&;

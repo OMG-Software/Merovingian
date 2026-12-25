@@ -31,10 +31,4 @@ auto ByteHolders::set(std::string_view name, std::uint64_t bytes) -> void
     }
 }
 
-auto ByteHolders::clear() -> void
-{
-    m_bytes.clear();
-    m_ranking.clear();
-}
-
 } // namespace merovingian::database

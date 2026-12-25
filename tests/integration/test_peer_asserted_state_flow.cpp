@@ -4024,6 +4024,72 @@ SCENARIO("A list of state is refused when the server that gives it lists a forge
     }
 }
 
+// ADR-0956: a list is used without an event that cannot be checked here. The key of that event then keeps the value
+// held here, so the event must say which key that is, and only one event may say it.
+SCENARIO("A list of state is used without an event that cannot be checked only when its key is certain",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    GIVEN("events in the name of a user of another server that this server cannot check, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const forge = [&](std::string const& type, std::optional<std::string> const& state_key,
+                               canonicaljson::Object content) {
+            fixture.strange_key() = std::pair{std::string{"ed25519:invented"}, std::string{"invented-seed"}};
+            auto event =
+                fixture.compose(dave(), type, state_key, std::move(content), fixture.tips(), std::nullopt, true);
+            fixture.strange_key().reset();
+            return event;
+        };
+        auto const profile = [](std::string const& name) {
+            return object({
+                {"membership",  text("join")},
+                {"displayname", text(name)  }
+            });
+        };
+        auto const held = fixture.current("m.room.member", dave());
+        auto list = fixture.state();
+        auto const forged = forge("m.room.member", dave(), profile("First"));
+        list["m.room.member|" + dave()] = forged.id;
+
+        WHEN("the list names one state event of that kind")
+        {
+            auto const result = fixture.strike(list);
+
+            THEN("the message is placed, and the key keeps the value held here")
+            {
+                CHECK(result == "accepted");
+                CHECK(fixture.status(forged.id) == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+
+        WHEN("the list names two of them for one key")
+        {
+            list["another entry for the key"] = forge("m.room.member", dave(), profile("Second")).id;
+            auto const result = fixture.strike(list);
+
+            THEN("the list is refused and the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+
+        WHEN("the list names one that is no state event")
+        {
+            list["no state"] = forge("m.room.message", std::nullopt, message("forged")).id;
+            auto const result = fixture.strike(list);
+
+            THEN("the list is refused and the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+    }
+}
+
 namespace
 {
 

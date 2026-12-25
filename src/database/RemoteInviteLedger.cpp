@@ -20,13 +20,6 @@ auto RemoteInviteLedger::release(std::string_view server, std::uint64_t bytes) -
     change(server, bytes, true);
 }
 
-auto RemoteInviteLedger::clear() -> void
-{
-    m_total = 0U;
-    m_domains.clear();
-    m_servers.clear();
-}
-
 auto RemoteInviteLedger::total() const noexcept -> std::uint64_t
 {
     return m_total;

@@ -26,7 +26,6 @@ public:
 
     // Sets what `name` holds.
     auto set(std::string_view name, std::uint64_t bytes) -> void;
-    auto clear() -> void;
 
 private:
     std::map<std::string, std::uint64_t, std::less<>> m_bytes{};

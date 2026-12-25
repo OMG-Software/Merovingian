@@ -256,6 +256,12 @@ private:
         {"INSERT INTO event_state_groups VALUES ($1, $2)",                                                   {"$other2", "g-other"}                                   },
         {"DELETE FROM forward_extremities WHERE room_id = $1 AND event_id = $2",                             {room, "$e1"}                                            },
         {"INSERT INTO forward_extremities VALUES ($1, $2)",                                                  {room, "$new"}                                           },
+        {"DELETE FROM event_edges WHERE event_id = $1",                                                      {"$e4"}                                                  },
+        {"DELETE FROM event_auth WHERE event_id = $1",                                                       {"$e4"}                                                  },
+        {"DELETE FROM event_signatures WHERE event_id = $1",                                                 {"$e4"}                                                  },
+        {"DELETE FROM event_state_groups WHERE event_id = $1",                                               {"$e4"}                                                  },
+        {"DELETE FROM state_group_state WHERE state_group_id = $1",                                          {"g4"}                                                   },
+        {"DELETE FROM state_groups WHERE state_group_id = $1",                                               {"g4"}                                                   },
         {"DELETE FROM sticky_events WHERE event_id = $1",                                                    {"$e3"}                                                  },
         {"INSERT INTO sticky_events VALUES ($1, $2, $3, $4, $5)",                                            {"$new", room, "@a:local.example", "1", "2"}             },
     };
