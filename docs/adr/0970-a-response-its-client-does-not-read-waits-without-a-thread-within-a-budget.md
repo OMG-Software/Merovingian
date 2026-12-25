@@ -43,8 +43,9 @@ Chosen option: 1.
   refused itself when it is the one that asks. A limit for each client alone would leave the total open; the total alone
   would let the first few clients keep all others out. The client is the one the rate limiter sees, so behind a trusted
   proxy each user is one. The connection that lost its place is shut down, and the parker closes it when it sees the dead
-  socket, also when it waits for a worker, so its memory is free at once. `response.parked_evicted` says how many
-  responses and bytes were taken, at most once a minute.
+  socket, also when it waits for a worker, so its memory is free within a second. (It looks once a second: FreeBSD does
+  not wake a `poll()` that asked for no event.) `response.parked_evicted` says how many responses and bytes were taken,
+  at most once a minute.
 * A connection with an unread response is not read from. Requests that wait behind it are answered after it.
 * The server closes these connections when it stops, as all others that it holds.
 

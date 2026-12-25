@@ -84,6 +84,11 @@ namespace
         std::chrono::steady_clock::time_point ready_since{};
     };
 
+    // How often a connection that waits for a share with unsent output is looked at. FreeBSD tells of a dead socket
+    // when poll() begins, but does not wake a poll() that asked for no event. Asking for one would spin: such a socket
+    // is writable, and may be readable.
+    constexpr auto dead_socket_check_interval = std::chrono::milliseconds{1000};
+
     // Until when a ready connection may wait for a share.
     [[nodiscard]] auto ready_deadline(Entry const& entry, std::chrono::milliseconds max_ready_wait) noexcept
         -> std::chrono::steady_clock::time_point
@@ -98,7 +103,7 @@ namespace
 
     // poll() takes whole milliseconds; round up so a deadline is never
     // re-checked a moment before it passes (which would spin). A ready entry
-    // counts too, with its ready_deadline().
+    // counts too, with its ready_deadline(), and one with unsent output with dead_socket_check_interval.
     [[nodiscard]] auto poll_timeout_ms(std::vector<Entry> const& awaiting, std::deque<Entry> const& ready,
                                        std::chrono::milliseconds max_ready_wait,
                                        std::chrono::steady_clock::time_point now) noexcept -> int
@@ -111,6 +116,10 @@ namespace
         for (auto const& entry : ready)
         {
             earliest = std::min(earliest, ready_deadline(entry, max_ready_wait));
+            if (entry.connection->output_deadline().has_value())
+            {
+                earliest = std::min(earliest, now + dead_socket_check_interval);
+            }
         }
         if (earliest == std::chrono::steady_clock::time_point::max())
         {
@@ -316,9 +325,9 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         {
             fds.push_back(pollfd{entry.connection->fd(), entry.connection->awaited_events(), 0});
         }
-        // Those that wait for a share, only for their sockets' end (POLLHUP and POLLERR need no asking): a response
-        // that lost its place in the budget (ParkedResponseBudget) must not keep its memory until a worker is free. A
-        // readable connection is left out, with a descriptor poll() skips.
+        // Those that wait for a share, only for their sockets' end (POLLHUP and POLLERR need no asking, but see
+        // dead_socket_check_interval): a response that lost its place in the budget (ParkedResponseBudget) must not
+        // keep its memory until a worker is free. A readable connection is left out, with a descriptor poll() skips.
         for (auto const& entry : ready)
         {
             fds.push_back(pollfd{entry.connection->output_deadline().has_value() ? entry.connection->fd() : -1, 0, 0});

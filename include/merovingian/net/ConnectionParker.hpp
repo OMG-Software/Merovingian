@@ -77,7 +77,7 @@ public:
         }
         // Set while it waits to go on with a response: when the time for the whole of it is over. Such a connection may
         // wait for a share until then, not for max_ready_wait, because closing it cuts the response off, and the client
-        // is not the one who is late; and it is closed as soon as its socket is dead.
+        // is not the one who is late; and it is closed within a second of its socket's end.
         [[nodiscard]] virtual auto output_deadline() const noexcept
             -> std::optional<std::chrono::steady_clock::time_point>
         {
