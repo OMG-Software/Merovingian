@@ -671,6 +671,7 @@ shell = find_program('sh')
   'unit/test_to_device_index.cpp',
       'unit/test_stored_invite_caps.cpp',
       'unit/test_remote_invite_shares.cpp',
+      'unit/test_key_lookup_shares.cpp',
       'unit/test_unread_bounds.cpp',
       'unit/test_security_audit_run2_room_tags.cpp',
       'unit/test_security_audit_run2_key_claim_upload.cpp',

@@ -56,8 +56,11 @@
 #include "merovingian/federation/InboundIngestion.hpp"
 #include "merovingian/federation/InboundRequestProviders.hpp"
 #include "merovingian/federation/InviteRoomState.hpp"
+#include "merovingian/federation/KeyLookupCause.hpp"
 #include "merovingian/federation/MembershipEndpoints.hpp"
 #include "merovingian/federation/PublicRooms.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
+#include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/Security.hpp"
 #include "merovingian/federation/Transactions.hpp"
 #include "merovingian/federation/WorkerRelayBinding.hpp"
@@ -417,35 +420,104 @@ namespace
             iterator->askers_before = directly_before ? ended : KeyResolutionAskers{};
             iterator->resolutions_seen = 0U;
             iterator->by_deliverer.clear();
+            iterator->by_causing_domain.clear();
+            iterator->caused_by_servers = 0U;
             iterator->window_start = now;
         }
         return *iterator;
     }
 
-    // The domain that delivers the history for whose recovery this thread needs a key (ADR-0949); empty for any other
-    // lookup.
-    [[nodiscard]] auto delivering_domain_of(std::string_view source) -> std::string
+    // Whose share a lookup uses. `causing_server` is set by a caller that knows one, and may be empty.
+    [[nodiscard]] auto cause_of_lookup(std::string_view source, std::optional<std::string_view> causing_server)
+        -> KeyLookupCause
     {
-        return source.empty() ? RecoveryKeyScope::delivering_domain() : std::string{};
+        using Kind = KeyLookupCause::Kind;
+        if (!source.empty())
+        {
+            return {};
+        }
+        if (RecoveryKeyScope::made_for_recovery())
+        {
+            return {Kind::recovery, RecoveryKeyScope::delivering_server(), RecoveryKeyScope::delivering_domain()};
+        }
+        if (!causing_server.has_value())
+        {
+            return {};
+        }
+        auto domain = causing_server->empty() ? std::string{} : RecoveryKeyServers::domain_of(*causing_server);
+        return {Kind::server, std::string{*causing_server}, std::move(domain)};
+    }
+
+    // The lookups that servers cause outside recoveries have this many times the budget of one source, and no domain
+    // more than that budget (ADR-0966).
+    constexpr auto caused_lookups_factor = std::uint64_t{8U};
+
+    // Whether a domain that has had `used` of the `taken` places of `total` may not have another one. It may have a
+    // quarter of what is left. So whoever comes next finds something, until dozens of domains have taken their part.
+    [[nodiscard]] auto share_is_used_up(std::uint64_t used, std::uint64_t taken, std::uint64_t total) noexcept -> bool
+    {
+        return taken >= total || used * 4U >= total - taken;
+    }
+
+    [[nodiscard]] auto part_of(std::map<std::string, std::uint32_t> const& parts, std::string const& domain)
+        -> std::uint64_t
+    {
+        auto const found = parts.find(domain);
+        return found == parts.end() ? 0U : found->second;
+    }
+
+    [[nodiscard]] auto sum_of(std::map<std::string, std::uint32_t> const& parts) -> std::uint64_t
+    {
+        auto sum = std::uint64_t{0U};
+        for (auto const& part : parts)
+        {
+            sum += part.second;
+        }
+        return sum;
+    }
+
+    // Whether `domain` may not cause another lookup in the window of `bucket` (ADR-0966).
+    [[nodiscard]] auto causing_domain_used_its_lookups(FederationRuntimeState const& runtime,
+                                                       KeyResolutionBucket const& bucket, std::string const& domain)
+        -> bool
+    {
+        auto const budget = std::uint64_t{runtime.config.key_resolution_per_ip_rate.max_requests};
+        // Lookups that nobody is named for count against everyone.
+        auto const named = sum_of(bucket.by_deliverer) + bucket.caused_by_servers;
+        auto const unnamed = bucket.resolutions_seen > named ? bucket.resolutions_seen - named : std::uint64_t{0U};
+        auto const used = part_of(bucket.by_causing_domain, domain) + unnamed;
+        return used >= budget ||
+               share_is_used_up(used, bucket.caused_by_servers + unnamed, budget * caused_lookups_factor);
+    }
+
+    // The same for the slots: a server whose key servers are slow would otherwise hold them. All such lookups together
+    // have half of the slots, so that recoveries and the queue always find one.
+    [[nodiscard]] auto causing_domain_holds_its_slots(FederationRuntimeState const& runtime, std::string const& domain)
+        -> bool
+    {
+        auto const& held = runtime.key_resolutions_in_flight_by_domain;
+        auto const slots = std::max(runtime.config.key_resolution_max_in_flight / 2U, 1U);
+        return share_is_used_up(part_of(held, domain), sum_of(held), slots);
     }
 
     // Remembers that a recovery asks for a key, before anything can refuse it: a domain that finds nothing left, or a
     // key server in its pause, is still one that the others must leave room for (ADR-0949).
-    auto note_recovery_asks_for_key(FederationRuntimeState& runtime, std::string_view source) -> void
+    auto note_recovery_asks_for_key(FederationRuntimeState& runtime, KeyLookupCause const& cause) -> void
     {
-        auto const deliverer = delivering_domain_of(source);
-        if (deliverer.empty() || !http::rate_limit_policy_is_valid(runtime.config.key_resolution_per_ip_rate))
+        if (cause.kind != KeyLookupCause::Kind::recovery ||
+            !http::rate_limit_policy_is_valid(runtime.config.key_resolution_per_ip_rate))
         {
             return;
         }
         auto guard = federation_guard(runtime);
-        open_key_resolution_bucket(runtime, source, std::chrono::steady_clock::now()).askers.add(deliverer);
+        open_key_resolution_bucket(runtime, {}, std::chrono::steady_clock::now()).askers.add(cause.domain);
     }
 
     // Budgets a pre-authentication remote-key resolution. Reserves an in-flight
     // slot on success; the caller must release it.
     [[nodiscard]] auto admit_key_resolution(FederationRuntimeState& runtime, std::string_view source,
-                                            std::string_view origin, std::string_view key_id) -> KeyResolutionAdmission
+                                            std::string_view origin, std::string_view key_id,
+                                            KeyLookupCause const& cause = {}) -> KeyResolutionAdmission
     {
         auto const now = std::chrono::steady_clock::now();
         auto const& policy = runtime.config.key_resolution_per_ip_rate;
@@ -487,15 +559,37 @@ namespace
         }
 
         auto& bucket = open_key_resolution_bucket(runtime, source, now);
-        if (bucket.resolutions_seen >= policy.max_requests)
+        if (cause.kind == KeyLookupCause::Kind::server)
+        {
+            if (causing_domain_used_its_lookups(runtime, bucket, cause.domain))
+            {
+                return {false, "key resolution rate exceeded for the causing domain",
+                        KeyResolutionFailureKind::local_resource_denial};
+            }
+            if (causing_domain_holds_its_slots(runtime, cause.domain))
+            {
+                return {false, "too many key resolutions in flight for the causing domain",
+                        KeyResolutionFailureKind::local_resource_denial};
+            }
+            ++bucket.by_causing_domain[cause.domain];
+            ++bucket.caused_by_servers;
+            ++bucket.resolutions_seen;
+            ++runtime.key_resolutions_in_flight_by_domain[cause.domain];
+            ++runtime.key_resolutions_in_flight;
+            return {true, {}};
+        }
+        // What servers caused outside recoveries has a budget of its own, or relayed events and recoveries would use up
+        // what the other needs (ADR-0966).
+        if (bucket.resolutions_seen - bucket.caused_by_servers >= policy.max_requests)
         {
             return {false, "key resolution rate exceeded for source", KeyResolutionFailureKind::local_resource_denial};
         }
         // ADR-0949: all recoveries share the bucket without a source. While another domain asks for lookups too, one
         // that delivers events of ever new names may use up half of it at most, so that the other still finds room. A
         // domain that is alone has all of it: nobody gains from what it is refused.
-        if (auto const deliverer = delivering_domain_of(source); !deliverer.empty())
+        if (cause.kind == KeyLookupCause::Kind::recovery)
         {
+            auto const& deliverer = cause.domain;
             auto const contested = bucket.askers.other_than(deliverer) || bucket.askers_before.other_than(deliverer);
             auto const share = std::max(policy.max_requests / 2U, 1U);
             auto& used = bucket.by_deliverer[deliverer];
@@ -511,10 +605,18 @@ namespace
         return {true, {}};
     }
 
-    auto release_key_resolution(FederationRuntimeState& runtime) -> void
+    auto release_key_resolution(FederationRuntimeState& runtime, KeyLookupCause const& cause) -> void
     {
         {
             auto guard = federation_guard(runtime);
+            if (cause.kind == KeyLookupCause::Kind::server)
+            {
+                auto& by_domain = runtime.key_resolutions_in_flight_by_domain;
+                if (auto const held = by_domain.find(cause.domain); held != by_domain.end() && --held->second == 0U)
+                {
+                    by_domain.erase(held);
+                }
+            }
             if (runtime.key_resolutions_in_flight > 0U)
             {
                 --runtime.key_resolutions_in_flight;
@@ -536,9 +638,11 @@ namespace
         // reference member safe here.
         // A cache-only resolution never reserves a slot and must not release
         // a reservation held by another concurrent lookup.
-        explicit KeyResolutionSlot(FederationRuntimeState& runtime, bool owns_slot = true) noexcept
+        explicit KeyResolutionSlot(FederationRuntimeState& runtime, bool owns_slot = true,
+                                   KeyLookupCause cause = {}) noexcept
             : m_runtime(runtime)
             , m_owns_slot(owns_slot)
+            , m_cause(std::move(cause))
         {
         }
         KeyResolutionSlot(KeyResolutionSlot const&) = delete;
@@ -549,13 +653,14 @@ namespace
         {
             if (m_owns_slot)
             {
-                release_key_resolution(m_runtime);
+                release_key_resolution(m_runtime, m_cause);
             }
         }
 
     private:
         FederationRuntimeState& m_runtime;
         bool const m_owns_slot;
+        KeyLookupCause const m_cause;
     };
 
     // Sender lookup can perform discovery even when the persistent key is fresh.
@@ -567,8 +672,22 @@ namespace
         KeyResolutionFailureKind failure{KeyResolutionFailureKind::resolution_failed};
     };
 
+    // Has a key that was refused for want of room looked up later, when it is its causing domain's turn: a budget that
+    // others have used up delays an event then, but cannot refuse it each time it is sent again (ADR-0966).
+    auto queue_refused_lookup(KeyLookupCause const& cause, std::string_view server_name, std::string_view key_id)
+        -> void
+    {
+        auto constexpr max_key_id_bytes = std::size_t{255U};
+        if (!cause.server.empty() && server_name_is_valid(server_name) && !key_id.empty() &&
+            key_id.size() <= max_key_id_bytes)
+        {
+            RecoveryKeyQueue::process().push(server_name, key_id, cause.server, RecoveryKeyQueue::Clock::now());
+        }
+    }
+
     [[nodiscard]] auto resolve_admitted_sender_key(FederationRuntimeState& runtime, std::string_view source,
-                                                   std::string_view server_name, std::string_view key_id)
+                                                   std::string_view server_name, std::string_view key_id,
+                                                   std::optional<std::string_view> causing_server = std::nullopt)
         -> SenderKeyResolution
     {
         if (runtime.cached_pdu_key_lookup)
@@ -583,7 +702,8 @@ namespace
         {
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
-        note_recovery_asks_for_key(runtime, source);
+        auto const cause = cause_of_lookup(source, causing_server);
+        note_recovery_asks_for_key(runtime, cause);
         // Before the admission, whose budget all recoveries share: one that may not wait for this server must not
         // use up what the others need (ADR-0949).
         auto lookup = RecoveryKeyScope::Lookup{server_name, key_id};
@@ -591,12 +711,16 @@ namespace
         {
             return {std::nullopt, KeyResolutionFailureKind::resolution_failed};
         }
-        auto const admission = admit_key_resolution(runtime, source, server_name, key_id);
+        auto const admission = admit_key_resolution(runtime, source, server_name, key_id, cause);
         if (!admission.allowed)
         {
+            if (admission.failure == KeyResolutionFailureKind::local_resource_denial)
+            {
+                queue_refused_lookup(cause, server_name, key_id);
+            }
             return {std::nullopt, admission.failure};
         }
-        auto const slot = KeyResolutionSlot{runtime};
+        auto const slot = KeyResolutionSlot{runtime, true, cause};
         auto resolved = runtime.remote_key_resolver(server_name, key_id);
         auto const ran_out_of_time = lookup.ended(resolved.has_value());
         if (!resolved.has_value())
@@ -2495,6 +2619,16 @@ auto resolve_verification_key(FederationRuntimeState& runtime, std::string_view 
                               std::string_view key_id) -> VerificationKeyResolution
 {
     auto resolution = resolve_admitted_sender_key(runtime, source, server_name, key_id);
+    auto const locally_denied =
+        !resolution.key.has_value() && resolution.failure == KeyResolutionFailureKind::local_resource_denial;
+    return {std::move(resolution.key), locally_denied};
+}
+
+auto resolve_verification_key_caused_by(FederationRuntimeState& runtime, std::string_view causing_server,
+                                        std::string_view server_name, std::string_view key_id)
+    -> VerificationKeyResolution
+{
+    auto resolution = resolve_admitted_sender_key(runtime, {}, server_name, key_id, causing_server);
     auto const locally_denied =
         !resolution.key.has_value() && resolution.failure == KeyResolutionFailureKind::local_resource_denial;
     return {std::move(resolution.key), locally_denied};

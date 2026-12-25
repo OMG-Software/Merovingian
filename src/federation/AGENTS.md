@@ -104,7 +104,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/send_join` state verification waits for a slot instead (`resolve_join_state_key`,
    ADR-0155), because refusing there drops member events. A lookup during a recovery of missing PDU
    history is bounded by `RecoveryKeyScope` (3 s, and `RecoveryKeyServers` remembers who did not
-   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0949).
+   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0949). In main, name the server that
+   caused a lookup (`resolve_verification_key_caused_by`), so that it counts for that server's domain; a lookup without a
+   source or a cause counts against everyone (ADR-0966).
 
 4. **Run authorization rules** (`events/Authorization.hpp`) before persisting any inbound PDU.
 
@@ -402,6 +404,7 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `RecoveryKeyServers.cpp` | Which key servers recoveries leave alone for a while; in memory, bounded (ADR-0949) |
 | `RecoveryKeyQueue.cpp` | The names that recoveries may not wait for, each looked up once outside them; fair turns, bounded (ADR-0949) |
 | `TimeLimitedDiscoveryNetwork.cpp` | A discovery that starts no step after a deadline; it says whether every step had its time, and how long `.well-known` was waited for in vain (ADR-0928) |
+| `KeyLookupCause.hpp` | Whose share a key lookup uses: a source address, a recovery, or the server that caused it (ADR-0966) |
 | `KeyResolutionAskers.hpp` | Whether more than one delivering domain asked for a key lookup in a window; bounded (ADR-0949) |
 | `ServerDiscovery.cpp` | Resolves `server_name` → host:port per SS API §Resolving Server Names |
 | `RemoteKeyCache.cpp` | Caches remote server signing keys with validity TTL |

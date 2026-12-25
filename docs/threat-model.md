@@ -2263,6 +2263,12 @@ until the refresh).
   stored; gaps that need no new key are still filled. One hostile domain that is alone can have the first try of an
   honest server refused, as before this limit. In a measurement all such events were placed in the end, the slowest
   after 506 s.
+- **Key lookups that a relayed or fetched event causes (ADR-0966):** they count for the registered domain of the server
+  that main verified as the request's origin, not for one shared source. One domain has at most
+  `key_resolution_per_ip_rate`, all together eight times that and half of the slots, and each gets a quarter of what is
+  left. A refused key is looked up later, in the turn of its domain. Recoveries have a separate total. **Residual risk:**
+  about two dozen registered domains can use up the total; lookups of others then wait for their turn. Servers named by
+  an address share one part.
 
 ### Worker EDU origin substitution (audit FED-12; review/combined pending)
 

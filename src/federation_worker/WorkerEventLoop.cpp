@@ -102,6 +102,13 @@ namespace
     // the escaped-quote/substring bug of issue #320), route through the shared
     // canonicaljson-based helpers in merovingian::ipc.
 
+    // Names the request this frame is relayed for, by which main tells whose it is (ADR-0966).
+    auto append_parent_request_id(std::string& result) -> void
+    {
+        result += R"(,"parent_request_id":)";
+        result += std::to_string(current_fed_parent_request_id);
+    }
+
     // Shared body for both pdu_ingest and membership_ingest frames — the two
     // IPC calls carry the identical InboundPduEnvelope payload, differing only
     // in the "type" (and membership_ingest's extra "endpoint") field, which
@@ -170,6 +177,7 @@ namespace
         result += ipc::ipc_json_str(env.json);
         result += R"(,"origin":)";
         result += ipc::ipc_json_str(env.origin);
+        append_parent_request_id(result);
     }
 
     // Milliseconds since the request on this thread began its time for fetching missing history, which is `timeout`
@@ -462,6 +470,7 @@ namespace
         result += ipc::ipc_json_str(request.invite_event_json);
         result += R"(,"origin":)";
         result += ipc::ipc_json_str(request.origin);
+        append_parent_request_id(result);
         result += R"(,"invite_room_state_json":[)";
         auto first = true;
         for (auto const& state_json : request.invite_room_state_json)

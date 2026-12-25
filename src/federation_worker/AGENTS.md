@@ -147,7 +147,9 @@ one exception to the `merovingian/` include-path rule in `src/AGENTS.md`.
    frame and sends nothing when it is 0. They relay the argument the federation handler passed unchanged (the request
    body, or the user ID read by `WorkerRelayBinding.hpp` and `core::query_parameter`): main admits only a digest of
    that exact argument, once, for the verified request it forwarded. Never build one of these frames by hand: main's
-   relay tests run against `worker_relay_frame`, so a hand-built frame is one no test has seen.
+   relay tests run against `worker_relay_frame`, so a hand-built frame is one no test has seen. The PDU, membership and
+   invite frames carry `parent_request_id` too: main counts the key lookups they need for that request's server
+   (ADR-0966).
 
 ## Hardening
 

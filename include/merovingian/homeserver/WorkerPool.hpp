@@ -38,13 +38,19 @@ struct HomeserverRuntime;
 // Uses FNV-1a 32-bit: shard = fnv1a_32(room_id) % shards.
 [[nodiscard]] auto federation_worker_shard_for(std::string_view room_id, std::uint32_t shards) noexcept -> std::size_t;
 
+// The `origin` a relayed frame names, if the request it names as its parent is one that main verified for that origin
+// and that is still open on the channel the frame came over; else empty. A worker's word alone counts for nothing.
+[[nodiscard]] auto verified_relay_origin(ipc::IpcChannel const& receiving_channel, std::string_view request_json)
+    -> std::string;
+
 // Handles a "pdu_ingest" IPC request (a worker relaying a PDU from an inbound
 // /send transaction so it is persisted through main's pdu_sink). Exposed as a
 // free function for the same test-seam reason handle_membership_ingest_request
 // is. Takes the wire JSON a worker sends and returns the ingestion result;
 // WorkerPool serializes it and, on acceptance, notifies every shard (ADR-0758).
-[[nodiscard]] auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json)
-    -> federation::PduIngestionResult;
+// `verified_origin` is verified_relay_origin() of the frame: whose share of main's key lookups it uses (ADR-0966).
+[[nodiscard]] auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                             std::string_view verified_origin = {}) -> federation::PduIngestionResult;
 
 // Handles a "membership_ingest" IPC request (a worker relaying a send_join /
 // send_leave / send_knock acceptance so it persists through main's own
@@ -55,8 +61,9 @@ struct HomeserverRuntime;
 // (which would additionally have to clear the unrelated "remote is unknown"
 // federation-policy gate before ever reaching this code). Takes and returns
 // the same wire JSON a worker sends/receives over the IPC channel.
-[[nodiscard]] auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json)
-    -> std::string;
+// `verified_origin` as for handle_pdu_ingest_request.
+[[nodiscard]] auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                                    std::string_view verified_origin = {}) -> std::string;
 
 // The digests of the EDUs a main-verified inbound /send body carries, one per occurrence, in body order
 // (F-74, ADR-0395). WorkerPool::handle hands them to the IPC channel with the request, and
@@ -87,8 +94,9 @@ struct HomeserverRuntime;
 // function for the same test-seam reason handle_membership_ingest_request
 // is. Takes and returns the same wire JSON a worker sends/receives over the
 // IPC channel.
-[[nodiscard]] auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json)
-    -> std::string;
+// `verified_origin` as for handle_pdu_ingest_request.
+[[nodiscard]] auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                                std::string_view verified_origin = {}) -> std::string;
 
 // Handles an "otk_claim_ingest" IPC request (a worker relaying an inbound
 // POST /_matrix/federation/v1/user/keys/claim so the claim — which deletes

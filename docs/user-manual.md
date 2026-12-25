@@ -1837,7 +1837,7 @@ events for many users and an abusive remote can rotate sender IDs.
 | `security.federation.per_origin_edu_rate` | `12000/60s` | Weighted EDU budget per verified remote origin per window. |
 | `security.federation.per_origin_request_rate` | `3000/60s` | Per-origin cap on inbound federation requests **outside** `/send` (query, backfill, membership, key and state endpoints). `/send` counts only against the weighted trio above, so a transaction and its contents are never double-counted. |
 
-| `security.federation.key_resolution_per_ip_rate` | `30/60s` | Per-**source-IP** cap on network-capable origin and relayed-PDU sender-key resolutions. Direct verification-key cache reads do not spend it. Each federation worker shard gets this divided by `federation.worker.shards` (at least 1), so all shards together stay within it (FED-10, ADR-0153). **Requires restart.** |
+| `security.federation.key_resolution_per_ip_rate` | `30/60s` | Per-**source-IP** cap on network-capable origin and relayed-PDU sender-key resolutions. Direct verification-key cache reads do not spend it. Each federation worker shard gets this divided by `federation.worker.shards` (at least 1), so all shards together stay within it (FED-10, ADR-0153). Main counts what a relayed or fetched event needs for the registered domain of the server that sent it: at most this number for one domain, and eight times it for all (ADR-0966). **Requires restart.** |
 | `security.federation.key_resolution_max_in_flight` | `16` | Cap on concurrent key resolutions; over it, requests are rejected rather than queued. Main has the whole cap; each federation worker shard gets it divided by `federation.worker.shards` (at least 1) (FED-10, ADR-0153). **Requires restart.** |
 | `security.federation.key_resolution_failure_ttl` | `60s` | How long a failed `(server_name, key_id)` resolution is remembered; includes relayed PDU senders. `0s` disables. Admission overload is not a failed lookup. **Requires restart.** |
 
@@ -1867,7 +1867,8 @@ before acceptance. See [ADR-0133](adr/0133-preserve-local-key-admission-denial-s
 Main's PDU, membership and invite relay re-verification uses those same controls.
 All main relay misses share one unknown-source bucket: no validated client address
 is available in these frames, and main does not trust a worker-provided address.
-This can defer legitimate cold-key traffic across otherwise unrelated clients.
+Within it each lookup counts for the registered domain of the server whose request
+main verified, so one server cannot use up what the others need ([ADR-0966](adr/0966-key-lookups-that-a-server-causes-are-counted-for-its-domain.md)).
 Matching cached keys still work without a full resolver and still require a valid
 sender signature and event-time key validity. Main denial returns the existing
 PDU overload status or unaccepted 503 for membership/invites, before mutation.

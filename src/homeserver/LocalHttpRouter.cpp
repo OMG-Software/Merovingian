@@ -4543,8 +4543,8 @@ namespace
     // Returns true when the event was stored (or was already present), false when
     // it failed verification.
     [[nodiscard]] auto verify_and_store_backfilled_event(
-        HomeserverRuntime& runtime, std::string_view room_id, [[maybe_unused]] std::string_view origin,
-        std::string_view event_json, rooms::RoomVersionPolicy const& policy, BackfillBudget& budget,
+        HomeserverRuntime& runtime, std::string_view room_id, std::string_view origin, std::string_view event_json,
+        rooms::RoomVersionPolicy const& policy, BackfillBudget& budget,
         std::optional<std::vector<database::PersistentStateGroupStateEntry>> const& listed_state_before = std::nullopt,
         bool allow_auth_events_only = false) -> bool
     {
@@ -4671,8 +4671,7 @@ namespace
         {
             return false;
         }
-        // No main-validated client address accompanies recovery frames. Share
-        // unknown-source admission; never let peer/worker origin choose a bucket.
+        // The lookups count for the server that was asked for the event (ADR-0949, ADR-0966).
         // R05 (ADR-0183): every key ID the event lists for its sender's server
         // is a candidate (at most max_signature_keys_per_server), each an
         // admitted lookup, none started after the backfill deadline. The
@@ -4680,8 +4679,8 @@ namespace
         // denied and none verified), not whichever lookup ran last.
         auto const signature_decision = federation::authorize_federation_pdu_sender(
             pdu, std::nullopt,
-            [&runtime](std::string_view server_name, std::string_view key_id) {
-                return federation::resolve_verification_key(runtime.federation, {}, server_name, key_id);
+            [&runtime, origin](std::string_view server_name, std::string_view key_id) {
+                return federation::resolve_verification_key_caused_by(runtime.federation, origin, server_name, key_id);
             },
             budget.deadline);
         if (!signature_decision.accepted)
@@ -4704,8 +4703,9 @@ namespace
         // happened to run last.
         auto const authorising = federation::verify_join_authorising_server_signature(
             parsed.value, policy,
-            [&runtime](std::string_view server_name, std::string_view authorising_key_id) {
-                return federation::resolve_verification_key(runtime.federation, {}, server_name, authorising_key_id);
+            [&runtime, origin](std::string_view server_name, std::string_view authorising_key_id) {
+                return federation::resolve_verification_key_caused_by(runtime.federation, origin, server_name,
+                                                                      authorising_key_id);
             },
             budget.deadline);
         if (!authorising.accepted)

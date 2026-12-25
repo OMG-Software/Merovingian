@@ -65,6 +65,7 @@
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
+#include "merovingian/federation/RecoveryKeyServers.hpp"
 #include "merovingian/federation/SignedFederationRequest.hpp"
 #include "merovingian/federation/WorkerRelayBinding.hpp"
 #include "merovingian/federation/WorkerRelayKind.hpp"
@@ -1468,6 +1469,15 @@ SCENARIO("main key-admission overload survives real worker socket HTTP and uncha
                     CHECK(accepted.body.find("error") == std::string::npos);
                     CHECK(runtime.federation_proxy->healthy());
                     CHECK(raw_calls.load() == 1U);
+                    {
+                        // The worker named its request, so the lookup counts for the server whose request main
+                        // verified, not for the author of the event (ADR-0966).
+                        auto const guard = runtime.federation.mutex.acquire();
+                        REQUIRE(runtime.federation.key_resolution_buckets.size() == 1U);
+                        auto const& by_domain = runtime.federation.key_resolution_buckets.front().by_causing_domain;
+                        REQUIRE(by_domain.size() == 1U);
+                        CHECK(by_domain.begin()->first == federation::RecoveryKeyServers::domain_of(relay_server));
+                    }
                     CHECK(edu_deliveries.load() == 1U);
                     auto const misses_after_accept = cache_misses.load();
                     {

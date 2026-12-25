@@ -24,6 +24,10 @@ struct KeyResolutionBucket final
     // The domains that asked in this window and in the one directly before it.
     KeyResolutionAskers askers{};
     KeyResolutionAskers askers_before{};
+    // Of the resolutions seen, those that a server caused outside a recovery (KeyLookupCause::Kind::server), by its
+    // domain, and their sum (ADR-0966). No more entries than resolutions.
+    std::map<std::string, std::uint32_t> by_causing_domain{};
+    std::uint32_t caused_by_servers{0U};
 };
 
 } // namespace merovingian::federation

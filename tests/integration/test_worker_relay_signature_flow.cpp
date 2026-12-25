@@ -18,6 +18,7 @@
 // Tags: [worker_relay_signature].
 
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/EduRelayContext.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/RemoteRoomFixture.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
@@ -32,6 +33,7 @@
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
@@ -775,6 +777,91 @@ SCENARIO("main worker relays bound negative-cache entries per server and key",
                         CHECK(runtime.federation.key_resolution_buckets.front().resolutions_seen == 3U);
                     std::filesystem::remove(db_path);
                 }
+            }
+        }
+    }
+}
+
+SCENARIO("main accepts what one server relays although another has used up its key lookups",
+         "[integration][federation-worker][worker_relay_signature][adr-0966]")
+{
+    GIVEN("a main process that makes two key lookups for one source, and a server that has used its part")
+    {
+        auto const relay_path = GENERATE(MainRelayPath::pdu, MainRelayPath::membership, MainRelayPath::invite);
+        CAPTURE(relay_path);
+        auto const db_path = unique_sqlite_path("main-relay-shares");
+        std::filesystem::remove(db_path);
+        auto started = homeserver::start_runtime(config_with_sqlite(db_path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto raw_calls = std::atomic<std::size_t>{0U};
+        prepare_main_relay(runtime, raw_calls);
+        runtime.federation.config.key_resolution_per_ip_rate = {2U, 3600U};
+        // Relays a new event that needs a lookup, for `server`, whose request main verified.
+        auto sequence = std::int64_t{900};
+        auto const relay = [&](std::string_view server) {
+            auto const event = make_main_relay_event(runtime, relay_path, sequence++);
+            if (relay_path == MainRelayPath::pdu)
+            {
+                auto const status = homeserver::handle_pdu_ingest_request(runtime, event.frame, server).status;
+                return std::string{status == PduIngestionStatus::accepted          ? R"({"status":"accepted"})"
+                                   : status == PduIngestionStatus::main_overloaded ? R"({"status":"main_overloaded"})"
+                                                                                   : R"({"status":"rejected"})"};
+            }
+            return relay_path == MainRelayPath::membership
+                       ? homeserver::handle_membership_ingest_request(runtime, event.frame, server)
+                       : homeserver::handle_invite_ingest_request(runtime, event.frame, server);
+        };
+        REQUIRE(relay_accepted(relay_path, relay("m1.evil.example")));
+        REQUIRE(relay_accepted(relay_path, relay("m2.evil.example")));
+        REQUIRE(relay_overloaded(relay_path, relay("m3.evil.example")));
+
+        WHEN("another server relays an event of a third one whose key main does not have")
+        {
+            auto const answer = relay("honest.example.net");
+
+            THEN("it is accepted")
+            {
+                CAPTURE(answer);
+                CHECK(relay_accepted(relay_path, answer));
+                CHECK(raw_calls.load() == 3U);
+            }
+        }
+        federation::RecoveryKeyQueue::process().forget();
+        std::filesystem::remove(db_path);
+    }
+}
+
+SCENARIO("main counts a relayed frame's key lookups for the server whose request it verified, and no other",
+         "[integration][federation-worker][worker_relay_signature][adr-0966]")
+{
+    GIVEN("a request of one server that main has verified and that a worker is serving")
+    {
+        auto channels = tests::make_edu_relay_channels();
+        auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+        REQUIRE(context.establish("honest.example.net"));
+
+        WHEN("the worker relays frames for it")
+        {
+            auto const own = context.wrap(R"({"origin":"honest.example.net"})");
+            auto const other = context.wrap(R"({"origin":"evil.example"})");
+
+            THEN("only the server of that request is taken for the origin, and only by the request's own ID")
+            {
+                CHECK(homeserver::verified_relay_origin(*channels.main, own) == "honest.example.net");
+                CHECK(homeserver::verified_relay_origin(*channels.main, other).empty());
+                CHECK(homeserver::verified_relay_origin(*channels.main, R"({"origin":"honest.example.net"})").empty());
+            }
+        }
+
+        WHEN("the request is over")
+        {
+            auto const own = context.wrap(R"({"origin":"honest.example.net"})");
+            REQUIRE(context.finish());
+
+            THEN("its name is worth nothing any more")
+            {
+                CHECK(homeserver::verified_relay_origin(*channels.main, own).empty());
             }
         }
     }

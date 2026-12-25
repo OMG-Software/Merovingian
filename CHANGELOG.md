@@ -318,6 +318,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   verified; before, the room was joined without the setting and apps sent plain text (ADR-0942).
 * The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
   and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
+* One server can no longer use up the signing-key lookups that the events of all other servers need: each registered
+  domain has a share, and a refused key is looked up later, in turns (ADR-0966).
 
 ## Bug fixes
 
