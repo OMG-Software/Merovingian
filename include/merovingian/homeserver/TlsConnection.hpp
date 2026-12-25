@@ -35,6 +35,8 @@ public:
     // this first or it waits for bytes that have already arrived.
     [[nodiscard]] auto has_pending_input() const noexcept -> bool;
     [[nodiscard]] auto read(char* buffer, std::size_t capacity) noexcept -> std::ptrdiff_t;
+    // Waits until all of `data` is taken or the timeout passes. Only for the TLS peers the tests play: a server thread
+    // that waits for a client to read is what ADR-0970 forbids.
     [[nodiscard]] auto write(std::string_view data) noexcept -> std::ptrdiff_t;
     // One write that never waits (ADR-0970). Returns `data.size()` when all of it was taken, 0 when the socket has no
     // room for the rest, nullopt when the connection is lost. After 0 the next write must begin with the same bytes and

@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -74,8 +75,16 @@ public:
         {
             return POLLIN;
         }
+        // Set while it waits to go on with a response: when the time for the whole of it is over. Such a connection may
+        // wait for a share until then, not for max_ready_wait, because closing it cuts the response off, and the client
+        // is not the one who is late; and it is closed as soon as its socket is dead.
+        [[nodiscard]] virtual auto output_deadline() const noexcept
+            -> std::optional<std::chrono::steady_clock::time_point>
+        {
+            return std::nullopt;
+        }
         // Called once, on the parker thread, when the connection's deadline
-        // passed before it became ready; it is destroyed straight after.
+        // passed before it was dispatched; it is destroyed straight after.
         virtual auto on_park_expired() noexcept -> void
         {
         }
@@ -86,7 +95,7 @@ public:
         std::size_t max_active{1U};
         std::size_t max_active_per_client{1U};
         // Longest a readable connection may wait for a share before it is
-        // closed; zero means no limit.
+        // closed; zero means no limit. Not for one with unsent output.
         std::chrono::milliseconds max_ready_wait{0};
     };
 

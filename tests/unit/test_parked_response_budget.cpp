@@ -3,6 +3,7 @@
 
 // ADR-0970: what the responses that wait for their clients may hold together, and who loses a place when it is full.
 
+#include "../support/RequireValue.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/homeserver/ParkedResponseBudget.hpp"
 
@@ -97,7 +98,9 @@ SCENARIO("A full budget takes the largest place of the client that holds the mos
 
             THEN("it is admitted, and only the largest response of the first client is shut down")
             {
-                REQUIRE(admitted.has_value());
+                REQUIRE(merovingian::tests::require_value(admitted).evicted_responses() == 1U);
+                REQUIRE(merovingian::tests::require_value(admitted).evicted_bytes() == 50U);
+                REQUIRE(merovingian::tests::require_value(small_hold).evicted_responses() == 0U);
                 REQUIRE(was_shut_down(large));
                 REQUIRE_FALSE(was_shut_down(small));
                 REQUIRE_FALSE(was_shut_down(tiny));

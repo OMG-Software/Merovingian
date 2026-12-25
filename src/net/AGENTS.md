@@ -30,7 +30,8 @@ No Matrix-specific logic lives here.
 - **No worker waits on a quiet socket (ADR-0077).** Waiting for input — a first byte, the next
   keep-alive request — is the `ConnectionParker`'s job. A pool task that would block on a
   connection with nothing to read is the defect HTTP-1 fixed. The same holds for a socket with no room to write: the
-  connection parks with `awaited_events()` as `POLLOUT` (ADR-0970).
+  connection parks with `awaited_events()` as `POLLOUT` (ADR-0970). It has an `output_deadline()`: until then it may wait
+  for its client's share, and the parker closes it as soon as its socket is dead, also when it waits for the share.
 - **`ConnectionParker` locking**: one internal mutex, a leaf. It is never held while polling,
   closing a connection, calling a `Connection` method or running the dispatch callback, so the
   callback may call `park()` and release `ActiveShare`s freely. A connection is owned by exactly

@@ -30,6 +30,8 @@ ParkedResponseBudget::Hold::Hold(ParkedResponseBudget& budget, std::list<Entry>:
 ParkedResponseBudget::Hold::Hold(Hold&& other) noexcept
     : m_budget{std::exchange(other.m_budget, nullptr)}
     , m_entry{other.m_entry}
+    , m_evicted_responses{other.m_evicted_responses}
+    , m_evicted_bytes{other.m_evicted_bytes}
 {
 }
 
@@ -49,17 +51,24 @@ ParkedResponseBudget::ParkedResponseBudget(std::uint64_t limit_bytes) noexcept
 auto ParkedResponseBudget::try_hold(std::string client_key, std::uint64_t cost, int fd) -> std::optional<Hold>
 {
     auto const lock = std::lock_guard{m_mutex};
+    auto const counted_before = m_counted;
+    auto const held_before = m_held;
     if (!make_room(client_key, cost))
     {
         return std::nullopt;
     }
+    auto const evicted_responses = counted_before - m_counted;
+    auto const evicted_bytes = held_before - m_held;
     // Both allocations come before a count changes, so a failed one leaves the counts right.
     auto& held_by_client = m_held_by_client[client_key];
     m_entries.push_back(Entry{std::move(client_key), cost, fd, false});
     held_by_client += cost;
     m_held += cost;
     ++m_counted;
-    return Hold{*this, std::prev(m_entries.end())};
+    auto hold = Hold{*this, std::prev(m_entries.end())};
+    hold.m_evicted_responses = evicted_responses;
+    hold.m_evicted_bytes = evicted_bytes;
+    return hold;
 }
 
 auto ParkedResponseBudget::make_room(std::string const& client_key, std::uint64_t cost) -> bool

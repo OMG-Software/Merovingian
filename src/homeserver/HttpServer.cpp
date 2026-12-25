@@ -1622,7 +1622,6 @@ namespace detail
                 return respond_error(ctx, owner, 408U, "request head incomplete or timed out",
                                      transport_cors_headers(ctx, origin_from_raw_head(buffer)));
             }
-            return RoundOutcome::close_connection;
         }
 
         auto const parse = http::parse_request_head(std::string_view{buffer.data(), head_end}, head_limits);

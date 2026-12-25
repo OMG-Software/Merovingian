@@ -32,7 +32,9 @@ Chosen option: 1.
   whichever pool made the response, under the client's share of the workers.
 * **The time is what it was.** The deadline of ADR-0937 runs from the first byte and includes the waiting, and a chunk of
   a streamed file has its own. The time for a client that takes nothing at all is 30 s and no longer 15 s, for it costs
-  no thread now.
+  no thread now. A response that has room again and waits for a worker of its client's share has until that deadline, and
+  not the 30 s of ADR-0719 for a readable connection: the client is not the one who is late, and closing would cut the
+  response off.
 * **What waits is bounded in bytes.** `ParkedResponseBudget` holds 512 MiB. A response counts as its bytes and 256 KiB
   for the descriptor and the kernel's buffer, so at most 2048 wait. An answer that holds a permit of ADR-0932 is counted
   there and not again. The 512 MiB come on top of the sums in ADR-0932, and take the place of what the threads held: a
@@ -40,7 +42,9 @@ Chosen option: 1.
 * **A full budget takes from whoever holds the most.** The client with the most bytes loses its largest response, and is
   refused itself when it is the one that asks. A limit for each client alone would leave the total open; the total alone
   would let the first few clients keep all others out. The client is the one the rate limiter sees, so behind a trusted
-  proxy each user is one.
+  proxy each user is one. The connection that lost its place is shut down, and the parker closes it when it sees the dead
+  socket, also when it waits for a worker, so its memory is free at once. `response.parked_evicted` says how many
+  responses and bytes were taken, at most once a minute.
 * A connection with an unread response is not read from. Requests that wait behind it are answered after it.
 * The server closes these connections when it stops, as all others that it holds.
 

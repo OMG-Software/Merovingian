@@ -200,6 +200,30 @@ auto HttpConnectionDispatcher::Impl::park_for_next_request(ConnectionOwner owner
     std::ignore = m_parker->park(std::move(owner), std::move(key), std::chrono::steady_clock::now() + idle);
 }
 
+auto HttpConnectionDispatcher::Impl::log_evicted_responses(std::size_t responses, std::uint64_t bytes) -> void
+{
+    // Clients decide how often this happens, so one line a minute carries what came since the last.
+    {
+        auto const lock = std::lock_guard{m_eviction_log_mutex};
+        m_unlogged_evictions += responses;
+        m_unlogged_evicted_bytes += bytes;
+        auto const now = std::chrono::steady_clock::now();
+        if (m_evictions_logged_at.has_value() && now - *m_evictions_logged_at < std::chrono::minutes{1})
+        {
+            return;
+        }
+        m_evictions_logged_at = now;
+        responses = std::exchange(m_unlogged_evictions, 0U);
+        bytes = std::exchange(m_unlogged_evicted_bytes, 0U);
+    }
+    log_diagnostic("response.parked_evicted",
+                   {
+                       {"responses", std::to_string(responses), false},
+                       {"bytes",     std::to_string(bytes),     false}
+    },
+                   observability::LogEventSeverity::warning);
+}
+
 auto HttpConnectionDispatcher::Impl::park_unread_response(ConnectionOwner owner) -> void
 {
     auto& connection = http_connection(owner);
@@ -222,6 +246,10 @@ auto HttpConnectionDispatcher::Impl::park_unread_response(ConnectionOwner owner)
             },
                            observability::LogEventSeverity::warning);
             return; // ~owner closes it
+        }
+        if (hold->evicted_responses() != 0U)
+        {
+            log_evicted_responses(hold->evicted_responses(), hold->evicted_bytes());
         }
         connection.response_hold.emplace(std::move(*hold));
     }

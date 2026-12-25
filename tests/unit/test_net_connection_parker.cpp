@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <utility>
@@ -60,10 +61,16 @@ public:
         return m_awaited;
     }
 
-    // Parked for room to write instead of for input.
-    auto await_room() noexcept -> void
+    // Parked for room to write instead of for input, with `whole` as the time the whole response has.
+    auto await_room(std::chrono::steady_clock::time_point whole) noexcept -> void
     {
         m_awaited = POLLOUT;
+        m_output_deadline = whole;
+    }
+
+    [[nodiscard]] auto output_deadline() const noexcept -> std::optional<std::chrono::steady_clock::time_point> override
+    {
+        return m_output_deadline;
     }
 
     auto on_park_expired() noexcept -> void override
@@ -78,6 +85,7 @@ private:
     FileDescriptor m_end;
     bool m_buffered;
     short m_awaited{POLLIN};
+    std::optional<std::chrono::steady_clock::time_point> m_output_deadline{};
     std::shared_ptr<std::atomic<int>> m_expired; // SHARED_PTR: reviewed — test observer
 };
 
@@ -622,7 +630,7 @@ SCENARIO("A connection parked for room to write is dispatched when its peer has 
         }
         make_readable(pair.peer);
         auto connection = std::make_unique<PairConnection>(std::move(pair.parked), false, nullptr);
-        connection->await_room();
+        connection->await_room(far_deadline());
         REQUIRE(parker.park(std::move(connection), "a", std::chrono::steady_clock::now() + 30s));
 
         WHEN("the peer waits, and then reads all of it")
@@ -641,5 +649,77 @@ SCENARIO("A connection parked for room to write is dispatched when its peer has 
                 REQUIRE(dispatched);
             }
         }
+    }
+}
+
+SCENARIO("A response that waits for its client's share is neither cut off early nor kept for a dead socket",
+         "[net][security][adr-0970]")
+{
+    GIVEN("a parker whose client has its one share taken, with a 200 ms limit on waiting while readable")
+    {
+        auto collector = Collector{};
+        auto parker = ConnectionParker{
+            {4U, 1U, 200ms},
+            [&collector](ConnectionParker::Dispatched item) {
+                collector.add(std::move(item));
+             }
+        };
+        REQUIRE(parker.start());
+        auto taken = make_pair();
+        REQUIRE(park_pair(parker, taken, "a", true));
+        REQUIRE(collector.wait_for_count(1U, 2000ms));
+        auto pair = make_pair();
+        // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
+        auto const parked_fd = pair.parked.get();
+        auto const park_response = [&](std::chrono::milliseconds whole) {
+            auto connection = std::make_unique<PairConnection>(std::move(pair.parked), false, nullptr);
+            connection->await_room(std::chrono::steady_clock::now() + whole);
+            return parker.park(std::move(connection), "a", std::chrono::steady_clock::now() + 100ms);
+        };
+
+        WHEN("a response with room to go on waits for longer than that, and the share comes free")
+        {
+            REQUIRE(park_response(60s));
+            auto const cut_off = peer_sees_close(pair.peer, 800ms);
+            REQUIRE(collector.release_first("a"));
+
+            THEN("it was not cut off, and it goes on")
+            {
+                REQUIRE_FALSE(cut_off);
+                REQUIRE(collector.wait_for_count(1U, 2000ms));
+                REQUIRE(collector.count_for("a") == 1U);
+            }
+        }
+
+        WHEN("the time for the whole response ends while it waits")
+        {
+            REQUIRE(park_response(300ms));
+
+            THEN("it is closed")
+            {
+                REQUIRE(peer_sees_close(pair.peer, 3000ms));
+                REQUIRE(parker.parked() == 0U);
+            }
+        }
+
+        WHEN("its socket is shut down while it waits for the share")
+        {
+            REQUIRE(park_response(60s));
+            REQUIRE_FALSE(peer_sees_close(pair.peer, 300ms));
+            REQUIRE(::shutdown(parked_fd, SHUT_RDWR) == 0);
+
+            THEN("the connection is destroyed without a worker")
+            {
+                auto const limit = std::chrono::steady_clock::now() + 3s;
+                while (parker.parked() != 0U && std::chrono::steady_clock::now() < limit)
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+                REQUIRE(parker.parked() == 0U);
+                REQUIRE(collector.count() == 1U);
+            }
+        }
+        collector.clear();
+        parker.request_stop();
     }
 }

@@ -44,12 +44,24 @@ public:
         auto operator=(Hold&&) -> Hold& = delete;
         ~Hold();
 
+        // What was taken from other clients to make room for this one.
+        [[nodiscard]] auto evicted_responses() const noexcept -> std::size_t
+        {
+            return m_evicted_responses;
+        }
+        [[nodiscard]] auto evicted_bytes() const noexcept -> std::uint64_t
+        {
+            return m_evicted_bytes;
+        }
+
     private:
         friend class ParkedResponseBudget;
         Hold(ParkedResponseBudget& budget, std::list<Entry>::iterator entry) noexcept;
 
         ParkedResponseBudget* m_budget;
         std::list<Entry>::iterator m_entry;
+        std::size_t m_evicted_responses{0U};
+        std::uint64_t m_evicted_bytes{0U};
     };
 
     explicit ParkedResponseBudget(std::uint64_t limit_bytes) noexcept;

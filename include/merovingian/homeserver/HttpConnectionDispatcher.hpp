@@ -16,9 +16,12 @@
 #include "merovingian/net/ThreadPool.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -138,6 +141,8 @@ private:
     auto park_awaiting_first_request(ConnectionOwner owner) -> void;
     auto dispatch(net::ConnectionParker::Dispatched dispatched) -> void;
     auto serve(net::ConnectionParker::Dispatched dispatched) -> void;
+    // Notes responses that lost their place to another client's, and logs the sum at most once a minute.
+    auto log_evicted_responses(std::size_t responses, std::uint64_t bytes) -> void;
     // What a worker does with the connection when a round, or the rest of its response, is done.
     auto finish_round(RoundOutcome outcome, ConnectionOwner owner) -> void;
 
@@ -149,6 +154,11 @@ private:
     http::ConnectionLimiter m_keep_alive_per_key{};
     // The responses that wait for their clients. Before the parker for the same reason.
     ParkedResponseBudget m_parked_responses;
+    // A leaf: guards the three below, and nothing is called while it is held.
+    std::mutex m_eviction_log_mutex{};
+    std::size_t m_unlogged_evictions{0U};
+    std::uint64_t m_unlogged_evicted_bytes{0U};
+    std::optional<std::chrono::steady_clock::time_point> m_evictions_logged_at{};
     // Created by start() before any listener runs; the pointer never changes
     // afterwards, so the threads that use it need no lock to read it.
     std::unique_ptr<net::ConnectionParker> m_parker{};

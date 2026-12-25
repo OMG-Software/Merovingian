@@ -164,7 +164,8 @@ used to bound the pool's queue: beyond it a new connection is closed at once.
 One client key may hold at most a sixteenth of that budget (at least one connection; 64 by default), and the same
 share of `server.http.keep_alive_max_connections`, so a few addresses cannot fill either budget for everyone
 (ADR-0719). A trusted proxy (empty key) is exempt. A connection that is readable but has waited 30 s for its key's
-worker share (`HttpServeTuning::ready_wait_timeout`) is closed instead of holding its pending slot for ever.
+worker share (`HttpServeTuning::ready_wait_timeout`) is closed instead of holding its pending slot for ever. One that
+waits for a worker to go on with a response is not: it has the time of the whole response (ADR-0970).
 
 ## HTTP keep-alive
 
@@ -743,9 +744,10 @@ unread response is read after it.
 
 What waits is bounded by `ParkedResponseBudget`: 512 MiB for the process, where a response counts as its bytes in memory
 and 256 KiB more. A response that does not fit takes the place of the largest one of the client that holds the most, and
-is given up itself when its own client is that one. The client is the key of the rate limiter, so users behind a trusted
-proxy count one by one. An answer that holds a permit of ADR-0932 is counted there. When the server stops, it closes
-these connections.
+is given up itself when its own client is that one. The connection that lost its place is closed at once, also while it
+waits for a worker. `response.parked_evicted` counts what was taken, at most one line a minute. The client is the key
+of the rate limiter, so users behind a trusted proxy count one by one. An answer that holds a permit of ADR-0932 is
+counted there. When the server stops, it closes these connections.
 
 ## Slowloris policy
 

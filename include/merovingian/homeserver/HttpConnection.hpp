@@ -62,6 +62,11 @@ public:
     // Input, or, with a response the client has not taken whole, room in the socket.
     [[nodiscard]] auto awaited_events() const noexcept -> short override;
 
+    [[nodiscard]] auto output_deadline() const noexcept -> std::optional<std::chrono::steady_clock::time_point> override
+    {
+        return pending_response.has_value() ? std::optional{pending_response->deadline()} : std::nullopt;
+    }
+
     // Logs why a parked connection was closed: no first byte in time, idle
     // past the keep-alive timeout, or a response the client did not read.
     auto on_park_expired() noexcept -> void override;
