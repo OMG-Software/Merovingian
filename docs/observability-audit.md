@@ -155,6 +155,9 @@ is full.
   `client_server`) fires once for a presence change, or for a pass of the idle sweep, when the dispatch queue refuses
   its EDUs for some destinations (fields `actor`, `refused`: how many). `presence.inbound.store_failed` (logger
   `presence`) fires when the rows of an inbound EDU could not be stored. None logs a status message.
+- `transaction.deferred` (warning, logger `federation`) fires with `status` 429 when a server has used up its to-device
+  deliveries for this minute and is told to send the transaction again (ADR-0961); fields `origin`, `transaction_id`,
+  `reason`.
 - `key_backup.upload_refused` (warning, logger `client_server`; fields `user_id`, `reason`, `held_bytes`) fires once
   for each key backup upload refused for a per-user cap. It holds nothing of the upload (ADR-0931).
 - `sync.response.events_omitted` fires when `/sync` leaves out stored rows it cannot serialise; it logs the user ID and

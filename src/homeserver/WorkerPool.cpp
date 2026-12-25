@@ -559,6 +559,9 @@ namespace
         case federation::EduDispositionStatus::memory_unavailable:
             status_str = "memory_unavailable";
             break;
+        case federation::EduDispositionStatus::rate_limited:
+            status_str = "rate_limited";
+            break;
         }
         auto body = std::string{R"({"type":"edu_ingest_result","status":)"};
         body += json_str(status_str);

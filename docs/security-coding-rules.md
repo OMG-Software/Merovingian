@@ -1505,6 +1505,8 @@ media-fetch-pool task.
   (400 `M_BAD_JSON`), and `device_keys`, a cross-signing key or a signed key is at most 16 KiB (ADR-0338).
   The `eventType` and `txnId` of `/send`, `/redact` and `/sendToDevice` are at most 255 bytes (400 `M_INVALID_PARAM`),
   and the to-device transaction records they leave are deleted after 7 days (ADR-0381).
+  Every path that queues to-device messages for local devices charges their number to the sender in
+  `ToDeviceDeliveryBudget`, a remote server as a whole, and refuses with a 429 before it stores any (ADR-0961).
   Why: account-data reads scan every row under the lock, so one user adding types without bound
   slowed every request that reads them (CWE-770; security audit run-1, ADR-0173). Room rows
   multiply by rooms, so they need both bounds (conformance audit R10, ADR-0197).

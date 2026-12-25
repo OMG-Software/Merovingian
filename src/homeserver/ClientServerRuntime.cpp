@@ -167,6 +167,7 @@
 #include "merovingian/homeserver/StoredDeviceDisplayName.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
 #include "merovingian/homeserver/TurnCredentials.hpp"
 #include "merovingian/homeserver/UiaSession.hpp"
 #include "merovingian/homeserver/UrlPreviewService.hpp"
@@ -12096,6 +12097,22 @@ namespace
             return err(413U, "M_TOO_LARGE",
                        "a sendToDevice request may address at most " + std::to_string(max_send_to_device_strangers) +
                            " remote servers whose users share no room with you");
+        }
+
+        // ADR-0961: the request limits count messages, and one to "*" is a delivery for each device. Charged before
+        // anything is queued or stored, so a refused request can be sent again as it is.
+        {
+            auto const now = ToDeviceDeliveryBudget::Clock::now();
+            auto& deliveries = rt.homeserver.to_device_deliveries;
+            auto const wait = deliveries.wait_for(sender, now);
+            if (!local_messages.empty() && wait != std::chrono::milliseconds::zero())
+            {
+                auto const retry_after = static_cast<std::uint32_t>(wait.count());
+                return {429U,
+                        matrix_error("M_LIMIT_EXCEEDED", "too many to-device deliveries, retry shortly", retry_after),
+                        {{"Retry-After", std::to_string((retry_after + 999U) / 1000U)}}};
+            }
+            deliveries.charge(sender, local_messages.size(), now);
         }
 
         // R02: remote first, then local. The EDUs go out before anything local is

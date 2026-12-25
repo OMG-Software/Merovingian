@@ -477,6 +477,7 @@ through `lookup_srv`.
 
 A parse can fail for want of memory (`ParseError::memory_unavailable`). That is never the peer's fault: answer 503,
 record nothing, charge nobody. An EDU sink returns `EduDispositionStatus::memory_unavailable` for it, and
+`rate_limited` for an origin that has used up its to-device deliveries (429, ADR-0961), and
 `build_outbound_request` returns a request without a URL when it cannot sign, which every client refuses.
 
 ## The federation state mutex is not recursive (ADR-0518)

@@ -327,6 +327,10 @@ namespace
         {
             result.status = federation::EduDispositionStatus::memory_unavailable;
         }
+        else if (status_str == "rate_limited")
+        {
+            result.status = federation::EduDispositionStatus::rate_limited;
+        }
         else
         {
             result.status = federation::EduDispositionStatus::rejected_invalid;

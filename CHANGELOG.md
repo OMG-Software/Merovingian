@@ -152,6 +152,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   that its users hold (ADR-0959).
 * `/event_auth` for a rejected event is a 404, and served auth chains hold state events only: they gave hidden messages
   to a server that named them in a rejected event's `auth_events` (ADR-0960).
+* To-device deliveries are charged to their sender, a user or a whole server: past about 12,000 a minute the request or
+  transaction gets 429 and can be repeated (ADR-0961).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers

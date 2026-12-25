@@ -15,6 +15,9 @@ enum class EduDispositionStatus : std::uint8_t
     // This server cannot take it now, for want of memory or because main is at its in-flight cap (ADR-0910). The
     // transaction is answered 503, so the sender tries again.
     memory_unavailable,
+    // The origin has used up what it may ask for in this time (ADR-0961). The transaction is answered 429, so the
+    // sender waits and tries again.
+    rate_limited,
 };
 
 } // namespace merovingian::federation

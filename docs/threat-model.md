@@ -3412,6 +3412,10 @@ remote member could make a restart outlast its time limit; it asks an index and 
   `m.presence` EDU and a pass of the idle sweep are one commit (ADR-0958), and an `m.receipt` EDU reads only the
   receipts that it names or evicts, not all that its users hold (ADR-0959).
   **Residual risk:** the number of device-list rows for each observer is not bounded.
+- **To-device deliveries not charged to their sender.** One message to `*` is up to 1000 rows and counted as one
+  request or EDU. **Mitigation:** a local user, or a remote server as a whole, may ask for about 12,000 deliveries to
+  local devices a minute; past that the request or transaction is answered 429 and can be repeated as it is (ADR-0961).
+  **Residual risk:** one user of a remote server can delay that server's transactions to this one.
 - **Search context and notification pages.** The walks around search results had no limit, and the senders of events
   chose the size of a page of notifications. **Mitigation:** one budget of rows and bytes for the contexts of a search,
   16 MiB for its scan and at most 16 inner-wildcard patterns in a filter (ADR-0922); a page of notifications ends at

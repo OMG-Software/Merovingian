@@ -4492,6 +4492,8 @@ namespace
         // other documents hold the memory (ADR-0910). The first refusal ends the loop: the sender sends them all again.
         auto const refusals_before_edus = core::ParseMemoryGate::refusals_on_this_thread();
         auto edu_memory_unavailable = false;
+        // Why the sink wants the rest of the EDUs later, empty while it does not (ADR-0961).
+        auto edu_rate_limited = std::string{};
         for (auto const& [edu_type, edu_content] : parsed_body.edus)
         {
             auto envelope = parse_inbound_edu_envelope(edu_type, request.origin, edu_content);
@@ -4541,6 +4543,11 @@ namespace
                 edu_memory_unavailable = true;
                 break;
             }
+            if (disposition.status == EduDispositionStatus::rate_limited)
+            {
+                edu_rate_limited = disposition.reason.empty() ? std::string{"too many deliveries"} : disposition.reason;
+                break;
+            }
             if (disposition.status == EduDispositionStatus::accepted)
             {
                 ++edus_dispatched;
@@ -4551,7 +4558,7 @@ namespace
             }
         }
 
-        if (edu_memory_unavailable)
+        if (edu_memory_unavailable || !edu_rate_limited.empty())
         {
             // An EDU such as a room key would be lost with a 200. The transaction is not recorded, so the retry is
             // processed: its PDUs are stored already, and an EDU that was taken in is recognised or changes nothing.
@@ -4559,6 +4566,22 @@ namespace
             {
                 persist_remote_trust(runtime, remote);
             }
+        }
+        if (!edu_rate_limited.empty())
+        {
+            log_diagnostic("transaction.deferred",
+                           {
+                               {"origin",         request.origin,   false},
+                               {"transaction_id", transaction_id,   false},
+                               {"status",         "429",            false},
+                               {"reason",         edu_rate_limited, false}
+            },
+                           observability::LogEventSeverity::warning);
+            audit_federation(runtime, "federation.rate_limited", request.origin, request.target, edu_rate_limited);
+            return {429U, homeserver::matrix_error("M_LIMIT_EXCEEDED", edu_rate_limited)};
+        }
+        if (edu_memory_unavailable)
+        {
             log_diagnostic("transaction.deferred", {
                                                        {"origin",         request.origin,                         false},
                                                        {"transaction_id", transaction_id,                         false},

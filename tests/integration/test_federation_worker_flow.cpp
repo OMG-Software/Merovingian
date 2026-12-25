@@ -5658,6 +5658,25 @@ SCENARIO("handle_edu_ingest_request asks for a retry while other documents hold 
             }
         }
 
+        WHEN("a worker relays it for a server that has used up its deliveries for this minute")
+        {
+            others.reset();
+            runtime.to_device_deliveries.charge(CostlyTransaction::origin,
+                                                homeserver::ToDeviceDeliveryBudget::max_deliveries,
+                                                homeserver::ToDeviceDeliveryBudget::Clock::now());
+            auto channels = tests::make_edu_relay_channels();
+            auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+            REQUIRE(context.establish(CostlyTransaction::origin, {digest}));
+            auto const refused = homeserver::handle_edu_ingest_request(runtime, context.wrap(relay), *channels.main);
+            REQUIRE(context.finish());
+
+            THEN("the answer says so, and nothing is stored")
+            {
+                CHECK(refused.find(R"("status":"rate_limited")") != std::string::npos);
+                CHECK(server.room_keys_stored() == 0U);
+            }
+        }
+
         WHEN("main's own sink is given it")
         {
             auto envelope = federation::InboundEduEnvelope{};

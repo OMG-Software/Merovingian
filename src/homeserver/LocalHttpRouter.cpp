@@ -112,6 +112,7 @@
 #include "merovingian/homeserver/StickyEventRecording.hpp"
 #include "merovingian/homeserver/StoredReceivedEvent.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
 #include "merovingian/homeserver/UnfinishedEvents.hpp"
 #include "merovingian/http/ClientAddress.hpp"
 #include "merovingian/media/LocalMediaDownloadResult.hpp"
@@ -1629,6 +1630,8 @@ namespace
         bool truncated{false};
         // The content was not read: other documents hold the memory (ADR-0910). Nothing was stored.
         bool memory_unavailable{false};
+        // The origin has used up its deliveries for this time (ADR-0961). Nothing was stored or remembered.
+        bool rate_limited{false};
     };
 
     [[nodiscard]] auto is_active_local_user(HomeserverRuntime const& runtime, std::string_view user_id) -> bool
@@ -1774,6 +1777,14 @@ namespace
             result.replay = true;
             return result;
         }
+        // The EDU limits of the origin count messages, and one to "*" is up to 1000 deliveries. After the replay check,
+        // so a transaction that is tried again passes the EDUs taken in already, and before any device is looked up.
+        auto const asked_at = ToDeviceDeliveryBudget::Clock::now();
+        if (runtime.to_device_deliveries.wait_for(origin, asked_at) != std::chrono::milliseconds::zero())
+        {
+            result.rate_limited = true;
+            return result;
+        }
 
         // Build every message first. Nothing is stored (and so nothing can be
         // left half stored) until the whole EDU has been validated and capped.
@@ -1857,6 +1868,8 @@ namespace
                 break;
             }
         }
+
+        runtime.to_device_deliveries.charge(origin, result.targeted, asked_at);
 
         // One backend transaction for the whole EDU: all of it is stored or none
         // of it is. The ID is remembered only after the commit, so when the commit
@@ -2343,6 +2356,12 @@ namespace
                     // Not accepted: these can be room keys, and the sender tries again (ADR-0910).
                     return {federation::EduDispositionStatus::memory_unavailable,
                             "no memory to read the direct_to_device content now"};
+                }
+                if (enqueue_result.rate_limited)
+                {
+                    // Not accepted either, for the same reason (ADR-0961).
+                    return {federation::EduDispositionStatus::rate_limited,
+                            "too many to-device deliveries from this server"};
                 }
                 if (enqueue_result.dropped_oversized > 0U)
                 {

@@ -44,6 +44,7 @@
 #include "merovingian/homeserver/SendJoinPlanCache.hpp"
 #include "merovingian/homeserver/SessionTable.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
 #include "merovingian/homeserver/UserCodeAttemptThrottle.hpp"
 #include "merovingian/http/InFlightBudget.hpp"
@@ -412,6 +413,9 @@ struct HomeserverRuntime final
     // (origin, message_id). In memory only: a restart forgets it (see
     // federation/EduIdempotenceWindow.hpp). Guarded by `mutex` like the state above.
     federation::EduIdempotenceWindow inbound_to_device_window{};
+    // The to-device deliveries that local users and remote servers asked for in this minute (ADR-0961). Guarded by
+    // `mutex`.
+    ToDeviceDeliveryBudget to_device_deliveries{};
     // Device lists of remote users who share a joined room with a local user (G14, ADR-0560, ADR-0561).
     // Guarded by `mutex`.
     federation::RemoteDeviceListCache remote_device_lists{};

@@ -819,3 +819,4 @@
 * [0958 - A presence EDU or idle pass is one commit, and a repeated state is none](0958-a-presence-edu-or-idle-pass-is-one-commit-and-a-repeated-state-is-none.md)
 * [0959 - A receipt batch reads only the rows it names or evicts](0959-a-receipt-batch-reads-only-the-rows-it-names-or-evicts.md)
 * [0960 - An auth chain this server serves holds state events only](0960-an-auth-chain-this-server-serves-holds-state-events-only.md)
+* [0961 - To-device deliveries are charged to their sender](0961-to-device-deliveries-are-charged-to-their-sender.md)

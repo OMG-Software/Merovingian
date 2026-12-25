@@ -64,6 +64,7 @@ homeserver_sources = files(
   'UrlPreviewService.cpp',
   'PeriodicJob.cpp',
   'PresenceService.cpp',
+  'ToDeviceDeliveryBudget.cpp',
   'PushBadgeCount.cpp',
   'PushRetry.cpp',
   'PushRetryJob.cpp',
