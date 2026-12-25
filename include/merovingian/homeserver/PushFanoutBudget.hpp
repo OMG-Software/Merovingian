@@ -65,11 +65,12 @@ private:
         {
             return true;
         }
-        if (bytes > pool)
+        auto const beyond = bytes - own;
+        if (beyond > pool)
         {
             return false;
         }
-        pool -= bytes;
+        pool -= beyond;
         return true;
     }
 

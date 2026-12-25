@@ -43,8 +43,14 @@ Chosen option: 1.
 * The retry queue has the same rule for its 1,024 places and for the 32 of a recipient. `take_due` gives the next turn
   to the retry whose recipient and sender have had the fewest turns between them.
 * A batch that has waited is sent only if its pusher is still registered and the account active, as for a retry.
-* ADR-0634 rejected a queue because a batch in it holds memory and a place behind slow gateways. The memory now has a
+* ADR-0634 rejected a queue because a batch in it holds memory and a place behind slow gateways. The line now has a
   limit, and a batch for a slow gateway does not stand in the way of others: the walk passes over it.
+
+* What a pusher may hold is limited, because every delivery that waits, in the line, in a task or for a retry, has a copy.
+  The members of its `data` other than `url` and `format` have 4 KiB together (`push::max_pusher_extra_data_bytes`), and
+  each of its other texts 2 KiB. `POST /pushers/set` refuses more with 400. A client registers about 100 bytes there. A
+  pusher that an earlier version stored with more still gets its notifications, without the extra data, and
+  `push.pusher_data.too_large` is logged.
 
 ### Positive Consequences
 
@@ -54,6 +60,9 @@ Chosen option: 1.
 ### Negative Consequences
 
 * Many accounts that send at the same time still delay the others: each account is one sender.
+* The users of one remote server share one turn and one place in a full line. A user there who sends much delays, and at
+  worst loses, the notifications for messages of the others on that server. The other way round, a server could make
+  users until it had every turn.
 * A message to more than 8,192 members with a pusher loses the notifications over that number, when nothing else waits.
 * The line is in memory. A restart forgets it, as it forgets the retries.
 * A notification can arrive late. Its unread count is the one from when the event was stored.

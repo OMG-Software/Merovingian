@@ -21,13 +21,14 @@
 // |  dispatch_push_deliveries).                                             |
 // +-------------------------------------------------------------------------+
 
-#include "../support/ScopedThreadJoin.hpp"
-#include "../support/StallingTlsServerState.hpp"
-#include "../support/TlsTestCertificate.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "../support/RequireValue.hpp"
+#include "../support/ScopedThreadJoin.hpp"
+#include "../support/StallingTlsServerState.hpp"
 #include "../support/TlsMockServer.hpp"
+#include "../support/TlsTestCertificate.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
@@ -48,13 +49,14 @@
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
-#include "merovingian/homeserver/LocalRoom.hpp"
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
+#include "merovingian/homeserver/LocalRoom.hpp"
 #include "merovingian/homeserver/PushRetry.hpp"
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushRetry.hpp"
+#include "merovingian/push/PusherLimits.hpp"
 #include "merovingian/push/TestForcedPushGatewayResolution.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -796,6 +798,100 @@ SCENARIO("custom pusher data members survive registration, GET /pushers, and rea
                 REQUIRE(captured_request.find(pushkey) != std::string::npos);
                 REQUIRE(captured_request.find(R"("routing_key":"custom-routing-value")") != std::string::npos);
                 REQUIRE(captured_request.find(R"("priority":5)") != std::string::npos);
+            }
+        }
+    }
+}
+
+// Every message copies the pushers of its recipients, so what a client may register beside the pushkey is limited.
+SCENARIO("a pusher holds a limited amount of data, and a larger stored one still wakes its device",
+         "[integration][push][security][adr-0978]")
+{
+    GIVEN("push delivery enabled, and alice and bob in a room")
+    {
+        auto started = merovingian::homeserver::start_client_server(push_test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        runtime.homeserver.config.server().push.enabled = true;
+        auto const alice = register_and_login(runtime, "alice");
+        auto const bob = register_and_login(runtime, "bob");
+        auto const room_id = room_with_alice_and_bob(runtime, alice, bob);
+        auto const gateway_host = std::string{"push-custom-data.localhost.test"};
+        auto const pushkey = std::string{"bob-pushkey-large-data"};
+        auto const set_pusher = [&](std::string const& url, std::string const& name, std::string const& data) {
+            return merovingian::homeserver::handle_client_server_request(
+                       runtime, {"POST", "/_matrix/client/v3/pushers/set", bob,
+                                 R"({"app_id":"org.matrix.integration","pushkey":")" + pushkey +
+                                     R"(","kind":"http","app_display_name":")" + name +
+                                     R"(","device_display_name":"Phone","lang":"en","data":{"url":")" + url +
+                                     R"(","format":"event_id_only")" + data + "}}"})
+                .response.status;
+        };
+        auto const url = "https://" + gateway_host + "/_matrix/push/v1/notify";
+
+        WHEN("pushers are registered with what a client sends, with extra data at the limit and with too much")
+        {
+            // {"x":"..."} takes eight bytes beside the text.
+            auto const at_limit = std::string(merovingian::push::max_pusher_extra_data_bytes - 8U, 'x');
+            auto const ordinary = set_pusher(
+                url, "App",
+                R"(,"default_payload":{"aps":{"mutable-content":1,"alert":{"loc-key":"SINGLE_UNREAD","loc-args":[]}}})");
+            auto const largest = set_pusher(url, "App", R"(,"x":")" + at_limit + '"');
+            auto const too_large = set_pusher(url, "App", R"(,"x":")" + at_limit + "x\"");
+            auto const long_name =
+                set_pusher(url, std::string(merovingian::push::max_pusher_text_bytes + 1U, 'n'), std::string{});
+            auto const long_url = set_pusher(url + '/' + std::string(merovingian::push::max_pusher_text_bytes, 'u'),
+                                             "App", std::string{});
+
+            THEN("only those with too much are refused")
+            {
+                REQUIRE(ordinary == 200U);
+                REQUIRE(largest == 200U);
+                REQUIRE(too_large == 400U);
+                REQUIRE(long_name == 400U);
+                REQUIRE(long_url == 400U);
+            }
+        }
+
+        WHEN("an earlier version stored a pusher with a megabyte of extra data, and alice writes")
+        {
+            auto cert = merovingian::tests::tls_mock::write_test_tls_certificate(gateway_host);
+            auto tls_ctx =
+                merovingian::homeserver::make_tls_server_context(cert.certificate_file, cert.private_key_file);
+            REQUIRE(tls_ctx.ok());
+            auto acceptor = merovingian::net::TcpAcceptor{};
+            REQUIRE(acceptor.bind("127.0.0.1", 0U).ok);
+            runtime.homeserver.test_forced_push_gateway_resolution[gateway_host] =
+                merovingian::push::TestForcedPushGatewayResolution{{"127.0.0.1"}, cert.certificate_pem};
+            REQUIRE(set_pusher("https://" + gateway_host + ":" + std::to_string(acceptor.bound_port()) +
+                                   "/_matrix/push/v1/notify",
+                               "App", R"(,"routing_key":"first")") == 200U);
+            auto& store = runtime.homeserver.database.persistent_store;
+            auto stored = merovingian::tests::require_value(
+                merovingian::database::find_pusher(store, "@bob:example.org", "org.matrix.integration", pushkey));
+            stored.data_extra_json = R"({"routing_key":")" + std::string(1'048'576U, 'r') + R"("})";
+            REQUIRE(merovingian::database::store_pusher(store, stored));
+
+            auto captured_request = std::string{};
+            auto const notify_response =
+                merovingian::tests::tls_mock::json_http_response("200 OK", R"({"rejected":[]})");
+            auto server_thread = std::thread{[&] {
+                merovingian::tests::tls_mock::run_one_shot_tls_server(acceptor, *tls_ctx.context, notify_response,
+                                                                      &captured_request);
+            }};
+            auto const server_join = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
+            REQUIRE(send_text_message(runtime, alice, room_id, "txn-large", "hello bob").response.status == 200U);
+            wait_for_background_tasks(runtime.homeserver);
+            if (server_thread.joinable())
+            {
+                server_thread.join();
+            }
+
+            THEN("the gateway is told of the event, without the extra data")
+            {
+                REQUIRE(captured_request.contains(pushkey));
+                REQUIRE(captured_request.contains(R"("format":"event_id_only")"));
+                REQUIRE_FALSE(captured_request.contains("routing_key"));
             }
         }
     }

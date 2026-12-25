@@ -2037,7 +2037,8 @@ media-fetch-pool task.
   Source: `src/push/AGENTS.md`.
 - **What waits for shared push capacity is shared by sender.** A batch that finds no delivery slot goes to
   `PushWaitingLine`, never to a drop, and a full line or retry queue takes a place from the sender with the most in it.
-  A new place where notifications wait needs the sender (`sent_by`) too. Why: one message makes a delivery for each
+  A new place where notifications wait needs the sender (`sent_by`) too. What a client may store in a pusher has a limit
+  (`PusherLimits.hpp`), because each waiting delivery holds a copy. Why: one message makes a delivery for each
   member of a room, so a limit for each recipient does not stop one sender (CWE-770, ADR-0978).
   Source: `src/push/AGENTS.md`.
 - **A deactivated account keeps no pusher and is never delivered to.** Deactivation deletes its

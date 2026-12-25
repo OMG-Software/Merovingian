@@ -197,6 +197,7 @@
 #include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushRuleEditOutcome.hpp"
 #include "merovingian/push/PushRulePlacement.hpp"
+#include "merovingian/push/PusherLimits.hpp"
 #include "merovingian/push/UserPushRules.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 #include "merovingian/sync/AccountDataEvent.hpp"
@@ -3551,6 +3552,13 @@ namespace
         }
         auto const* data_format = string_member(*data, "format");
         auto const* profile_tag = string_member(*object, "profile_tag");
+        for (auto const* const text : {app_display_name, device_display_name, lang, data_url, data_format, profile_tag})
+        {
+            if (text != nullptr && text->size() > push::max_pusher_text_bytes)
+            {
+                return std::nullopt;
+            }
+        }
 
         // Capture every OTHER member of `data` besides url/format. Matrix
         // v1.19 Push Gateway API requires the homeserver to forward the whole
@@ -3568,6 +3576,11 @@ namespace
             }
             data_extra.push_back(member);
         }
+        auto data_extra_json = data_extra.empty() ? std::string{} : json_serialize(json_obj(std::move(data_extra)));
+        if (data_extra_json.size() > push::max_pusher_extra_data_bytes)
+        {
+            return std::nullopt;
+        }
 
         auto result = MatrixPusherSetBody{};
         result.app_id = *app_id;
@@ -3581,7 +3594,7 @@ namespace
         // data_url as empty for "email".
         result.data_url = (*kind_string == "http" && data_url != nullptr) ? *data_url : std::string{};
         result.data_format = data_format != nullptr ? *data_format : std::string{};
-        result.data_extra_json = data_extra.empty() ? std::string{} : json_serialize(json_obj(std::move(data_extra)));
+        result.data_extra_json = std::move(data_extra_json);
         result.append = append;
         return result;
     }
@@ -21230,7 +21243,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (!body.has_value())
         {
             return dispatch_err(req, rt, 400U, "M_BAD_JSON",
-                                "pusher body must contain app_id, pushkey, and kind with required fields");
+                                "pusher body must contain app_id, pushkey, and kind with required fields, "
+                                "each within its length limit");
         }
         // Matrix v1.19 defines kind "email" as a pusher that emails unread
         // notifications, its pushkey "the email address to send notifications

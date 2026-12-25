@@ -284,6 +284,23 @@ SCENARIO("the matcher steps of one event are shared by its recipients, and each 
             }
         }
 
+        WHEN("members with rules one byte over their own share are judged")
+        {
+            using Budget = merovingian::homeserver::PushFanoutBudget;
+            auto read = 0;
+            for (auto member = 0; member < 1000; ++member)
+            {
+                read += budget.pay_for_rules(Budget::own_rule_bytes + 1U) ? 1 : 0;
+            }
+
+            THEN("each takes the one byte from the pool, and the largest row still fits it")
+            {
+                REQUIRE(read == 1000);
+                REQUIRE(budget.pay_for_rules(Budget::own_rule_bytes + Budget::shared_rule_bytes - 1000U));
+                REQUIRE_FALSE(budget.pay_for_rules(Budget::own_rule_bytes + 1U));
+            }
+        }
+
         WHEN("members with padded member events are named")
         {
             auto read = 0;

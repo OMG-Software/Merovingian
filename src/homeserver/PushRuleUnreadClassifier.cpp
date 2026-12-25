@@ -159,23 +159,25 @@ auto join_start_from(std::vector<std::pair<std::uint64_t, bool>> transitions) ->
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    std::size_t max_user_rules)
-    : store_{store}
+    : store_{
+          store
+}
     , user_{user}
-    , ignored_{trust_safety::resolve_ignored_users(store, user)}
-    , ruleset_{load_push_ruleset(store, user, max_user_rules)}
-    , owned_visibility_{std::in_place, store, user}
-    , visibility_{*owned_visibility_}
+    , owned_rules_{PushRecipientRules{load_push_ruleset(store, user, max_user_rules),
+                                      trust_safety::resolve_ignored_users(store, user)}},
+    rules_{*owned_rules_}, owned_visibility_{std::in_place, store, user}, visibility_{*owned_visibility_}
 {
 }
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    std::size_t max_user_rules, sync::HistoryVisibility& visibility)
-    : store_{store}
+    : store_{
+          store
+}
     , user_{user}
-    , ignored_{trust_safety::resolve_ignored_users(store, user)}
-    , ruleset_{load_push_ruleset(store, user, max_user_rules)}
-    , owned_visibility_{}
-    , visibility_{visibility}
+    , owned_rules_{PushRecipientRules{load_push_ruleset(store, user, max_user_rules),
+                                      trust_safety::resolve_ignored_users(store, user)}},
+    rules_{*owned_rules_}, owned_visibility_{}, visibility_{visibility}
 {
 }
 
@@ -185,14 +187,14 @@ auto PushRuleUnreadClassifier::visible(database::PersistentEvent const& event, s
     // exception of state events. The sender is looked up first, so only an ignored sender's event costs
     // anything here, and an event whose text has no `state_key` costs a search and no parse: an ignored
     // sender's large messages do not use up the reads of the others' (ADR-0904).
-    if (ignored_.contains(event.sender_user_id))
+    if (rules_.get().ignored_users.contains(event.sender_user_id))
     {
         if (!reads.spend_search(event.json.size()) || event.json.find("\"state_key\"") == std::string::npos)
         {
             return false;
         }
         if (!reads.spend_parse(event.json.size()) ||
-            trust_safety::is_delivery_suppressed(ignored_, event.sender_user_id,
+            trust_safety::is_delivery_suppressed(rules_.get().ignored_users, event.sender_user_id,
                                                  trust_safety::event_json_is_state_event(event.json)))
         {
             return false;
@@ -203,10 +205,21 @@ auto PushRuleUnreadClassifier::visible(database::PersistentEvent const& event, s
 
 PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
                                                    push::PushRuleset ruleset)
+    : store_{
+          store
+}
+    , user_{user}
+    , owned_rules_{PushRecipientRules{std::move(ruleset), trust_safety::resolve_ignored_users(store, user)}},
+    rules_{*owned_rules_}, owned_visibility_{std::in_place, store, user}, visibility_{*owned_visibility_}
+{
+}
+
+PushRuleUnreadClassifier::PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
+                                                   PushRecipientRules const& rules)
     : store_{store}
     , user_{user}
-    , ignored_{trust_safety::resolve_ignored_users(store, user)}
-    , ruleset_{std::move(ruleset)}
+    , owned_rules_{}
+    , rules_{rules}
     , owned_visibility_{std::in_place, store, user}
     , visibility_{*owned_visibility_}
 {
@@ -296,8 +309,8 @@ auto PushRuleUnreadClassifier::classify(std::string_view room_id, canonicaljson:
     auto& context = facts->context;
     context.sender_power_level = level == facts->user_levels.end() ? facts->users_default_level : level->second;
     auto const result = evaluation_budget_.has_value()
-                            ? push::evaluate_push_rules(ruleset_, event, context, evaluation_budget_->get())
-                            : push::evaluate_push_rules(ruleset_, event, context);
+                            ? push::evaluate_push_rules(rules_.get().ruleset, event, context, evaluation_budget_->get())
+                            : push::evaluate_push_rules(rules_.get().ruleset, event, context);
     return {result.notify, result.notify && result.tweak_highlight};
 }
 

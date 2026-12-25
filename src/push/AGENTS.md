@@ -19,7 +19,7 @@ Spec authority:
 | `EmailDigestQueue.cpp` | `EmailDigestQueue`, `email_digest_backoff`: which kind `"email"` pushers have a digest email due, and when; the delay, throttle, fold and retry policy (ADR-0219), and the first notification each one is about (ADR-0943) |
 
 The server-default ruleset is in `homeserver/DefaultPushRuleset.cpp`; delivery scheduling and the
-concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retry job are in
+concurrency caps are in `homeserver/PushDispatch.cpp`; every attempt and the retry job are in
 `homeserver/PushRetry.cpp`.
 
 ## Rules — non-negotiable
@@ -54,25 +54,28 @@ concurrency caps are in `homeserver/RoomService.cpp`; every attempt and the retr
 8. **This client never touches the database.** The caller owns removing pushers named in
    `rejected_pushkeys`.
 9. **Delivery and registration are both capped.** Background deliveries past
-   `server.push.max_in_flight_deliveries` are dropped rather than queued (ADR-0028), each recipient
+   `server.push.max_in_flight_deliveries` wait in a bounded line (ADR-0978), each recipient
    has an in-flight cap of its own, at most `server.push.max_pushers_per_delivery` pushers are
    contacted per event (ADR-0029), `POST /pushers/set` refuses a user's pusher beyond
-   `server.push.max_pushers_per_user`, and `GatewayCircuitBreaker` skips a gateway host that
-   could not be reached several times in a row (ADR-0151, OUT-3). Only a transport failure or a
-   slow answer (more than half of `total_timeout_seconds`, ADR-0409) counts
-   (`gateway_circuit_outcome`); never count a prompt HTTP answer such as a 5xx, which concerns one
-   notification on a host other users share. A recipient batch holds its slot for at most twice
-   `total_timeout_seconds` plus one attempt (`push_batch_deadline`; the pushers it did not reach are
-   queued with `defer_push_delivery`), and `PushGatewayClient::notify` takes a `GatewayInFlightLimiter`
-   slot per gateway host (an eighth of `max_in_flight_deliveries`) and per resolved address (a quarter),
-   returning `busy`, which is retried and not counted against the host. `PushBatchAdmission` (ADR-0634) decides whether a
-   recipient batch starts: a quarter of `max_in_flight_deliveries` is kept for batches whose gateway hosts have all
-   answered promptly within the hour (`GatewayCircuitBreaker::reachable_recently`), and one host carries at most an eighth
-   of the budget. A refused batch waits in `PushWaitingLine`, where the senders take turns (`WaitingPushBatch::sent_by`: a
-   local user, or a remote server), and the delivery task that frees a slot takes the next batch (ADR-0978). Never drop a
-   batch because a slot is taken, never give a slot back without looking at the line under the same hold of
-   `push_schedule_mutex_`, and never let one sender fill what others wait in. The delivery caps are applied in
-   `homeserver/PushDispatch.cpp` and the breaker in `homeserver/PushRetry.cpp`; any change to how push is invoked must preserve them. Only an answer within an eighth of the total timeout proves a host (`GatewayCircuitOutcome::reachable`); a slower answer within half is `unproven_answer`, which revokes the proof without counting as a failure, and past the unreserved share a host carries at most a quarter of the per-host cap (ADR-0721).
+   `server.push.max_pushers_per_user` and a pusher over the lengths in `PusherLimits.hpp`, and `GatewayCircuitBreaker`
+   skips a gateway host that could not be reached several times in a row (ADR-0151, OUT-3). Only a transport failure
+   or a slow answer (more than half of `total_timeout_seconds`, ADR-0409) counts (`gateway_circuit_outcome`); never
+   count a prompt HTTP answer such as a 5xx, which concerns one notification on a host other users share. A recipient
+   batch holds its slot for at most twice `total_timeout_seconds` plus one attempt (`push_batch_deadline`; the pushers
+   it did not reach are queued with `defer_push_delivery`), and `PushGatewayClient::notify` takes a
+   `GatewayInFlightLimiter` slot per gateway host (an eighth of `max_in_flight_deliveries`) and per resolved address
+   (a quarter), returning `busy`, which is retried and not counted against the host. `PushBatchAdmission` (ADR-0634)
+   decides whether a recipient batch starts: a quarter of `max_in_flight_deliveries` is kept for batches whose gateway
+   hosts have all answered promptly within the hour (`GatewayCircuitBreaker::reachable_recently`), and one host
+   carries at most an eighth of the budget. A refused batch waits in `PushWaitingLine`, where the senders take turns
+   (`WaitingPushBatch::sent_by`: a local user, or a remote server), and the delivery task that frees a slot takes the
+   next batch (ADR-0978). Never drop a batch because a slot is taken, never give a slot back without looking at the
+   line under the same hold of `push_schedule_mutex_`, and never let one sender fill what others wait in. The delivery
+   caps are applied in `homeserver/PushDispatch.cpp` and the breaker in `homeserver/PushRetry.cpp`; any change to how
+   push is invoked must preserve them. Only an answer within an eighth of the total timeout proves a host
+   (`GatewayCircuitOutcome::reachable`); a slower answer within half is `unproven_answer`, which revokes the proof
+   without counting as a failure, and past the unreserved share a host carries at most a quarter of the per-host cap
+   (ADR-0721).
 10. **No network call here runs under the caller's locks**, matching the project rule that
     `runtime.mutex` is never held across a blocking call.
 11. **Glob matching stays linear and never uses `std::regex`** (ADR-0175). Evaluation runs per

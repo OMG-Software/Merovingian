@@ -761,10 +761,13 @@ retry (`push.delivery.deferred`), so it holds its slot for that and one attempt.
 is serial. See [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md).
 
 A batch that finds no slot waits in memory for one. The senders take turns: each local user, and each
-remote server, is one sender, so a user who sends much to a large room does not hold up the
-notifications of others. At most 64 MiB wait, and 8,192 batches. Past that the sender with the most
-waiting loses the newest (`push.delivery.dropped` with `scope=waiting_line`). A restart forgets what
-waits. ADR-0978.
+remote server, is one sender, so a user of this server who sends much to a large room does not hold up
+the notifications of others. The users of one remote server share its turn, so there one can delay the others. At most
+64 MiB wait, and 8,192 batches. Past that the sender with the most waiting loses the newest (`push.delivery.dropped`
+with `scope=waiting_line`). A restart forgets what waits. ADR-0978.
+
+A pusher may hold 4 KiB in the members of `data` other than `url` and `format`, and 2 KiB in each other text.
+`POST /pushers/set` answers more with 400.
 
 A notification the gateway answers with an HTTP error status, or that could not reach the
 gateway, is sent again 5 seconds later, then after 10, 20 and so on up to 10 minutes, and given up

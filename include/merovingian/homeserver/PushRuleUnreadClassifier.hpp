@@ -5,6 +5,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/homeserver/PushRecipientRules.hpp"
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/push/PushEvaluationBudget.hpp"
 #include "merovingian/push/PushRuleset.hpp"
@@ -56,6 +57,10 @@ public:
     // With `ruleset` already loaded for `user` (load_push_ruleset), so a caller that has it does not
     // read and validate the user's rules a second time under runtime.mutex.
     PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user, push::PushRuleset ruleset);
+    // With what is already parsed for `user`, which must outlive the classifier: nothing of theirs is read again
+    // (ADR-0979).
+    PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user,
+                             PushRecipientRules const& rules);
     // With the request's own `visibility` filter, so its indexes are built once per request; the
     // constructors above build a filter of their own.
     PushRuleUnreadClassifier(database::PersistentStore const& store, std::string_view user, std::size_t max_user_rules,
@@ -121,9 +126,10 @@ private:
 
     std::reference_wrapper<database::PersistentStore const> store_;
     std::string user_;
-    // `user`'s m.ignored_user_list, resolved once at construction (trust_safety::resolve_ignored_users).
-    std::unordered_set<std::string> ignored_;
-    push::PushRuleset ruleset_;
+    // `user`'s ignore list and push rules, read once at construction, or empty when a caller lent them. Declared before
+    // `rules_`, which may refer to it.
+    std::optional<PushRecipientRules> owned_rules_;
+    std::reference_wrapper<PushRecipientRules const> rules_;
     // The filter a caller lent, or one of this classifier's own. Declared before `visibility_`,
     // which may refer to it.
     std::optional<sync::HistoryVisibility> owned_visibility_;

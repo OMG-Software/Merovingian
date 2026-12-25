@@ -14,6 +14,8 @@
 namespace merovingian::homeserver
 {
 
+struct PushRecipientRules;
+
 struct HomeserverRuntime;
 
 // The Push Gateway API's `counts.unread` ("the number of unread messages a user has across all of
@@ -78,6 +80,12 @@ struct PushBadgeCount final
 [[nodiscard]] auto count_push_badge(HomeserverRuntime const& runtime, std::string_view user_id,
                                     push::PushRuleset const& ruleset, PushBadgeBudget& budget)
     -> std::optional<PushBadgeCount>;
+
+// The unread of the same count, with the user's rules and ignore list already parsed: every message is counted for each
+// recipient with a pusher, so nothing they stored is read for it (ADR-0979). nullopt when the budget was spent.
+[[nodiscard]] auto push_badge_unread_count(HomeserverRuntime const& runtime, std::string_view user_id,
+                                           PushRecipientRules const& rules, PushBadgeBudget& budget)
+    -> std::optional<std::uint32_t>;
 
 // count_push_badge(runtime, user_id, ruleset, budget)'s unread, or nullopt when the budget was spent.
 [[nodiscard]] auto push_badge_unread_count(HomeserverRuntime const& runtime, std::string_view user_id,

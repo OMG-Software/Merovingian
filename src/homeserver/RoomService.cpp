@@ -155,6 +155,7 @@
 #include "merovingian/push/PushGatewayDevice.hpp"
 #include "merovingian/push/PushGatewayNotification.hpp"
 #include "merovingian/push/PushRules.hpp"
+#include "merovingian/push/PusherLimits.hpp"
 #include "merovingian/rooms/EncryptionPolicy.hpp"
 #include "merovingian/rooms/EventIdFormat.hpp"
 #include "merovingian/rooms/RedactionRules.hpp"
@@ -9256,8 +9257,8 @@ namespace
         return serialize_canonical_string(canonicaljson::Value{std::move(actions)}).value_or(R"(["notify"])");
     }
 
-    // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as push
-    // delivery past its caps does (ADR-0028): the notification is still in GET /notifications.
+    // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as a full line of
+    // waiting push batches does (ADR-0978): the notification is still in GET /notifications.
     auto note_email_notification(push::EmailDigestQueue& queue, std::string const& user_id, std::string const& pushkey,
                                  std::uint64_t stream_ordering, push::EmailDigestPolicy const& policy) -> void
     {
@@ -9314,8 +9315,8 @@ namespace
         auto& store = runtime.database.persistent_store;
         auto const& server_name = runtime.config.server().server_name;
         // Gateway delivery (the network call) is gated on push.enabled — see
-        // the `push_delivery_enabled` check below and run_pending_push_
-        // deliveries — but rule evaluation and notification-history recording
+        // the `push_delivery_enabled` check below and
+        // attempt_push_delivery — but rule evaluation and notification-history recording
         // are not: see this function's doc comment above.
         auto const push_delivery_enabled = runtime.config.server().push.enabled;
         // Email pushers have their own switch: an SMTP relay is configured (ADR-0219).
@@ -9565,7 +9566,7 @@ namespace
                 }
                 if (!unread_counted)
                 {
-                    unread = push_badge_unread_count(runtime, member, ruleset, badge_budget);
+                    unread = push_badge_unread_count(runtime, member, found.rules.get(), badge_budget);
                     unread_counted = true;
                 }
                 auto notification = push::PushGatewayNotification{};
@@ -9598,7 +9599,17 @@ namespace
                 // skip a malformed value rather than failing the whole
                 // delivery — this only ever contains what parse_pusher_set_
                 // body itself serialized in ClientServerRuntime.cpp.
-                if (!pusher.data_extra_json.empty())
+                if (pusher.data_extra_json.size() > push::max_pusher_extra_data_bytes)
+                {
+                    // Stored before registration had a limit. The device is still woken, without what it added.
+                    log_diagnostic("push.pusher_data.too_large",
+                                   {
+                                       {"user_id", std::string{member},                           false},
+                                       {"bytes",   std::to_string(pusher.data_extra_json.size()), false}
+                    },
+                                   observability::LogEventSeverity::warning);
+                }
+                else if (!pusher.data_extra_json.empty())
                 {
                     auto const parsed_extra = canonicaljson::parse_lossless(pusher.data_extra_json);
                     if (parsed_extra.error == canonicaljson::ParseError::none)
@@ -9706,7 +9717,9 @@ namespace
                 {
                     batch.every_host_known = false;
                 }
-                batch.bytes += delivery.notification.content_json.size() + delivery.pusher.data_extra_json.size();
+                // At most what is held: the extra data of a pusher over the limit was not taken into the notification.
+                batch.bytes += delivery.notification.content_json.size() +
+                               std::min(delivery.pusher.data_extra_json.size(), push::max_pusher_extra_data_bytes);
                 auto attempt = push::PushRetry{};
                 attempt.sent_by = sent_by;
                 attempt.user_id = std::move(delivery.pusher.user_id);

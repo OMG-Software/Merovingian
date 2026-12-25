@@ -47,6 +47,8 @@ Chosen option: 1.
   | Member event, for the name in the room | 4 KiB | 256 KiB |
   | Matcher steps | 2^16 | 2^23 |
 
+  A recipient takes from the pool only what goes beyond the own share.
+
   One evaluation still has at most 2^21 steps (ADR-0343).
 * A recipient whose rules the pool cannot pay for is judged by the server's default rules, and
   `push.recipient_rules.not_read` is logged. If the text of their ignore list names the sender, the event does not
@@ -56,7 +58,8 @@ Chosen option: 1.
 
 ### Positive Consequences
 
-* A message to members who changed nothing parses none of their rows.
+* A message to members who changed nothing parses none of their rows. That includes the count of unread messages for a
+  pusher, which uses the same parsed rules and ignore list.
 
 ### Negative Consequences
 

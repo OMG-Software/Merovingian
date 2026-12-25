@@ -8,6 +8,7 @@
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentNotification.hpp"
+#include "merovingian/database/PersistentPusher.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
@@ -331,6 +332,15 @@ SCENARIO("a message to the same members does not read again what they stored", "
                      R"({"actions":[],"conditions":[{"kind":"event_match","key":"content.body","pattern":"hello"}]})")
                     .status == 200U);
         }
+        // Bob's badge is counted for each message too. Nothing is sent: this server has no outbound client.
+        runtime.homeserver.config.server().push.enabled = true;
+        auto pusher = merovingian::database::PersistentPusher{};
+        pusher.user_id = "@bob:example.org";
+        pusher.app_id = "org.example.app";
+        pusher.pushkey = "key";
+        pusher.kind = "http";
+        pusher.data_url = "https://push.example.org/_matrix/push/v1/notify";
+        REQUIRE(merovingian::database::store_pusher(store, pusher));
         auto const room_id = room_with(runtime, alice, tokens);
         send_text(runtime, alice, room_id, "first", "t1");
         REQUIRE(count_of(runtime, "@bob:example.org") == 1U);

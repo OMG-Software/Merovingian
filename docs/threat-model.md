@@ -1190,7 +1190,7 @@ threat it closes; the controls above are the standing defences these reinforce.
   lock held
   across network I/O** — like the identity and federation clients,
   `PushGatewayClient` holds no lock of its own, and the routing that calls it
-  (`RoomService.cpp`'s `run_pending_push_deliveries`) never holds
+  (`PushDispatch.cpp` and `PushRetry.cpp`'s `attempt_push_delivery`) never holds
   `runtime.mutex` while it runs: gateway calls happen entirely on a detached
   `std::async` task parked in `HomeserverRuntime::orphan_futures_` (the same
   mechanism `join_room`'s background member-fill task uses — see
@@ -1246,8 +1246,9 @@ threat it closes; the controls above are the standing defences these reinforce.
   race cannot starve push delivery or vice versa — see the deadlock note
   below for why it is atomic rather than mutex-guarded), is
   checked against a validated configurable cap, `server.push.max_in_flight_deliveries` (256 by default,
-  `RoomService.cpp`) before a task is spawned. At capacity the delivery is
-  dropped — never spawned, never blocked on — and a warning is logged: a
+  `PushDispatch.cpp`) before a task is spawned. At capacity the delivery is
+  never spawned and never blocked on: it waits in a bounded line, and only a
+  full line drops it, with a warning (ADR-0978). A
   missed push is recoverable (the client still sees the event on its next
   `/sync`), an exhausted thread pool is not. This is the same "bound all
   resources, fail closed toward availability" trade-off as the `via`-list
@@ -2861,7 +2862,9 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
 - **Push delivery slots held by one sender's messages.** All users share the slots of the operator's gateway, and a
   message makes a batch for each member of its room. A batch that found no slot was lost, so one user who wrote to a
   large room made others lose most of their notifications. **Mitigation:** the batch waits, and the senders take turns;
-  a full line, or a full retry queue, takes a place from the sender with the most in it (ADR-0978). **Residual risk:**
+  a full line, or a full retry queue, takes a place from the sender with the most in it (ADR-0978). The data that a
+  client stores with a pusher, which each waiting notification holds, is limited to 4 KiB. **Residual risk:** the users of
+  one remote server are one sender, so one of them can delay or displace the notifications of the others there;
   many accounts that send at once delay the others, because each has its own turn; a gateway that is slower than all
   notifications together still makes some of them late, and then lost.
 - **The members of a room could make each message slow for everybody (ADR-0979).** Each message parsed the push rules and
