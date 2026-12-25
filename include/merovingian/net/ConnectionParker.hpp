@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <poll.h>
+
 #include <chrono>
 #include <cstddef>
 #include <functional>
@@ -20,7 +22,8 @@ namespace merovingian::net
 // before its first byte, a kept-alive connection between requests — on ONE
 // thread, in one poll(2) set. A connection is handed to the dispatch callback
 // (which submits it to the pool) only once it is readable, or already has input
-// buffered above the socket.
+// buffered above the socket. A connection whose client has not read its response
+// yet waits here too, for the socket to take more (awaited_events, ADR-0970).
 //
 // Dispatch is bounded twice:
 //   - at most `max_active` connections are out at once (the pool size), so the
@@ -65,8 +68,14 @@ public:
         // Input already held above the socket (pipelined bytes, decrypted TLS
         // records): the connection is ready without the socket being readable.
         [[nodiscard]] virtual auto has_buffered_input() const noexcept -> bool = 0;
+        // The poll(2) event it waits for: input, or room to go on with a response the client had not read (POLLOUT,
+        // ADR-0970). Read each time the parker polls; it does not change while the connection is parked.
+        [[nodiscard]] virtual auto awaited_events() const noexcept -> short
+        {
+            return POLLIN;
+        }
         // Called once, on the parker thread, when the connection's deadline
-        // passed before it became readable; it is destroyed straight after.
+        // passed before it became ready; it is destroyed straight after.
         virtual auto on_park_expired() noexcept -> void
         {
         }
@@ -138,9 +147,9 @@ public:
 
     [[nodiscard]] auto running() const -> bool;
 
-    // Takes ownership of `connection`. It is dispatched once readable (or at
-    // once when it has buffered input); if it is not readable by `deadline` it
-    // is closed. `client_key` empty exempts it from the per-client cap.
+    // Takes ownership of `connection`. It is dispatched once what it awaits is
+    // there (or at once when it has buffered input); if it is not by `deadline`
+    // it is closed. `client_key` empty exempts it from the per-client cap.
     // Returns false, having closed the connection, when the parker is stopped
     // or not started. Safe from any thread.
     auto park(std::unique_ptr<Connection> connection, std::string client_key,

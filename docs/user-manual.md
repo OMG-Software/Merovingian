@@ -698,6 +698,9 @@ room's state or messages share it too (`/sync`, `/state`, `/members`, `/messages
 user has at most two large answers in progress, at most one of them over 64 MiB of memory, and a client that reads one
 very slowly is cut off after 60 s and 1 s more for each 128 KiB (ADR-0937).
 
+A client that reads nothing of a response for 30 s is cut off too. Responses that wait for slow clients hold no thread.
+Together they may take 512 MiB of memory; when that is full, the client with the most waiting loses one (ADR-0970).
+
 `server.http.*`:
 
 | Key suffix | Default | Valid range |

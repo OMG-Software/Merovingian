@@ -1471,6 +1471,14 @@ quickly finding everything a given `AGENTS.md` file contributed.
   was closed as failed (CWE-459; security audit run-1).
   Source: [ADR-0971](adr/0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md).
 
+- **No thread of any pool may wait for a client to read its response.** Give a response to `respond` in `HttpServer.cpp`
+  and do not touch the connection afterwards. A write to a client uses `write_some`, which never waits, and what is left
+  goes to `HttpConnectionDispatcher::Impl::park_unread_response`. What waits there is counted in `ParkedResponseBudget`.
+  Why: a few clients that asked for large responses and read nothing held all request threads, or the long-poll or media
+  threads, for minutes (CWE-400; security audit run-1).
+  Source: `src/homeserver/AGENTS.md`;
+  [ADR-0970](adr/0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md).
+
 - **No worker thread may wait on a connection with nothing to read.** Waiting for a first
   byte or the next keep-alive request is the connection dispatcher's job
   (`homeserver::HttpConnectionDispatcher` over `net::ConnectionParker`); a request round

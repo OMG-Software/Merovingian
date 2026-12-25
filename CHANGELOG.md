@@ -75,6 +75,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Clients that do not read their responses no longer hold the threads for requests, long-polls and remote media. Such
+  responses wait without a thread, at most 512 MiB together, and one that is not read for 30 s is dropped (ADR-0970).
 * A client that closes its TLS connection abruptly, or sends a broken record, no longer makes the server drop other
   clients' connections on the same thread (ADR-0971). Builds with OpenSSL 4 were not affected.
 * An account that is both locked and suspended is refused as a locked one at every sign-in and on the account page,

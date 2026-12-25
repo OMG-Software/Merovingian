@@ -7,9 +7,11 @@
 
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <poll.h>
 
 #include <chrono>
 #include <cstddef>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -32,6 +34,7 @@ TlsConnection::TlsConnection(TlsConnection&& other) noexcept
     : m_connection{std::exchange(other.m_connection, nullptr)}
     , m_fd{std::exchange(other.m_fd, -1)}
     , m_io_timeout_ms{std::exchange(other.m_io_timeout_ms, 0)}
+    , m_write_awaits{std::exchange(other.m_write_awaits, POLLOUT)}
 {
 }
 
@@ -43,6 +46,7 @@ auto TlsConnection::operator=(TlsConnection&& other) noexcept -> TlsConnection&
         m_connection = std::exchange(other.m_connection, nullptr);
         m_fd = std::exchange(other.m_fd, -1);
         m_io_timeout_ms = std::exchange(other.m_io_timeout_ms, 0);
+        m_write_awaits = std::exchange(other.m_write_awaits, POLLOUT);
     }
     return *this;
 }
@@ -76,7 +80,8 @@ auto TlsConnection::has_pending_input() const noexcept -> bool
 //
 // OpenSSL requires that a retried call use the SAME arguments as the call that
 // returned WANT_READ/WANT_WRITE, which is why the buffer and length are hoisted
-// out of the loop rather than advanced across iterations.
+// out of the loop rather than advanced across iterations. (SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER
+// lets a write_some() be retried from a moved buffer, but still with the same bytes.)
 //
 // SSL_get_error also reads the thread's error queue, and an error there makes it report a failure where the socket
 // only is not ready. Errors stay there after the connection that caused them, so the queue is emptied directly before
@@ -124,6 +129,33 @@ auto TlsConnection::write(std::string_view data) noexcept -> std::ptrdiff_t
     auto written = std::size_t{0U};
     // SSL_write_ex takes a non-const pointer but does not modify the buffer.
     return pump(false, const_cast<char*>(data.data()), data.size(), written); // NOLINT(*-const-cast)
+}
+
+auto TlsConnection::write_some(std::string_view data) noexcept -> std::optional<std::size_t>
+{
+    auto written = std::size_t{0U};
+    ERR_clear_error();
+    auto const result = SSL_write_ex(m_connection, data.data(), data.size(), &written);
+    if (result == 1)
+    {
+        return written;
+    }
+    switch (SSL_get_error(m_connection, result))
+    {
+    case SSL_ERROR_WANT_WRITE:
+        m_write_awaits = POLLOUT;
+        return 0U;
+    case SSL_ERROR_WANT_READ:
+        m_write_awaits = POLLIN;
+        return 0U;
+    default:
+        return std::nullopt;
+    }
+}
+
+auto TlsConnection::write_awaits() const noexcept -> short
+{
+    return m_write_awaits;
 }
 
 } // namespace merovingian::homeserver

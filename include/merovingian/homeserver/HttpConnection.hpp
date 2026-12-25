@@ -4,7 +4,9 @@
 
 #include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/homeserver/HttpDispatchMode.hpp"
+#include "merovingian/homeserver/ParkedResponseBudget.hpp"
 #include "merovingian/homeserver/ParkingReservation.hpp"
+#include "merovingian/homeserver/PendingResponse.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/http/ConnectionLimiter.hpp"
@@ -47,13 +49,21 @@ public:
 
     // Pipelined bytes already read past the previous request, or TLS input
     // OpenSSL holds: the next request is here even if the socket is quiet.
+    // Not while a response is still being written: requests are answered in order.
     [[nodiscard]] auto has_buffered_input() const noexcept -> bool override
     {
+        if (pending_response.has_value())
+        {
+            return false;
+        }
         return !leftover.empty() || (tls.has_value() && tls->has_pending_input());
     }
 
-    // Logs why a parked connection was closed: no first byte in time, or idle
-    // past the keep-alive timeout.
+    // Input, or, with a response the client has not taken whole, room in the socket.
+    [[nodiscard]] auto awaited_events() const noexcept -> short override;
+
+    // Logs why a parked connection was closed: no first byte in time, idle
+    // past the keep-alive timeout, or a response the client did not read.
     auto on_park_expired() noexcept -> void override;
 
     // Declared first so it is destroyed last: everything below may still
@@ -78,6 +88,14 @@ public:
     // C01: the same parking, counted against its client key, so a few keys
     // cannot fill the process-wide budgets. Empty for a trusted proxy.
     std::optional<http::ConnectionLimiter::Slot> parked_key_slot{};
+    // The response being written (ADR-0970), from its first byte until the client has taken the last.
+    std::optional<PendingResponse> pending_response{};
+    // Whom that response counts against while it waits: the client the request came from, behind a trusted proxy the
+    // forwarded one.
+    std::string response_client_key{};
+    // Its place among the responses that wait for their clients, once it had to wait. Declared last, so that it is
+    // gone before the descriptor it names is closed.
+    std::optional<ParkedResponseBudget::Hold> response_hold{};
 };
 
 [[nodiscard]] inline auto http_connection(ConnectionOwner const& owner) -> HttpConnection&

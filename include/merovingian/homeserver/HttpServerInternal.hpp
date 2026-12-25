@@ -26,9 +26,14 @@ auto resume_parked_poll(net::ThreadPool& pool, std::unique_ptr<sync::ParkedPoll>
     -> void;
 
 // Serves one request round on `connection`. Returns close_connection or
-// continue_keep_alive, or transferred when a long-poll was handed to the sync
-// pool, which then owns the connection (`owner` is empty on return).
+// continue_keep_alive, or transferred when somebody else owns the connection
+// now and `owner` is empty: a long-poll was handed to the sync pool, or the
+// response waits on the dispatcher for the client to read it.
 [[nodiscard]] auto serve_request_round(ConnectionContext& ctx, HttpConnection& connection, ConnectionOwner& owner)
     -> RoundOutcome;
+
+// Goes on with `owner`'s pending response, as far as the socket takes it without waiting (ADR-0970). What is left goes
+// back to the dispatcher with the connection (transferred); without a dispatcher this thread waits.
+[[nodiscard]] auto continue_response(ConnectionContext& ctx, ConnectionOwner& owner) -> RoundOutcome;
 
 } // namespace merovingian::homeserver::detail

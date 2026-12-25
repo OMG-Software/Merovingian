@@ -81,7 +81,7 @@ flowchart TB
 |---|---|---|
 | Malicious local user | Client-server API | Access-token auth, login-enumeration-resistant errors, rate limits, bounded parsers |
 | Malicious federated server | Federation transactions | X-Matrix verification, per-PDU content-hash + sender-domain Ed25519 checks, auth rules before persist, EDU origin-ownership checks, and per-room `m.room.server_acl` enforcement on protected endpoints and inbound PDUs/EDUs |
-| Remote exhaustion attacker | Listeners, queues, parsers | Bounded queues, rate limiting, resource limits, circuit breakers, connection dispatcher: no worker waits on an idle or unreadable connection, per-client worker share, minimum body rate, per-connection request and lifetime caps (ADR-0077) |
+| Remote exhaustion attacker | Listeners, queues, parsers | Bounded queues, rate limiting, resource limits, circuit breakers, connection dispatcher: no worker waits on an idle or unreadable connection or on a client that does not read its response (ADR-0970), per-client worker share, minimum body rate, per-connection request and lifetime caps (ADR-0077) |
 | Media upload attacker | Image decoding | Out-of-process seccomp/rlimit-sandboxed worker, pixel-count decode-bomb guard, MIME sniffing, quarantine |
 | Malicious reverse proxy | Header/transport trust | Production listener rejects test-only credential encodings; response header validation; public listeners require TLS and cannot declare a local reverse proxy, while loopback cleartext requires an explicit `reverse_proxy=true` declaration |
 | Malicious local process | IPC channel sniffing | Master-key-authenticated `crypto_kx` handshake (#318) + AEAD encryption; no filesystem socket path; signing key never loaded in worker and never forwarded over IPC (#317), and the worker holds no signing capability at all — no `sign_request` frame, a refusing provider (ADR-0078); main verifies inbound X-Matrix signatures and forwards only the verified peer identity — the raw peer `access_token`/`Authorization` never crosses IPC (#323) |
@@ -1939,6 +1939,13 @@ threats they represent, and the mitigations now in place:
   Accepted sockets were blocking on `send`. Mitigation: `SOCK_NONBLOCK` at
   `accept4`, and every send path waits for writability against a deadline —
   extending ADR-0054's rule from TLS to plaintext.
+- **Clients that do not read their responses held every thread (security audit run-1).** The wait above was on the
+  thread, 15 s for each piece. Four addresses, or one behind a trusted proxy, held the request pool; two requests held
+  the threads for long-polls or for remote media, which have no share for each client. Mitigation: no thread waits for
+  a client to read. The response waits with its connection, for 30 s without progress, in a budget of 512 MiB that
+  takes from the client that holds the most (ADR-0970). Residual: many addresses, each with as much unread as an honest
+  client, can push a slow honest reader out, and a request head or TLS handshake sent slowly still holds a worker of
+  its client's share (ADR-0077).
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any

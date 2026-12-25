@@ -8,6 +8,7 @@
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ConnectionContext.hpp"
 #include "merovingian/homeserver/HttpServerInternal.hpp"
+#include "merovingian/homeserver/RoundOutcome.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
@@ -30,6 +31,7 @@ namespace merovingian::homeserver
 namespace
 {
 
+    using detail::continue_response;
     using detail::receive_timeout_milliseconds;
     using detail::resume_parked_poll;
     using detail::serve_request_round;
@@ -198,6 +200,34 @@ auto HttpConnectionDispatcher::Impl::park_for_next_request(ConnectionOwner owner
     std::ignore = m_parker->park(std::move(owner), std::move(key), std::chrono::steady_clock::now() + idle);
 }
 
+auto HttpConnectionDispatcher::Impl::park_unread_response(ConnectionOwner owner) -> void
+{
+    auto& connection = http_connection(owner);
+    auto const& response = *connection.pending_response;
+    if (!connection.response_hold.has_value())
+    {
+        // Counted once for the whole response: what is left only shrinks, but for the chunks of a streamed one, which
+        // are all of one size.
+        auto const cost = tuning.parked_response_overhead + response.uncounted_bytes();
+        auto hold = m_parked_responses.try_hold(connection.response_client_key, cost, connection.fd());
+        if (!hold.has_value())
+        {
+            log_diagnostic("response.parked_budget_full",
+                           {
+                               {"bytes", std::to_string(cost), false}
+            },
+                           observability::LogEventSeverity::warning);
+            return; // ~owner closes it
+        }
+        connection.response_hold.emplace(std::move(*hold));
+    }
+    auto const deadline =
+        std::min(response.deadline(), std::chrono::steady_clock::now() + tuning.response_stall_timeout);
+    auto key = connection.client_key;
+    // A stopped parker closes the connection: shutdown in progress.
+    std::ignore = m_parker->park(std::move(owner), std::move(key), deadline);
+}
+
 // On the parker thread, with no lock held. The job is shared only because pool
 // tasks are copyable std::functions; exactly one task runs it.
 auto HttpConnectionDispatcher::Impl::dispatch(net::ConnectionParker::Dispatched dispatched) -> void
@@ -221,6 +251,15 @@ auto HttpConnectionDispatcher::Impl::serve(net::ConnectionParker::Dispatched dis
 {
     auto owner = std::move(dispatched.connection);
     auto& connection = http_connection(owner);
+    auto ctx = ConnectionContext{runtime, stats,           sync_pool,           media_fetch_pool, shared_from_this(),
+                                 tuning,  connection.mode, connection.peer_addr};
+    if (connection.pending_response.has_value())
+    {
+        // The parking slot stays: the head that is on its way promises to keep the connection.
+        auto const outcome = continue_response(ctx, owner);
+        finish_round(outcome, std::move(owner));
+        return;
+    }
     // No longer parked: its parking slot goes back.
     connection.parked_reservation.reset();
     connection.parked_key_slot.reset();
@@ -243,9 +282,13 @@ auto HttpConnectionDispatcher::Impl::serve(net::ConnectionParker::Dispatched dis
         park_awaiting_first_request(std::move(owner));
         return;
     }
-    auto ctx = ConnectionContext{runtime, stats,           sync_pool,           media_fetch_pool, shared_from_this(),
-                                 tuning,  connection.mode, connection.peer_addr};
-    switch (serve_request_round(ctx, connection, owner))
+    auto const outcome = serve_request_round(ctx, connection, owner);
+    finish_round(outcome, std::move(owner));
+}
+
+auto HttpConnectionDispatcher::Impl::finish_round(RoundOutcome outcome, ConnectionOwner owner) -> void
+{
+    switch (outcome)
     {
     case RoundOutcome::close_connection:
         return; // ~owner closes it
@@ -253,7 +296,7 @@ auto HttpConnectionDispatcher::Impl::serve(net::ConnectionParker::Dispatched dis
         park_for_next_request(std::move(owner));
         return;
     case RoundOutcome::transferred:
-        return; // the sync-pool task owns it
+        return; // somebody else owns it
     }
 }
 

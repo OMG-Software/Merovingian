@@ -55,6 +55,17 @@ public:
         return m_buffered;
     }
 
+    [[nodiscard]] auto awaited_events() const noexcept -> short override
+    {
+        return m_awaited;
+    }
+
+    // Parked for room to write instead of for input.
+    auto await_room() noexcept -> void
+    {
+        m_awaited = POLLOUT;
+    }
+
     auto on_park_expired() noexcept -> void override
     {
         if (m_expired)
@@ -66,6 +77,7 @@ public:
 private:
     FileDescriptor m_end;
     bool m_buffered;
+    short m_awaited{POLLIN};
     std::shared_ptr<std::atomic<int>> m_expired; // SHARED_PTR: reviewed — test observer
 };
 
@@ -588,5 +600,46 @@ SCENARIO("The connection parker closes a readable connection that waits too long
         }
         collector.clear();
         parker.request_stop();
+    }
+}
+
+SCENARIO("A connection parked for room to write is dispatched when its peer has read", "[net][adr-0970]")
+{
+    GIVEN("a connection whose send buffer is full, and which has input too")
+    {
+        auto collector = Collector{};
+        auto parker = ConnectionParker{
+            {4U, 4U},
+            [&collector](ConnectionParker::Dispatched item) {
+                collector.add(std::move(item));
+             }
+        };
+        REQUIRE(parker.start());
+        auto pair = make_pair();
+        auto const block = std::array<char, 4096U>{};
+        while (::send(pair.parked.get(), block.data(), block.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0)
+        {
+        }
+        make_readable(pair.peer);
+        auto connection = std::make_unique<PairConnection>(std::move(pair.parked), false, nullptr);
+        connection->await_room();
+        REQUIRE(parker.park(std::move(connection), "a", std::chrono::steady_clock::now() + 30s));
+
+        WHEN("the peer waits, and then reads all of it")
+        {
+            auto const dispatched_early = collector.wait_for_count(1U, 300ms);
+            auto buffer = std::array<char, 65536U>{};
+            while (::recv(pair.peer.get(), buffer.data(), buffer.size(), MSG_DONTWAIT) > 0)
+            {
+            }
+            auto const dispatched = collector.wait_for_count(1U, 5000ms);
+            parker.request_stop();
+
+            THEN("the input does not wake it, and the room does")
+            {
+                REQUIRE_FALSE(dispatched_early);
+                REQUIRE(dispatched);
+            }
+        }
     }
 }

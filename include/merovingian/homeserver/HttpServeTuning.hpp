@@ -36,6 +36,16 @@ struct HttpServeTuning final
     // (http::response_write_allowance, ADR-0937).
     std::chrono::milliseconds response_write_grace{http::default_response_write_grace};
     std::uint64_t response_min_bytes_per_second{http::default_response_min_bytes_per_second};
+    // A response that waits on a parked connection is given up when the client has made no room in the socket for this
+    // long, or its own time above has run out (ADR-0970).
+    std::chrono::milliseconds response_stall_timeout{30000};
+    // What the responses that wait so may hold together, each counted as its bytes and `parked_response_overhead`.
+    // Answers that hold a share of the budgets of ADR-0932 are counted there. Ten downloads of 50 MiB fit, which a
+    // PostgreSQL database cannot stream.
+    std::uint64_t parked_response_bytes{std::uint64_t{512U} * 1024U * 1024U};
+    // What a waiting response costs whatever its size: the descriptor, and its bytes in the kernel's send buffer.
+    // With it, at most 2048 responses wait.
+    std::uint64_t parked_response_overhead{std::uint64_t{256U} * 1024U};
 };
 
 } // namespace merovingian::homeserver

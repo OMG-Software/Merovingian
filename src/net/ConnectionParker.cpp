@@ -305,7 +305,7 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         fds.push_back(pollfd{state.wake_read.get(), POLLIN, 0});
         for (auto const& entry : awaiting)
         {
-            fds.push_back(pollfd{entry.connection->fd(), POLLIN, 0});
+            fds.push_back(pollfd{entry.connection->fd(), entry.connection->awaited_events(), 0});
         }
         auto const poll_result =
             ::poll(fds.data(), static_cast<nfds_t>(fds.size()),
@@ -339,10 +339,11 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
                 leaving.push_back(std::move(entry));
                 continue;
             }
-            if ((revents & POLLIN) != 0)
+            if ((revents & entry.connection->awaited_events()) != 0)
             {
                 // Readable: a request (or the peer's orderly close, which the
-                // worker reads as end of stream and closes quietly).
+                // worker reads as end of stream and closes quietly). Or
+                // writable: the client has read some of its response.
                 entry.ready_since = now;
                 ready.push_back(std::move(entry));
                 continue;

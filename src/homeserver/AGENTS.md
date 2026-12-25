@@ -9,7 +9,9 @@ This is the largest and most complex module — read this file carefully before 
 |---|---|
 | `ClientServerRuntime.cpp` | `handle_client_server_request()` — main dispatch for all `/_matrix/client/...` and `/_matrix/media/...` endpoints |
 | `HttpServer.cpp` | Binds sockets, accepts connections, dispatches to federation or client-server handlers; serves one request round on a connection (`detail::serve_request_round`, declared with the receive timeout and `resume_parked_poll` in the module-internal `HttpServerInternal.hpp`) |
-| `HttpConnectionDispatcher.cpp` | `HttpConnectionDispatcher` and its `Impl` (defined in `HttpConnectionDispatcher.hpp`): parks connections between requests and hands a readable one to the main pool (ADR-0077) |
+| `HttpConnectionDispatcher.cpp` | `HttpConnectionDispatcher` and its `Impl` (defined in `HttpConnectionDispatcher.hpp`): parks connections between requests, or with a response the client has not read (ADR-0970), and hands a ready one to the main pool (ADR-0077) |
+| `PendingResponse.cpp` | `PendingResponse`: one response and how much of it the client has taken; writes what the socket takes without waiting (ADR-0970) |
+| `ParkedResponseBudget.cpp` | `ParkedResponseBudget`: bounds the memory of the responses that wait for their clients; a full budget takes from the client that holds the most (ADR-0970) |
 | `HttpConnection.cpp` | `HttpConnection`: one client connection and what travels with it (socket, TLS state, per-IP slot, parking reservation); `ParkingReservation`, `ConnectionContext`, `ConnectionAdmission` and `RoundOutcome` each have their own header |
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
@@ -26,7 +28,7 @@ This is the largest and most complex module — read this file carefully before 
 | `RegistrationTokens.cpp` | Registration tokens (ADR-0886): `mint_registration_token` (32 random bytes, at most 48 hours, optional use limit, audited), `revoke_registration_token`, `registration_token_is_valid` (the `/validity` endpoint; spends nothing), `claim_registration_token_use` and `release_registration_token_use` (the register path takes a use before `make_user` releases the lock and gives it back on failure), `registration_token_use_still_holds` (`make_user` asks it after the password hash, before the account commits, so a revoke or the expiry during the hash wins; seam `test_registration_password_hash_hook`), the clock `registration_token_clock_ms` (and its seam `test_registration_token_clock_ms`, a pinned time) and `seed_registration_token_for_tests`. Caller holds `runtime.mutex`; no Argon2id, no network. Never log a token or its hash |
 | `ClamdMediaScan.cpp` | `clamd_media_cleared` (G15, ADR-0565): the one place media is sent to clamd. Returns nullopt when no scan applies, else true only for a clean verdict; releases `runtime.mutex` for the scan, logs and audits `media.scan_infected` / `media.scan_failed`. Callers hold no runtime state across it |
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
-| `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `HttpServer.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
+| `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `PendingResponse.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
 | `MediaUploadNotifier.cpp` | `MediaUploadNotifier`: wakes downloads waiting for a reserved media ID's content. Leaf mutex: never waited on with `runtime.mutex` held (ADR-0212) |
 | `UrlPreviewService.cpp` | `GET .../preview_url` (ADR-0213): the SSRF gate (`gated_fetch`: resolve, check, pin, follow redirects itself) and the preview cache. Every fetch of a client-named URL goes through it |
 | `RoomService.cpp` | Room operations, event persistence, signing-key lifecycle, appservice and push delivery |
@@ -925,6 +927,10 @@ the *next* request or for a client that has gone quiet; return the connection (`
 and let the dispatcher wait. A connection is owned by exactly one of the dispatcher, one pool task,
 one sync-pool task, one media-fetch-pool task or the notifier's parked-poll registry
 (`std::unique_ptr<HttpConnection>`); pass it on by moving it, never by sharing it.
+
+No thread of any pool waits for a client to read either (ADR-0970). Every response goes through `respond` (or
+`respond_error`), which writes what the socket takes at once and gives the rest to the dispatcher with the connection:
+after `RoundOutcome::transferred` neither `owner` nor the connection may be touched. Never add a write that polls.
 
 A `/sync` or sliding-sync long-poll with nothing to return does not keep its sync-pool thread (ADR-0569): the
 sync-pool task takes the user's cursor, reruns, and parks (`SyncNotifier::park`) its `ParkedSyncPoll` in

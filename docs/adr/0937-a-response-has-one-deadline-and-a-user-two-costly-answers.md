@@ -1,6 +1,6 @@
 # A response has one deadline and a user two costly answers
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0970](0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md) (a piece that finds no room waits with the connection, not on a thread, and for 30 s instead of 15 s)
 * Deciders: James Chapman
 * Date: 2026-12-22
 

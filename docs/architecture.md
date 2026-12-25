@@ -188,8 +188,9 @@ merovingian-server
     publish that concerns the user, or on the deadline, resubmits the poll to
     the sync pool. It never runs a request itself
   - connection dispatcher thread: holds every connection that is not being
-    served (before its first byte, between keep-alive requests) in one
-    `poll(2)` set and hands readable ones to the main pool (ADR-0077)
+    served (before its first byte, between keep-alive requests, or while its
+    client has not read the response, ADR-0970) in one `poll(2)` set and hands
+    ready ones to the main pool (ADR-0077)
   - client listener thread: plain TCP accept loop
   - client TLS listener thread: OpenSSL accept loop
   - federation listener thread: plain TCP accept loop

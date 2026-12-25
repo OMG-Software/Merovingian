@@ -7,6 +7,7 @@
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
 
+#include <poll.h>
 #include <sys/socket.h>
 
 #include <chrono>
@@ -43,6 +44,8 @@ HttpConnection::HttpConnection(core::SocketHandle client_socket, HttpDispatchMod
 
 HttpConnection::~HttpConnection()
 {
+    // Before the descriptor below is shut down and closed: until then the budget may shut it down.
+    response_hold.reset();
     tls.reset();
     if (socket.valid())
     {
@@ -50,11 +53,24 @@ HttpConnection::~HttpConnection()
     }
 }
 
+auto HttpConnection::awaited_events() const noexcept -> short
+{
+    if (!pending_response.has_value())
+    {
+        return POLLIN;
+    }
+    return tls.has_value() ? tls->write_awaits() : short{POLLOUT};
+}
+
 auto HttpConnection::on_park_expired() noexcept -> void
 {
     try
     {
-        if (first_request)
+        if (pending_response.has_value())
+        {
+            log_diagnostic("response.unread_timeout", {});
+        }
+        else if (first_request)
         {
             log_diagnostic("connection.first_byte_timeout",
                            {
