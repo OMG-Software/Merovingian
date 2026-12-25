@@ -145,6 +145,26 @@ SCENARIO("A sliding sync request cannot make a connection keep many ranges or a 
                 REQUIRE(*over_cap == "list name too long");
             }
         }
+        for (auto const* const extension : {"receipts", "typing", "account_data", "sticky_events"})
+        {
+            for (auto const* const names : {"rooms", "lists"})
+            {
+                WHEN("the " + std::string{names} + " of " + extension + " hold a name of 255 bytes, then 256")
+                {
+                    auto const named = [extension, names](std::size_t size) {
+                        return std::string{R"({"extensions":{")"} + extension + R"(":{"enabled":true,")" + names +
+                               R"(":["a",")" + std::string(size, 'n') + R"("]}}})";
+                    };
+                    auto const at_cap = violation_of(named(255U));
+                    auto const over_cap = violation_of(named(256U));
+                    THEN("255 is admitted and 256 refused")
+                    {
+                        REQUIRE_FALSE(at_cap.has_value());
+                        REQUIRE(over_cap.value_or("") == "a room or list named by an extension is too long");
+                    }
+                }
+            }
+        }
     }
 }
 

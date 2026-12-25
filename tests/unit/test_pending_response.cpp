@@ -166,3 +166,32 @@ SCENARIO("A response fails when the connection is lost or its time is over", "[h
         }
     }
 }
+
+SCENARIO("A streamed response fails when its body cannot be read to the end", "[homeserver][http][adr-0970]")
+{
+    GIVEN("a response that promises more bytes than are stored")
+    {
+        auto source = merovingian::homeserver::MediaBodyStream{};
+        source.blob.backend = merovingian::database::PersistentStoreBackend::memory;
+        source.blob.memory_bytes = pattern_bytes(1000U);
+        source.size_bytes = 2000U;
+        auto response = LocalHttpResponse{};
+        response.body_stream = std::move(source);
+        auto subject = pending(std::move(response));
+
+        WHEN("the socket has room for all of it")
+        {
+            auto socket = Socket{};
+            socket.set_room(1000000U);
+            auto const progress = subject.advance([&socket](std::string_view data) {
+                return socket.take(data);
+            });
+
+            THEN("it has failed, so the connection is closed and the client sees that the body is short")
+            {
+                REQUIRE(progress == Progress::failed);
+                REQUIRE(socket.received() == "HEAD\r\n\r\n");
+            }
+        }
+    }
+}

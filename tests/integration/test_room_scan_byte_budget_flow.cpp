@@ -215,6 +215,22 @@ SCENARIO("a page of a room's messages parses a bounded number of bytes, and pagi
                 REQUIRE(rows_between(runtime, room_id, ordering_of(runtime, oldest), end) <= page_rows);
             }
         }
+
+        WHEN("the context of the newest event is asked for with a filter that nothing passes")
+        {
+            auto const context = parse_object(
+                call(runtime, "GET",
+                     room_path(room_id) + "/context/" + newest + R"(?limit=10&filter={"types":["org.example.none"]})",
+                     token));
+
+            THEN("the walk before it ends early, and its token carries on from there")
+            {
+                auto const start = std::stoull(*string_member(context, "start"));
+                REQUIRE(start < ordering_of(runtime, newest));
+                REQUIRE(start > ordering_of(runtime, oldest));
+                REQUIRE(rows_between(runtime, room_id, start, ordering_of(runtime, newest)) <= page_rows);
+            }
+        }
     }
 }
 

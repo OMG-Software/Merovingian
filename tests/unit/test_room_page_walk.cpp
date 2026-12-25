@@ -178,6 +178,38 @@ SCENARIO("a page walk ends at its budget and always gets past its first row", "[
             }
         }
 
+        WHEN("alice ignores bob, and the budget holds the search of one event")
+        {
+            auto const ignored = std::unordered_set<std::string>{std::string{bob}};
+            auto walk = RoomPageWalk{RoomFilter{}, ignored, visibility, plenty, size / 16U + 1U};
+            auto const first = walk.examine(row(store, 13U));
+            auto const second = walk.examine(row(store, 12U));
+
+            THEN("the first is withheld, and the second is left to the next page")
+            {
+                REQUIRE(first == std::optional<bool>{false});
+                REQUIRE_FALSE(second.has_value());
+                REQUIRE(walk.last_examined() == std::optional<std::uint64_t>{13U});
+            }
+        }
+
+        WHEN("the filter has a wildcard inside a type, and the budget holds two parses and one match")
+        {
+            auto filter = RoomFilter{};
+            filter.timeline.types = {"m.*.other"};
+            auto const match = std::string_view{"m.room.message"}.size();
+            auto walk = RoomPageWalk{filter, nobody, visibility, plenty, 2U * size + match + match / 2U};
+            auto const first = walk.examine(row(store, 13U));
+            auto const second = walk.examine(row(store, 12U));
+
+            THEN("the match is charged as well, so the second is left to the next page")
+            {
+                REQUIRE(first == std::optional<bool>{false});
+                REQUIRE_FALSE(second.has_value());
+                REQUIRE(walk.bytes_spent() == 2U * size + match);
+            }
+        }
+
         WHEN("two rows may be looked at")
         {
             auto walk = RoomPageWalk{RoomFilter{}, nobody, visibility, 2U};

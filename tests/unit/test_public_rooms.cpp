@@ -621,3 +621,37 @@ SCENARIO("A page of the directory parses a bounded number of bytes, and paging s
         }
     }
 }
+
+SCENARIO("A type filter over a large directory parses a bounded number of bytes", "[public_rooms][c24]")
+{
+    GIVEN("40 published spaces whose create events are 60 KB each")
+    {
+        auto database = database_with_published_rooms(40U);
+        auto& store = database.persistent_store;
+        for (auto const& room : database.rooms)
+        {
+            auto event = merovingian::database::PersistentEvent{};
+            event.event_id = "$create" + room.room_id;
+            event.room_id = room.room_id;
+            event.json = R"({"type":"m.room.create","state_key":"","content":{"type":"m.space","padding":")" +
+                         std::string(std::size_t{60U} * 1024U, 'x') + R"("}})";
+            store.state.push_back({room.room_id, "m.room.create", "", event.event_id});
+            store.events.push_back(std::move(event));
+        }
+        auto filter = merovingian::federation::PublicRoomsFilter{};
+        filter.room_types = std::vector<std::optional<std::string>>{std::string{"m.space"}};
+
+        WHEN("the spaces are asked for with a budget of 300 KB")
+        {
+            auto const body =
+                page_of(database, filter, 100U, 0U, {}, merovingian::homeserver::max_public_rooms_page_bytes,
+                        std::uint64_t{300U} * 1024U);
+
+            THEN("only the rooms whose type was read are listed, and every published room is counted")
+            {
+                REQUIRE(rooms_in(body) == 4U);
+                REQUIRE(body.find(R"("total_room_count_estimate":40)") != std::string::npos);
+            }
+        }
+    }
+}

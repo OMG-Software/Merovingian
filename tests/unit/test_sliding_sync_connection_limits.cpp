@@ -290,3 +290,46 @@ SCENARIO("Sliding sync connections make room within the limits of a user and of 
         }
     }
 }
+
+SCENARIO("A user whose only sliding sync connection is the largest keeps it while others give way",
+         "[sync][sliding-sync][retained-size][security][unit]")
+{
+    GIVEN("a server limit of 270 kB, and five users with a connection of 40 kB each")
+    {
+        auto limits = sync::SlidingSyncLimits{};
+        limits.retained_state_bytes_per_user = 100'000U;
+        limits.retained_state_bytes_total = 270'000U;
+        auto const start = Clock::now();
+        auto table = sync::SlidingSyncConnectionTable{};
+        for (auto number = 0; number < 5; ++number)
+        {
+            auto const key = add(table, "@other" + std::to_string(number) + ":x", "1", 40'000U,
+                                 start + std::chrono::seconds{number});
+            REQUIRE(table.retain(key, limits));
+        }
+
+        WHEN("another user opens one of 90 kB")
+        {
+            auto const asked = add(table, "@a:x", "1", 90'000U, start + std::chrono::seconds{10});
+            auto const kept = table.retain(asked, limits);
+
+            THEN("it is kept, one of the others goes, and the total is within the limit")
+            {
+                REQUIRE(kept);
+                REQUIRE(table.contains(asked));
+                REQUIRE(table.size() == 5U);
+                REQUIRE(table.retained_bytes() <= limits.retained_state_bytes_total);
+            }
+        }
+        WHEN("a connection that was never opened is to be kept")
+        {
+            auto const kept = table.retain(sync::sliding_sync_connection_key("@a:x", "DEVICE", "none"), limits);
+
+            THEN("it is refused, and nothing else changes")
+            {
+                REQUIRE_FALSE(kept);
+                REQUIRE(table.size() == 5U);
+            }
+        }
+    }
+}

@@ -78,12 +78,13 @@ auto prepare(hs::ClientServerRuntime& runtime) -> void
 }
 
 [[nodiscard]] auto request_token(hs::ClientServerRuntime& runtime, std::string const& secret, int attempt,
-                                 std::string const& client = {}) -> hs::DispatchResult
+                                 std::string const& client = {}, std::string const& mailbox = address)
+    -> hs::DispatchResult
 {
     auto request = hs::LocalHttpRequest{"POST",
                                         "/_matrix/client/v3/account/password/email/requestToken",
                                         {},
-                                        R"({"client_secret":")" + secret + R"(","email":")" + address +
+                                        R"({"client_secret":")" + secret + R"(","email":")" + mailbox +
                                             R"(","send_attempt":)" + std::to_string(attempt) + "}"};
     request.remote_addr = client;
     return hs::handle_client_server_request(runtime, request);
@@ -326,6 +327,58 @@ SCENARIO("A stranger who asks all the time cannot spend the day's reset mail of 
                 REQUIRE(late.status == 400U);
                 REQUIRE(late.body.contains("M_TOKEN_INCORRECT"));
                 REQUIRE(mails(runtime).back().code.empty());
+            }
+        }
+    }
+}
+
+// ADR-0973 keeps an address and its codes for a day at most, also when nobody asks about that address again.
+SCENARIO("The record of an address that was mailed a day ago is forgotten when another address is mailed",
+         "[password-reset][security][integration][reset-pace]")
+{
+    GIVEN("two accounts with an address each, one of which was mailed a day ago")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = hs::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        prepare(runtime);
+        auto const other = std::string{"bob@example.net"};
+        REQUIRE(
+            hs::handle_client_server_request(runtime, {"POST",
+                                                       "/_matrix/client/v3/register",
+                                                       {},
+                                                       merovingian::tests::registration_json("bob", "CorrectHorse7!")})
+                .response.status == 200U);
+        auto binding = merovingian::database::PersistentThreePidBinding{};
+        binding.user_id = "@bob:example.org";
+        binding.medium = "email";
+        binding.address = other;
+        binding.added_at_ms = 1700000000000U;
+        binding.validated_at_ms = 1700000000000U;
+        REQUIRE(merovingian::database::store_account_threepid(runtime.homeserver.database.persistent_store, binding));
+        REQUIRE(request_token(runtime, "owner", 1, "203.0.113.9").response.status == 200U);
+        let_time_pass(runtime, hs::password_reset_address_window_ms + 1000U);
+        REQUIRE(reset_sends_drained(runtime));
+
+        WHEN("the other address is mailed within a minute of the last sweep")
+        {
+            REQUIRE(request_token(runtime, "bob-secret", 1, "203.0.113.10", other).response.status == 200U);
+
+            THEN("both are held, as a sweep is made once a minute at most")
+            {
+                REQUIRE(runtime.password_reset_addresses.size() == 2U);
+            }
+        }
+        WHEN("the other address is mailed later than that")
+        {
+            runtime.password_reset_swept_at_ms -= hs::password_reset_address_interval_ms;
+            REQUIRE(request_token(runtime, "bob-secret", 1, "203.0.113.10", other).response.status == 200U);
+
+            THEN("only the other one is held")
+            {
+                REQUIRE(runtime.password_reset_addresses.size() == 1U);
+                REQUIRE(runtime.password_reset_addresses.begin()->second.address == other);
             }
         }
     }

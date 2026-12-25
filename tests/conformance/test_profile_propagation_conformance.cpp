@@ -1195,11 +1195,16 @@ SCENARIO("a user who keeps changing their profile has it sent to their rooms onc
             auto const since = next_batch_of(runtime, bob_token);
             auto const events_before = store.events.size();
             auto const commits_before = merovingian::database::committed_transaction_count(store);
+            auto wakes = 0;
+            runtime.homeserver.profile_propagation_wake = [&wakes]() {
+                ++wakes;
+            };
             for (auto change = 0; change < 10; ++change)
             {
                 put_profile_field(runtime, alice_token, alice, "displayname", "Name" + std::to_string(change));
             }
             auto const commits = merovingian::database::committed_transaction_count(store) - commits_before;
+            runtime.homeserver.profile_propagation_wake = nullptr;
             auto const pause = merovingian::homeserver::propagate_queued_profile(runtime.homeserver);
 
             THEN("each is stored, and nothing is sent before the window ends")
@@ -1211,6 +1216,8 @@ SCENARIO("a user who keeps changing their profile has it sent to their rooms onc
                 // Project rule (ADR-0980): one commit for each change that waits.
                 REQUIRE(commits == 10U);
                 REQUIRE(store.events.size() == events_before);
+                // Project rule (ADR-0980): the sleeping job is told of a change that waits, so that it can come back.
+                REQUIRE(wakes >= 1);
                 // Project rule (ADR-0980): the job comes back when the window ends.
                 REQUIRE(pause <= std::chrono::milliseconds{merovingian::homeserver::ProfileChangeWindows::window_ms});
             }
