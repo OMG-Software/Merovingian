@@ -756,7 +756,7 @@ using merovingian::database::RelationKind;
     return event;
 }
 
-// The children of `target` as "id:kind" strings: each kind's children newest listed first, the kinds in
+// The children of `target` as "id:kind" strings: each kind's children newest first, the kinds in
 // the order replace, thread, reference, other.
 [[nodiscard]] auto children_of(EventTable const& table, std::string_view target, std::size_t cap = 100U)
     -> std::vector<std::string>
@@ -1056,6 +1056,66 @@ SCENARIO("An event table lists the children of an event without scanning its row
 }
 
 // A tag is absent when libsodium fails. A filter must then take no event, and not every one (ADR-0990).
+SCENARIO("The relations of an event are kept in stream order and read from a position on",
+         "[database][event-table][relations][adr-0990]")
+{
+    // Hydration gives the rows in no order, and an event can commit after a newer one.
+    GIVEN("replies and edits that were added out of order, in a batch and one by one")
+    {
+        auto table = EventTable{};
+        auto batch = std::vector<PersistentEvent>{};
+        batch.push_back(make_related_event("$t40", 40U, "$parent", "m.thread"));
+        batch.push_back(make_related_event("$e30", 30U, "$parent", "m.replace"));
+        batch.push_back(make_related_event("$t10", 10U, "$parent", "m.thread"));
+        batch.push_back(make_event("$gone", 5U));
+        auto const added = table.insert_all(std::move(batch));
+        REQUIRE(added == 4U);
+        REQUIRE(table.insert(make_related_event("$t50", 50U, "$parent", "m.thread")));
+        REQUIRE(table.insert(make_related_event("$t20", 20U, "$parent", "m.thread")));
+        REQUIRE(table.erase_if([](PersistentEvent const& row) {
+            return row.event_id == "$gone";
+        }) == 1U);
+
+        auto const read = [&table](std::optional<RelationKind> kind, bool oldest_first,
+                                   std::optional<std::uint64_t> from) {
+            auto ids = std::vector<std::string>{};
+            auto rows = table.relation_children("$parent", kind, oldest_first, from);
+            while (auto const* const row = rows.next())
+            {
+                ids.push_back(row->event_id);
+            }
+            return ids;
+        };
+        using Ids = std::vector<std::string>;
+
+        THEN("every kind is read as one sequence, in both directions")
+        {
+            REQUIRE(read(std::nullopt, true, std::nullopt) == Ids{"$t10", "$t20", "$e30", "$t40", "$t50"});
+            REQUIRE(read(std::nullopt, false, std::nullopt) == Ids{"$t50", "$t40", "$e30", "$t20", "$t10"});
+        }
+
+        THEN("a position is included, and one that no row has starts at the next row")
+        {
+            REQUIRE(read(std::nullopt, true, 30U) == Ids{"$e30", "$t40", "$t50"});
+            REQUIRE(read(std::nullopt, false, 30U) == Ids{"$e30", "$t20", "$t10"});
+            REQUIRE(read(std::nullopt, true, 31U) == Ids{"$t40", "$t50"});
+            REQUIRE(read(std::nullopt, false, 29U) == Ids{"$t20", "$t10"});
+            REQUIRE(read(std::nullopt, true, 51U).empty());
+            REQUIRE(read(std::nullopt, false, 9U).empty());
+        }
+
+        THEN("one kind is read alone, and the newest-first walk has the same order")
+        {
+            REQUIRE(read(RelationKind::thread, true, std::nullopt) == Ids{"$t10", "$t20", "$t40", "$t50"});
+            REQUIRE(read(RelationKind::reference, true, std::nullopt).empty());
+            REQUIRE(children_of(table, "$parent") == Ids{"$e30:" + replace_kind, "$t50:" + thread_kind,
+                                                         "$t40:" + thread_kind, "$t20:" + thread_kind,
+                                                         "$t10:" + thread_kind});
+            REQUIRE(table.relation_children("$unknown", std::nullopt, true, std::nullopt).next() == nullptr);
+        }
+    }
+}
+
 SCENARIO("A relation tag that could not be made matches no filter", "[database][event-table][relations][security]")
 {
     using merovingian::database::relation_tag_matches;

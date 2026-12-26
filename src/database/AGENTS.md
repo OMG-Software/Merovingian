@@ -232,7 +232,9 @@ restart alike: names as JSON writes them, so a control character is six bytes.
 `m.thread`, `m.reference`, or `other` for every other `rel_type`, which the aggregations never read. `relation_of` gives a
 row's own relation, with tags (128-bit BLAKE2b digests, never a shorter hash: senders choose the texts) of its `rel_type` and type to choose by (ADR-0990). A tag
 is absent when hashing fails: compare two only with `relation_tag_matches`, never `==`, or a filter then takes every event
-(`relation_child_count`, `for_each_relation_child_newest_first(target, kind, ...)`: one window per kind). It is derived from the row JSON, so `insert`,
+(`relation_child_count`, `for_each_relation_child_newest_first(target, kind, ...)`: one window per kind). Each list is in stream order:
+`relation_children(target, kind, oldest_first, from)` starts at a position without reading what is before it; never copy a
+whole list for a request. It is derived from the row JSON, so `insert`,
 `insert_all`, `erase_if`, `modify` (a redaction drops the child) and `clear` keep it current and a writer that
 bypasses them does not compile. Status and room are not in the key: the reader judges them. Never scan the
 table to find the children of an event.

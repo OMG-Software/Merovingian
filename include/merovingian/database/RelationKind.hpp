@@ -2,6 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <cstddef>
+#include <string_view>
+
 namespace merovingian::database
 {
 
@@ -16,5 +19,25 @@ enum class RelationKind : unsigned char
     reference,
     other,
 };
+
+// How many kinds there are: each has its own list under the event it relates to.
+inline constexpr std::size_t relation_kind_count{4U};
+
+[[nodiscard]] constexpr auto relation_kind_of(std::string_view rel_type) noexcept -> RelationKind
+{
+    if (rel_type == "m.replace")
+    {
+        return RelationKind::replace;
+    }
+    if (rel_type == "m.thread")
+    {
+        return RelationKind::thread;
+    }
+    if (rel_type == "m.reference")
+    {
+        return RelationKind::reference;
+    }
+    return RelationKind::other;
+}
 
 } // namespace merovingian::database

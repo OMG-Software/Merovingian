@@ -35,11 +35,19 @@ Chosen option: 1.
   through all of them. `fetch_relations` still compares the real `rel_type` and type in the event it is about to
   return, which it parses for the answer anyway.
 * `sync::read_relations_page` takes the events from the index. The page ends at its `limit`, after
-  `max_messages_events_examined` events, or after 2 MiB of the events it returns (`room_page_event_bytes`).
+  `max_messages_events_examined` rows, or after 2 MiB of the events it returns (`room_page_event_bytes`).
+* The rows of each target and kind are kept in stream order. A `RelationCursor` finds the start of a page by binary
+  search and gives one row at a time, so a page costs the rows it looks at, however many relate to the event. A list of
+  all of them, made for each page, let one popular event hold `runtime.mutex` for longer with each relation. Rows that
+  are not asked for count too, since anybody can relate events to this one: a page may be empty and have a `next_batch`.
+* With `recurse`, the walk goes on from the oldest `max_messages_events_examined` direct relations, and looks at as many
+  rows below them, besides the limit of ADR-0475. The direct relations are all listed. When there are more of them,
+  `recursion_depth` is 1.
 * `/threads` finds the threads without a parse. The visibility check of the children has 2 MiB, and the roots and latest
   replies that a page returns have 2 MiB.
 * `next_batch` names the first event or thread that was not dealt with. The first one of a page is always dealt with, so
-  paging reaches the end, and nothing is lost or given twice.
+  paging reaches the end, and nothing is lost or given twice. That does not break the budget: an event has at most
+  65,536 bytes, and one that a whole budget could not pay for would be passed over, not returned.
 
 ### Positive Consequences
 

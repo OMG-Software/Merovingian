@@ -146,23 +146,6 @@ namespace
         return nullptr;
     }
 
-    [[nodiscard]] auto relation_kind_of(std::string_view rel_type) noexcept -> RelationKind
-    {
-        if (rel_type == "m.replace")
-        {
-            return RelationKind::replace;
-        }
-        if (rel_type == "m.thread")
-        {
-            return RelationKind::thread;
-        }
-        if (rel_type == "m.reference")
-        {
-            return RelationKind::reference;
-        }
-        return RelationKind::other;
-    }
-
 } // namespace
 
 auto EventTable::relation_from_json(PersistentEvent const& row) -> std::optional<RowRelation>
@@ -212,7 +195,13 @@ auto EventTable::relation_of(std::string_view event_id) const -> RowRelation con
 
 auto EventTable::index_relation(std::size_t position, RowRelation relation) -> void
 {
-    relation_children_[relation.target][static_cast<std::size_t>(relation.kind)].push_back(position);
+    auto& list = relation_children_[relation.target][static_cast<std::size_t>(relation.kind)];
+    // A new event goes on the end. One that committed after a newer one goes after every row no newer than itself.
+    auto const ordering = rows_[position].stream_ordering;
+    auto const after = std::ranges::upper_bound(list, ordering, {}, [this](std::size_t held) {
+        return rows_[held].stream_ordering;
+    });
+    list.insert(after, position);
     relation_of_row_.insert_or_assign(position, std::move(relation));
 }
 
@@ -252,6 +241,25 @@ auto EventTable::relation_child_count(std::string_view target_event_id, Relation
 {
     auto const target = relation_children_.find(target_event_id);
     return target == relation_children_.end() ? std::size_t{0U} : target->second[static_cast<std::size_t>(kind)].size();
+}
+
+auto EventTable::relation_children(std::string_view target_event_id, std::optional<RelationKind> kind,
+                                   bool oldest_first, std::optional<std::uint64_t> from) const -> RelationCursor
+{
+    auto const target = relation_children_.find(target_event_id);
+    if (target == relation_children_.end())
+    {
+        return {};
+    }
+    auto lists = RelationCursor::Lists{};
+    for (auto index = std::size_t{0U}; index < relation_kind_count; ++index)
+    {
+        if (!kind.has_value() || static_cast<std::size_t>(*kind) == index)
+        {
+            lists.at(index) = target->second.at(index);
+        }
+    }
+    return {rows_, lists, oldest_first, from};
 }
 
 auto EventTable::time_entry_for(PersistentEvent const& row, std::size_t position) -> std::optional<TimeEntry>
@@ -469,6 +477,7 @@ auto EventTable::insert_all(std::vector<PersistentEvent> events) -> std::size_t
         return rows_[position].stream_ordering;
     };
     std::ranges::stable_sort(stream_order_.begin() + held, stream_order_.end(), {}, stream_ordering_of);
+    auto const added_in_order = std::vector<std::size_t>(stream_order_.begin() + held, stream_order_.end());
     std::ranges::inplace_merge(stream_order_, stream_order_.begin() + held, {}, stream_ordering_of);
 
     // The room-and-stream index the same way: append each added row to its room, then sort each
@@ -510,7 +519,8 @@ auto EventTable::insert_all(std::vector<PersistentEvent> events) -> std::size_t
         std::ranges::sort(middle, entries.end());
         std::ranges::inplace_merge(entries, middle);
     }
-    for (auto position = first_added; position < rows_.size(); ++position)
+    // In stream order, so that each goes on the end of its list.
+    for (auto const position : added_in_order)
     {
         if (auto relation = relation_from_json(rows_[position]); relation.has_value())
         {

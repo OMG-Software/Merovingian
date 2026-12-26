@@ -1051,7 +1051,8 @@ client, sender or remote server controls, and per-user rows that requests scan m
   never `req.remote_addr`: behind a proxy the raw peer is shared by every client (C10, ADR-0684).
 - `GET /relations?recurse=true` walks at most 3 levels and offers at most 2048 events beyond the first level; it
   continues only through events that pass the filters and `HistoryVisibility` (ADR-0475). Keep both bounds.
-  `sync::read_relations_page` chooses every `/relations` page from the relation index and ends it after 2 MiB (ADR-0990).
+  `sync::read_relations_page` chooses every `/relations` page from the relation index, from its start on, and ends it
+  after `max_messages_events_examined` rows or 2 MiB (ADR-0990).
 - `POST /upgrade` sends the tombstone, then moves the old room's aliases (`reassign_room_alias`) and tries to raise its
   `events_default` and `invite`, as the upgrader; the last step is best effort (ADR-0476).
   If the tombstone is refused (a power change raced `create_room`), the upgrader leaves the replacement room so it is

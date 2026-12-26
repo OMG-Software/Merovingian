@@ -37,7 +37,7 @@ struct RelationsQuery final
     std::optional<std::uint64_t> from{};
     std::optional<std::uint64_t> to{};
     std::size_t limit{0U};
-    // The most events the page looks at, visible or not.
+    // The most rows the page looks at, whether they are visible, or asked for, or not.
     std::size_t rows{0U};
 };
 
@@ -54,12 +54,14 @@ struct RelationsPage final
     std::int64_t depth{0};
     // Bytes of event JSON charged for the page: a test proves the bound by count, not by time.
     std::size_t bytes_spent{0U};
+    // Rows looked at to fill the page, for the same purpose.
+    std::size_t rows_examined{0U};
 };
 
 // The events that relate to `query.event_id` (ADR-0475, ADR-0990). They are found through the relation index of the
-// event table, so choosing them parses no event. The page then ends at its `limit`, at `rows`, or after
-// room_page_event_bytes of the events it returns, and `next` names the first event it did not deal with, so no event is
-// lost or given twice.
+// event table, from the page's start on, so choosing them parses no event and costs no more for an event that many
+// others relate to. The page then ends at its `limit`, at `rows`, or after room_page_event_bytes of the events it
+// returns, and `next` names the first event it did not deal with, so no event is lost or given twice.
 [[nodiscard]] auto read_relations_page(database::PersistentStore const& store, HistoryVisibility& visibility,
                                        RelationsQuery const& query) -> RelationsPage;
 
