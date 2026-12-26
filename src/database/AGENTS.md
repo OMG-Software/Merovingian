@@ -200,6 +200,10 @@ has no order (rows are erased by moving the last into the gap): use `list_notifi
 notifications are written by `store_notifications` and its outbound transactions by `store_federation_transactions`,
 each in one transaction with the mirror changed after the commit. Tests prove cost with `committed_transaction_count`
 and the `*_rows_examined` counters, not time.
+
+`put_account_data_row` is the one function that changes an account data row in memory: it counts the write in
+`account_data_revisions`, and what is kept of a user's parsed rows is used only while `account_data_revision` is the same
+(ADR-0979). Never change `store.account_data` elsewhere. Code that deletes rows must call `rebuild_account_data_index`.
 ## The membership index (ADR-0437)
 
 `PersistentStore::membership_room_index` holds the positions in `memberships` of each room's rows behind
@@ -245,9 +249,15 @@ restart alike: names as JSON writes them, so a control character is six bytes.
 
 ## The relation index (ADR-0430)
 
-`EventTable` lists every row with a usable `content."m.relates_to"` of an aggregated `rel_type` (`m.replace`,
-`m.thread`, `m.reference`; never `m.annotation`) under its target event ID and kind
-(`relation_child_count`, `for_each_relation_child_newest_first(target, kind, ...)`: one window per kind). It is derived from the row JSON, so `insert`,
+`EventTable` lists every row with a usable `content."m.relates_to"` under its target event ID and kind: `m.replace`,
+`m.thread`, `m.reference`, or `other` for every other `rel_type`, which the aggregations never read. `relation_of` gives a
+row's own relation, with tags (128-bit BLAKE2b digests, never a shorter hash: senders choose the texts) of its `rel_type` and type to choose by (ADR-0990). A tag
+is absent when hashing fails: compare two only with `relation_tag_matches`, never `==`, or a filter then takes every event
+(`relation_child_count`, `for_each_relation_child_newest_first(target, kind, ...)`: one window per kind).
+Ask `has_aggregated_children` before looking for aggregations, never the count of all kinds: anybody can react to any
+event. Each list is in stream order:
+`relation_children(target, kind, oldest_first, from)` starts at a position without reading what is before it; never copy a
+whole list for a request. It is derived from the row JSON, so `insert`,
 `insert_all`, `erase_if`, `modify` (a redaction drops the child) and `clear` keep it current and a writer that
 bypasses them does not compile. Status and room are not in the key: the reader judges them. Never scan the
 table to find the children of an event.

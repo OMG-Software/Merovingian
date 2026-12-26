@@ -1,6 +1,6 @@
 # Retry failed push notifications from a bounded in-memory queue on one job thread
 
-* Status: accepted (the one-at-a-time delay it accepts is bounded by [ADR-0410](0410-bound-the-push-retry-thread-by-time-and-take-retries-in-turn.md))
+* Status: accepted (the one-at-a-time delay it accepts is bounded by [ADR-0410](0410-bound-the-push-retry-thread-by-time-and-take-retries-in-turn.md); who loses a place in a full queue amended by [ADR-0978](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md), 2026-12-25)
 * Date: 2026-10-22
 
 Technical Story: conformance audit 2026-10-17, finding R14 (failed push notifications are never

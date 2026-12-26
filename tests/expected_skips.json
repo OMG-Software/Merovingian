@@ -169,6 +169,18 @@
         "unverified": true
       },
       {
+        "test": "Clients at several addresses that do not read their responses hold no request thread",
+        "message": "no loopback addresses beside 127.0.0.1",
+        "reason": "The scenario needs several client addresses (ADR-0970), and the BSDs configure only 127.0.0.1 on loopback. Seen on FreeBSD; OpenBSD and NetBSD not confirmed. The scenario of a trusted proxy's clients runs there.",
+        "unverified": true
+      },
+      {
+        "test": "The client with the most unread responses loses one when they fill their budget",
+        "message": "no loopback addresses beside 127.0.0.1",
+        "reason": "The scenario needs several client addresses (ADR-0970), and the BSDs configure only 127.0.0.1 on loopback. Seen on FreeBSD; OpenBSD and NetBSD not confirmed. The unit tests of the budget run there.",
+        "unverified": true
+      },
+      {
         "test": "merovingian-server either starts under full platform hardening or refuses to start when hardening cannot be enabled, whatever MEROVINGIAN_TEST_DISABLE_HARDENING says",
         "message": "refuses to run as root",
         "reason": "The BSD VM jobs run the suite as root, and the server refuses to start as root by design (privilege-drop and filesystem-restriction checks); the scenario skips before starting it."
@@ -238,6 +250,18 @@
       },
       {
         "test": "A password-reset session fails once the address has left the account",
+        "message": "libcurl was built without SMTP",
+        "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Which runners link such a libcurl has not been confirmed.",
+        "unverified": true
+      },
+      {
+        "test": "A stranger's wrong codes do not void the code mailed to the owner",
+        "message": "libcurl was built without SMTP",
+        "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Which runners link such a libcurl has not been confirmed.",
+        "unverified": true
+      },
+      {
+        "test": "Strangers who fill the pool of reset sessions stop nobody from resetting a password",
         "message": "libcurl was built without SMTP",
         "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Which runners link such a libcurl has not been confirmed.",
         "unverified": true

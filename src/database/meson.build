@@ -1,4 +1,5 @@
 database_sources = files(
+  'AccountDataRevisions.cpp',
   'AdminTotpRowText.cpp',
   'Connection.cpp',
   'DelayedEventRowText.cpp',
@@ -17,6 +18,7 @@ database_sources = files(
   'StickyEventView.cpp',
   'StickyEventTable.cpp',
   'EventTable.cpp',
+  'RelationCursor.cpp',
   'EventStateGroupTable.cpp',
   'FederationDestinationStore.cpp',
   'ForwardExtremityTable.cpp',

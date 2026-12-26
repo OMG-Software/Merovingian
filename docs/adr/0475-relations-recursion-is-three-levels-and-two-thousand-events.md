@@ -12,10 +12,11 @@ spec says servers SHOULD traverse at least 3 levels, MAY do more, and MUST not r
 ## Decision Outcome
 
 - Depth is fixed at 3 levels, the first being the direct relations; the spec's minimum and no more.
-- Beyond the first level the walk is offered at most 2048 relation-bearing events in total. The first level is as
-  unbounded as before (linear in the room's events, from the one pass that finds the room's relations).
+- Beyond the first level the walk is offered at most 2048 relation-bearing events in total. The first level is
+  bounded by the page (amended by
+  [ADR-0990](0990-relations-and-threads-choose-a-page-from-the-relation-index-and-end-it-at-a-budget-of-bytes.md)).
 - `recursion_depth` is the number of levels completed: 3 when all three were examined (including when a level had
-  nothing to walk from, since nothing deeper could be missed), fewer when the 2048 cap stopped the walk, and 1 when
+  nothing to walk from, since nothing deeper could be missed), fewer when a limit stopped the walk, and 1 when
   `recurse=false` was supplied. It is absent when `recurse` was not supplied.
 - The walk continues only through events that match the `rel_type` and `event_type` filters and that the viewer may see
   (`HistoryVisibility`), which is what the spec's "only relation ... through a non-matching intermediate event, will

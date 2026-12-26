@@ -2,10 +2,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <poll.h>
+
 #include <chrono>
 #include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
 
@@ -20,7 +23,8 @@ namespace merovingian::net
 // before its first byte, a kept-alive connection between requests — on ONE
 // thread, in one poll(2) set. A connection is handed to the dispatch callback
 // (which submits it to the pool) only once it is readable, or already has input
-// buffered above the socket.
+// buffered above the socket. A connection whose client has not read its response
+// yet waits here too, for the socket to take more (awaited_events, ADR-0970).
 //
 // Dispatch is bounded twice:
 //   - at most `max_active` connections are out at once (the pool size), so the
@@ -65,8 +69,29 @@ public:
         // Input already held above the socket (pipelined bytes, decrypted TLS
         // records): the connection is ready without the socket being readable.
         [[nodiscard]] virtual auto has_buffered_input() const noexcept -> bool = 0;
+        // The poll(2) event it waits for: input, or room to go on with a response the client had not read (POLLOUT,
+        // ADR-0970). Read each time the parker polls; it does not change while the connection is parked.
+        [[nodiscard]] virtual auto awaited_events() const noexcept -> short
+        {
+            return POLLIN;
+        }
+        // Set while it waits to go on with a response: when the time for the whole of it is over. Such a connection may
+        // wait for a share until then, not for max_ready_wait, because closing it cuts the response off, and the client
+        // is not the one who is late; and it is closed within a second of its socket's end, where poll(2) tells of it.
+        [[nodiscard]] virtual auto output_deadline() const noexcept
+            -> std::optional<std::chrono::steady_clock::time_point>
+        {
+            return std::nullopt;
+        }
+        // True once nobody is to get the rest of the response, because its place went to another one (ADR-0970). The
+        // parker closes the connection within a second. poll(2) does not tell of a socket that this process shut down
+        // on every system: OpenBSD waits for the peer, and NetBSD never does.
+        [[nodiscard]] virtual auto output_abandoned() const noexcept -> bool
+        {
+            return false;
+        }
         // Called once, on the parker thread, when the connection's deadline
-        // passed before it became readable; it is destroyed straight after.
+        // passed before it was dispatched; it is destroyed straight after.
         virtual auto on_park_expired() noexcept -> void
         {
         }
@@ -77,7 +102,7 @@ public:
         std::size_t max_active{1U};
         std::size_t max_active_per_client{1U};
         // Longest a readable connection may wait for a share before it is
-        // closed; zero means no limit.
+        // closed; zero means no limit. Not for one with unsent output.
         std::chrono::milliseconds max_ready_wait{0};
     };
 
@@ -138,9 +163,9 @@ public:
 
     [[nodiscard]] auto running() const -> bool;
 
-    // Takes ownership of `connection`. It is dispatched once readable (or at
-    // once when it has buffered input); if it is not readable by `deadline` it
-    // is closed. `client_key` empty exempts it from the per-client cap.
+    // Takes ownership of `connection`. It is dispatched once what it awaits is
+    // there (or at once when it has buffered input); if it is not by `deadline`
+    // it is closed. `client_key` empty exempts it from the per-client cap.
     // Returns false, having closed the connection, when the parker is stopped
     // or not started. Safe from any thread.
     auto park(std::unique_ptr<Connection> connection, std::string client_key,

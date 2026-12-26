@@ -130,7 +130,8 @@ production-gated.
   locked account gets `401 M_USER_LOCKED` with `soft_logout: true` on all
   endpoints except `/logout` and `/logout/all`; a suspended account gets
   `403 M_USER_SUSPENDED` on actions outside the spec allowlist. Locked takes
-  precedence over suspended.
+  precedence over suspended, here, at every sign-in, on the account page and for
+  delayed events: all read the state from one function (`account_state_of`).
 - Login failures for unknown users, wrong passwords, and locked accounts
   collapse to the same external `invalid login` result while still recording
   the internal rejection reason in audit logs.
@@ -591,9 +592,11 @@ so it has its own, deliberately separate, lifecycle:
   statement deleting every expired row (all users) and the deletes of the user's oldest live rows beyond
   `max_openid_tokens_per_user` (32) in one transaction.
   See `docs/database-persistence.md`.
-- **Password reset mail (C17, ADR-0685).** One mail per address per 60 seconds and ten per day, across every session
-  and caller. A session the throttle gave no code is judged against the latest code mailed to its address, and a code
-  proved by one session is spent from all of them.
+- **Password reset mail (C17, ADR-0685, ADR-0973).** One mail per address per 60 seconds and ten per day, across every
+  session and caller: after five, one each 4 hours, and at most three for one client. The codes are kept with the address
+  (`PasswordResetAddress`), so every session of it is judged against each code of the last 15 minutes, a used code is
+  gone for all of them, and no session can void one. A full pool drops the oldest open session and refuses nobody: the
+  `sid` carries a MAC, so a dropped session is made again when it comes back.
 - **Revocation (F-77, ADR-0408).** `database::revoke_openid_tokens_for_user`
   deletes a user's rows from the table and the in-memory list.
   `deactivate_local_user`, `logout_all_local_user` and
@@ -1000,8 +1003,9 @@ The boundary establishes these guarantees:
   (participation, not verification).
 - `PUT /rooms/{roomId}/redact/{eventId}/{txnId}` is implemented and admitted by
   the suspension allowlist. The endpoint checks the target event's sender and
-  rejects a suspended user attempting to redact someone else's event with
-  `403 M_USER_SUSPENDED`. It composes an `m.room.redaction` through the local
+  room, and rejects a suspended user attempting to redact someone else's event,
+  or their own through another room, with `403 M_USER_SUSPENDED`. `join_room`
+  refuses a suspended user as well, whatever path led to it. It composes an `m.room.redaction` through the local
   event path and records the transaction ID for idempotent retries. The
   request-level suspension gate alone cannot enforce target ownership; that
   check belongs in the endpoint.
@@ -1299,7 +1303,8 @@ the spec's "Account management" names: `account_management_uri` and all six `org
 - **Password change (ADR-0798).** The current password is checked with `verify_password_login`, the new one twice.
   `change_password_on_account_page` shares the email reset's core, `replace_password_without_device`: every access,
   refresh and OpenID token and every pusher of the account goes, devices stay; the page also erases the user's login
-  tokens. Audited `auth.password_changed`. A suspended account cannot change its password here, as in the client API.
+  tokens. Audited `auth.password_changed`. Only an active account can change its password here: a suspended one is refused, as
+  in the client API, also when the suspension comes while the current password is checked.
 - **Deactivation.** The password again, then `deactivate_user_account` and `finish_account_deactivation`, the core of
   `POST /account/deactivate`.
 - **Ending page access.** `end_account_page_access` ends every account-page session of the user and withdraws any

@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -27,5 +28,11 @@ namespace merovingian::crypto
 // Compute a single libsodium generichash over one contiguous input and return the
 // digest as lowercase hex. Returns std::nullopt on libsodium failure.
 [[nodiscard]] auto hash_bytes_to_hex(std::string_view input) -> std::optional<std::string>;
+
+// The first 128 bits of a libsodium generichash (BLAKE2b), to tell texts apart that others chose: nobody can find two
+// with the same one. For comparing within this process only, as the order of the bytes is the machine's. Returns
+// std::nullopt on libsodium failure.
+using Digest128 = std::array<std::uint64_t, 2U>;
+[[nodiscard]] auto digest_128(std::string_view input) -> std::optional<Digest128>;
 
 } // namespace merovingian::crypto

@@ -15,8 +15,8 @@ namespace merovingian::http
 inline constexpr auto default_response_write_grace = std::chrono::milliseconds{60000};
 inline constexpr auto default_response_min_bytes_per_second = std::uint64_t{128U * 1024U};
 
-// How long the peer has to take a response whose body is in memory, from its first byte to its last. Each write has a
-// timeout of its own, but a peer that takes a few bytes just before it runs out starts it again, and could keep a
+// How long the peer has to take a response whose body is in memory, from its first byte to its last. A peer that takes
+// nothing is given up sooner (HttpServeTuning), but one that takes a few bytes now and then is not, and could keep a
 // large body, and the memory other users' answers wait for, for hours (ADR-0937). A link of 1 Mbit/s has
 // time enough for a body of 160 MB, more than the state of four rooms with 50,000 members each.
 [[nodiscard]] constexpr auto response_write_allowance(
@@ -26,11 +26,11 @@ inline constexpr auto default_response_min_bytes_per_second = std::uint64_t{128U
     return grace + std::chrono::seconds{body_bytes / min_bytes_per_second};
 }
 
-// The most one write is given. A TLS write returns only when all it was given is sent, and its timeout is for that
-// whole, so a large body in one write would have to arrive within one timeout.
+// The most one write is given. A TLS write takes all it was given or nothing, so with a large body in one write no
+// progress would show, and the deadline would not be looked at, before the whole of it was taken.
 inline constexpr std::size_t response_write_piece_bytes = 64U * 1024U;
 
-// Sends one piece and returns how much of it was taken, 0 or less when the connection is lost.
+// Sends one piece and returns how much of it was taken, 0 or less when the connection is lost or takes none now.
 using PieceWriter = std::function<std::ptrdiff_t(std::string_view)>;
 
 // Writes `data` in pieces until all of it is taken. False when a write fails, or when `expired` answers true before

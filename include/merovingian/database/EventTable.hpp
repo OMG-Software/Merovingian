@@ -3,7 +3,9 @@
 #pragma once
 
 #include "merovingian/database/PersistentEvent.hpp"
+#include "merovingian/database/RelationCursor.hpp"
 #include "merovingian/database/RelationKind.hpp"
+#include "merovingian/database/RowRelation.hpp"
 #include "merovingian/database/TimeDirection.hpp"
 
 #include <algorithm>
@@ -28,9 +30,6 @@ namespace merovingian::database
 // asker may not see stays bounded however a room's history is spread (ADR-0300).
 inline constexpr std::size_t max_time_search_examined{1000U};
 
-// How many kinds RelationKind has: each kind has its own list under a target.
-inline constexpr std::size_t relation_kind_count{3U};
-
 // The in-memory mirror of the `events` table (ADR-0215). It owns the rows and keeps four indexes
 // over them, so every writer keeps them consistent by construction:
 //
@@ -45,9 +44,9 @@ inline constexpr std::size_t relation_kind_count{3U};
 //     this index only while it is a timeline event: its status is not `outlier`, `rejected` or
 //     `soft_failed`, and its JSON carries an integer top-level `origin_server_ts`. modify() moves a
 //     row in or out when a mutation changes that;
-//   - by relation target (ADR-0430): a row whose JSON has `content."m.relates_to"` with a string
-//     `event_id` and a `rel_type` the server aggregates is listed under that `event_id` and
-//     `RelationKind`, whatever its status, so for_each_relation_child_newest_first() visits the
+//   - by relation target (ADR-0430, ADR-0990): a row whose JSON has `content."m.relates_to"` with a string
+//     `event_id` is listed under that `event_id` and `RelationKind`, and relation_of() tells its relation without
+//     a parse, whatever its status, so for_each_relation_child_newest_first() visits the
 //     children of one kind of one event without a scan of the table, and one kind's children can
 //     never use up the window of another's. modify() moves a row when a mutation changes its relation, which
 //     is how a redaction (the redacted JSON has no `content."m.relates_to"`) drops a child.
@@ -261,6 +260,10 @@ public:
         return walk;
     }
 
+    // How the row whose event ID is `event_id` relates to another event, or nullptr when it does not or is not held.
+    // Valid until the table is next changed.
+    [[nodiscard]] auto relation_of(std::string_view event_id) const -> RowRelation const*;
+
     // How far for_each_relation_child_newest_first() got.
     struct RelationWalk final
     {
@@ -272,8 +275,11 @@ public:
     [[nodiscard]] auto relation_child_count(std::string_view target_event_id) const -> std::size_t;
     // The same for one kind.
     [[nodiscard]] auto relation_child_count(std::string_view target_event_id, RelationKind kind) const -> std::size_t;
+    // Whether a row of a kind that the server aggregates is listed under `target_event_id`: any but `other`, which
+    // reactions are, and which anybody can add to any event.
+    [[nodiscard]] auto has_aggregated_children(std::string_view target_event_id) const -> bool;
     // Offers `visit` the rows of kind `kind` that relate to `target_event_id`
-    // (`content."m.relates_to"."event_id"`), the most recently added first, at most `max_examined` of
+    // (`content."m.relates_to"."event_id"`), the newest in stream order first, at most `max_examined` of
     // them, so the cost is bounded by the cap however many rows the table holds, and each kind has a
     // window of its own (ADR-0430). The rows may be in any room and any status: the relation names
     // an event ID, which is client-chosen text. `visit` is called as visit(PersistentEvent const&)
@@ -300,6 +306,12 @@ public:
         }
         return walk;
     }
+
+    // The rows that relate to `target_event_id`, of one kind or of every kind, one at a time in stream order from the
+    // row at `from` on, that row included, for a reader that goes on from where another one ended (ADR-0990). As above,
+    // the rows may be in any room and any status.
+    [[nodiscard]] auto relation_children(std::string_view target_event_id, std::optional<RelationKind> kind,
+                                         bool oldest_first, std::optional<std::uint64_t> from) const -> RelationCursor;
 
     // Adds `event` unless a row with its event ID is already held; returns whether it was added.
     // Costs a hash insert plus, for an event older than the newest held, a shift of the stream-order
@@ -345,7 +357,7 @@ public:
         auto room_id = target.room_id;
         auto const time_before = time_entry_for(target, position);
         // The relation key follows the row's JSON, which a mutation (a redaction) may rewrite.
-        auto const relation_before = relation_key_for(target);
+        auto const relation_before = relation_from_json(target);
         auto const latest_before = latest_ts_of(target);
         std::invoke(mutation, target);
         target.event_id = std::move(event_id);
@@ -366,7 +378,7 @@ public:
             recompute_latest_ts(room_id);
             recompute_latest_ts(target.room_id);
         }
-        if (auto const relation_after = relation_key_for(target); relation_after != relation_before)
+        if (auto relation_after = relation_from_json(target); relation_after != relation_before)
         {
             if (relation_before.has_value())
             {
@@ -374,7 +386,7 @@ public:
             }
             if (relation_after.has_value())
             {
-                index_relation(position, *relation_after);
+                index_relation(position, std::move(*relation_after));
             }
         }
     }
@@ -405,20 +417,15 @@ private:
         [[nodiscard]] auto operator<=>(TimeEntry const&) const noexcept = default;
     };
 
-    // The rows of one target, as positions in rows_, one list per RelationKind, in the order listed.
+    // The rows of one target, as positions in rows_, one list per RelationKind, by ascending
+    // stream_ordering.
     using RelationLists = std::array<std::vector<std::size_t>, relation_kind_count>;
     // The event a row relates to and how, from its JSON; nullopt for a row with no usable relation.
-    struct RelationKey final
-    {
-        std::string target{};
-        RelationKind kind{RelationKind::replace};
-        [[nodiscard]] auto operator==(RelationKey const&) const noexcept -> bool = default;
-    };
-    [[nodiscard]] static auto relation_key_for(PersistentEvent const& row) -> std::optional<RelationKey>;
-    // Lists the row at `position` under `key`'s target.
-    auto index_relation(std::size_t position, RelationKey const& key) -> void;
-    // Removes the row at `position` from `key`'s target.
-    auto unindex_relation(std::size_t position, RelationKey const& key) -> void;
+    [[nodiscard]] static auto relation_from_json(PersistentEvent const& row) -> std::optional<RowRelation>;
+    // Lists the row at `position` under `relation`'s target.
+    auto index_relation(std::size_t position, RowRelation relation) -> void;
+    // Removes the row at `position`, which relates as `relation` says, from its target.
+    auto unindex_relation(std::size_t position, RowRelation const& relation) -> void;
 
     // The index entry `row`, at `position`, would have, or nullopt when it is not a timeline event.
     [[nodiscard]] static auto time_entry_for(PersistentEvent const& row, std::size_t position)
@@ -450,8 +457,10 @@ private:
     // room_id -> the greatest positive `origin_server_ts` among that room's rows of every status (ADR-0497). A room
     // with none has no entry.
     std::unordered_map<std::string, std::int64_t, IdHash, std::equal_to<>> room_latest_ts_{};
-    // target event_id -> the rows relating to it, in the order they were listed.
+    // target event_id -> the rows relating to it, by ascending stream_ordering.
     std::unordered_map<std::string, RelationLists, IdHash, std::equal_to<>> relation_children_{};
+    // position in rows_ -> how that row relates to its target, for each row relation_children_ lists.
+    std::unordered_map<std::size_t, RowRelation> relation_of_row_{};
 };
 
 } // namespace merovingian::database

@@ -75,6 +75,16 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 
 ## Security Fixes
 
+* Clients that do not read their responses no longer hold the threads for requests, long-polls and remote media. Such
+  responses wait without a thread, at most 512 MiB together, and one that is not read for 30 s is dropped (ADR-0970).
+* A client that closes its TLS connection abruptly, or sends a broken record, no longer makes the server drop other
+  clients' connections on the same thread (ADR-0971). Builds with OpenSSL 4 were not affected.
+* An account that is both locked and suspended is refused as a locked one at every sign-in and on the account page,
+  whichever flag was set last; the account page changes the password of an active account only.
+* A suspended user is refused by the join itself, not only by the path of the request, and may redact an event of their
+  own only in the room it is in.
+* The manual's PostgreSQL setup creates the password file owner-only before the password goes in (ADR-0972). If you used
+  the old commands on a host with other local accounts, change that password.
 * A gap may now be filled by the retry job: at most 8 recoveries run at once, one per domain, and the PDUs of one
   `/send` share one `backfill.timeout`, so one sender cannot hold the request threads (ADR-0949).
 * A key server holds a recovery at most 3 s and is then asked outside it; while others ask too, one sending domain has
@@ -328,6 +338,39 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * On SQLite, a small event into a very large room no longer stops everyone's requests while the room is read again for
   the federation worker: no read holds the database for longer than a few hundred rows take (ADR-0967).
 * On SQLite with a slow disk, constant writes no longer keep a federation worker's room reads from starting (ADR-0967).
+* Anonymous requests can no longer fill the pool of password-reset sessions: resets have their own pool, and a full one
+  drops a session that its `sid` brings back (ADR-0973).
+* A password-reset code belongs to the address: a stranger's wrong codes no longer void it. The day's ten mails are
+  paced, and one client causes at most three (ADR-0973).
+* A locked account is sent no reset mail and gets no new password by email. A reset mail that never left the server no
+  longer counts towards the day's ten (ADR-0973).
+* A password-reset code is refused once its 15 minutes are over; before, it was still good at that very moment.
+* A locked user is refused by the join itself too, as a suspended one is.
+* An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of
+  the cached copy and however the server name is written (ADR-0974).
+* That covers a server name with a dot at the end, a port with leading zeros and each form of an IP address too, and
+  rules stored under such a name are renamed at the start (ADR-0982).
+* Sliding sync state is counted whole and limited to 128 MiB for each user and 1 GiB in total: the longest unused
+  connections make room. It ends with the device, and a subscription must name a room ID (ADR-0975).
+* A page of the public room list is made from at most 4 MiB of state events, for clients and for federation: before, a
+  request without an account parsed 500 KB for each padded room (ADR-0976).
+* A repeated request for the public room list parses nothing: what was read of a room is kept until its state changes.
+  The JSON values parsed are limited too, an answer is at most 1 MiB, and an address may send 120 a minute (ADR-0981).
+* A page of `/messages` or `/initialSync`, and each side of `/context`, parses at most 2 MiB of events, and a sync at
+  most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
+* A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
+  user's messages to a large room made others lose most of their notifications (ADR-0978).
+* `/relations` and `/threads` find a page in an index and end it after 2 MiB of events, with a `next_batch`. With the
+  checks of what the user may see, that takes 6 MiB and 4 MiB at most, besides bundled aggregations (ADR-0990).
+* A pusher holds at most 4 KiB of `data` beside `url` and `format`, and 2 KiB in each other text; more is refused with
+  400. One stored with more still gets its notifications, without that data (ADR-0978).
+* Room summaries and space hierarchies use what the server already read of a room, and the values that such a request
+  may parse are limited, not only the bytes (ADR-0981).
+* The answer of another server about a space is not used when it holds more than 262,144 JSON values.
+* A message no longer parses again the push rules and ignore list of every member of the room, and members who stored
+  much share a fixed cost for each message, so they cannot make every request wait (ADR-0979).
+* A user who keeps changing their display name or avatar no longer slows every request: a change is sent to 4 rooms at
+  once instead of 16, a third change within 5 s waits, and the job that sends the rest pauses for longer (ADR-0980).
 
 ## Bug fixes
 
@@ -518,6 +561,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   so a row with an empty cell could pass.
 * The docs and comments on `http` URL previews now say the server adds no credential but the URL may carry one (E4),
   and ADR-0892 and the capability tracker record previews as decided by ADR-0895.
+* A test of the push delivery line no longer changes the pushers without the runtime lock, a data race that
+  ThreadSanitizer reported.
 
 * The binary start-up hardening scenario fails unless the server logs its hardening plan as applied in full, and
   skips, as a recorded skip, only when a refusal names controls the runner may lack (CASA 6.2.1, ADR-0951).

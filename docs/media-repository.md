@@ -79,7 +79,10 @@ current in-process runtime path.
   ADR-0178), and the cache entry mapping `(origin_server, media_id)` to it is
   stored in `remote_media`, so both survive a restart (ADR-0119). Requests within
   `security.media.remote_media_cache_ttl_seconds` are answered from the stored record without
-  contacting the origin: its bytes when available, `451` when quarantined, `404` when removed. A
+  contacting the origin: its bytes when available, `451` when quarantined. An administrator's decision on a remote file is
+  not part of the copy: it is a policy rule of the scope `remote_media`, asked before the cache and before any fetch, and
+  it lasts until an administrator ends it (ADR-0974). It holds for every spelling of the server name, such as
+  `peer.example.org.` or `peer.example.org:08448` (`canonical_media_server_name`, ADR-0982). A
   re-fetch after the TTL replaces the stored copy, and when `security.media.remote_media_cache_max_entries`
   is reached the least recently used remote copy is deleted, so stored remote media stays bounded. Each cache
   entry carries its file's size, so planning an admission is one pass over the cache, and an admission also
@@ -192,7 +195,7 @@ current in-process runtime path.
   it exists so `enable_av_scanner` has a genuine, testable effect for
   plaintext uploads and the quarantine path can be exercised end-to-end
   without needing real malware.
-- Admin quarantine, release, and remove actions update repository state, persistent metadata, admin actions, and audit events.
+- Admin quarantine, release, and remove actions update repository state, persistent metadata, admin actions, and audit events. For a copy of a remote file they also write or delete its `remote_media` policy rule, in the same transaction (ADR-0974).
 - Media metrics expose accepted uploads, rejected uploads, quarantines,
   releases, removals, remote fetch accept/reject counts, processing rejections,
   thumbnail registration (`media_thumbnails_generated_total`), on-demand

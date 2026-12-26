@@ -109,6 +109,7 @@ SCENARIO("HTTP default client rate limit config resolves the design-doc caps per
             auto const keys = engine.resolve_per_ip_policy("/_matrix/client/v3/keys/upload");
             auto const devices = engine.resolve_per_ip_policy("/_matrix/client/v3/devices");
             auto const search = engine.resolve_per_ip_policy("/_matrix/client/v3/search");
+            auto const directory = engine.resolve_per_ip_policy("/_matrix/client/v3/publicRooms?limit=10");
             auto const media = engine.resolve_per_ip_policy("/_matrix/media/v3/download/a/b");
             auto const media_v1 = engine.resolve_per_ip_policy("/_matrix/client/v1/media/download/a/b");
             auto const sync = engine.resolve_per_ip_policy("/_matrix/client/v3/sync");
@@ -133,6 +134,10 @@ SCENARIO("HTTP default client rate limit config resolves the design-doc caps per
                 REQUIRE(devices->max_requests == 120U);
                 REQUIRE(search.has_value());
                 REQUIRE(search->max_requests == 20U);
+                REQUIRE(directory.has_value());
+                REQUIRE(directory.value_or(merovingian::http::RateLimitPolicy{}).max_requests == 120U);
+                REQUIRE(merovingian::http::endpoint_default_rate_limit("GET", "/_matrix/client/v3/publicRooms")
+                            .max_requests == 120U);
                 REQUIRE(media.has_value());
                 REQUIRE(media->max_requests == 120U);
                 REQUIRE(media_v1.has_value());

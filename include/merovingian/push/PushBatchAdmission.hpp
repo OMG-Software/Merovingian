@@ -28,7 +28,7 @@ enum class PushBatchRefusal
 // budget `max_in_flight_deliveries` is shared by every recipient and every gateway, and a pusher's URL is chosen by
 // its owner, so no set of gateways or recipients may hold all of it: a quarter is kept for batches whose gateway
 // hosts have all answered promptly lately, and each host may carry an eighth of the budget while its batches run.
-// A batch over either limit is refused at once, never queued (ADR-0028).
+// A batch over either limit is refused at once; the caller keeps it in a PushWaitingLine (ADR-0978).
 //
 // Thread-safe. The caller supplies the count of batches in flight and increments it itself; this object keeps only
 // the per-host counts, which live only while an admitted batch's slot does.

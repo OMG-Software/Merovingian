@@ -25,8 +25,11 @@
 #include <catch2/catch_test_macros.hpp>
 #include <sodium.h>
 
+#include <algorithm>
+#include <cstdint>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -52,14 +55,16 @@ using merovingian::tests::tls_mock::MockIdentityServer;
     };
 }
 
-// One registration email requestToken, as `peer` with the given forwarded client (empty for none).
+// One email requestToken, for a registration unless `target` says otherwise, as `peer` with the given forwarded client
+// (empty for none).
 [[nodiscard]] auto request_token(hs::ClientServerRuntime& runtime, MockIdentityServer& identity_server, int number,
-                                 std::string const& peer, std::string const& forwarded) -> hs::LocalHttpResponse
+                                 std::string const& peer, std::string const& forwarded,
+                                 std::string const& target = "/_matrix/client/v3/register/email/requestToken")
+    -> hs::LocalHttpResponse
 {
     auto body = std::string{R"({"client_secret":"secret-)"} + std::to_string(number) + R"(","email":"user)" +
                 std::to_string(number) + R"(@example.org","send_attempt":1})";
-    auto request = hs::LocalHttpRequest{
-        "POST", "/_matrix/client/v3/register/email/requestToken", {}, identity_server.with_identity_server(body)};
+    auto request = hs::LocalHttpRequest{"POST", target, {}, identity_server.with_identity_server(body)};
     request.remote_addr = peer;
     if (!forwarded.empty())
     {
@@ -139,6 +144,64 @@ SCENARIO("Without a proxy addresses of one IPv6 prefix share a validation sessio
             THEN("a different IPv4 address is served")
             {
                 REQUIRE(other.status != 429U);
+            }
+        }
+    }
+}
+
+// Security audit run-1 (ADR-0973): the callers that share the session table do not share its room, and a client that
+// holds a small part of it is not shut out by those that hold the rest.
+SCENARIO("A full pool of registration sessions stops no other flow, and gives a newcomer a place",
+         "[validation][security][integration]")
+{
+    GIVEN("a pool of eight sessions with two clients that each hold their four")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto config = make_config(false);
+        config.server().client_api.max_registration_validation_sessions = 8U;
+        auto started = hs::start_client_server(config);
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto identity_server = MockIdentityServer{MockIdentityServer::cooperative_responses({})};
+        identity_server.install(runtime);
+        for (auto number = 0; number < 8; ++number)
+        {
+            auto const peer = number < 4 ? std::string{"203.0.113.1"} : std::string{"203.0.113.2"};
+            REQUIRE(request_token(runtime, identity_server, number, peer, {}).status == 200U);
+        }
+
+        WHEN("another client asks to add an address to an account")
+        {
+            auto const answer = request_token(runtime, identity_server, 20, "203.0.113.3", {},
+                                              "/_matrix/client/v3/account/3pid/email/requestToken");
+
+            THEN("it is served, and no registration session is lost")
+            {
+                REQUIRE(answer.status == 200U);
+                REQUIRE(runtime.registration_validation_sessions.size() == 9U);
+            }
+        }
+
+        WHEN("new clients ask to register until no client holds clearly more than another")
+        {
+            auto statuses = std::vector<std::uint16_t>{};
+            for (auto number = 0; number < 8; ++number)
+            {
+                statuses.push_back(
+                    request_token(runtime, identity_server, 30 + number, "198.51.100." + std::to_string(number + 1), {})
+                        .status);
+            }
+
+            THEN(
+                "each is served while one gives up a place, then the pool refuses, and no client lost its last session")
+            {
+                REQUIRE(statuses == std::vector<std::uint16_t>{200U, 200U, 200U, 200U, 200U, 200U, 429U, 429U});
+                REQUIRE(runtime.registration_validation_sessions.size() == 8U);
+                for (auto const* client : {"203.0.113.1", "203.0.113.2", "198.51.100.1"})
+                {
+                    REQUIRE(std::ranges::count(runtime.registration_validation_sessions, std::string{client},
+                                               &hs::RegistrationValidationSession::client_ip) == 1);
+                }
             }
         }
     }

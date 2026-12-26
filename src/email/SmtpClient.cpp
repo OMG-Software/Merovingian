@@ -390,15 +390,18 @@ auto send_smtp_message(SmtpSettings const& settings, std::string_view recipient,
     // One SMTP session: connect, (START)TLS, EHLO, AUTH when configured, MAIL FROM, RCPT TO, DATA,
     // QUIT. Blocking, bounded by the connect and total timeouts set above.
     auto const code = curl_easy_perform(curl);
+    auto const offered = source.remaining.size() != message.size();
     if (code == CURLE_OK)
     {
-        return SmtpSendOutcome{SmtpSendResult::sent, {}};
+        return SmtpSendOutcome{SmtpSendResult::sent, {}, true};
     }
     if (code == CURLE_UNSUPPORTED_PROTOCOL)
     {
         return SmtpSendOutcome{SmtpSendResult::protocol_unavailable, curl_easy_strerror(code)};
     }
-    return failed(curl_easy_strerror(code));
+    auto outcome = failed(curl_easy_strerror(code));
+    outcome.message_offered = offered;
+    return outcome;
 }
 
 } // namespace merovingian::email

@@ -4,6 +4,7 @@
 #include "merovingian/homeserver/RoomService.hpp"
 
 #include "merovingian/appservice/MasqueradeToken.hpp"
+#include "merovingian/auth/AccountState.hpp"
 #include "merovingian/auth/Identity.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ObjectMember.hpp"
@@ -43,6 +44,8 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/RedactionView.hpp"
+#include "merovingian/database/RelationKind.hpp"
+#include "merovingian/database/RowRelation.hpp"
 #include "merovingian/database/StickyEventView.hpp"
 #include "merovingian/events/AuthEventMap.hpp"
 #include "merovingian/events/Authorization.hpp"
@@ -109,6 +112,9 @@
 #include "merovingian/homeserver/PersistOutcome.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PushBadgeCount.hpp"
+#include "merovingian/homeserver/PushDispatch.hpp"
+#include "merovingian/homeserver/PushFanoutBudget.hpp"
+#include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/PushRetry.hpp"
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
@@ -150,6 +156,7 @@
 #include "merovingian/push/PushGatewayDevice.hpp"
 #include "merovingian/push/PushGatewayNotification.hpp"
 #include "merovingian/push/PushRules.hpp"
+#include "merovingian/push/PusherLimits.hpp"
 #include "merovingian/rooms/EncryptionPolicy.hpp"
 #include "merovingian/rooms/EventIdFormat.hpp"
 #include "merovingian/rooms/RedactionRules.hpp"
@@ -157,7 +164,10 @@
 #include "merovingian/rooms/RoomEncryptionRequest.hpp"
 #include "merovingian/rooms/RoomPreset.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
+#include "merovingian/sync/EventReadBudget.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/RelationsPage.hpp"
+#include "merovingian/sync/RoomPageWalk.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSyncPos.hpp"
@@ -6462,6 +6472,25 @@ namespace
         });
         return make_operation_result(false, {}, "unauthenticated", 401U);
     }
+    // Spec "Account locking" and "Account suspension": a locked or suspended user joins no room. The dispatcher refuses
+    // the join endpoints by their path; here no path can hide a join behind another action. An account that is both is
+    // locked.
+    if (auto const state = account_state_for_user(runtime, *user_id);
+        state == auth::AccountState::locked || state == auth::AccountState::suspended)
+    {
+        auto const locked = state == auth::AccountState::locked;
+        log_diagnostic("room.join.rejected", {
+                                                 {"room_id", std::string{room_id},                            false},
+                                                 {"user_id", *user_id,                                        false},
+                                                 {"status",  locked ? "401" : "403",                          false},
+                                                 {"reason",  locked ? "account locked" : "account suspended", false}
+        });
+        auto refused = locked
+                           ? make_operation_result(false, {}, "This account has been locked", 401U)
+                           : make_operation_result(false, {}, "You cannot perform this action while suspended.", 403U);
+        refused.errcode = locked ? "M_USER_LOCKED" : "M_USER_SUSPENDED";
+        return refused;
+    }
     if (auto refused = membership_exchange_refusal(runtime, room_id, *user_id); refused.has_value())
     {
         return *refused;
@@ -9275,8 +9304,8 @@ namespace
         return serialize_canonical_string(canonicaljson::Value{std::move(actions)}).value_or(R"(["notify"])");
     }
 
-    // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as push
-    // delivery past its caps does (ADR-0028): the notification is still in GET /notifications.
+    // Notes a notification for one email pusher (ADR-0219). A full queue drops it, as a full line of
+    // waiting push batches does (ADR-0978): the notification is still in GET /notifications.
     auto note_email_notification(push::EmailDigestQueue& queue, std::string const& user_id, std::string const& pushkey,
                                  std::uint64_t stream_ordering, push::EmailDigestPolicy const& policy) -> void
     {
@@ -9333,8 +9362,8 @@ namespace
         auto& store = runtime.database.persistent_store;
         auto const& server_name = runtime.config.server().server_name;
         // Gateway delivery (the network call) is gated on push.enabled — see
-        // the `push_delivery_enabled` check below and run_pending_push_
-        // deliveries — but rule evaluation and notification-history recording
+        // the `push_delivery_enabled` check below and
+        // attempt_push_delivery — but rule evaluation and notification-history recording
         // are not: see this function's doc comment above.
         auto const push_delivery_enabled = runtime.config.server().push.enabled;
         // Email pushers have their own switch: an SMTP relay is configured (ADR-0219).
@@ -9439,6 +9468,10 @@ namespace
         // (ADR-0608). Nothing below depends on the order: each recipient's checks and caps are its own,
         // and the history rows are committed together after the loop.
         auto const draw_start = push_badge_draw_start(persisted_stream_ordering, recipients.size());
+        // What the recipients stored may cost this much between them (ADR-0979). It is drawn on from the same point.
+        auto fanout_budget = PushFanoutBudget{};
+        auto const max_push_rules =
+            static_cast<std::size_t>(runtime.config.server().client_api.max_push_rules_per_user);
         for (auto position = std::size_t{0U}; position < recipients.size(); ++position)
         {
             auto const& member = recipients[(draw_start + position) % recipients.size()];
@@ -9453,7 +9486,19 @@ namespace
             // but a room invite from an ignored sender must not be — that
             // override takes precedence over the state-event exemption even
             // though an invite is itself an m.room.member state event.
-            auto const ignored_by_recipient = trust_safety::resolve_ignored_users(store, member);
+            auto const found =
+                runtime.push_recipient_rules_->find(store, member, sender, max_push_rules, fanout_budget);
+            if (!found.own)
+            {
+                // Too much stored by too many members: this one is judged by the server's default rules.
+                log_diagnostic("push.recipient_rules.not_read",
+                               {
+                                   {"user_id",  std::string{member}, false},
+                                   {"event_id", composed.event_id,   false}
+                },
+                               observability::LogEventSeverity::warning);
+            }
+            auto const& ignored_by_recipient = found.rules.get().ignored_users;
             auto const is_new_room_invite_for_member = is_member_event && composed.state_key.has_value() &&
                                                        *composed.state_key == member && membership_value == "invite";
             if (trust_safety::is_delivery_suppressed(ignored_by_recipient, sender, is_state_event,
@@ -9468,14 +9513,15 @@ namespace
             // either way (see this function's doc comment).
             // The recipient's own rules (R19, ADR-0204): the server defaults with their stored
             // m.push_rules applied.
-            auto const ruleset = load_push_ruleset(
-                store, member, static_cast<std::size_t>(runtime.config.server().client_api.max_push_rules_per_user));
+            auto const& ruleset = found.rules.get().ruleset;
             // contains_display_name matches against the recipient's display
             // name IN THIS ROOM, not their account-wide profile — see
             // room_member_display_name's doc comment.
-            auto const context = push_evaluation_context(room_facts, member,
-                                                         room_member_display_name(store, room.room_id, member), sender);
-            auto const result = push::evaluate_push_rules(ruleset, event_parsed.value, context);
+            auto const context = push_evaluation_context(
+                room_facts, member, room_member_display_name(store, room.room_id, member, fanout_budget), sender);
+            auto evaluation_budget = fanout_budget.evaluation();
+            auto const result = push::evaluate_push_rules(ruleset, event_parsed.value, context, evaluation_budget);
+            fanout_budget.settle(evaluation_budget);
             if (result.glob_budget_exhausted)
             {
                 // The recipient's content globs met a body too costly to match in full (ADR-0343):
@@ -9567,7 +9613,7 @@ namespace
                 }
                 if (!unread_counted)
                 {
-                    unread = push_badge_unread_count(runtime, member, ruleset, badge_budget);
+                    unread = push_badge_unread_count(runtime, member, found.rules.get(), badge_budget);
                     unread_counted = true;
                 }
                 auto notification = push::PushGatewayNotification{};
@@ -9600,7 +9646,17 @@ namespace
                 // skip a malformed value rather than failing the whole
                 // delivery — this only ever contains what parse_pusher_set_
                 // body itself serialized in ClientServerRuntime.cpp.
-                if (!pusher.data_extra_json.empty())
+                if (pusher.data_extra_json.size() > push::max_pusher_extra_data_bytes)
+                {
+                    // Stored before registration had a limit. The device is still woken, without what it added.
+                    log_diagnostic("push.pusher_data.too_large",
+                                   {
+                                       {"user_id", std::string{member},                           false},
+                                       {"bytes",   std::to_string(pusher.data_extra_json.size()), false}
+                    },
+                                   observability::LogEventSeverity::warning);
+                }
+                else if (!pusher.data_extra_json.empty())
                 {
                     auto const parsed_extra = canonicaljson::parse_lossless(pusher.data_extra_json);
                     if (parsed_extra.error == canonicaljson::ParseError::none)
@@ -9634,95 +9690,27 @@ namespace
         return deliveries;
     }
 
-    // Fires the actual Push Gateway API network calls for `deliveries` — all
-    // of which were computed synchronously, in-memory, under runtime.mutex by
-    // build_pending_push_deliveries above. This function runs the deliveries
-    // entirely OFF that lock and off the request path: it is invoked from
-    // send_event() via std::async(std::launch::async, ...) and the resulting
-    // future is parked in runtime.orphan_futures_ (see the orphan_futures_ doc
-    // comment on HomeserverRuntime: runtime's destructor blocks until every
-    // such future has drained, so the captured `runtime&` reference stays
-    // valid for as long as this task can run).
-    //
-    // Each delivery is one attempt_push_delivery (PushRetry.hpp): an open circuit or a failure
-    // the spec says to retry ("If the endpoint returns an HTTP error code, the homeserver SHOULD
-    // retry for a reasonable amount of time using exponential backoff") goes to the retry queue,
-    // which the push retry job drains (R14, ADR-0206); a rejected pushkey loses its pusher and its
-    // queued retries. A slow, hostile, or unreachable gateway therefore cannot block or fail the
-    // request that triggered it: by the time any of this runs, send_event() has already returned
-    // its response to the client.
-    auto run_pending_push_deliveries(HomeserverRuntime& runtime, std::vector<PendingPushDelivery> deliveries) -> void
+    // The event is stored: losing its notifications must not fail it, and neither must logging that.
+    auto log_push_deliveries_lost(std::size_t deliveries) noexcept -> void
     {
-        auto client = push::PushGatewayClient{
-            *runtime.outbound_client, *runtime.cached_discovery, runtime.config.server().push,
-            &runtime.test_forced_push_gateway_resolution, std::ref(*runtime.push_gateway_in_flight_)};
-        // F-79 (ADR-0409): this batch holds one of the in-flight slots until the loop ends, and each
-        // attempt can take the whole timeout. Past the deadline the pushers not yet reached are
-        // queued for retry instead of being contacted now, so the slot is held for the deadline and
-        // one attempt, not for as many timeouts as the recipient has pushers.
-        auto const batch_started = std::chrono::steady_clock::now();
-        auto const batch_deadline = push_batch_deadline(runtime.config.server().push);
-        for (auto& delivery : deliveries)
+        try
         {
-            auto attempt = push::PushRetry{};
-            attempt.user_id = delivery.pusher.user_id;
-            attempt.app_id = delivery.pusher.app_id;
-            attempt.pushkey = delivery.pusher.pushkey;
-            attempt.gateway_url = delivery.pusher.data_url;
-            attempt.notification = std::move(delivery.notification);
-            if (std::chrono::steady_clock::now() - batch_started >= batch_deadline)
-            {
-                defer_push_delivery(runtime, std::move(attempt), std::chrono::steady_clock::now());
-                continue;
-            }
-            attempt_push_delivery(runtime, client, std::move(attempt), std::chrono::steady_clock::now());
+            log_diagnostic("push.delivery.dropped",
+                           {
+                               {"scope",      "allocation",               false},
+                               {"deliveries", std::to_string(deliveries), false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+        // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
+        catch (...)
+        {
+            // Best effort: there was no memory a moment ago.
         }
     }
 
-    // A permit counts one recipient batch against both budgets. Completion
-    // uses only atomics: no waiter-held mutex is needed to return admission.
-    class PushDeliveryPermit final
-    {
-    public:
-        PushDeliveryPermit(std::atomic<std::size_t>& global,
-                           std::shared_ptr<std::atomic<std::size_t>> // SHARED_PTR: reviewed - permit lifetime.
-                               recipient) noexcept
-            : global_{global}
-            , recipient_{std::move(recipient)}
-        {
-            ++global_.get();
-            ++*recipient_;
-        }
-
-        ~PushDeliveryPermit() noexcept
-        {
-            if (active_)
-            {
-                --*recipient_;
-                --global_.get();
-            }
-        }
-
-        PushDeliveryPermit(PushDeliveryPermit const&) = delete;
-        auto operator=(PushDeliveryPermit const&) -> PushDeliveryPermit& = delete;
-        PushDeliveryPermit(PushDeliveryPermit&& other) noexcept
-            : global_{other.global_}
-            , recipient_{std::move(other.recipient_)}
-            , active_{std::exchange(other.active_, false)}
-        {
-        }
-        auto operator=(PushDeliveryPermit&&) -> PushDeliveryPermit& = delete;
-
-    private:
-        std::reference_wrapper<std::atomic<std::size_t>> global_;
-        std::shared_ptr<std::atomic<std::size_t>> // SHARED_PTR: reviewed - permit lifetime.
-            recipient_;
-        bool active_{true};
-    };
-
     // push.delivery.gateway_not_allowed for a delivery left out of its batch (CASA 7.1.2, ADR-0889); the same event
-    // attempt_push_delivery logs. Called only inside dispatch_push_deliveries' try block, whose catch turns an
-    // allocation failure here into the "allocation" drop.
+    // attempt_push_delivery logs.
     auto log_push_gateway_not_allowed(PendingPushDelivery const& delivery) -> void
     {
         log_diagnostic("push.delivery.gateway_not_allowed",
@@ -9734,173 +9722,72 @@ namespace
                        observability::LogEventSeverity::warning);
     }
 
-    auto log_push_delivery_drop(std::string_view scope, std::size_t in_flight, std::size_t cap,
-                                std::size_t deliveries) noexcept -> void
-    {
-        try
-        {
-            log_diagnostic("push.delivery.dropped",
-                           {
-                               {"scope",      std::string{scope},         false},
-                               {"in_flight",  std::to_string(in_flight),  false},
-                               {"cap",        std::to_string(cap),        false},
-                               {"deliveries", std::to_string(deliveries), false}
-            },
-                           observability::LogEventSeverity::warning);
-        }
-        catch (...)
-        {
-            // Logging is best-effort, especially when admission failed due
-            // to allocation exhaustion. Never fail a persisted event for it.
-        }
-    }
-
-    // OUT-3: one independently admitted task per recipient, not per event.
-    // A recipient may hold at most eight batches and, for global budgets
-    // above one, never every slot. G=1 retains its existing serial/drop policy.
-    // The global configured cap and per-recipient pusher truncation remain.
-
-    // Dispatches `deliveries` asynchronously (see run_pending_push_deliveries)
-    // and parks the future in runtime.orphan_futures_. No-op when there is
-    // nothing to deliver or the runtime has no outbound transport wired
-    // (worker/test contexts that never populate outbound_client/cached_discovery).
-    //
-    // Before parking, reaps every already-completed future from
-    // orphan_futures_ (shared with join_room's make_join race — see
-    // reap_completed_futures) so the vector does not grow by one entry per
-    // event for the life of the runtime, and checks
-    // push_delivery_in_flight_ against the configured cap so a
-    // busy room or a client sending many events cannot drive unbounded
-    // thread creation. At capacity, the delivery is dropped — never spawned,
-    // never blocked on — and a warning is logged: a missed push is
-    // recoverable (the client still sees the event on its next /sync), an
-    // exhausted thread pool is not.
-    auto dispatch_push_deliveries(HomeserverRuntime& runtime, std::vector<PendingPushDelivery> deliveries) -> void
+    // Hands `deliveries`, all made by one event of `sender`, to dispatch_push_batches (PushDispatch.hpp), one batch for
+    // each recipient (OUT-3, ADR-0140). The network calls happen on background tasks, off the request path: by the time
+    // any of them runs, send_event() has answered its client. No-op when there is nothing to deliver or the runtime has
+    // no outbound transport (worker and test contexts).
+    auto dispatch_push_deliveries(HomeserverRuntime& runtime, std::string_view sender,
+                                  std::vector<PendingPushDelivery> deliveries) -> void
     {
         if (deliveries.empty() || runtime.outbound_client == nullptr || runtime.cached_discovery == nullptr)
         {
             return;
         }
-
-        auto batches = std::map<std::string, std::vector<PendingPushDelivery>>{};
-        auto const max_in_flight = static_cast<std::size_t>(runtime.config.server().push.max_in_flight_deliveries);
-        auto const recipient_cap = max_in_flight > 1U ? std::min(std::size_t{8U}, max_in_flight - 1U) : 1U;
+        auto const delivery_count = deliveries.size();
         try
         {
-            // CASA 7.1.2, ADR-0889: a pusher stored before its gateway host was taken off
-            // server.push.allowed_gateway_hosts is left out here, before batching, so it holds no delivery slot and
-            // its host, never proven reachable, takes no part in admission (ADR-0634). attempt_push_delivery and
-            // notify() check the same list again.
-            std::erase_if(deliveries, [&runtime](PendingPushDelivery const& delivery) {
-                if (push::push_gateway_host_is_allowed(delivery.pusher.data_url,
-                                                       runtime.config.server().push.allowed_gateway_hosts))
-                {
-                    return false;
-                }
-                log_push_gateway_not_allowed(delivery);
-                return true;
-            });
+            // The senders share the delivery slots (ADR-0978). A remote server chooses its users, so it is one sender.
+            auto const sender_domain = events::domain_of(sender);
+            auto const sent_by =
+                std::string{sender_domain == runtime.config.server().server_name ? sender : sender_domain};
+            auto batches = std::map<std::string, push::WaitingPushBatch>{};
             for (auto& delivery : deliveries)
             {
+                // CASA 7.1.2, ADR-0889: a pusher stored before its gateway host was taken off
+                // server.push.allowed_gateway_hosts is left out here, before batching, so it holds no delivery slot and
+                // its host, never proven reachable, takes no part in admission (ADR-0634). attempt_push_delivery and
+                // notify() check the same list again.
+                if (!push::push_gateway_host_is_allowed(delivery.pusher.data_url,
+                                                        runtime.config.server().push.allowed_gateway_hosts))
+                {
+                    log_push_gateway_not_allowed(delivery);
+                    continue;
+                }
                 auto& batch = batches[delivery.pusher.user_id];
-                batch.push_back(std::move(delivery));
+                batch.sent_by = sent_by;
+                batch.recipient = delivery.pusher.user_id;
+                if (auto host = push::push_gateway_host(delivery.pusher.data_url); host.has_value())
+                {
+                    batch.gateway_hosts.push_back(std::move(*host));
+                }
+                else
+                {
+                    batch.every_host_known = false;
+                }
+                // At most what is held: the extra data of a pusher over the limit was not taken into the notification.
+                batch.bytes += delivery.notification.content_json.size() +
+                               std::min(delivery.pusher.data_extra_json.size(), push::max_pusher_extra_data_bytes);
+                auto attempt = push::PushRetry{};
+                attempt.sent_by = sent_by;
+                attempt.user_id = std::move(delivery.pusher.user_id);
+                attempt.app_id = std::move(delivery.pusher.app_id);
+                attempt.pushkey = std::move(delivery.pusher.pushkey);
+                attempt.gateway_url = std::move(delivery.pusher.data_url);
+                attempt.notification = std::move(delivery.notification);
+                batch.deliveries.push_back(std::move(attempt));
             }
+            auto ready = std::vector<push::WaitingPushBatch>{};
+            ready.reserve(batches.size());
+            for (auto& [recipient, batch] : batches)
+            {
+                ready.push_back(std::move(batch));
+            }
+            dispatch_push_batches(runtime, std::move(ready));
         }
         catch (std::exception const&)
         {
-            log_push_delivery_drop("allocation", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                   deliveries.size());
-            return;
-        }
-
-        // ADR-0634: the gateway hosts a batch will contact, and whether each has answered promptly lately.
-        auto const& push_config = runtime.config.server().push;
-        auto const breaker_policy = push::GatewayCircuitBreakerPolicy{
-            push_config.gateway_failure_threshold, std::chrono::seconds{push_config.gateway_cooldown_seconds}};
-        for (auto& [recipient, batch] : batches)
-        {
-            auto const delivery_count = batch.size();
-            try
-            {
-                auto hosts = std::vector<std::string>{};
-                auto all_hosts_reachable = true;
-                for (auto const& delivery : batch)
-                {
-                    auto host = push::push_gateway_host(delivery.pusher.data_url);
-                    if (!host.has_value() || runtime.push_gateway_breaker_ == nullptr ||
-                        !runtime.push_gateway_breaker_->reachable_recently(*host, std::chrono::steady_clock::now(),
-                                                                           breaker_policy))
-                    {
-                        all_hosts_reachable = false;
-                    }
-                    if (host.has_value())
-                    {
-                        hosts.push_back(std::move(*host));
-                    }
-                }
-                auto const orphan_lock = std::lock_guard{runtime.orphan_futures_mutex_};
-                reap_completed_futures(runtime.orphan_futures_);
-                std::erase_if(runtime.push_delivery_in_flight_by_user_, [](auto const& entry) {
-                    return entry.second->load() == 0U;
-                });
-                if (at_background_task_capacity(runtime.push_delivery_in_flight_, max_in_flight))
-                {
-                    log_push_delivery_drop("global", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                           delivery_count);
-                    continue;
-                }
-
-                auto user = runtime.push_delivery_in_flight_by_user_.find(recipient);
-                if (user == runtime.push_delivery_in_flight_by_user_.end())
-                {
-                    auto counter = std::make_shared<std::atomic<std::size_t>>(0U);
-                    user = runtime.push_delivery_in_flight_by_user_.emplace(recipient, std::move(counter)).first;
-                }
-                if (at_background_task_capacity(*user->second, recipient_cap))
-                {
-                    log_push_delivery_drop("recipient", user->second->load(), recipient_cap, delivery_count);
-                    continue;
-                }
-
-                // ADR-0634: a share of the budget is kept for batches whose hosts answer, and one host carries
-                // an eighth of it, so gateways the pushers' owners chose cannot hold every slot.
-                auto admission = runtime.push_batch_admission_->admit(runtime.push_delivery_in_flight_.load(),
-                                                                      max_in_flight, hosts, all_hosts_reachable);
-                if (!admission.slot.has_value())
-                {
-                    log_push_delivery_drop(admission.refusal == push::PushBatchRefusal::gateway_host
-                                               ? "gateway_host"
-                                               : (admission.refusal == push::PushBatchRefusal::unproven_share
-                                                      ? "unproven_share"
-                                                      : "global"),
-                                           runtime.push_delivery_in_flight_.load(), max_in_flight, delivery_count);
-                    continue;
-                }
-
-                // Reserve BEFORE launch and keep the parking mutex held. The
-                // following future insertion then needs no allocation, so an
-                // allocation failure cannot wait on a running future while
-                // this request still owns runtime.mutex.
-                runtime.orphan_futures_.reserve(runtime.orphan_futures_.size() + 1U);
-                auto permit = PushDeliveryPermit{runtime.push_delivery_in_flight_, user->second};
-                auto push_future =
-                    std::async(std::launch::async, [&runtime, deliveries = std::move(batch), permit = std::move(permit),
-                                                    host_slot = std::move(admission.slot)]() mutable {
-                        // Return the counters on work completion (or throw),
-                        // not on destruction of the future's retained closure.
-                        auto const completion = std::move(permit);
-                        auto const host_completion = std::move(host_slot);
-                        run_pending_push_deliveries(runtime, std::move(deliveries));
-                    });
-                runtime.orphan_futures_.push_back(std::move(push_future));
-            }
-            catch (std::exception const&)
-            {
-                // Failed allocation/launch is best-effort delivery loss. The
-                // permit, if acquired, restores both counters during unwind.
-                log_push_delivery_drop("admission", runtime.push_delivery_in_flight_.load(), max_in_flight,
-                                       delivery_count);
-            }
+            // Out of memory. The event is stored, and its recipients find it on their next /sync.
+            log_push_deliveries_lost(delivery_count);
         }
     }
 
@@ -9927,7 +9814,7 @@ namespace
         if (auto deliveries = build_pending_push_deliveries(runtime, room, composed, sender, std::span{extra});
             !deliveries.empty())
         {
-            dispatch_push_deliveries(runtime, std::move(deliveries));
+            dispatch_push_deliveries(runtime, sender, std::move(deliveries));
         }
         queue_event_for_appservices(runtime, room, composed, sender);
     }
@@ -10238,7 +10125,7 @@ namespace
                 build_pending_push_deliveries(runtime, *room, *composed, user_id, {}, shared_badge_budget);
             !deliveries.empty())
         {
-            dispatch_push_deliveries(runtime, std::move(deliveries));
+            dispatch_push_deliveries(runtime, user_id, std::move(deliveries));
         }
         queue_event_for_appservices(runtime, *room, *composed, user_id);
         return make_operation_result(true, composed->event_id);
@@ -10435,6 +10322,37 @@ namespace
         return outcome;
     }
 
+    // The second mechanism of a profile change: "an m.presence presence status update is sent, again containing the
+    // new values of the displayname and avatar_url keys, in addition to the required presence key
+    // containing the current presence state of the user". Storing the user's presence again gives
+    // it a new sync stream position, so every peer's next /sync carries it; /sync adds the profile.
+    // A user who has never set a presence is offline.
+    // With presence off (`presence.enabled=false`) none is tracked, so there is none to send.
+    // False when it could not be stored.
+    [[nodiscard]] auto send_profile_presence(HomeserverRuntime& runtime, std::string const& user_id) -> bool
+    {
+        if (!presence_enabled(runtime))
+        {
+            return true;
+        }
+        auto& store = runtime.database.persistent_store;
+        auto const current = std::ranges::find_if(store.presence_states, [&](auto const& state) {
+            return state.user_id == user_id;
+        });
+        auto presence = current != store.presence_states.end() ? *current : database::PersistentPresence{};
+        presence.user_id = user_id;
+        // The stored time since the user was active is as of an earlier moment; record_presence
+        // restamps the row, so bring it up to date first.
+        presence.last_active_ago = presence_last_active_ago(presence, presence_now_ms());
+        // Appservices that receive ephemeral data are sent the new profile the same way (R08).
+        auto const sent = record_presence(runtime, presence);
+        if (sent && runtime.sync_notifier != nullptr)
+        {
+            runtime.sync_notifier->publish(visible_stream_position(runtime.database), store.next_sync_stream_id);
+        }
+        return sent;
+    }
+
 } // namespace
 
 [[nodiscard]] auto propagate_profile_change(HomeserverRuntime& runtime, std::string_view access_token)
@@ -10445,6 +10363,19 @@ namespace
     if (!user_id.has_value())
     {
         return make_operation_result(false, {}, "profile propagation requires authentication", 401U);
+    }
+    if (!runtime.profile_change_windows.note_change(*user_id, presence_limit_clock_ms(runtime)))
+    {
+        // They keep changing it: the job sends whatever it is when their window ends (ADR-0980). A job with a user
+        // queued is awake already.
+        if (runtime.profile_propagation_pending.empty() && runtime.profile_propagation_wake)
+        {
+            runtime.profile_propagation_wake();
+        }
+        log_diagnostic("profile.propagation.deferred", {
+                                                           {"actor", *user_id, false}
+        });
+        return make_operation_result(true, {});
     }
     // The request's share (ADR-0353). Starting from the first room, not from any queued position: rooms already passed
     // hold the profile before this change, and the walk skips rooms already current.
@@ -10458,7 +10389,7 @@ namespace
     }
     else
     {
-        runtime.profile_propagation_pending.insert_or_assign(*user_id, walked.next_room);
+        runtime.profile_propagation_pending.insert_or_assign(*user_id, ProfilePropagation{walked.next_room, false});
         if (runtime.profile_propagation_wake)
         {
             runtime.profile_propagation_wake();
@@ -10466,32 +10397,7 @@ namespace
     }
     auto const sent = walked.sent;
     auto const failed = walked.failed;
-    // The second mechanism: "an m.presence presence status update is sent, again containing the
-    // new values of the displayname and avatar_url keys, in addition to the required presence key
-    // containing the current presence state of the user". Storing the user's presence again gives
-    // it a new sync stream position, so every peer's next /sync carries it; /sync adds the profile.
-    // A user who has never set a presence is offline.
-    // With presence off (`presence.enabled=false`) none is tracked, so there is none to send.
-    auto& mutable_store = runtime.database.persistent_store;
-    auto presence_sent = true;
-    if (presence_enabled(runtime))
-    {
-        auto const current = std::ranges::find_if(mutable_store.presence_states, [&](auto const& state) {
-            return state.user_id == *user_id;
-        });
-        auto presence = current != mutable_store.presence_states.end() ? *current : database::PersistentPresence{};
-        presence.user_id = *user_id;
-        // The stored time since the user was active is as of an earlier moment; record_presence
-        // restamps the row, so bring it up to date first.
-        presence.last_active_ago = presence_last_active_ago(presence, presence_now_ms());
-        // Appservices that receive ephemeral data are sent the new profile the same way (R08).
-        presence_sent = record_presence(runtime, presence);
-        if (presence_sent && runtime.sync_notifier != nullptr)
-        {
-            runtime.sync_notifier->publish(visible_stream_position(runtime.database),
-                                           mutable_store.next_sync_stream_id);
-        }
-    }
+    auto const presence_sent = send_profile_presence(runtime, *user_id);
     // The profile is already stored, so the change has happened whatever follows: the request
     // succeeds (ADR-0182). A room or presence update that failed is left for the next profile
     // change, which sends to every room whose membership does not yet carry the profile.
@@ -10511,10 +10417,23 @@ namespace
 auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::milliseconds
 {
     auto const guard = RuntimeLock{runtime.mutex};
+    auto const held_since = std::chrono::steady_clock::now();
     auto& pending = runtime.profile_propagation_pending;
+    auto const now_ms = presence_limit_clock_ms(runtime);
+    for (auto& due : runtime.profile_change_windows.take_due(now_ms))
+    {
+        // From the first room: a room already passed holds the profile from before the change that waited.
+        pending.insert_or_assign(std::move(due), ProfilePropagation{0U, true});
+    }
+    auto const idle_delay = [&runtime, now_ms]() -> std::chrono::milliseconds {
+        auto const next = runtime.profile_change_windows.next_due_ms();
+        return next.has_value() ? std::min(std::chrono::milliseconds{profile_propagation_idle_delay},
+                                           std::chrono::milliseconds{*next - now_ms})
+                                : profile_propagation_idle_delay;
+    };
     if (pending.empty())
     {
-        return profile_propagation_idle_delay;
+        return idle_delay();
     }
     // In turn, so that one user's many rooms do not hold up another user's few.
     auto next = pending.upper_bound(runtime.profile_propagation_last_user);
@@ -10523,7 +10442,7 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
         next = pending.begin();
     }
     auto const user_id = next->first;
-    auto const first_room = next->second;
+    auto const owed = next->second;
     runtime.profile_propagation_last_user = user_id;
 
     // Spec, "Account suspension": changing profile data is among the actions recommended forbidden, and a locked
@@ -10540,8 +10459,16 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
     }
     else
     {
+        if (owed.presence_owed && !send_profile_presence(runtime, user_id))
+        {
+            log_diagnostic("profile.propagation.presence_failed",
+                           {
+                               {"actor", user_id, false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
         auto const walked = walk_rooms_for_profile(
-            runtime, user_id, first_room,
+            runtime, user_id, owed.next_room,
             {profile_propagation_rooms_walked_per_hold, profile_propagation_member_events_read_per_hold, 1U});
         if (walked.finished)
         {
@@ -10552,10 +10479,11 @@ auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::millis
         }
         else
         {
-            pending.insert_or_assign(user_id, walked.next_room);
+            pending.insert_or_assign(user_id, ProfilePropagation{walked.next_room, false});
         }
     }
-    return pending.empty() ? std::chrono::milliseconds{profile_propagation_idle_delay} : profile_propagation_pace;
+    auto const pause = profile_propagation_pause(std::chrono::steady_clock::now() - held_since);
+    return pending.empty() ? std::max(pause, idle_delay()) : pause;
 }
 
 // See the doc comment in RoomService.hpp. Builds a ComposedEvent-shaped
@@ -10605,7 +10533,7 @@ auto deliver_federation_push_notifications(HomeserverRuntime& runtime, federatio
     if (auto deliveries = build_pending_push_deliveries(runtime, *room, composed, envelope.sender, extra_span);
         !deliveries.empty())
     {
-        dispatch_push_deliveries(runtime, std::move(deliveries));
+        dispatch_push_deliveries(runtime, envelope.sender, std::move(deliveries));
     }
     queue_event_for_appservices(runtime, *room, composed, envelope.sender);
 }
@@ -10770,21 +10698,27 @@ namespace
                sync::room_is_world_readable(store, room_id);
     }
 
-    // GET /relations?recurse=true (ADR-0475): the most levels of relationships walked, direct ones being the
-    // first. The spec asks for at least 3 and sets no maximum.
-    constexpr auto relations_max_depth = std::int64_t{3};
-    // The most relation-bearing events offered to the walk beyond the first level, however the graph is
-    // shaped, so a client that builds a wide tree cannot make one request do unbounded work under the lock.
-    constexpr auto relations_max_indirect_examined = std::size_t{2048U};
-
-    // An event whose content carries an `m.relates_to` naming an event.
-    struct RelationEdge final
+    // Whether `event`, in its client form, has the `rel_type` and the type a /relations request names, if it names any:
+    // the page chose it by the tags of the two (database::relation_text_tag).
+    [[nodiscard]] auto has_requested_relation(canonicaljson::Value const& event, FetchRelationsRequest const& request)
+        -> bool
     {
-        database::PersistentEvent const* event{nullptr};
-        std::string target{};
-        std::optional<std::string> rel_type{};
-        std::optional<std::string> event_type{};
-    };
+        auto const object_of = [](canonicaljson::Value const* value) {
+            return value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&value->storage());
+        };
+        auto const* const object = object_of(&event);
+        auto const* const content = object == nullptr ? nullptr : object_of(object_member(*object, "content"));
+        auto const* const relates = content == nullptr ? nullptr : object_of(object_member(*content, "m.relates_to"));
+        if (relates == nullptr)
+        {
+            return false;
+        }
+        auto const matches = [](std::optional<std::string> const& wanted, std::string const* held) {
+            return !wanted.has_value() || (held != nullptr && *held == *wanted);
+        };
+        return matches(request.rel_type, string_member(*relates, "rel_type")) &&
+               matches(request.event_type, string_member(*object, "type"));
+    }
 
     [[nodiscard]] auto parse_stream_ordering_token(std::optional<std::string> const& token)
         -> std::optional<std::uint64_t>
@@ -10847,133 +10781,7 @@ namespace
         return make_operation_result(false, {}, "parent event not found", 404U);
     }
 
-    // One pass over the room's events collects those that relate to an event; an event with no
-    // `m.relates_to` costs a substring search, not a parse. The edges are then grouped by target.
-    auto edges = std::vector<RelationEdge>{};
-    for (auto const& event : store.events.room_in_stream_order(request.room_id))
-    {
-        if (event.json.find("\"m.relates_to\"") == std::string::npos)
-        {
-            continue;
-        }
-        auto const parsed = canonicaljson::parse_lossless(event.json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            continue;
-        }
-        auto const* event_obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        auto const* content_value = event_obj == nullptr ? nullptr : object_member(*event_obj, "content");
-        auto const* content_obj =
-            content_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&content_value->storage());
-        auto const* relates_value = content_obj == nullptr ? nullptr : object_member(*content_obj, "m.relates_to");
-        auto const* relates_obj =
-            relates_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&relates_value->storage());
-        auto const* related_event_id = relates_obj == nullptr ? nullptr : string_member(*relates_obj, "event_id");
-        if (related_event_id == nullptr)
-        {
-            continue;
-        }
-        auto edge = RelationEdge{&event, *related_event_id, std::nullopt, std::nullopt};
-        if (auto const* rel_type = string_member(*relates_obj, "rel_type"); rel_type != nullptr)
-        {
-            edge.rel_type = *rel_type;
-        }
-        if (auto const* type = string_member(*event_obj, "type"); type != nullptr)
-        {
-            edge.event_type = *type;
-        }
-        edges.push_back(std::move(edge));
-    }
-    auto edges_by_target = std::unordered_map<std::string_view, std::vector<std::size_t>>{};
-    for (auto index = std::size_t{0U}; index < edges.size(); ++index)
-    {
-        edges_by_target[edges[index].target].push_back(index);
-    }
-
-    // Level 1 is the direct relations of the parent. With `recurse=true` each level after it is the
-    // relations of the events the level before returned (never of an event the filters or the viewer's
-    // history visibility left out: "Events ... whose only relation to the original given event is through a
-    // non-matching intermediate event, will not be included"). The walk stops after relations_max_depth
-    // levels or when it has offered relations_max_indirect_examined events beyond the first level; the
-    // response reports the levels it completed.
-    auto const recurse = request.recurse.value_or(false);
-    auto matches = std::vector<database::PersistentEvent const*>{};
-    auto seen = std::unordered_set<std::string>{request.event_id};
-    auto frontier = std::vector<std::string_view>{request.event_id};
-    auto indirect_examined = std::size_t{0U};
-    auto levels_completed = std::int64_t{0};
-    auto const levels_wanted = recurse ? relations_max_depth : std::int64_t{1};
-    for (auto level = std::int64_t{1}; level <= levels_wanted; ++level)
-    {
-        auto next_frontier = std::vector<std::string_view>{};
-        auto stopped = false;
-        for (auto const target : frontier)
-        {
-            auto const children = edges_by_target.find(target);
-            if (children == edges_by_target.end())
-            {
-                continue;
-            }
-            for (auto const index : children->second)
-            {
-                if (level > 1)
-                {
-                    if (indirect_examined == relations_max_indirect_examined)
-                    {
-                        stopped = true;
-                        break;
-                    }
-                    ++indirect_examined;
-                }
-                auto const& edge = edges[index];
-                if (request.event_type.has_value() &&
-                    (!edge.event_type.has_value() || *edge.event_type != *request.event_type))
-                {
-                    continue;
-                }
-                if (request.rel_type.has_value() && (!edge.rel_type.has_value() || *edge.rel_type != *request.rel_type))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(*edge.event) || !seen.insert(edge.event->event_id).second)
-                {
-                    continue;
-                }
-                matches.push_back(edge.event);
-                next_frontier.push_back(edge.event->event_id);
-            }
-            if (stopped)
-            {
-                break;
-            }
-        }
-        if (stopped)
-        {
-            break;
-        }
-        // A level with nothing to walk from completes every level after it as well.
-        levels_completed = next_frontier.empty() ? levels_wanted : level;
-        if (next_frontier.empty())
-        {
-            break;
-        }
-        frontier = std::move(next_frontier);
-    }
-
     auto const forward = request.dir.has_value() && *request.dir == "f";
-    if (forward)
-    {
-        std::ranges::sort(matches, {}, [](database::PersistentEvent const* event) {
-            return event->stream_ordering;
-        });
-    }
-    else
-    {
-        std::ranges::sort(matches, std::ranges::greater{}, [](database::PersistentEvent const* event) {
-            return event->stream_ordering;
-        });
-    }
-
     // `from` may be "a next_batch token from /sync". This endpoint's own tokens are
     // inclusive positions (forward keeps events at or after one, backward at or before one);
     // a /sync next_batch names the newest event that sync delivered, so forward starts
@@ -11002,76 +10810,45 @@ namespace
         limit = max_limit;
     }
 
-    auto start = std::size_t{0U};
-    if (from_token.has_value())
-    {
-        if (forward)
-        {
-            while (start < matches.size() && matches[start]->stream_ordering < *from_token)
-            {
-                ++start;
-            }
-        }
-        else
-        {
-            while (start < matches.size() && matches[start]->stream_ordering > *from_token)
-            {
-                ++start;
-            }
-        }
-    }
-
-    auto end = matches.size();
-    if (to_token.has_value())
-    {
-        if (forward)
-        {
-            while (end > start && matches[end - 1U]->stream_ordering > *to_token)
-            {
-                --end;
-            }
-        }
-        else
-        {
-            while (end > start && matches[end - 1U]->stream_ordering < *to_token)
-            {
-                --end;
-            }
-        }
-    }
-
-    // `end` is now the end of the requested range. A page cut by `limit` ends before it and has a
-    // next_batch; a range that `to` closed has no more results to offer.
-    auto const range_end = end;
-    if (end - start > static_cast<std::size_t>(limit))
-    {
-        end = start + static_cast<std::size_t>(limit);
-    }
-
+    // The relation index names the events, so none is parsed to choose the page, and the page ends at a budget of bytes
+    // (ADR-0990).
+    auto const page =
+        sync::read_relations_page(store, visibility,
+                                  {.room_id = request.room_id,
+                                   .event_id = request.event_id,
+                                   .rel_type = request.rel_type,
+                                   .event_type = request.event_type,
+                                   .recurse = request.recurse.value_or(false),
+                                   .forward = forward,
+                                   .from = from_token,
+                                   .to = to_token,
+                                   .limit = static_cast<std::size_t>(limit),
+                                   .rows = runtime.config.server().client_api.max_messages_events_examined});
     auto chunk = canonicaljson::Array{};
-    chunk.reserve(end - start);
-    for (auto index = start; index < end; ++index)
+    chunk.reserve(page.events.size());
+    for (auto const* const event : page.events)
     {
-        chunk.push_back(aggregations.apply(*matches[index], client_event_with_id(store, *matches[index])));
+        if (auto client_event = client_event_with_id(store, *event); has_requested_relation(client_event, request))
+        {
+            chunk.push_back(aggregations.apply(*event, std::move(client_event)));
+        }
     }
 
     auto response = canonicaljson::Object{};
     response.push_back(canonicaljson::make_member("chunk", canonicaljson::Value{std::move(chunk)}));
-
-    if (start > 0U)
+    if (page.previous.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "prev_batch", canonicaljson::Value{std::to_string(matches[start - 1U]->stream_ordering)}));
+        response.push_back(
+            canonicaljson::make_member("prev_batch", canonicaljson::Value{std::to_string(*page.previous)}));
     }
-    if (end < range_end)
+    if (page.next.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "next_batch", canonicaljson::Value{std::to_string(matches[end]->stream_ordering)}));
+        response.push_back(canonicaljson::make_member("next_batch", canonicaljson::Value{std::to_string(*page.next)}));
     }
     if (request.recurse.has_value())
     {
         // Spec: mandatory when `recurse` was supplied: "the actual depth to which the server recursed".
-        response.push_back(canonicaljson::make_member("recursion_depth", canonicaljson::Value{levels_completed}));
+        response.push_back(canonicaljson::make_member("recursion_depth", canonicaljson::Value{page.depth}));
     }
 
     auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(response)});
@@ -11124,20 +10901,21 @@ namespace
     // a thread, and a root they may not see is not listed.
     auto visibility = sync::HistoryVisibility{store, *user_id};
 
-    // One walk over the room's newest events collects, for every thread root, the number of
-    // m.thread children, the most recent child, and whether the caller participated. The walk
+    // One walk over the room's newest events collects, for every thread root, the most recent
+    // m.thread child, and whether the caller participated. The walk
     // reads the room's own events through the per-room time index and offers at most
     // `max_events_examined` of them (F-33, ADR-0345); aggregation is keyed by root ID, so the cost
-    // is linear in the rows offered.
+    // is linear in the rows offered. Finding out what the caller may see has a budget of bytes; the children after
+    // it ends are left out, as those after `max_events_examined` are (ADR-0990).
     struct ThreadAggregate final
     {
         database::PersistentEvent const* root{nullptr};
         database::PersistentEvent const* latest_child{nullptr};
-        std::int64_t count{0};
         bool participated{false};
     };
     auto aggregates = std::unordered_map<std::string, ThreadAggregate>{};
     auto const max_events_examined = request.max_events_examined.value_or(max_thread_events_examined);
+    auto child_reads = sync::EventReadBudget{sync::room_page_event_bytes};
 
     std::ignore = store.events.walk_room_newest_first(
         request.room_id,
@@ -11148,51 +10926,21 @@ namespace
             {
                 return;
             }
-            auto const parsed = canonicaljson::parse_lossless(event.json);
-            if (parsed.error != canonicaljson::ParseError::none)
-            {
-                return;
-            }
-            auto const* event_obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-            if (event_obj == nullptr)
-            {
-                return;
-            }
-            auto const* content_value = object_member(*event_obj, "content");
-            auto const* content_obj =
-                content_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&content_value->storage());
-            if (content_obj == nullptr)
-            {
-                return;
-            }
-            auto const* relates_value = object_member(*content_obj, "m.relates_to");
-            auto const* relates_obj =
-                relates_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&relates_value->storage());
-            if (relates_obj == nullptr)
-            {
-                return;
-            }
-            auto const* rel_type = string_member(*relates_obj, "rel_type");
-            auto const* root_id = string_member(*relates_obj, "event_id");
-            if (rel_type == nullptr || *rel_type != "m.thread" || root_id == nullptr)
+            // The table keeps each row's relation, so no event is parsed here (ADR-0990).
+            auto const* const relation = store.events.relation_of(event.event_id);
+            if (relation == nullptr || relation->kind != database::RelationKind::thread)
             {
                 return;
             }
             // The relation's target is client-chosen text: one that is not a well-formed event ID
-            // (appendices, "Event IDs": at most 255 bytes) names no event, and would only cost
+            // (appendices, "Event IDs"; the table keeps none over 255 bytes) names no event, and would only cost
             // memory as a key.
-            if (root_id->size() > events::max_id_length_bytes || !events::event_id_is_valid(*root_id))
+            if (!events::event_id_is_valid(relation->target) || !visibility.can_see(event, child_reads))
             {
                 return;
             }
 
-            if (!visibility.can_see(event))
-            {
-                return;
-            }
-
-            auto& aggregate = aggregates[*root_id];
-            ++aggregate.count;
+            auto& aggregate = aggregates[relation->target];
             if (aggregate.latest_child == nullptr || sync::is_later_in_thread(event, *aggregate.latest_child))
             {
                 aggregate.latest_child = &event;
@@ -11211,7 +10959,7 @@ namespace
     for (auto& [root_id, aggregate] : aggregates)
     {
         auto const root = store.events.find_in_room(request.room_id, root_id);
-        if (root == store.events.end() || !visibility.can_see(*root))
+        if (root == store.events.end())
         {
             continue;
         }
@@ -11266,21 +11014,31 @@ namespace
     auto constexpr default_limit = std::uint64_t{50U};
     auto const max_limit = static_cast<std::uint64_t>(runtime.config.server().client_api.max_threads_page_size);
     auto const limit = std::min(request.limit.value_or(default_limit), max_limit);
-    auto end = listed.size();
-    if (end - start > static_cast<std::size_t>(limit))
-    {
-        end = start + static_cast<std::size_t>(limit);
-    }
-
     auto const* version_policy =
         rooms::find_room_version_policy(room_version_for_room(runtime.database.persistent_store, request.room_id));
 
     auto aggregations = make_bundled_aggregations(store, visibility, *user_id, ignored_senders);
     auto chunk = canonicaljson::Array{};
-    chunk.reserve(end - start);
-    for (auto index = start; index < end; ++index)
+    // Spec: next_batch is "Not present when there are no further results."
+    auto next = std::optional<std::uint64_t>{};
+    // The page also ends after room_page_event_bytes of the roots and latest children it returns. Its first thread is
+    // always dealt with, so that paging gets past it.
+    auto page_reads = sync::EventReadBudget{sync::room_page_event_bytes};
+    for (auto index = start; index < listed.size() && !next.has_value(); ++index)
     {
         auto const& aggregate = listed[index];
+        // A root the caller may not see is no thread to list.
+        auto const shown = visibility.can_see(*aggregate.root, page_reads) &&
+                           page_reads.spend_parse(aggregate.root->json.size() + aggregate.latest_child->json.size());
+        if ((page_reads.refused() && index > start) || (shown && chunk.size() == static_cast<std::size_t>(limit)))
+        {
+            next = aggregate.latest_child->stream_ordering;
+            continue;
+        }
+        if (!shown)
+        {
+            continue;
+        }
         auto root_event = client_event_with_id(store, *aggregate.root);
         // Spec: "If the thread root event was sent by an ignored user, the event is
         // returned redacted to the caller." The thread itself still exists, so the
@@ -11302,11 +11060,9 @@ namespace
 
     auto response = canonicaljson::Object{};
     response.push_back(canonicaljson::make_member("chunk", canonicaljson::Value{std::move(chunk)}));
-    // Spec: next_batch is "Not present when there are no further results."
-    if (end < listed.size())
+    if (next.has_value())
     {
-        response.push_back(canonicaljson::make_member(
-            "next_batch", canonicaljson::Value{std::to_string(listed[end].latest_child->stream_ordering)}));
+        response.push_back(canonicaljson::make_member("next_batch", canonicaljson::Value{std::to_string(*next)}));
     }
 
     auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(response)});

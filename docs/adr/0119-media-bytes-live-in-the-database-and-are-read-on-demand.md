@@ -1,6 +1,6 @@
 # Media bytes live in the database and are read on demand
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0974](0974-an-administrators-decision-on-a-remote-file-is-a-policy-rule-and-not-the-state-of-a-copy.md) (an administrator's decision on a remote file is not kept with the cached copy)
 * Deciders: James Chapman
 * Date: 2026-10-07
 

@@ -27,6 +27,7 @@
 #include "merovingian/sync/BundledAggregations.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -409,7 +410,9 @@ auto claim_membership_event_template(canonicaljson::Object& event, std::string_v
 // room that refuses the event (its auth rules, room version, size limits or a storage failure) is
 // logged as a warning; the others still get theirs. Sends to at most
 // profile_propagation_sends_per_request rooms under this hold, and queues the user for
-// propagate_queued_profile when rooms may remain (F-11, ADR-0353). Then sends the section's
+// propagate_queued_profile when rooms may remain (F-11, ADR-0353). A user who changes their
+// profile more often than ProfileChangeWindows allows is sent nothing here: the job sends it all
+// when the window ends (ADR-0980). Otherwise then sends the section's
 // m.presence update: the user's current presence (offline if never set) is stored again at a new
 // sync stream position, and /sync adds the display name and avatar URL to it. Called after the
 // profile is stored, so it succeeds whatever the rooms and presence do: only an unauthenticated
@@ -422,15 +425,24 @@ auto claim_membership_event_template(canonicaljson::Object& event, std::string_v
 // sends to one room per hold.
 inline constexpr auto profile_propagation_rooms_walked_per_hold = std::size_t{1024U};
 inline constexpr auto profile_propagation_member_events_read_per_hold = std::size_t{64U};
-inline constexpr auto profile_propagation_sends_per_request = std::size_t{16U};
-// How long the job leaves the lock free between holds, and how long it sleeps with nothing queued
+// Each send is up to four commits, so a request makes about twenty (ADR-0980).
+inline constexpr auto profile_propagation_sends_per_request = std::size_t{4U};
+// The least time the job leaves the lock free between holds, and how long it sleeps with nothing queued
 // (queueing a user wakes it).
 inline constexpr auto profile_propagation_pace = std::chrono::milliseconds{5};
 inline constexpr auto profile_propagation_idle_delay = std::chrono::hours{1};
+// How long the job leaves the lock free after a hold of `held`: the pace, or four times the hold when that is longer.
+// So it holds the lock a fifth of the time at most, however slow the disk is and however many rooms wait (ADR-0980).
+[[nodiscard]] constexpr auto profile_propagation_pause(std::chrono::steady_clock::duration held) noexcept
+    -> std::chrono::milliseconds
+{
+    return std::max(profile_propagation_pace, std::chrono::ceil<std::chrono::milliseconds>(held * 4));
+}
 // The "profile-propagation" job's body (main.cpp; tests call it directly): one hold of runtime.mutex
 // on behalf of the next queued user, in turn. The profile and the user's membership are read in that
-// hold. A user who is now locked, suspended or deactivated is dropped from the queue. Returns how long
-// to wait before the next call. Takes runtime.mutex; never makes a network call under it.
+// hold. A user who is now locked, suspended or deactivated is dropped from the queue. Takes in the users whose
+// change waited for the end of its window (ADR-0980). Returns how long to wait before the next call. Takes
+// runtime.mutex; never makes a network call under it.
 [[nodiscard]] auto propagate_queued_profile(HomeserverRuntime& runtime) -> std::chrono::milliseconds;
 // Evaluates push rules and dispatches push notifications (and GET
 // /notifications history rows) for `envelope`, an event that was just

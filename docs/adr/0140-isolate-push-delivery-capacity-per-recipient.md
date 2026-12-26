@@ -1,6 +1,6 @@
 # Isolate push delivery capacity per recipient
 
-* Status: accepted
+* Status: accepted (a refused batch waits: [ADR-0978](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md), 2026-12-25)
 * Date: 2026-10-14
 
 Technical Story: OUT-3 in `docs/security-audit-report-2026-09-29.md` (removed from the repository in 0.12.72).

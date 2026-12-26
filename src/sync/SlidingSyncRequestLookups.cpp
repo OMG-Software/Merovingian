@@ -540,6 +540,12 @@ auto SlidingSyncRequestLookups::unread_counts(std::string_view room_id, UnreadEv
     return counts;
 }
 
+auto SlidingSyncRequestLookups::timeline_reads(std::string_view room_id) -> EventReadBudget&
+{
+    m_timeline_reads.begin_room_walk(room_id);
+    return m_timeline_reads;
+}
+
 auto SlidingSyncRequestLookups::unread_bytes_spent() const noexcept -> std::uint64_t
 {
     return static_cast<std::uint64_t>(m_unread_reads.bytes_spent());

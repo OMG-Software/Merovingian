@@ -1,6 +1,6 @@
 # Canonicalise media server-name comparisons
 
-* Status: accepted
+* Status: accepted; amended by [ADR-0982](0982-a-decision-on-a-remote-file-holds-for-every-spelling-of-the-server-it-names.md) (a dot at the end, a port with leading zeros and the forms of an address are variants too)
 * Date: 2026-10-06
 
 Technical Story: 2026-09-29 security audit finding MED-5.

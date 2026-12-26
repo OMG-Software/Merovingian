@@ -1,6 +1,6 @@
 # A sliding sync connection keeps a bounded number of bytes of its lists
 
-* Status: Accepted
+* Status: Accepted, amended by [ADR-0975](0975-everything-a-sliding-sync-connection-keeps-is-counted-for-its-user-and-in-total.md) (the whole state is counted, with limits for a user and in total, and a removed device's connections are dropped)
 * Date: 2026-11-12
 
 Technical Story: security audit run 3, finding C06

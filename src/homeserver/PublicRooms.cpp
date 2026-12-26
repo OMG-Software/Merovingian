@@ -4,23 +4,25 @@
 #include "merovingian/homeserver/PublicRooms.hpp"
 
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
-#include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/FoldedSubstringMatcher.hpp"
 #include "merovingian/core/QueryParams.hpp"
-#include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
+#include "merovingian/homeserver/PublicRoomField.hpp"
+#include "merovingian/homeserver/PublicRoomReadCost.hpp"
+#include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
 #include "merovingian/homeserver/PublicRoomsScope.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <ranges>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
-#include <variant>
 
 namespace merovingian::homeserver
 {
@@ -28,80 +30,46 @@ namespace merovingian::homeserver
 namespace
 {
 
-    // What a filtered request may still parse (C24). Charged with each event's size before it is parsed.
-    struct ExaminationBudget final
+    // What a request may still read (C24). Charged with the cost of the texts before they are read.
+    struct ReadBudget final
     {
-        std::uint64_t remaining{0U};
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): the request sets it when it starts.
+        std::uint64_t bytes{0U};
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as `bytes`.
+        std::uint64_t values{max_public_rooms_parsed_values};
         bool exhausted{false};
 
-        [[nodiscard]] auto charge(std::uint64_t bytes) noexcept -> bool
+        [[nodiscard]] auto charge(PublicRoomReadCost cost) noexcept -> bool
         {
-            if (bytes > remaining)
+            // The first parse of a request is always allowed: a room that alone holds more values than the budget would
+            // otherwise stop every search at itself. It costs values only once.
+            auto const first_parse = values == max_public_rooms_parsed_values;
+            if (cost.bytes > bytes || (cost.values > values && !first_parse))
             {
                 exhausted = true;
                 return false;
             }
-            remaining -= bytes;
+            bytes -= cost.bytes;
+            values -= std::min(cost.values, values);
             return true;
         }
     };
 
-    // A string from the content of the room's current state event of this type. An index lookup, never a
-    // scan of the store's state (ADR-0344): this runs once per published room under runtime.mutex on a path
-    // any federating server can reach.
-    [[nodiscard]] auto state_content_string(database::PersistentStore const& store, std::string_view room_id,
-                                            std::string_view event_type, std::string_view key,
-                                            ExaminationBudget* examination = nullptr) -> std::optional<std::string>
-    {
-        auto const event_id = database::find_current_state_event_id(store, room_id, event_type, {});
-        if (!event_id.has_value())
-        {
-            return std::nullopt;
-        }
-        auto const event = store.events.find(*event_id);
-        if (event == store.events.end())
-        {
-            return std::nullopt;
-        }
-        if (examination != nullptr && !examination->charge(event->json.size()))
-        {
-            return std::nullopt;
-        }
-        auto const parsed = canonicaljson::parse_lossless(event->json);
-        auto const* object = parsed.error == canonicaljson::ParseError::none
-                                 ? std::get_if<canonicaljson::Object>(&parsed.value.storage())
-                                 : nullptr;
-        if (object == nullptr)
-        {
-            return std::nullopt;
-        }
-        auto const member_named = [](canonicaljson::Object const& members,
-                                     std::string_view name) -> canonicaljson::Value const* {
-            auto const found = std::ranges::find_if(members, [name](canonicaljson::ObjectMember const& member) {
-                return member.key == name && member.value;
-            });
-            return found == members.end() ? nullptr : found->value.get();
-        };
-        auto const* content_value = member_named(*object, "content");
-        auto const* content =
-            content_value == nullptr ? nullptr : std::get_if<canonicaljson::Object>(&content_value->storage());
-        auto const* value_member = content == nullptr ? nullptr : member_named(*content, key);
-        auto const* value = value_member == nullptr ? nullptr : std::get_if<std::string>(&value_member->storage());
-        return value == nullptr ? std::nullopt : std::optional<std::string>{*value};
-    }
+    // What a filter on room types reads, what a search reads, and what an entry is made from. A new text in the entry
+    // is added here.
+    constexpr auto type_fields = std::array{PublicRoomField::room_type};
+    constexpr auto search_fields =
+        std::array{PublicRoomField::name, PublicRoomField::topic, PublicRoomField::canonical_alias};
+    constexpr auto entry_fields =
+        std::array{PublicRoomField::room_type,       PublicRoomField::name,      PublicRoomField::topic,
+                   PublicRoomField::canonical_alias, PublicRoomField::join_rule, PublicRoomField::history_visibility,
+                   PublicRoomField::guest_access,    PublicRoomField::avatar_url};
 
-    // An empty name, alias or avatar URL is a room without one: the response omits a field the room does not
+    // An empty name, alias, type or avatar URL is a room without one: the response omits a field the room does not
     // have, and its types do not allow an empty alias or URI.
-    [[nodiscard]] auto state_content_text(database::PersistentStore const& store, std::string_view room_id,
-                                          std::string_view event_type, std::string_view key,
-                                          ExaminationBudget* examination = nullptr) -> std::optional<std::string>
+    [[nodiscard]] auto unless_empty(std::optional<std::string> value) -> std::optional<std::string>
     {
-        auto value = state_content_string(store, room_id, event_type, key, examination);
-        if (value.has_value() && value->empty())
-        {
-            return std::nullopt;
-        }
-        return value;
+        return value.has_value() && value->empty() ? std::nullopt : std::move(value);
     }
 
     struct RoomText final
@@ -111,21 +79,21 @@ namespace
         std::optional<std::string> alias{};
     };
 
-    [[nodiscard]] auto read_room_text(database::PersistentStore const& store, std::string_view room_id,
-                                      ExaminationBudget* examination = nullptr) -> RoomText
+    [[nodiscard]] auto read_room_text(PublicRoomSummaryCache& summaries, database::PersistentStore const& store,
+                                      std::string_view room_id) -> RoomText
     {
         return {
-            state_content_text(store, room_id, "m.room.name", "name", examination),
-            state_content_string(store, room_id, "m.room.topic", "topic", examination),
-            state_content_text(store, room_id, "m.room.canonical_alias", "alias", examination),
+            unless_empty(summaries.read(store, room_id, PublicRoomField::name)),
+            summaries.read(store, room_id, PublicRoomField::topic),
+            unless_empty(summaries.read(store, room_id, PublicRoomField::canonical_alias)),
         };
     }
 
     // Spec, PublishedRoomsChunk: `guest_can_join`, `num_joined_members`, `room_id` and `world_readable` are
     // required; the others are present when the room has them.
-    [[nodiscard]] auto room_entry_json(database::PersistentStore const& store, LocalRoom const& room,
-                                       RoomText const& text, std::optional<std::string> const& room_type)
-        -> std::optional<std::string>
+    [[nodiscard]] auto room_entry_json(PublicRoomSummaryCache& summaries, database::PersistentStore const& store,
+                                       LocalRoom const& room, RoomText const& text,
+                                       std::optional<std::string> const& room_type) -> std::optional<std::string>
     {
         auto entry = canonicaljson::Object{};
         auto const add_text = [&entry](std::string_view name, std::optional<std::string> const& value) {
@@ -137,18 +105,18 @@ namespace
         entry.push_back(canonicaljson::make_member("room_id", canonicaljson::Value{room.room_id}));
         entry.push_back(canonicaljson::make_member(
             "num_joined_members", canonicaljson::Value{static_cast<std::int64_t>(room.members.size())}));
-        add_text("join_rule", state_content_string(store, room.room_id, "m.room.join_rules", "join_rule"));
+        add_text("join_rule", summaries.read(store, room.room_id, PublicRoomField::join_rule));
         entry.push_back(canonicaljson::make_member(
             "world_readable",
-            canonicaljson::Value{state_content_string(store, room.room_id, "m.room.history_visibility",
-                                                      "history_visibility") == "world_readable"}));
+            canonicaljson::Value{summaries.read(store, room.room_id, PublicRoomField::history_visibility) ==
+                                 "world_readable"}));
         entry.push_back(canonicaljson::make_member(
-            "guest_can_join", canonicaljson::Value{state_content_string(store, room.room_id, "m.room.guest_access",
-                                                                        "guest_access") == "can_join"}));
+            "guest_can_join",
+            canonicaljson::Value{summaries.read(store, room.room_id, PublicRoomField::guest_access) == "can_join"}));
         add_text("name", text.name);
         add_text("topic", text.topic);
         add_text("canonical_alias", text.alias);
-        add_text("avatar_url", state_content_text(store, room.room_id, "m.room.avatar", "url"));
+        add_text("avatar_url", unless_empty(summaries.read(store, room.room_id, PublicRoomField::avatar_url)));
         add_text("room_type", room_type);
 
         auto serialized = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(entry)});
@@ -199,9 +167,12 @@ auto public_rooms_scope(appservice::AppserviceRegistry const& registry, bool inc
     return scope;
 }
 
-auto public_rooms_response_json(LocalDatabase const& database, federation::PublicRoomsFilter const& filter,
-                                std::size_t limit, std::size_t since_offset, PublicRoomsScope const& scope,
-                                std::size_t max_page_bytes, std::uint64_t max_examined_bytes) -> std::string
+// NOLINTBEGIN(bugprone-easily-swappable-parameters): three limits, each named by the constant its caller passes.
+auto public_rooms_response_json(LocalDatabase const& database, PublicRoomSummaryCache& summaries,
+                                federation::PublicRoomsFilter const& filter, std::size_t limit,
+                                std::size_t since_offset, PublicRoomsScope const& scope, std::size_t max_page_bytes,
+                                std::uint64_t max_examined_bytes, std::uint64_t max_page_state_bytes) -> std::string
+// NOLINTEND(bugprone-easily-swappable-parameters)
 {
     auto const& store = database.persistent_store;
     auto const page_size = std::max(limit, std::size_t{1U});
@@ -242,7 +213,10 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
 
     // C24: the state a filter or search reads is bounded in bytes for the whole request; the rooms past that point are
     // counted as published but not examined.
-    auto examination = ExaminationBudget{max_examined_bytes};
+    auto examination = ReadBudget{.bytes = max_examined_bytes};
+    // ADR-0976: what the entries of this page are made from is bounded too, apart from its first room.
+    auto page_state = ReadBudget{.bytes = max_page_state_bytes};
+    auto page_started = false;
     auto chunk = std::string{};
     auto taken = std::size_t{0U};
     auto page_closed = false;
@@ -270,34 +244,28 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
         }
 
         // Only what the filter or this page needs is read: past the page, an unfiltered room costs a count.
-        auto const may_be_in_page = !page_closed && selected >= since_offset;
-
         auto room_type = std::optional<std::string>{};
-        if (filtering_types || may_be_in_page)
+        if (filtering_types)
         {
-            room_type = state_content_text(store, room.room_id, "m.room.create", "type",
-                                           filtering_types ? &examination : nullptr);
-        }
-        if (filtering_types && examination.exhausted)
-        {
-            continue; // the type could not be read: the room is not examined
-        }
-        if (filtering_types && !(room_type.has_value() ? wanted_types.contains(*room_type) : wants_untyped))
-        {
-            continue;
+            if (!examination.charge(summaries.cost_of(store, room.room_id, type_fields)))
+            {
+                continue; // the type is not read: the room is not examined
+            }
+            room_type = unless_empty(summaries.read(store, room.room_id, PublicRoomField::room_type));
+            if (!(room_type.has_value() ? wanted_types.contains(*room_type) : wants_untyped))
+            {
+                continue;
+            }
         }
 
         auto text = RoomText{};
-        if (searching || may_be_in_page)
-        {
-            text = read_room_text(store, room.room_id, searching ? &examination : nullptr);
-        }
-        if (searching && examination.exhausted)
-        {
-            continue; // the text could not be read in full: the room is not examined
-        }
         if (searching)
         {
+            if (!examination.charge(summaries.cost_of(store, room.room_id, search_fields)))
+            {
+                continue; // the text is not read: the room is not examined
+            }
+            text = read_room_text(summaries, store, room.room_id);
             auto const matches = matcher.contains(room.room_id) ||
                                  (text.name.has_value() && matcher.contains(*text.name)) ||
                                  (text.topic.has_value() && matcher.contains(*text.topic)) ||
@@ -309,16 +277,28 @@ auto public_rooms_response_json(LocalDatabase const& database, federation::Publi
         }
 
         auto const offset = selected++;
-        if (!may_be_in_page)
+        if (page_closed || offset < since_offset)
         {
             continue;
         }
-        if (taken == page_size)
+        // The page ends before a room whose state does not fit. The first room is served whatever it costs, or the
+        // next page would start at the same room again.
+        if (taken == page_size ||
+            (!page_state.charge(summaries.cost_of(store, room.room_id, entry_fields)) && page_started))
         {
             page_closed = true;
             continue;
         }
-        auto entry = room_entry_json(store, room, text, room_type);
+        page_started = true;
+        if (!filtering_types)
+        {
+            room_type = unless_empty(summaries.read(store, room.room_id, PublicRoomField::room_type));
+        }
+        if (!searching)
+        {
+            text = read_room_text(summaries, store, room.room_id);
+        }
+        auto entry = room_entry_json(summaries, store, room, text, room_type);
         if (!entry.has_value())
         {
             next_offset = offset + 1U;
@@ -365,7 +345,7 @@ auto serve_federation_public_rooms(HomeserverRuntime& runtime, federation::Publi
     auto const max_page_size = static_cast<std::size_t>(runtime.config.server().client_api.max_public_rooms_page_size);
     auto const scope =
         public_rooms_scope(runtime.appservices, request.include_all_networks, request.third_party_instance_id);
-    return public_rooms_response_json(runtime.database, request.filter,
+    return public_rooms_response_json(runtime.database, runtime.public_room_summaries, request.filter,
                                       std::min(request.limit.value_or(max_page_size), max_page_size),
                                       request.since_offset, scope);
 }

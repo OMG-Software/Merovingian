@@ -162,6 +162,10 @@ namespace merovingian::homeserver
 // per spec v1.19 without revoking the user's access tokens.
 [[nodiscard]] auto account_state_for_user(HomeserverRuntime const& runtime, std::string_view user_id)
     -> std::optional<auth::AccountState>;
+// Whether the password of `user_id` may be set without one of its sessions (by email, or on the account page). Not of
+// an unknown, deactivated or locked account: an administrator locks an account that somebody else may hold. A suspended
+// user may, for they stay signed in and may still secure the account (ADR-0973).
+[[nodiscard]] auto password_may_be_reset(HomeserverRuntime const& runtime, std::string_view user_id) -> bool;
 [[nodiscard]] auto logout_local_user(HomeserverRuntime& runtime, std::string_view access_token) -> OperationResult;
 [[nodiscard]] auto logout_all_local_user(HomeserverRuntime& runtime, std::string_view access_token) -> OperationResult;
 

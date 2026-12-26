@@ -1,6 +1,6 @@
 # Bound the push retry thread by time, take retries one recipient at a time in turn, and use a shorter timeout for retries
 
-* Status: accepted
+* Status: accepted (senders take turns too: [ADR-0978](0978-a-push-notification-that-finds-no-slot-waits-and-the-senders-take-turns.md), 2026-12-25)
 * Date: 2026-11-03
 
 Technical Story: security audit run 2, finding F-81 (one account's slow gateway can occupy the single

@@ -362,6 +362,48 @@ quickly finding everything a given `AGENTS.md` file contributed.
 
 ## Authentication and authorization
 
+- **What an account may do is read with `account_state_for_user`, never from its `locked` and `suspended` flags.** Both
+  may be set at once, and the lock is the stronger one. `account_state_of` in `AuthService.cpp` is the one place that
+  orders them; `account_state_refusal`, the request gate and delayed events use it.
+  Why: the sign-in gate had an order of its own with the suspension last, so a suspension took the lock off every way to
+  sign in, and a locked user could change the password on the account page (CWE-863; security audit run-1).
+  Source: `src/auth/AGENTS.md`.
+
+- **A value goes into an internal or outbound request target only through `core::percent_encode_path_component`.** The
+  local router decodes the target again and finds the action by its last segment. This holds for a room ID that was
+  checked before: in room versions 1 to 11 another server chose it, and it may hold `/`, `?` and `%`.
+  Why: a decoded room ID in the target made another action, or another room, run than the one that was authorised
+  (CWE-436; security audit run-1). `tests/integration/test_room_target_encoding_flow.cpp` holds the invariant.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **A budget counts everything that is kept.** Memory that a client makes the server keep is measured where it is stored,
+  with every copy of it, and has a limit for the user and one in total. It goes when the device is signed out.
+  Why: the budget of a sliding sync connection counted 256 KiB while it kept more than 30 MiB (CWE-770; security audit
+  run-1). ADR-0975.
+  Source: `src/sync/AGENTS.md`.
+
+- **A budget for parsing counts JSON values, and not only bytes.** 64 KiB of small members take about 15 times as long
+  to parse as one string of that size. What a request without an account makes the server parse is kept, so that a
+  repeated request is cheap, and is checked against the state it was read from.
+  Charge with `parse_cost_of`, and read the state that a room shows through `PublicRoomSummaryCache`: the directory, the
+  room summary and the space hierarchy do.
+  Why: a byte budget left the public room list open to requests that held the runtime lock (CWE-407, CWE-770; security
+  audit run-1). ADR-0981.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **What a stranger can use up is never what the owner of an account needs.** A pool, a code or a mail budget that
+  anonymous requests can reach is paced, has a share for each client, and is not refused to the next one when it is full.
+  Where the answers must not tell whether an account exists, no limit that a caller can see depends on the account.
+  Why: anonymous password-reset requests filled the session pool, voided the mailed codes and spent the day's mails
+  (CWE-770, CWE-645; security audit run-1). ADR-0973.
+  Source: `src/homeserver/AGENTS.md`.
+
+- **A gate that reads the path of a request is not the only check.** The service that acts refuses too: `join_room`
+  refuses a locked and a suspended user, and a suspended user's redaction names an event of their own in the room of
+  the request. A password reset has no session, so no gate sees it: `password_may_be_reset` is asked before the mail
+  and before the write. Why: the suspension gate lets the redaction endpoint through, and that endpoint could be made
+  to join a room. Source: `src/homeserver/AGENTS.md`.
+
 - **Always check the UIAA stage list from config before accepting an auth attempt.**
   Why: skipping a configured interactive-auth stage is a straightforward authentication
   bypass — the whole point of UIAA is that every configured stage must be satisfied before
@@ -1497,6 +1539,21 @@ quickly finding everything a given `AGENTS.md` file contributed.
   attacker holds the connection open.
   Source: [ADR-0054](adr/0054-tls-sockets-stay-non-blocking-for-the-life-of-the-connection.md).
 
+- **`ERR_clear_error()` stands directly before every `SSL_read_ex`, `SSL_write_ex` and `SSL_accept` whose result goes to
+  `SSL_get_error`, inside the retry loop.**
+  Why: the error queue belongs to the thread, and `SSL_get_error` reads it first (before OpenSSL 4). A client that
+  closed TCP without `close_notify` left an error there, and the next connection on that thread that only had to wait
+  was closed as failed (CWE-459; security audit run-1).
+  Source: [ADR-0971](adr/0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md).
+
+- **No thread of any pool may wait for a client to read its response.** Give a response to `respond` in `HttpServer.cpp`
+  and do not touch the connection afterwards. A write to a client uses `write_some`, which never waits, and what is left
+  goes to `HttpConnectionDispatcher::Impl::park_unread_response`. What waits there is counted in `ParkedResponseBudget`.
+  Why: a few clients that asked for large responses and read nothing held all request threads, or the long-poll or media
+  threads, for minutes (CWE-400; security audit run-1).
+  Source: `src/homeserver/AGENTS.md`;
+  [ADR-0970](adr/0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md).
+
 - **No worker thread may wait on a connection with nothing to read.** Waiting for a first
   byte or the next keep-alive request is the connection dispatcher's job
   (`homeserver::HttpConnectionDispatcher` over `net::ConnectionParker`); a request round
@@ -1701,6 +1758,12 @@ media-fetch-pool task.
 
 ## Media
 
+- **A moderation decision is never stored only with data that expires.** An administrator's decision on a remote file is a
+  `remote_media` policy rule, and every path that serves or stores remote media asks for it. The rule names the server by
+  `canonical_media_server_name`, which gives one name to every spelling that leads to the same server (ADR-0982).
+  Why: a removed file was fetched and served again when its cached copy expired (CWE-672; security audit run-1). ADR-0974.
+  Source: `src/media/AGENTS.md`.
+
 - **MIME type is allow-listed** (`allowed_mime_types`) and **unknown types are quarantined
   by default** (`quarantine_unknown_mime = true`), not served directly.
   Why: default-allow on MIME type would let an attacker upload and later have served
@@ -1831,6 +1894,13 @@ media-fetch-pool task.
   fixed by aborting a running process — but silently swallowing the warning would let a
   hardening regression in the build pipeline go unnoticed indefinitely.
   Source: `src/platform/AGENTS.md`.
+
+- **A documented command never leaves a secret file readable by others, not even for a moment.** Create the file with
+  its final mode and owner first (`install -m 0400 ... /dev/null FILE`, or `umask 077`), and then write the secret.
+  `secret-file-recipes-tooling` runs every shell block of `README.md` and `docs/` that writes one (ADR-0972).
+  Why: the server checks the mode only when it starts. The manual's PostgreSQL recipe set it after the write, and a
+  local user who had opened the file by then could read the password (CWE-276; security audit run-1).
+  Source: `docs/adr/0972-a-documented-recipe-never-leaves-a-secret-file-readable-by-others-and-a-test-runs-each-one.md`.
 
 - **Every secret file is read through `platform::read_secure_secret_file` or `read_secure_secret_line`, with the
   configuration key that names it, and that reader logs each load by name and path, never content.** The reader opens
@@ -2021,6 +2091,12 @@ media-fetch-pool task.
   requests in flight per gateway host and address are capped; an answer slower than half the timeout
   counts against the host's circuit. Why: a failing or slow gateway must not hold delivery slots,
   threads or unbounded memory (CWE-400, ADR-0206, ADR-0409, ADR-0410).
+  Source: `src/push/AGENTS.md`.
+- **What waits for shared push capacity is shared by sender.** A batch that finds no delivery slot goes to
+  `PushWaitingLine`, never to a drop, and a full line or retry queue takes a place from the sender with the most in it.
+  A new place where notifications wait needs the sender (`sent_by`) too. What a client may store in a pusher has a limit
+  (`PusherLimits.hpp`), because each waiting delivery holds a copy. Why: one message makes a delivery for each
+  member of a room, so a limit for each recipient does not stop one sender (CWE-770, ADR-0978).
   Source: `src/push/AGENTS.md`.
 - **A deactivated account keeps no pusher and is never delivered to.** Deactivation deletes its
   pushers and queued retries, and delivery and the retry check refuse the recipient. Why: nobody can

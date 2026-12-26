@@ -889,6 +889,9 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
     // walked to its first event under runtime.mutex. Rejected and soft-failed rows are never offered to `wanted`
     // (ADR-0064 phase B2: they are never relayed; room state is built separately from current_state).
     // An incremental window stops at the delta floor, and an initial or expanded one has none.
+    // What it parses to choose the events is charged to the request's budget, and the walk ends when that refuses
+    // (ADR-0977).
+    auto& reads = lookups->timeline_reads(room_id);
     auto client_json_of = std::unordered_map<database::PersistentEvent const*, std::string>{};
     auto const window = newest_timeline_window(
         store, room_id, timeline_has_floor ? std::optional<std::uint64_t>{room_since_event_ordering} : std::nullopt,
@@ -896,7 +899,7 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
         [&](database::PersistentEvent const& ev) {
             // m.room.history_visibility (CSAZ-3): an event the user may not see is not part of
             // their timeline, however recently the room was synced.
-            if (!visibility.can_see(ev))
+            if (!visibility.can_see(ev, reads) || reads.refused())
             {
                 return false;
             }
@@ -905,9 +908,14 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
             // the room's visible state stays accurate — except the recipient's
             // own room invite, which the spec says must never be sent from an
             // ignored inviter even though it is itself a state event.
-            // The event is parsed only when its sender is ignored (ADR-0436).
+            // The event is parsed only when its sender is ignored (ADR-0436) and its text has a `state_key`.
             if (ignored_senders.contains(ev.sender_user_id))
             {
+                if (!reads.spend_search(ev.json.size()) || !ev.json.contains("\"state_key\"") ||
+                    !reads.spend_parse(ev.json.size()))
+                {
+                    return false;
+                }
                 auto const ignore_classification = classify_event_for_ignore_filter(ev.json, user);
                 if (trust_safety::is_delivery_suppressed(ignored_senders, ev.sender_user_id,
                                                          ignore_classification.is_state_event,
@@ -923,7 +931,8 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
             }
             client_json_of.emplace(&ev, std::move(client_json));
             return true;
-        });
+        },
+        &reads);
     for (auto const* ev : window.matched)
     {
         timeline_events.emplace_back(ev->stream_ordering, std::move(client_json_of.at(ev)));
@@ -933,6 +942,7 @@ auto build_room_response(homeserver::HomeserverRuntime const& /*rt*/, std::strin
     bool const timeline_over_limit = timeline_events.size() > limit;
     // A walk that ran out of budget may have left older events out, so the timeline is limited (ADR-0616).
     bool const timeline_limited = timeline_over_limit || window.budget_ran_out;
+    resp.timeline_cut = window.budget_ran_out && limit > 0U;
     // MSC4186 §rooms[roomId] `prev_batch`: a /messages `from` that pages back to the
     // events before this timeline. /messages?dir=b returns events strictly older than
     // `from`, so it is the oldest returned event's ordering (as /v3/sync's prev_batch),

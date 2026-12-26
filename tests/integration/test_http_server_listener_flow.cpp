@@ -21,6 +21,7 @@
 #include "merovingian/homeserver/HttpServer.hpp"
 #include "merovingian/homeserver/SlidingSyncPosBinding.hpp"
 #include "merovingian/homeserver/Tls.hpp"
+#include "merovingian/homeserver/TlsConnectionResult.hpp"
 #include "merovingian/net/ShutdownSignal.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/net/ThreadPool.hpp"
@@ -28,9 +29,11 @@
 
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <dirent.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -2738,6 +2741,101 @@ SCENARIO("a TLS read returns on its deadline when the peer sends an incomplete r
                 // waiting for the rest of the record at all.
                 REQUIRE(second_read_ms >= 500);
                 REQUIRE(second_read_ms < 8000);
+            }
+        }
+    }
+}
+
+// OpenSSL keeps errors in a queue of the thread, and SSL_get_error looks there first (ADR-0971). A worker serves many
+// connections, so what one leaves behind must not end the next one, which only has to wait for its socket.
+SCENARIO("a failed TLS connection does not end another one on the same thread",
+         "[homeserver][http][tls][integration][security][adr-0971]")
+{
+    // How the first client's connection fails: TCP closed without a close_notify, or a record that does not decrypt.
+    auto const bad_record = GENERATE(false, true);
+
+    GIVEN("two established TLS connections that one thread serves, and a first client that " +
+          std::string{bad_record ? "sends a broken record" : "closes TCP only"})
+    {
+        auto const certificate = merovingian::tests::tls_mock::write_test_tls_certificate();
+        auto tls_context = merovingian::homeserver::make_tls_server_context(certificate.certificate_file,
+                                                                            certificate.private_key_file);
+        REQUIRE(tls_context.ok());
+        auto client_context = std::unique_ptr<SSL_CTX, SslContextDeleter>{SSL_CTX_new(TLS_client_method())};
+        REQUIRE(client_context != nullptr);
+        SSL_CTX_set_verify(client_context.get(), SSL_VERIFY_NONE, nullptr);
+
+        struct Connection final
+        {
+            merovingian::core::SocketHandle server_socket{};
+            merovingian::core::SocketHandle client_socket{};
+            std::unique_ptr<SSL, SslDeleter> client{};
+            merovingian::homeserver::TlsConnectionResult server{};
+        };
+        auto const establish = [&] {
+            auto fds = std::array<int, 2U>{-1, -1};
+            REQUIRE(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fds.data()) == 0);
+            auto connection = Connection{};
+            connection.server_socket = merovingian::core::SocketHandle{fds[0]};
+            connection.client_socket = merovingian::core::SocketHandle{fds[1]};
+            connection.client.reset(SSL_new(client_context.get()));
+            REQUIRE(connection.client != nullptr);
+            REQUIRE(SSL_set_fd(connection.client.get(), fds[1]) == 1);
+            auto connected = 0;
+            auto client_thread = std::thread{[&connection, &connected] {
+                connected = SSL_connect(connection.client.get());
+            }};
+            connection.server = merovingian::homeserver::accept_tls_connection(*tls_context.context, fds[0], 5000);
+            client_thread.join();
+            REQUIRE(connected == 1);
+            REQUIRE(connection.server.ok());
+            return connection;
+        };
+        auto failing = establish();
+        auto waiting = establish();
+
+        WHEN("the first one fails, and the second one must wait for its client")
+        {
+            if (bad_record)
+            {
+                REQUIRE(send_all(failing.client_socket.native_handle(),
+                                 std::string{"\x17\x03\x03\x00\x20", 5U} + std::string(32U, 'x')));
+            }
+            else
+            {
+                // The session tickets are read first: a close with unread input is a reset, which leaves no error
+                // behind.
+                auto tickets = std::array<char, 4096U>{};
+                while (::recv(failing.client_socket.native_handle(), tickets.data(), tickets.size(), MSG_DONTWAIT) > 0)
+                {
+                }
+                failing.client_socket = merovingian::core::SocketHandle{};
+            }
+            auto buffer = std::array<char, 64U>{};
+            auto const read_from = [&buffer](auto& peer) {
+                auto& connection = peer.server.connection;
+                return connection.has_value() ? connection->read(buffer.data(), buffer.size()) : -1;
+            };
+            auto const failed_read = read_from(failing);
+
+            auto sent = false;
+            auto client_thread = std::thread{[&waiting, &sent] {
+                std::this_thread::sleep_for(std::chrono::milliseconds{300});
+                sent = send_all_tls(*waiting.client, "ping");
+            }};
+            auto const read = read_from(waiting);
+            auto const left_behind = ERR_peek_error();
+            client_thread.join();
+
+            THEN("the second one waits, and is served")
+            {
+                REQUIRE(failed_read <= 0);
+                REQUIRE(sent);
+                REQUIRE(read == 4);
+                REQUIRE(std::string_view{buffer.data(), 4U} == "ping");
+                // The first failure is gone from the queue. SSL_get_error of OpenSSL 4 reads the queue no more, so with
+                // it only this check fails when the server leaves an error there.
+                REQUIRE(left_behind == 0UL);
             }
         }
     }

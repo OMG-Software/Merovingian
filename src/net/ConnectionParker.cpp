@@ -84,28 +84,46 @@ namespace
         std::chrono::steady_clock::time_point ready_since{};
     };
 
+    // How often a connection that waits for a share with unsent output is looked at, for output_abandoned() and for a
+    // dead socket: FreeBSD tells of one when poll() begins, but does not wake a poll() that asked for no event. Asking
+    // for one would spin: such a socket is writable, and may be readable.
+    constexpr auto dead_socket_check_interval = std::chrono::milliseconds{1000};
+
+    // Until when a ready connection may wait for a share.
+    [[nodiscard]] auto ready_deadline(Entry const& entry, std::chrono::milliseconds max_ready_wait) noexcept
+        -> std::chrono::steady_clock::time_point
+    {
+        if (auto const output = entry.connection->output_deadline(); output.has_value())
+        {
+            return *output;
+        }
+        return max_ready_wait.count() > 0 ? entry.ready_since + max_ready_wait
+                                          : std::chrono::steady_clock::time_point::max();
+    }
+
     // poll() takes whole milliseconds; round up so a deadline is never
     // re-checked a moment before it passes (which would spin). A ready entry
-    // counts too when `max_ready_wait` is set: it expires `max_ready_wait`
-    // after it became ready.
+    // counts too, with its ready_deadline(), and one with unsent output with dead_socket_check_interval.
     [[nodiscard]] auto poll_timeout_ms(std::vector<Entry> const& awaiting, std::deque<Entry> const& ready,
                                        std::chrono::milliseconds max_ready_wait,
                                        std::chrono::steady_clock::time_point now) noexcept -> int
     {
-        auto const track_ready = max_ready_wait.count() > 0 && !ready.empty();
-        if (awaiting.empty() && !track_ready)
-        {
-            return -1;
-        }
         auto earliest = std::chrono::steady_clock::time_point::max();
         for (auto const& entry : awaiting)
         {
             earliest = std::min(earliest, entry.deadline);
         }
-        if (track_ready)
+        for (auto const& entry : ready)
         {
-            // Entries join `ready` in order of readiness, so the front is the oldest.
-            earliest = std::min(earliest, ready.front().ready_since + max_ready_wait);
+            earliest = std::min(earliest, ready_deadline(entry, max_ready_wait));
+            if (entry.connection->output_deadline().has_value())
+            {
+                earliest = std::min(earliest, now + dead_socket_check_interval);
+            }
+        }
+        if (earliest == std::chrono::steady_clock::time_point::max())
+        {
+            return -1;
         }
         if (earliest <= now)
         {
@@ -305,8 +323,16 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         fds.push_back(pollfd{state.wake_read.get(), POLLIN, 0});
         for (auto const& entry : awaiting)
         {
-            fds.push_back(pollfd{entry.connection->fd(), POLLIN, 0});
+            fds.push_back(pollfd{entry.connection->fd(), entry.connection->awaited_events(), 0});
         }
+        // Those that wait for a share, only for their sockets' end (POLLHUP and POLLERR need no asking, but see
+        // dead_socket_check_interval): a response that nobody can get must not keep its memory until a worker is free.
+        // A readable connection is left out, with a descriptor poll() skips.
+        for (auto const& entry : ready)
+        {
+            fds.push_back(pollfd{entry.connection->output_deadline().has_value() ? entry.connection->fd() : -1, 0, 0});
+        }
+        auto const first_ready = 1U + awaiting.size();
         auto const poll_result =
             ::poll(fds.data(), static_cast<nfds_t>(fds.size()),
                    poll_timeout_ms(awaiting, ready, state.limits().max_ready_wait, std::chrono::steady_clock::now()));
@@ -333,16 +359,23 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
         {
             auto& entry = awaiting[index];
             auto const revents = poll_result > 0 ? fds[index + 1U].revents : short{0};
-            if ((revents & POLLNVAL) != 0)
+            if ((revents & POLLNVAL) != 0 || entry.connection->output_abandoned())
             {
-                // Not a descriptor we can wait on; drop it.
+                // Not a descriptor we can wait on, or a response that nobody is to get; drop it.
                 leaving.push_back(std::move(entry));
                 continue;
             }
-            if ((revents & POLLIN) != 0)
+            if ((revents & (POLLHUP | POLLERR)) != 0 && entry.connection->output_deadline().has_value())
+            {
+                // Nobody is left to write to, though a dead socket counts as writable.
+                leaving.push_back(std::move(entry));
+                continue;
+            }
+            if ((revents & entry.connection->awaited_events()) != 0)
             {
                 // Readable: a request (or the peer's orderly close, which the
-                // worker reads as end of stream and closes quietly).
+                // worker reads as end of stream and closes quietly). Or
+                // writable: the client has read some of its response.
                 entry.ready_since = now;
                 ready.push_back(std::move(entry));
                 continue;
@@ -362,24 +395,32 @@ auto ConnectionParker::State::run(std::shared_ptr<State> self) -> void // SHARED
             still_waiting.push_back(std::move(entry));
         }
         awaiting.swap(still_waiting);
-        // A readable connection that has waited for a share too long is closed
-        // (C01): nothing else bounds how long it holds its caller's parking slot.
-        if (state.limits().max_ready_wait.count() > 0)
+        // One that waits for a share too long is closed (C01): nothing else bounds how long it holds its caller's
+        // parking slot. The connections that became ready just now are behind those that were polled as ready.
+        auto const polled_ready = fds.size() - first_ready;
+        auto kept = std::deque<Entry>{};
+        for (auto index = std::size_t{0U}; index < ready.size(); ++index)
         {
-            auto kept = std::deque<Entry>{};
-            for (auto& entry : ready)
+            auto& entry = ready[index];
+            auto const revents = poll_result > 0 && index < polled_ready ? fds[first_ready + index].revents : short{0};
+            if (revents != 0 || entry.connection->output_abandoned())
             {
-                if (now - entry.ready_since >= state.limits().max_ready_wait)
-                {
-                    leaving.push_back(std::move(entry));
-                }
-                else
-                {
-                    kept.push_back(std::move(entry));
-                }
+                leaving.push_back(std::move(entry));
             }
-            ready.swap(kept);
+            else if (ready_deadline(entry, state.limits().max_ready_wait) <= now)
+            {
+                if (entry.connection->output_deadline().has_value())
+                {
+                    entry.connection->on_park_expired();
+                }
+                leaving.push_back(std::move(entry));
+            }
+            else
+            {
+                kept.push_back(std::move(entry));
+            }
         }
+        ready.swap(kept);
         if (!leaving.empty())
         {
             {

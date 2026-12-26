@@ -1498,9 +1498,14 @@ SCENARIO("what cannot be read for want of memory is not taken for absent",
         auto const filter_id = merovingian::tests::string_field(filter.body, "filter_id");
         REQUIRE(call(runtime, token, "POST", "/_matrix/client/v3/pushers/set",
                      R"({"app_display_name":"a","app_id":"org.a","device_display_name":"d","kind":"http","lang":"en",)"
-                     R"("pushkey":"k","data":{"url":"https://push.example.org/_matrix/push/v1/notify",)" +
-                         dense + "}}")
+                     R"("pushkey":"k","data":{"url":"https://push.example.org/_matrix/push/v1/notify","x":0}})")
                     .status == 200U);
+        // Registration refuses a dense one (ADR-0978), so it is stored as an earlier version did.
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto pusher = merovingian::tests::require_value(
+            merovingian::database::find_pusher(store, "@alice:example.org", "org.a", "k"));
+        pusher.data_extra_json = "{" + dense + "}";
+        REQUIRE(merovingian::database::store_pusher(store, pusher));
         auto& gate = ParseMemoryGate::process_wide();
 
         WHEN("each is needed while others hold all of the memory")

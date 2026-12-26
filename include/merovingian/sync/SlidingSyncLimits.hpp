@@ -34,6 +34,10 @@ struct SlidingSyncLimits final
     std::uint32_t name_bytes{255U};
     std::uint32_t retained_bytes_per_connection{65'536U};
     std::uint32_t retained_bytes_per_device{262'144U};
+    // Everything the connections of one user, and of all users, keep (ADR-0975). They are far above what the largest
+    // honest accounts need, and a connection that is dropped for room starts again with a full response.
+    std::uint64_t retained_state_bytes_per_user{std::uint64_t{128U} * 1024U * 1024U};
+    std::uint64_t retained_state_bytes_total{std::uint64_t{1024U} * 1024U * 1024U};
 };
 
 } // namespace merovingian::sync

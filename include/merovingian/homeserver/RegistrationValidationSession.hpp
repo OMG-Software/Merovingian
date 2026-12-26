@@ -34,14 +34,12 @@ struct RegistrationValidationSession final
     // erased as soon as the 3PID is added or bound); never persisted or logged.
     std::string identity_server_base_url{};
     std::string identity_access_token{};
-    // Password reset by email only (ADR-0481): the code this server emailed, empty when none was sent (the address
-    // belongs to no account) or once the session is validated, and the wrong codes tried so far. In memory only,
-    // wiped with the session, never logged.
-    std::string reset_token{};
+    // Password reset by email only (ADR-0481): the wrong codes tried so far. The code itself is not here but in the
+    // address's PasswordResetAddress (ADR-0973).
     std::uint8_t token_attempts{0U};
-    // When this session's code was last emailed (wall-clock ms), zero if never: the per-address throttle reads it
-    // from every session of the address, so it survives the session that used up its tries.
-    std::uint64_t reset_sent_at_ms{0U};
+    // Password reset by email only: the session has reset a password, or its address had left the account. It stays
+    // until it ages out, so its `sid` is not taken for one the pool dropped (ADR-0973).
+    bool spent{false};
 };
 
 } // namespace merovingian::homeserver

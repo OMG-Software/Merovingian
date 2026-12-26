@@ -6,6 +6,7 @@ push_sources = files(
   'PushGatewayClient.cpp',
   'PushRetryQueue.cpp',
   'PushRules.cpp',
+  'PushWaitingLine.cpp',
   'UserPushRules.cpp',
 )
 

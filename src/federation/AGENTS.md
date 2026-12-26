@@ -385,7 +385,8 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `parse_public_rooms_query` refuse with 400 anything unusable; never answer a bad `since` from the first page, which loops a
    paginating server. The route names no room and reads appservice registrations, so a worker relays it to main, and main reads
    the frame with the same parser. A worker with no listing from main answers 503, never an empty directory. The page is bounded
-   by the operator's page size and by `max_public_rooms_page_bytes`, and only published rooms are listed.
+   by the operator's page size, `max_public_rooms_page_bytes`, `max_public_rooms_page_state_bytes` (ADR-0976) and
+   `max_public_rooms_parsed_values` (ADR-0981), and only published rooms are listed.
 
 24. **An event builds only on events of its own room (F-01, ADR-0583).** Every path that takes a PDU asks
    `database::find_event_in_other_room` over its `prev_events` and refuses a hit: `ingest_pdu_event` (`rejected_invalid`, before

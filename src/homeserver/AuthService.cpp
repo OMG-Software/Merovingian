@@ -49,6 +49,7 @@
 #include "merovingian/observability/Observability.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
+#include "merovingian/sync/SlidingSyncConnectionKey.hpp"
 #include "merovingian/trust_safety/PolicyEngine.hpp"
 #include "merovingian/trust_safety/PolicySurface.hpp"
 
@@ -74,6 +75,22 @@ namespace merovingian::homeserver
 {
 namespace
 {
+
+    // ADR-0975: what sliding sync keeps for a device ends with the device's sessions. Runs with runtime.mutex held.
+    auto end_sliding_sync_of_device(HomeserverRuntime& runtime, std::string_view user_id, std::string_view device_id)
+        -> void
+    {
+        runtime.sliding_sync_connections.erase_prefix(sync::sliding_sync_device_prefix(user_id, device_id));
+    }
+
+    // The same for all devices of a user, or for all but `kept_device`.
+    auto end_sliding_sync_of_user(HomeserverRuntime& runtime, std::string_view user_id,
+                                  std::string_view kept_device = {}) -> void
+    {
+        runtime.sliding_sync_connections.erase_prefix(
+            sync::sliding_sync_user_prefix(user_id),
+            kept_device.empty() ? std::string{} : sync::sliding_sync_device_prefix(user_id, kept_device));
+    }
 
     // F-62 (ADR-0416). A login that fails records the claimed user ID and device ID as the audit row's actor
     // and target, and the caller is unauthenticated: it chooses both. Only text that is a well-formed
@@ -859,6 +876,18 @@ namespace
         return true;
     }
 
+    // The one place that turns an account's flags into its state. An administrator can set both, in any order, and the
+    // lock is the stronger: a locked account is refused everything but a logout, while a suspended one may sign in and
+    // keeps an allowlist of actions. Read the flags nowhere else to decide what an account may do.
+    [[nodiscard]] auto account_state_of(LocalUser const& user) noexcept -> auth::AccountState
+    {
+        if (user.locked)
+        {
+            return auth::AccountState::locked;
+        }
+        return user.suspended ? auth::AccountState::suspended : auth::AccountState::active;
+    }
+
     // Why the account may not log in, or nothing (ADR-0783). A deactivated account can never log in again (spec: POST
     // /account/deactivate, "removing all ability for the user to login again"); it is checked before the reversible
     // locked and suspended states because it outranks them and is permanent. Then auth::login_policy: a locked account
@@ -888,19 +917,10 @@ namespace
             return AccountStateRefusal{true, make_operation_result(false, {}, "account deactivated", 403U)};
         }
 
-        auto state = auth::AccountState::active;
-        if (user.locked)
-        {
-            state = auth::AccountState::locked;
-        }
-        if (user.suspended)
-        {
-            state = auth::AccountState::suspended;
-        }
-        auto const login = auth::login_policy({user.user_id, state});
+        auto const login = auth::login_policy({user.user_id, account_state_of(user)});
         if (!login.allowed)
         {
-            // Account locked or suspended: still a 403, not a 400.
+            // Account locked, suspended too or not: still a 403, not a 400.
             log_diagnostic_audit(runtime.database, "auth", "login.rejected",
                                  {
                                      {"user_id",   user.user_id,           false},
@@ -1781,6 +1801,7 @@ auto refresh_local_session(HomeserverRuntime& runtime, std::string_view refresh_
                 session.revoked = true;
             }
         }
+        end_sliding_sync_of_device(runtime, user_id, device_id);
         append_local_audit(runtime.database, observability::AuditCategory::auth, "auth.refresh.reuse_detected", user_id,
                            device_id, "retired refresh token presented; session revoked");
         return {false, 401U, {}, {}, {}, {}, "refresh token rejected"};
@@ -2240,6 +2261,7 @@ auto end_device_session(HomeserverRuntime& runtime, std::string_view user_id_vie
     // Spec (POST /logout): "The device associated with the access token is also deleted." The
     // tokens are already revoked, so a failure here leaves a listed device nobody can use; it is
     // retried by nothing, so it is logged rather than turned into a failed logout.
+    end_sliding_sync_of_device(runtime, user_id, device_id);
     if (!database::delete_device(runtime.database.persistent_store, user_id, device_id))
     {
         log_diagnostic("logout.device_not_deleted",
@@ -2309,6 +2331,7 @@ auto logout_all_local_user(HomeserverRuntime& runtime, std::string_view access_t
             candidate.revoked = true;
         }
     }
+    end_sliding_sync_of_user(runtime, session->user_id);
     // Spec (POST /logout/all): "All devices for the user are also deleted." Taken as a copy: the
     // store erases from its own list as each device goes.
     auto devices_to_delete = std::vector<std::string>{};
@@ -2465,6 +2488,7 @@ auto deactivate_user_account(HomeserverRuntime& runtime, std::string_view user_i
             candidate.revoked = true;
         }
     }
+    end_sliding_sync_of_user(runtime, user_id);
     // Every pusher goes too, with its queued retries: nobody can sign in to remove one, and a pusher
     // that an earlier compromised session registered would keep receiving the account's room
     // messages. Delivery also refuses a deactivated recipient, so a pusher that could not be deleted
@@ -2628,6 +2652,7 @@ auto delete_local_device(HomeserverRuntime& runtime, std::string_view user_id, s
         }
     }
     std::ignore = runtime.database.sessions.revoke_device(user_id, device_id);
+    end_sliding_sync_of_device(runtime, user_id, device_id);
     if (!device_known)
     {
         return make_operation_result(false, {}, "device not found", 404U);
@@ -2747,11 +2772,18 @@ auto change_local_user_password(HomeserverRuntime& runtime, std::string_view acc
                 candidate.revoked = true;
             }
         }
+        end_sliding_sync_of_user(runtime, user_id, session->device_id);
     }
     end_account_page_access(runtime, user_id);
     append_local_audit(runtime.database, observability::AuditCategory::auth, "auth.password_changed", user_id,
                        session->device_id, logout_devices ? "changed; revoked other devices" : "changed");
     return make_operation_result(true, std::string{user_id});
+}
+
+auto password_may_be_reset(HomeserverRuntime const& runtime, std::string_view user_id) -> bool
+{
+    return asserted_user_is_active(runtime, user_id) &&
+           account_state_for_user(runtime, user_id) != auth::AccountState::locked;
 }
 
 namespace
@@ -2773,7 +2805,7 @@ namespace
                                                        std::string_view new_password, bool logout_devices,
                                                        DevicelessPasswordAudit const& audit) -> OperationResult
     {
-        if (!asserted_user_is_active(runtime, user_id))
+        if (!password_may_be_reset(runtime, user_id))
         {
             return make_operation_result(false, {}, "account is not active", 403U);
         }
@@ -2803,8 +2835,7 @@ namespace
         // The lock is held again: write nothing unless the account is still active and still holds the hash this
         // reset set out to replace (a concurrent change or deactivation altered it).
         auto const* const user_now = find_user(runtime.database, user_id);
-        if (user_now == nullptr || user_now->password_hash != hash_replaced ||
-            !asserted_user_is_active(runtime, user_id))
+        if (user_now == nullptr || user_now->password_hash != hash_replaced || !password_may_be_reset(runtime, user_id))
         {
             return make_operation_result(false, {}, "password changed concurrently", 403U);
         }
@@ -2842,6 +2873,7 @@ namespace
                     candidate.revoked = true;
                 }
             }
+            end_sliding_sync_of_user(runtime, user_id);
         }
         end_account_page_access(runtime, user_id);
         append_local_audit(runtime.database, observability::AuditCategory::auth, audit.event, user_id, {},
@@ -2942,18 +2974,7 @@ auto account_state_for_user(HomeserverRuntime const& runtime, std::string_view u
     {
         return std::nullopt;
     }
-    // Locked takes precedence over suspended: a locked account is fully gated
-    // (M_USER_LOCKED on all but logout), whereas a suspended account keeps a
-    // spec-defined allowlist of permitted actions.
-    if (user->locked)
-    {
-        return auth::AccountState::locked;
-    }
-    if (user->suspended)
-    {
-        return auth::AccountState::suspended;
-    }
-    return auth::AccountState::active;
+    return account_state_of(*user);
 }
 
 auto access_token_is_soft_logout(HomeserverRuntime& runtime, std::string_view access_token) -> bool

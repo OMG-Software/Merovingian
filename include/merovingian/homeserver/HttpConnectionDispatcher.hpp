@@ -8,15 +8,20 @@
 #include "merovingian/homeserver/HttpDispatchMode.hpp"
 #include "merovingian/homeserver/HttpServeStats.hpp"
 #include "merovingian/homeserver/HttpServeTuning.hpp"
+#include "merovingian/homeserver/ParkedResponseBudget.hpp"
 #include "merovingian/homeserver/ParkingReservation.hpp"
+#include "merovingian/homeserver/RoundOutcome.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/net/ConnectionParker.hpp"
 #include "merovingian/net/ThreadPool.hpp"
 
 #include <atomic>
+#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 
@@ -26,9 +31,11 @@ namespace merovingian::homeserver
 struct ClientServerRuntime;
 
 // Owns every connection that is not being served (ADR-0077, audit finding
-// HTTP-1): fresh connections before their first byte, and kept-alive connections
-// between requests, all on one poll(2) thread (net::ConnectionParker). A
-// connection reaches a worker of `pool` only once it is readable, at most
+// HTTP-1): fresh connections before their first byte, kept-alive connections
+// between requests, and connections whose client has not read its response yet
+// (ADR-0970), all on one poll(2) thread (net::ConnectionParker). A connection
+// reaches a worker of `pool` only once it is readable, or takes more of its
+// response, at most
 // pool-size connections are out at once, and at most max(1, pool-size / 4) of
 // them may come from one client address (the TCP peer, IPv6 grouped as for the
 // per-IP connection cap; a trusted proxy is exempt). One dispatcher serves
@@ -74,8 +81,8 @@ private:
 // HttpConnectionDispatcher has been destroyed.
 //
 // Threads: the parker thread calls dispatch(); pool workers call serve(); the
-// accept threads call accept(); workers and sync-pool tasks call
-// park_for_next_request(). None of these holds a lock across another: the
+// accept threads call accept(); workers, sync-pool and media-fetch tasks call
+// park_for_next_request() and park_unread_response(). None of these holds a lock across another: the
 // parker's lock is internal to net::ConnectionParker and is never held while
 // this class runs, and the parking counters are atomics.
 class HttpConnectionDispatcher::Impl final : public std::enable_shared_from_this<HttpConnectionDispatcher::Impl>
@@ -89,6 +96,7 @@ public:
         , sync_pool{sync_pool_ptr}
         , media_fetch_pool{media_fetch_pool_ptr}
         , tuning{tuning_value}
+        , m_parked_responses{tuning_value.parked_response_bytes}
     {
     }
     Impl(Impl const&) = delete;
@@ -109,6 +117,10 @@ public:
                 std::optional<std::reference_wrapper<TlsServerContext>> tls_context) -> void;
     // A worker or a sync-pool task hands a kept-alive connection back.
     auto park_for_next_request(ConnectionOwner owner) -> void;
+    // Any thread that writes a response hands the connection back when the client has not read enough of it for the
+    // rest (ADR-0970). It goes to a worker of the main pool once there is room, or is closed when the response's time
+    // runs out, or when there is no place for it among the others that wait. The caller must not touch it afterwards.
+    auto park_unread_response(ConnectionOwner owner) -> void;
 
     // Reserves the connection's keep-alive parking in the process-wide budget and in its client key's share of it
     // (C01), recording both on the connection. False when either is full; the connection then holds neither.
@@ -129,6 +141,10 @@ private:
     auto park_awaiting_first_request(ConnectionOwner owner) -> void;
     auto dispatch(net::ConnectionParker::Dispatched dispatched) -> void;
     auto serve(net::ConnectionParker::Dispatched dispatched) -> void;
+    // Notes responses that lost their place to another client's, and logs the sum at most once a minute.
+    auto log_evicted_responses(std::size_t responses, std::uint64_t bytes) -> void;
+    // What a worker does with the connection when a round, or the rest of its response, is done.
+    auto finish_round(RoundOutcome outcome, ConnectionOwner owner) -> void;
 
     ParkingReservation::Counter m_parked_keep_alive{std::make_shared<std::atomic<std::uint32_t>>(0U)};
     ParkingReservation::Counter m_parked_new{std::make_shared<std::atomic<std::uint32_t>>(0U)};
@@ -136,6 +152,13 @@ private:
     // a parked connection holds a slot, and the parker's destructor closes it.
     http::ConnectionLimiter m_pending_per_key{};
     http::ConnectionLimiter m_keep_alive_per_key{};
+    // The responses that wait for their clients. Before the parker for the same reason.
+    ParkedResponseBudget m_parked_responses;
+    // A leaf: guards the three below, and nothing is called while it is held.
+    std::mutex m_eviction_log_mutex{};
+    std::size_t m_unlogged_evictions{0U};
+    std::uint64_t m_unlogged_evicted_bytes{0U};
+    std::optional<std::chrono::steady_clock::time_point> m_evictions_logged_at{};
     // Created by start() before any listener runs; the pointer never changes
     // afterwards, so the threads that use it need no lock to read it.
     std::unique_ptr<net::ConnectionParker> m_parker{};

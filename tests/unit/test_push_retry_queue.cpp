@@ -12,6 +12,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -394,6 +395,74 @@ SCENARIO("drop_pusher drops one user's retries to one pusher only", "[push][push
             {
                 CHECK(dropped == 1U);
                 CHECK(queue.size() == 2U);
+            }
+        }
+    }
+}
+
+// ADR-0978: all recipients' retries share one queue. When the gateway fails, one sender's messages to a large room
+// would otherwise fill it, and take every turn.
+SCENARIO("One sender cannot fill the retry queue or take every turn", "[push][push_retry][security][adr-0978]")
+{
+    auto const from = [](std::string sender, std::string recipient, std::string pushkey) {
+        auto retry = retry_for(std::move(recipient), std::move(pushkey));
+        retry.sent_by = std::move(sender);
+        return retry;
+    };
+
+    GIVEN("a queue that is full of retries of one sender's messages to many recipients")
+    {
+        auto queue = PushRetryQueue{};
+        for (auto index = std::size_t{0U}; index < merovingian::push::push_retry_queue_capacity; ++index)
+        {
+            REQUIRE(queue.schedule(from("@loud:example.org", "@u" + std::to_string(index) + ":example.org", "k"), t0) ==
+                    PushRetryAdmission::queued);
+        }
+
+        WHEN("another sender's retry comes, and one more of the first sender's")
+        {
+            auto const quiet = queue.schedule(from("@quiet:example.org", "@friend:example.org", "k"), t0 + seconds{1});
+            auto const loud = queue.schedule(from("@loud:example.org", "@late:example.org", "k"), t0 + seconds{1});
+
+            THEN("the other's is queued in the place of one of the first's, whose own is refused")
+            {
+                REQUIRE(quiet == PushRetryAdmission::queued_in_place_of_another);
+                REQUIRE(loud == PushRetryAdmission::queue_full);
+                REQUIRE(queue.size() == merovingian::push::push_retry_queue_capacity);
+            }
+
+            AND_THEN("the other's is among the first to be sent, although it is due last")
+            {
+                auto const taken = queue.take_due(t0 + std::chrono::hours{1}, 2U);
+                REQUIRE(taken.size() == 2U);
+                CHECK(taken[0].sent_by == "@loud:example.org");
+                CHECK(taken[1].sent_by == "@quiet:example.org");
+            }
+        }
+    }
+
+    GIVEN("a recipient whose share of the queue is full of one sender's messages")
+    {
+        auto queue = PushRetryQueue{};
+        for (auto index = std::size_t{0U}; index < merovingian::push::push_retry_per_user_capacity; ++index)
+        {
+            REQUIRE(queue.schedule(from("@loud:example.org", "@friend:example.org", "k" + std::to_string(index)), t0) ==
+                    PushRetryAdmission::queued);
+        }
+        REQUIRE(queue.schedule(from("@loud:example.org", "@other:example.org", "k"), t0) == PushRetryAdmission::queued);
+
+        WHEN("another sender's message to them fails")
+        {
+            auto const quiet = queue.schedule(from("@quiet:example.org", "@friend:example.org", "quiet"), t0);
+
+            THEN("it takes the place of the newest of the first sender's to that recipient")
+            {
+                REQUIRE(quiet == PushRetryAdmission::queued_in_place_of_another);
+                auto const taken = queue.take_due(t0 + std::chrono::hours{1}, 100U);
+                REQUIRE(taken.size() == merovingian::push::push_retry_per_user_capacity + 1U);
+                CHECK(std::ranges::count(taken, std::string{"k31"}, &PushRetry::pushkey) == 0);
+                CHECK(std::ranges::count(taken, std::string{"quiet"}, &PushRetry::pushkey) == 1);
+                CHECK(std::ranges::count(taken, std::string{"@other:example.org"}, &PushRetry::user_id) == 1);
             }
         }
     }

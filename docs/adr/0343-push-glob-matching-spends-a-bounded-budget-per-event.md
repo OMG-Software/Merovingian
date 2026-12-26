@@ -1,6 +1,6 @@
 # Push glob matching spends a bounded budget per recipient and event
 
-* Status: accepted
+* Status: accepted (an event has a budget for all recipients too: [ADR-0979](0979-the-parsed-push-rules-of-a-recipient-are-kept-and-one-event-has-a-budget-for-all-recipients.md), 2026-12-25)
 * Deciders: James Chapman
 * Date: 2026-11-03
 

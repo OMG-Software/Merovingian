@@ -14,6 +14,9 @@ namespace merovingian::push
 // One notification to one pusher that failed and may be tried again.
 struct PushRetry final
 {
+    // Whose event it tells of: the user ID of a local sender, or the server name of a remote one. The senders share the
+    // queue (ADR-0978).
+    std::string sent_by{};
     std::string user_id{};
     std::string app_id{};
     std::string pushkey{};

@@ -5,6 +5,7 @@
 #include "merovingian/sync/ExtensionScopeHistory.hpp"
 #include "merovingian/sync/SlidingSyncList.hpp"
 #include "merovingian/sync/SlidingSyncPendingResponse.hpp"
+#include "merovingian/sync/SlidingSyncWindows.hpp"
 
 #include <chrono>
 #include <cstdint>
@@ -13,19 +14,18 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
-#include <vector>
 
 namespace merovingian::sync
 {
 
 // Per-connection state required to compute incremental ops and the initial flag.
-// Key in HomeserverRuntime::sliding_sync_connections:
-//   user_id + "/" + device_id + "/" + (conn_id ?? "__default__")
+// Key in HomeserverRuntime::sliding_sync_connections: sliding_sync_connection_key(user, device, conn_id ??
+// "__default__"). A field added here, or to the pending response, is counted in sliding_sync_state_bytes (ADR-0975).
 struct SlidingSyncConnectionState final
 {
     // Previous window contents per list — used to generate incremental ops.
-    // Key: list name, value: ordered room IDs returned in the last response.
-    std::map<std::string, std::vector<std::string>> list_prev_windows{};
+    // By list name: the ordered room IDs returned in the last response.
+    SlidingSyncWindows list_prev_windows{};
     // Rooms that have appeared in at least one response for this connection,
     // mapped to the event ordering at which they were last returned.  This lets
     // the server compute per-room deltas and avoid re-sending unchanged rooms

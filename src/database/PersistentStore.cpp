@@ -7392,9 +7392,47 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
     return true;
 }
 
+namespace
+{
+
+    [[nodiscard]] auto policy_rule_upsert_statement(PersistentPolicyRule const& rule) -> PreparedStatement
+    {
+        return record_statement("upsert_policy_rule",
+                                "INSERT INTO policy_rules VALUES ($1, $2, $3, $4, $5) ON CONFLICT (rule_id) DO UPDATE "
+                                "SET scope = $2, entity = $3, action = $4, reason = $5",
+                                {
+                                    {rule.rule_id, false},
+                                    {rule.scope,   false},
+                                    {rule.entity,  false},
+                                    {rule.action,  false},
+                                    {rule.reason,  false}
+        });
+    }
+
+    [[nodiscard]] auto policy_rule_delete_statement(std::string_view rule_id) -> PreparedStatement
+    {
+        return record_statement("delete_policy_rule", "DELETE FROM policy_rules WHERE rule_id = $1",
+                                {public_value(rule_id)});
+    }
+
+    auto mirror_policy_rule(PersistentStore& store, PersistentPolicyRule rule) -> void
+    {
+        auto const existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
+            return current.rule_id == rule.rule_id;
+        });
+        if (existing != store.policy_rules.end())
+        {
+            *existing = std::move(rule);
+            return;
+        }
+        store.policy_rules.push_back(std::move(rule));
+    }
+
+} // namespace
+
 [[nodiscard]] auto commit_local_media_moderation(PersistentStore& store, std::string_view media_id, bool quarantined,
-                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit)
-    -> bool
+                                                 bool removed, PersistentAdminAction action, PersistentAuditEvent audit,
+                                                 std::optional<PersistentPolicyRule> remote_rule) -> bool
 {
     ensure_media_indexes(store);
     auto const media_position =
@@ -7458,6 +7496,23 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
         "($1, $2, $3, $4, $5, $6)",
         {public_value(audit.category), public_value(audit.event_type), public_value(audit.actor),
          public_value(audit.target), public_value(audit.reason), public_value(std::to_string(current_epoch_ms()))}));
+    auto const blocks = quarantined || removed;
+    // Recorded as an administrator's deletion of the rule, which is what keeps the next start from making the rule
+    // again from another copy of the file that is still quarantined (ADR-0974).
+    auto release = std::optional<PersistentAdminAction>{};
+    if (remote_rule.has_value())
+    {
+        statements.push_back(blocks ? policy_rule_upsert_statement(*remote_rule)
+                                    : policy_rule_delete_statement(remote_rule->rule_id));
+        if (!blocks)
+        {
+            release =
+                PersistentAdminAction{action.admin_user_id, "trust_safety.policy_rule.delete", remote_rule->rule_id};
+            statements.push_back(record_statement(
+                "moderate_media_release", "INSERT INTO admin_actions VALUES ($1, $2, $3)",
+                {public_value(release->admin_user_id), public_value(release->action), public_value(release->target)}));
+        }
+    }
     if (!commit_persistent_transaction(store, statements))
     {
         return false;
@@ -7476,7 +7531,24 @@ auto read_media_blob_chunk(MediaBlobRead const& read, std::uint64_t expected_siz
             --blob->ref_count;
         }
     }
+    if (remote_rule.has_value())
+    {
+        if (blocks)
+        {
+            mirror_policy_rule(store, std::move(*remote_rule));
+        }
+        else
+        {
+            std::erase_if(store.policy_rules, [&remote_rule](PersistentPolicyRule const& rule) {
+                return rule.rule_id == remote_rule->rule_id;
+            });
+        }
+    }
     store.admin_actions.push_back(std::move(action));
+    if (release.has_value())
+    {
+        store.admin_actions.push_back(std::move(*release));
+    }
     remember_audit_event(store, std::move(audit));
     return true;
 }
@@ -7857,20 +7929,6 @@ auto forget_credentials(PersistentStore& store, UnusableCredentials const& delet
 namespace
 {
 
-    [[nodiscard]] auto policy_rule_upsert_statement(PersistentPolicyRule const& rule) -> PreparedStatement
-    {
-        return record_statement("upsert_policy_rule",
-                                "INSERT INTO policy_rules VALUES ($1, $2, $3, $4, $5) ON CONFLICT (rule_id) DO UPDATE "
-                                "SET scope = $2, entity = $3, action = $4, reason = $5",
-                                {
-                                    {rule.rule_id, false},
-                                    {rule.scope,   false},
-                                    {rule.entity,  false},
-                                    {rule.action,  false},
-                                    {rule.reason,  false}
-        });
-    }
-
     [[nodiscard]] auto admin_action_insert_statement(PersistentAdminAction const& action) -> PreparedStatement
     {
         return record_statement("append_admin_action", "INSERT INTO admin_actions VALUES ($1, $2, $3)",
@@ -7879,19 +7937,6 @@ namespace
                                     {action.action,        false},
                                     {action.target,        false}
         });
-    }
-
-    auto mirror_policy_rule(PersistentStore& store, PersistentPolicyRule rule) -> void
-    {
-        auto existing = std::ranges::find_if(store.policy_rules, [&rule](PersistentPolicyRule const& current) {
-            return current.rule_id == rule.rule_id;
-        });
-        if (existing != store.policy_rules.end())
-        {
-            *existing = std::move(rule);
-            return;
-        }
-        store.policy_rules.push_back(std::move(rule));
     }
 
 } // namespace
@@ -7933,9 +7978,9 @@ namespace
         return false;
     }
     audit = stamped_audit_event(std::move(audit));
-    auto const statements = std::vector<PreparedStatement>{
-        record_statement("delete_policy_rule", "DELETE FROM policy_rules WHERE rule_id = $1", {public_value(rule_id)}),
-        admin_action_insert_statement(action), audit_insert_statement("policy_rule_audit", audit)};
+    auto const statements =
+        std::vector<PreparedStatement>{policy_rule_delete_statement(rule_id), admin_action_insert_statement(action),
+                                       audit_insert_statement("policy_rule_audit", audit)};
     if (!commit_persistent_transaction(store, statements))
     {
         return false;
@@ -8051,8 +8096,22 @@ namespace
         }
     }
 
-    auto append_account_data_row(PersistentStore& store, PersistentAccountData data) -> void
+    // Every change of a row in memory, once the database has it: `data` replaces the row at `existing`, or is a new
+    // one. The user's revision moves with a global row, so nothing goes on using what it parsed from the old one
+    // (ADR-0979). Rows are never erased. Code that comes to erase some must rebuild the index, which moves every
+    // revision.
+    auto put_account_data_row(PersistentStore& store, std::optional<std::size_t> existing, PersistentAccountData data)
+        -> void
     {
+        if (data.room_id.empty())
+        {
+            store.account_data_revisions.written(data.user_id);
+        }
+        if (existing.has_value())
+        {
+            store.account_data[*existing] = std::move(data);
+            return;
+        }
         auto const position = store.account_data.size();
         store.account_data_user_index[data.user_id].push_back(position);
         store.account_data.push_back(std::move(data));
@@ -8119,6 +8178,13 @@ auto rebuild_account_data_index(PersistentStore& store) -> void
         store.account_data_user_index[store.account_data[position].user_id].push_back(position);
     }
     store.account_data_indexed_rows = store.account_data.size();
+    store.account_data_revisions.loaded();
+}
+
+auto account_data_revision(PersistentStore const& store, std::string_view user_id)
+    -> std::optional<AccountDataRevisions::Revision>
+{
+    return account_data_index_in_step(store) ? std::optional{store.account_data_revisions.of(user_id)} : std::nullopt;
 }
 
 auto for_each_user_account_data(PersistentStore const& store, std::string_view user_id,
@@ -8172,13 +8238,8 @@ auto account_data_row_bytes(PersistentAccountData const& row) noexcept -> std::u
         return false;
     }
     ensure_account_data_index(store);
-    if (auto const existing = find_account_data_position(store, data.user_id, data.room_id, data.event_type);
-        existing.has_value())
-    {
-        store.account_data[*existing] = std::move(data);
-        return true;
-    }
-    append_account_data_row(store, std::move(data));
+    auto const existing = find_account_data_position(store, data.user_id, data.room_id, data.event_type);
+    put_account_data_row(store, existing, std::move(data));
     return true;
 }
 
@@ -8234,14 +8295,7 @@ namespace
         {
             return CappedAccountDataStore::failed;
         }
-        if (existing.has_value())
-        {
-            store.account_data[*existing] = std::move(data);
-        }
-        else
-        {
-            append_account_data_row(store, std::move(data));
-        }
+        put_account_data_row(store, existing, std::move(data));
         return CappedAccountDataStore::stored;
     }
 

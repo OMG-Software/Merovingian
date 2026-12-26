@@ -73,7 +73,8 @@ This capability note describes runtime-wired trust-and-safety behavior.
   `DELETE /_matrix/client/v3/admin/safety/policy_rules/{scope}/{entity}`.
   A rule's action is one of `allow`, `deny`, `quarantine`, `lock_account` or
   `suspend_account`; any other value is rejected. The scope must be one something reads: `registration`, `federation`,
-  `media` or `room`; any other scope is `400 M_INVALID_PARAM` and nothing is stored (ADR-0500). The engine's `PolicyAction`
+  `media` or `room`; any other scope is `400 M_INVALID_PARAM` and nothing is stored (ADR-0500). `GET` also lists the rules of the scope
+  `remote_media`, which the operator's media routes write for remote files, and `DELETE` ends one (ADR-0974). The engine's `PolicyAction`
   also has `accept_report`, used only for event-report decisions.
 - Remote policy-server transport through
   `security.trust_safety.policy_server_url` and the fail-closed

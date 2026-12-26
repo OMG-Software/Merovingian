@@ -75,7 +75,9 @@ A password login is checked only by `verify_login_credentials` (`src/homeserver/
 `login.started`; the throttle; an Argon2id slot; the stored hash or the dummy hash; the hash with the lock released;
 re-find the user and require its hash unchanged; count a failure against the claimed ID or clear the source's
 failures. The account-state gate is `account_state_refusal`, one function called after it (`/login` calls it after
-its device checks, so keep it out of the verification). A password account is created only by
+its device checks, so keep it out of the verification).
+An account's state comes from `account_state_of` (locked before suspended; `account_state_for_user` for other files):
+never read the two flags to decide what an account may do. A password account is created only by
 `register_password_account`, through `register_local_user` or `create_local_account` (the username checks of
 `/register` first). Never copy any of these steps into a route or a page: change the shared function.
 

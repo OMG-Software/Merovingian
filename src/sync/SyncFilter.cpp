@@ -642,16 +642,6 @@ auto event_passes_filter(EventTypeFilter const& filter, std::string_view event_t
     return true;
 }
 
-auto event_passes_room_event_filter(EventTypeFilter const& filter, std::string_view event_type, std::string_view sender,
-                                    bool content_has_url) noexcept -> bool
-{
-    if (filter.contains_url.has_value() && *filter.contains_url != content_has_url)
-    {
-        return false;
-    }
-    return event_passes_filter(filter, event_type, sender);
-}
-
 auto room_passes_filter(RoomFilter const& filter, std::string_view room_id) noexcept -> bool
 {
     auto const contains = [](std::vector<std::string> const& list, std::string_view value) noexcept -> bool {

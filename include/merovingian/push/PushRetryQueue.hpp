@@ -27,8 +27,9 @@ inline constexpr auto push_retry_initial_backoff = std::chrono::seconds{5};
 inline constexpr auto push_retry_max_backoff = std::chrono::minutes{10};
 inline constexpr auto push_retry_max_retries = std::uint32_t{8U};
 // How many notifications wait for a retry, in all and per recipient. A notification carries the
-// event's content (up to 64 KiB), so the queue is bounded in memory; a retry past either bound is
-// dropped and logged, as ADR-0028 drops deliveries past the in-flight cap.
+// event's content (up to 64 KiB), so the queue is bounded in memory. Past either bound the sender whose
+// events have the most retries in it loses the newest of them, or the new one is dropped when that is its own
+// sender (ADR-0978).
 inline constexpr auto push_retry_queue_capacity = std::size_t{1024U};
 inline constexpr auto push_retry_per_user_capacity = std::size_t{32U};
 
@@ -62,6 +63,8 @@ public:
     // Removes and returns up to `max` retries due at `now`, one recipient's at a time in turn
     // (F-81, ADR-0410): the first of each recipient with a due retry, earliest-due recipient
     // first, then the second of each, and so on. Within a recipient the earliest due comes first.
+    // Senders take turns as well (ADR-0978): the next retry is the one whose recipient and sender
+    // have had the fewest turns between them.
     [[nodiscard]] auto take_due(std::chrono::steady_clock::time_point now, std::size_t max) -> std::vector<PushRetry>;
 
     // Puts back a retry that take_due returned but that was not attempted (the batch ran out of
@@ -87,6 +90,11 @@ public:
     auto set_wake(std::function<void()> wake) -> void;
 
 private:
+    // Drops the newest retry of the sender with the most of those `counts` accepts, if that is more than `sent_by`
+    // has. Called with the mutex held.
+    [[nodiscard]] auto displace_for(std::string_view sent_by, std::function<bool(PushRetry const&)> const& counts)
+        -> bool;
+
     mutable std::mutex mutex_{};
     std::vector<PushRetry> entries_{};
     std::function<void()> wake_{};

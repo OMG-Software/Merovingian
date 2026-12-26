@@ -130,6 +130,10 @@ public:
     // Bytes of event JSON `recency` has parsed, in total: a test proves the byte budget by count.
     [[nodiscard]] auto recency_bytes_parsed() const noexcept -> std::uint64_t;
 
+    // The budget of the request's timelines, with the walk of `room_id` begun: what choosing a room's events may parse
+    // (ADR-0977). Apart from the one of the counts, so that neither takes from the other.
+    [[nodiscard]] auto timeline_reads(std::string_view room_id) -> EventReadBudget&;
+
     // Bytes of event JSON the read markers and unread counts were charged, in total: a test proves the request's byte
     // budget by count.
     [[nodiscard]] auto unread_bytes_spent() const noexcept -> std::uint64_t;
@@ -172,6 +176,7 @@ private:
     std::unordered_map<std::string, NotificationCounts> m_unread_counts{};
     // What the markers and counts of every room of the request may read between them (ADR-0904).
     EventReadBudget m_unread_reads{};
+    EventReadBudget m_timeline_reads{};
     std::uint64_t m_membership_rows_visited{0U};
     std::uint64_t m_room_rows_visited{0U};
     std::uint64_t m_recency_rows_visited{0U};

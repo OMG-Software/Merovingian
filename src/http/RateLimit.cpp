@@ -35,6 +35,11 @@ namespace
         {
             return RateLimitPolicy{20U, 60U};
         }
+        // ADR-0981: listing the room directory needs no account, and works through the rooms under the runtime lock.
+        if (starts_with(target, "/_matrix/client/v3/publicRooms"))
+        {
+            return RateLimitPolicy{120U, 60U};
+        }
         if (starts_with(target, "/_matrix/client/v1/media/thumbnail/") ||
             starts_with(target, "/_matrix/media/v3/thumbnail/"))
         {
@@ -167,7 +172,7 @@ auto endpoint_default_rate_limit([[maybe_unused]] std::string_view method, std::
 {
     // `method` is retained for source compatibility; classification is
     // method-agnostic (see rate_limit_tier_for). Built-in refinements win
-    // over the tier default so keys/devices keep 120/min and search 20/min.
+    // over the tier default so keys/devices and publicRooms keep 120/min and search 20/min.
     if (auto const refinement = builtin_per_ip_refinement(target); refinement.has_value())
     {
         return *refinement;
@@ -179,7 +184,7 @@ auto default_client_rate_limit_config() noexcept -> RateLimitConfig
 {
     // Operational defaults, expressed through tiers: 20/min per IP for the
     // auth-sensitive tier (login/register/refresh/requestToken), 5/min per
-    // user for login, 120/min for keys/devices and media, 20/min for search,
+    // user for login, 120/min for keys/devices, publicRooms and media, 20/min for search,
     // and 240/min for thumbnail bursts. Federation routes on the client
     // listener and sync use 3,000/min, generic routes use 600/min, and
     // /_merovingian/admin/* remains 30/min —
@@ -197,6 +202,7 @@ auto default_client_rate_limit_config() noexcept -> RateLimitConfig
                              {"/_matrix/client/v3/keys/", {120U, 60U}},
                              {"/_matrix/client/v3/devices", {120U, 60U}},
                              {"/_matrix/client/v3/search", {20U, 60U}},
+                             {"/_matrix/client/v3/publicRooms", {120U, 60U}},
                              {"/_matrix/client/v1/media/thumbnail/", {240U, 60U}},
                              {"/_matrix/media/v3/thumbnail/", {240U, 60U}},
                              // ADR-0826: management and lookup of a delayed event, both prefixes.

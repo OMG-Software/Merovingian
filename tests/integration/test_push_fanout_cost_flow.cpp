@@ -8,13 +8,17 @@
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentAccountData.hpp"
 #include "merovingian/database/PersistentNotification.hpp"
+#include "merovingian/database/PersistentPusher.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
+#include "merovingian/homeserver/PushFanoutBudget.hpp"
+#include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/trust_safety/IgnoreList.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -133,7 +137,7 @@ SCENARIO("a message notifies each recipient by their own rules and ignores, in o
         }
     }
 
-    GIVEN("two rooms, one with a single other member and one with five")
+    GIVEN("two rooms, one with a single other member and one with two")
     {
         auto started = merovingian::homeserver::start_client_server(merovingian::tests::caps_config(10U, 10U, 10U));
         REQUIRE(started.started);
@@ -304,6 +308,198 @@ SCENARIO("looking up one user's account data does not examine other users' rows"
                 CHECK(ignored.contains("@spam:example.org"));
                 CHECK(store.account_data.size() == 600U);
                 CHECK_FALSE(none.has_value());
+            }
+        }
+    }
+}
+
+// Security audit run-1, M-41: each message parsed again all that every member had stored, under runtime.mutex.
+SCENARIO("a message to the same members does not read again what they stored", "[homeserver][push][security][adr-0979]")
+{
+    GIVEN("alice in a room with four others, each with a rule of their own, who have all been sent a message")
+    {
+        auto started = merovingian::homeserver::start_client_server(merovingian::tests::caps_config(10U, 10U, 10U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const alice = register_user(runtime, "alice");
+        auto tokens = std::vector<std::string>{};
+        for (auto const* name : {"bob", "carol", "dave", "erin"})
+        {
+            tokens.push_back(register_user(runtime, name));
+            REQUIRE(
+                call(runtime, "PUT", "/_matrix/client/v3/pushrules/global/override/mute_hello", tokens.back(),
+                     R"({"actions":[],"conditions":[{"kind":"event_match","key":"content.body","pattern":"hello"}]})")
+                    .status == 200U);
+        }
+        // Bob's badge is counted for each message too. Nothing is sent: this server has no outbound client.
+        runtime.homeserver.config.server().push.enabled = true;
+        auto pusher = merovingian::database::PersistentPusher{};
+        pusher.user_id = "@bob:example.org";
+        pusher.app_id = "org.example.app";
+        pusher.pushkey = "key";
+        pusher.kind = "http";
+        pusher.data_url = "https://push.example.org/_matrix/push/v1/notify";
+        REQUIRE(merovingian::database::store_pusher(store, pusher));
+        auto const room_id = room_with(runtime, alice, tokens);
+        send_text(runtime, alice, room_id, "first", "t1");
+        REQUIRE(count_of(runtime, "@bob:example.org") == 1U);
+
+        WHEN("she sends another")
+        {
+            // The first message filled the cache, so every row looked at from here on would be a second read.
+            auto const examined = store.account_data_rows_examined.value();
+            send_text(runtime, alice, room_id, "second", "t2");
+
+            THEN("it notifies them, and no row of account data was looked at")
+            {
+                CHECK(count_of(runtime, "@bob:example.org") == 2U);
+                CHECK(count_of(runtime, "@erin:example.org") == 2U);
+                CHECK(store.account_data_rows_examined.value() == examined);
+            }
+        }
+
+        WHEN("bob removes his rule, carol ignores alice, and she says the word they had muted")
+        {
+            REQUIRE(call(runtime, "DELETE", "/_matrix/client/v3/pushrules/global/override/mute_hello", tokens[0], {})
+                        .status == 200U);
+            REQUIRE(call(runtime, "PUT",
+                         "/_matrix/client/v3/user/%40carol%3Aexample.org/account_data/m.ignored_user_list", tokens[1],
+                         R"({"ignored_users":{"@alice:example.org":{}}})")
+                        .status == 200U);
+            send_text(runtime, alice, room_id, "hello", "t3");
+            send_text(runtime, alice, room_id, "third", "t4");
+
+            THEN("each is judged by what they have stored now")
+            {
+                // Bob gets both, Carol neither, and Dave, whose rule still mutes the word, only the second.
+                CHECK(count_of(runtime, "@bob:example.org") == 3U);
+                CHECK(count_of(runtime, "@carol:example.org") == 1U);
+                CHECK(count_of(runtime, "@dave:example.org") == 2U);
+            }
+        }
+    }
+
+    GIVEN("alice in a room with six others, five of whom stored an ignore list of 256 KB")
+    {
+        auto started = merovingian::homeserver::start_client_server(merovingian::tests::caps_config(10U, 10U, 10U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const alice = register_user(runtime, "alice");
+        auto names = std::vector<std::string>{"m0", "m1", "m2", "m3", "m4", "plain"};
+        auto tokens = std::vector<std::string>{};
+        for (auto const& name : names)
+        {
+            tokens.push_back(register_user(runtime, name));
+        }
+        auto const room_id = room_with(runtime, alice, tokens);
+        auto list = std::string{R"({"ignored_users":{"@nobody:example.net":{})"};
+        for (auto number = 0; list.size() < 260000U; ++number)
+        {
+            list += ",\"@user" + std::to_string(number) + ":example.net\":{}";
+        }
+        list += "}}";
+        for (auto index = std::size_t{0U}; index < 5U; ++index)
+        {
+            REQUIRE(merovingian::database::store_account_data(
+                store, PersistentAccountData{"@" + names[index] + ":example.org", std::string{}, "m.ignored_user_list",
+                                             list, 1U}));
+        }
+        auto const& cache = *runtime.homeserver.push_recipient_rules_;
+
+        WHEN("she sends messages")
+        {
+            auto parsed = std::vector<std::uint64_t>{};
+            for (auto number = 0; number < 6; ++number)
+            {
+                auto const before = cache.bytes_parsed();
+                send_text(runtime, alice, room_id, "message", "t" + std::to_string(number));
+                parsed.push_back(cache.bytes_parsed() - before);
+            }
+
+            THEN("no message parses more than two of the lists, the last ones none, and everybody is notified of each")
+            {
+                // The lists that one message leaves over are read by the next ones, so their cost ends.
+                CHECK(std::ranges::max(parsed) <= merovingian::homeserver::PushFanoutBudget::shared_rule_bytes);
+                CHECK(parsed.front() >= 260000U);
+                CHECK(parsed.back() == 0U);
+                for (auto const& name : names)
+                {
+                    CHECK(count_of(runtime, "@" + name + ":example.org") == 6U);
+                }
+            }
+        }
+    }
+}
+
+// The same finding: each recipient's keywords were matched with a budget of their own, whatever the others had spent.
+SCENARIO("the recipients of one message share the steps that matching their keywords takes",
+         "[homeserver][push][security][adr-0979]")
+{
+    GIVEN("alice in a room with twelve members whose keywords take over a million steps each, and one with two")
+    {
+        auto started = merovingian::homeserver::start_client_server(merovingian::tests::caps_config(20U, 20U, 20U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto& store = runtime.homeserver.database.persistent_store;
+        auto const alice = register_user(runtime, "alice");
+        auto heavy = std::vector<std::string>{};
+        auto tokens = std::vector<std::string>{};
+        for (auto number = 0; number < 12; ++number)
+        {
+            heavy.push_back("heavy" + std::to_string(number));
+            tokens.push_back(register_user(runtime, heavy.back()));
+        }
+        tokens.push_back(register_user(runtime, "plain"));
+        auto const room_id = room_with(runtime, alice, tokens);
+        // The keyword that the message holds is looked for last, because each new rule goes before the others.
+        auto const add_keywords = [&runtime](std::string const& token, std::string const& other, int others) {
+            for (auto number = 0; number <= others; ++number)
+            {
+                auto const pattern = number == 0 ? std::string{"urgent"} : other + std::to_string(number);
+                REQUIRE(call(runtime, "PUT",
+                             "/_matrix/client/v3/pushrules/global/content/word" + std::to_string(number), token,
+                             R"({"actions":["notify",{"set_tweak":"highlight"}],"pattern":")" + pattern + R"("})")
+                            .status == 200U);
+            }
+        };
+        add_keywords(tokens.front(), "a a a a a b", 20);
+        add_keywords(tokens.back(), "zebra", 1);
+        auto const rules = merovingian::database::find_account_data_content(store, "@heavy0:example.org",
+                                                                            std::string_view{}, "m.push_rules");
+        REQUIRE(rules.has_value());
+        for (auto const& name : heavy)
+        {
+            REQUIRE(merovingian::database::store_account_data(
+                store, PersistentAccountData{"@" + name + ":example.org", std::string{}, "m.push_rules",
+                                             rules.value_or(std::string{}), 1U}));
+        }
+
+        WHEN("she sends a long message with the keyword that all of them have")
+        {
+            auto body = std::string{"urgent"};
+            for (auto word = 0; word < 1500; ++word)
+            {
+                body += " a";
+            }
+            send_text(runtime, alice, room_id, body, "t1");
+
+            THEN("all are notified, and some of the twelve and the one with few keywords see their keyword")
+            {
+                auto highlighted = 0;
+                for (auto const& name : heavy)
+                {
+                    auto const rows =
+                        merovingian::database::list_notifications_for_user(store, "@" + name + ":example.org");
+                    CHECK(rows.size() == 1U);
+                    highlighted += !rows.empty() && rows.front().highlight ? 1 : 0;
+                }
+                CHECK(highlighted >= 4);
+                CHECK(highlighted < 12);
+                auto const plain = merovingian::database::list_notifications_for_user(store, "@plain:example.org");
+                REQUIRE(plain.size() == 1U);
+                CHECK(plain.front().highlight);
             }
         }
     }

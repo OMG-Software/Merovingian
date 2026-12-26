@@ -37,6 +37,10 @@
 #include "merovingian/homeserver/MediaUploadNotifier.hpp"
 #include "merovingian/homeserver/PendingAuthorisationStore.hpp"
 #include "merovingian/homeserver/PendingFederatedJoin.hpp"
+#include "merovingian/homeserver/ProfileChangeWindows.hpp"
+#include "merovingian/homeserver/ProfilePropagation.hpp"
+#include "merovingian/homeserver/PublicRoomSummaryCache.hpp"
+#include "merovingian/homeserver/PushRecipientRulesCache.hpp"
 #include "merovingian/homeserver/RecentlyUnreachableServers.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchCoalescer.hpp"
 #include "merovingian/homeserver/RoomMembers.hpp"
@@ -65,6 +69,7 @@
 #include "merovingian/push/GatewayInFlightLimiter.hpp"
 #include "merovingian/push/PushBatchAdmission.hpp"
 #include "merovingian/push/PushRetryQueue.hpp"
+#include "merovingian/push/PushWaitingLine.hpp"
 #include "merovingian/push/TestForcedPushGatewayResolution.hpp"
 #include "merovingian/sync/SlidingSyncConnectionTable.hpp"
 #include "merovingian/sync/SyncNotifier.hpp"
@@ -344,11 +349,13 @@ struct HomeserverRuntime final
     // The `id`s of the last `livekit_webhook_seen_ids` authenticated LiveKit webhook events, oldest first, so a replay
     // inside a token's lifetime prompts nothing (ADR-0833). In memory only. Guarded by `mutex`.
     std::deque<std::string> livekit_webhook_seen_ids{};
-    // Users whose profile change has rooms left to reach, with the index in database.rooms to
-    // resume from (F-11, ADR-0353). No token and no event body: the job sends as the user and reads
-    // the profile when it sends. In memory only: a restart leaves those rooms for the next profile
-    // change (ADR-0182). Guarded by `mutex`.
-    std::map<std::string, std::size_t, std::less<>> profile_propagation_pending{};
+    // Users whose profile change has rooms left to reach, with where to resume from (F-11, ADR-0353). No token and no
+    // event body: the job sends as the user and reads the profile when it sends. In memory only: a restart leaves
+    // those rooms for the next profile change (ADR-0182). Guarded by `mutex`.
+    std::map<std::string, ProfilePropagation, std::less<>> profile_propagation_pending{};
+    // How often each user's profile changes are sent at once, and the users whose change waits (ADR-0980). Guarded by
+    // `mutex`. Takes its time from `presence_limit_clock_ms`.
+    ProfileChangeWindows profile_change_windows{};
     // The user the job served last, so a user with many rooms takes turns with the others. Guarded
     // by `mutex`.
     std::string profile_propagation_last_user{};
@@ -490,6 +497,9 @@ struct HomeserverRuntime final
     // security.media.url_preview_cache_max_entries. Guarded by `mutex`. Not
     // carried across a runtime move: it is only a cache.
     media::UrlPreviewCache url_preview_cache{};
+    // ADR-0981: what the room directory shows of each room's state. Guarded by `mutex`. Not carried across a runtime
+    // move, which empties it: it is only a cache, and it belongs to the store in `database`.
+    PublicRoomSummaryCache public_room_summaries{};
     // Bounded admission semaphore for Argon2id password and registration-token
     // verification (AUTH-4). Stored by unique_ptr so the runtime remains movable
     // while the semaphore itself is not.
@@ -564,28 +574,25 @@ struct HomeserverRuntime final
     // the shared vector would let a large join race starve push delivery, or
     // let a push burst count against join concurrency.
     //
-    // The check-and-increment happens on the dispatcher side under
-    // orphan_futures_mutex_ (already held there to reap orphan_futures_), so
-    // that read-modify-write against the cap stays correct across concurrent
-    // dispatchers. The decrement happens inside the background task itself,
-    // as its final action, WITHOUT taking orphan_futures_mutex_: both
+    // The check-and-increment happens under push_schedule_mutex_, so that
+    // read-modify-write against the cap stays correct across concurrent
+    // dispatchers and tasks. The decrement happens inside the background task
+    // itself, WITHOUT taking orphan_futures_mutex_: both
     // HomeserverRuntime::~HomeserverRuntime() and test helpers wait on
     // parked futures while holding that same mutex only briefly (to move
     // them out — see the destructor), never across the blocking wait, but a
     // task that needed the mutex to finish would still deadlock against any
-    // waiter that held it for the wait itself. std::atomic sidesteps the
-    // question entirely: the task never needs the mutex to complete. See
-    // at_background_task_capacity() and k_max_in_flight_push_deliveries in
-    // RoomService.cpp.
+    // waiter that held it for the wait itself. push_schedule_mutex_ is never
+    // held across a wait. See at_background_task_capacity() and
+    // PushDispatch.cpp.
     std::atomic<std::size_t> push_delivery_in_flight_{0U};
     // Password-reset emails being sent (send_password_reset_email, ADR-0481), counted apart from
     // orphan_futures_ so unrelated background tasks (make_join race losers, push deliveries) cannot use up the
     // reset sends. Incremented under runtime.mutex before a task starts; the task's permit decrements it on every
     // exit path.
     std::atomic<std::size_t> password_reset_sends_in_flight_{0U};
-    // Dispatcher-side lookup/admission/reaping is guarded by
-    // orphan_futures_mutex_. Tasks retain a shared atomic counter and release
-    // it without any completion-time lock. Zero entries are swept on dispatch;
+    // Lookup and admission are guarded by push_schedule_mutex_. Tasks retain
+    // a shared atomic counter. Zero entries are swept on each admission;
     // retained user entries are bounded by the global delivery budget.
     // Runtime moves remain startup-only, like the captured-runtime futures.
     std::unordered_map<std::string, std::shared_ptr<std::atomic<std::size_t>>> // SHARED_PTR: reviewed - task lifetime.
@@ -600,8 +607,17 @@ struct HomeserverRuntime final
     std::unique_ptr<push::GatewayInFlightLimiter> push_gateway_in_flight_{
         std::make_unique<push::GatewayInFlightLimiter>()};
     // ADR-0634: gateway hosts carrying recipient batches, so one host cannot hold the delivery budget. Internally
-    // locked; consulted by dispatch_push_deliveries. Behind a pointer so the runtime stays movable.
+    // locked; consulted by dispatch_push_batches. Behind a pointer so the runtime stays movable.
     std::unique_ptr<push::PushBatchAdmission> push_batch_admission_{std::make_unique<push::PushBatchAdmission>()};
+    // ADR-0978: the recipient batches that found no free delivery slot, and the mutex that guards them together with
+    // the taking of a slot. A task gives its slot back and takes the next batch under one hold of it, so no batch is
+    // left behind. Taken after orphan_futures_mutex_ where both are needed, and never held across a send or a wait. In
+    // memory only: a restart forgets the line. Behind a pointer so the runtime stays movable.
+    std::mutex push_schedule_mutex_{};
+    std::unique_ptr<push::PushWaitingLine> push_waiting_line_{std::make_unique<push::PushWaitingLine>()};
+    // ADR-0979: the parsed push rules and ignore lists of the users events were judged for last. Guarded by `mutex`.
+    // Behind a pointer so the runtime stays movable.
+    std::unique_ptr<PushRecipientRulesCache> push_recipient_rules_{std::make_unique<PushRecipientRulesCache>()};
     // R14, ADR-0206: notifications waiting to be sent again after a failed attempt. Internally
     // locked; delivery tasks fill it and the push retry job (main.cpp) drains it through
     // retry_due_push_deliveries. In memory only: a restart forgets pending retries. Behind a

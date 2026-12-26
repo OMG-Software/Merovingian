@@ -222,6 +222,9 @@ auto accept_tls_connection(TlsServerContext& context, int client_fd, int timeout
     }
 
     auto connection = TlsConnection{*raw_connection, client_fd, timeout_milliseconds};
+    // A write that the socket did not take whole is tried again later, by another thread and from a buffer that may
+    // have moved (TlsConnection::write_some).
+    std::ignore = SSL_set_mode(connection.m_connection, SSL_MODE_ACCEPT_MOVING_WRITE_BUFFER);
     if (SSL_set_fd(connection.m_connection, client_fd) != 1)
     {
         return {{}, openssl_error_string("unable to attach socket to TLS connection")};
@@ -236,6 +239,9 @@ auto accept_tls_connection(TlsServerContext& context, int client_fd, int timeout
     auto const started = std::chrono::steady_clock::now();
     while (true)
     {
+        // SSL_get_error also reads this thread's error queue. What an earlier connection or an outbound call left there
+        // would be taken for a failure of this one (ADR-0971).
+        ERR_clear_error();
         auto const accept_result = SSL_accept(connection.m_connection);
         if (accept_result == 1)
         {

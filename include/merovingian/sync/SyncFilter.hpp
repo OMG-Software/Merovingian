@@ -92,11 +92,6 @@ inline constexpr std::size_t max_inner_wildcard_patterns = 16U;
 [[nodiscard]] auto event_passes_filter(EventTypeFilter const& filter, std::string_view event_type,
                                        std::string_view sender) noexcept -> bool;
 
-// event_passes_filter, plus the RoomEventFilter's contains_url against whether the
-// event's content has a `url` key.
-[[nodiscard]] auto event_passes_room_event_filter(EventTypeFilter const& filter, std::string_view event_type,
-                                                  std::string_view sender, bool content_has_url) noexcept -> bool;
-
 // True when a room id is allowed by the room filter's `rooms` / `not_rooms`
 // constraint. The leave/invite/join classification is applied separately.
 [[nodiscard]] auto room_passes_filter(RoomFilter const& filter, std::string_view room_id) noexcept -> bool;

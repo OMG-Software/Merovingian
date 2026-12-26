@@ -1,6 +1,6 @@
 # A sync timeline is read from the newest row and stops
 
-* Status: accepted
+* Status: accepted (its limit of rows refined by a budget of bytes in [ADR-0977](0977-a-page-of-a-rooms-events-is-chosen-within-a-budget-of-bytes.md), 2026-12-25)
 * Deciders: James Chapman
 * Date: 2026-11-11
 

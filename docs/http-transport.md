@@ -97,7 +97,8 @@ Not implemented yet:
 ## Connection dispatcher (ADR-0077)
 
 A worker thread of the main request pool (`server.http.request_threads`,
-default 32) is only ever given a connection that has something to read. Until
+default 32) is only ever given a connection that has something to read, or room
+for more of its response. Until
 the 2026-09-29 audit (HTTP-1) a worker stayed with its connection through the
 wait for the first byte, the wait between keep-alive requests, and every
 partial read; the pool was a hard-coded 8 threads, so eight sockets from one
@@ -107,8 +108,9 @@ bodies, or simply connecting and saying nothing — stalled every listener.
 `homeserver::HttpConnectionDispatcher` (in `HttpServer.cpp`, over the generic
 `net::ConnectionParker`) now owns every connection while it is not being
 served: a new connection until its first byte, a TLS connection until its
-ClientHello and again after the handshake until its first request byte, and a
-kept-alive connection between requests. It holds them all on **one** thread in
+ClientHello and again after the handshake until its first request byte, a
+kept-alive connection between requests, and a connection whose client has not
+read its response ([below](#response-write-deadline)). It holds them all on **one** thread in
 one `poll(2)` set and submits a connection to the pool only once it is readable
 (or already has input buffered above the socket: pipelined bytes, or TLS
 records OpenSSL has decrypted — `TlsConnection::has_pending_input`). The
@@ -119,6 +121,7 @@ readable in time:
 |---|---|
 | New connection (and after a TLS handshake) until its first byte | 5 s |
 | Kept-alive connection until its next request | `server.http.keep_alive_idle_seconds` (15 s) |
+| Response the client does not read, until the socket has room again | 30 s, and the time of the whole response |
 
 Dispatch is bounded twice:
 
@@ -161,7 +164,8 @@ used to bound the pool's queue: beyond it a new connection is closed at once.
 One client key may hold at most a sixteenth of that budget (at least one connection; 64 by default), and the same
 share of `server.http.keep_alive_max_connections`, so a few addresses cannot fill either budget for everyone
 (ADR-0719). A trusted proxy (empty key) is exempt. A connection that is readable but has waited 30 s for its key's
-worker share (`HttpServeTuning::ready_wait_timeout`) is closed instead of holding its pending slot for ever.
+worker share (`HttpServeTuning::ready_wait_timeout`) is closed instead of holding its pending slot for ever. One that
+waits for a worker to go on with a response is not: it has the time of the whole response (ADR-0970).
 
 ## HTTP keep-alive
 
@@ -549,6 +553,10 @@ for the full rationale and the rule this sets for future code: nothing may
 put a TLS client socket back into blocking mode, and no code below the HTTP
 layer may perform a blocking I/O call on a connection descriptor.
 
+OpenSSL's error queue belongs to the thread, and a worker serves many connections. It is emptied directly before every
+`SSL_read_ex`, `SSL_write_ex` and `SSL_accept`, so an error of one connection never ends another
+([ADR-0971](adr/0971-every-openssl-call-on-a-connection-starts-with-an-empty-error-queue.md)).
+
 The cipher list configured with `SSL_CTX_set_cipher_list` is restricted to
 authenticated ephemeral (ECDHE/DHE) AEAD suites:
 `ECDHE+AESGCM:ECDHE+CHACHA20:DHE+AESGCM:!aNULL:!MD5:!RC4:!3DES:!RSA:!SHA1`. The
@@ -564,9 +572,10 @@ separately from OpenSSL's compiled-in defaults, which this code never overrides.
 The non-blocking rule above is not TLS-specific, and since 0.12.9 the plaintext
 path obeys it too. Accepted client sockets carry `SOCK_NONBLOCK` from `accept4`
 itself, so the descriptor is non-blocking from the instant it exists rather than
-from the instant a worker picks it up. `PlainConnectionStream::read` and
-`::write` retry on `EAGAIN` against a deadline, and the sync-pool's direct
-`send_all(ConnectionStream&, ...)` path goes through the same stream, so the `POLLOUT` wait lives in `PlainConnectionStream` and applies there too.
+from the instant a worker picks it up. `PlainConnectionStream::read` retries on
+`EAGAIN` against a deadline. `write_some`, plain and TLS, does not wait at all: it
+returns 0 when the socket has no room, and the dispatcher waits for `POLLOUT`
+(ADR-0970).
 
 Reads on a plaintext socket were already bounded by the HTTP layer's
 `poll(POLLIN)` — for a plaintext socket, unlike a TLS one, readable bytes really
@@ -724,7 +733,21 @@ query/body, or all-route socket coverage; see proposed
 
 | Wait | Bound |
 |---|---|
-| Response with its body in memory, first byte to last | 60 s and 1 s for each 128 KiB (`http::response_write_allowance`, ADR-0937); each 64 KiB piece 15 s |
+| Response with its body in memory, first byte to last | 60 s and 1 s for each 128 KiB (`http::response_write_allowance`, ADR-0937); 30 s with no room in the socket (ADR-0970) |
+| Chunk of a streamed file | the same, for the chunk |
+
+No thread waits for a client to read ([ADR-0970](adr/0970-a-response-its-client-does-not-read-waits-without-a-thread-within-a-budget.md)).
+Every response, an error of the transport included, is a `PendingResponse` of its connection. The thread that made it,
+of whichever pool, writes what the socket takes at once. With the rest the connection goes to the dispatcher, and a
+worker of the main pool goes on when there is room, within the client's share of the workers. A request behind an
+unread response is read after it.
+
+What waits is bounded by `ParkedResponseBudget`: 512 MiB for the process, where a response counts as its bytes in memory
+and 256 KiB more. A response that does not fit takes the place of the largest one of the client that holds the most, and
+is given up itself when its own client is that one. The connection that lost its place is closed at once, also while it
+waits for a worker. `response.parked_evicted` counts what was taken, at most one line a minute. The client is the key
+of the rate limiter, so users behind a trusted proxy count one by one. An answer that holds a permit of ADR-0932 is
+counted there. When the server stops, it closes these connections.
 
 ## Slowloris policy
 
@@ -874,7 +897,7 @@ Per-IP policy resolution is most-specific-first:
 
 1. `client_rate_limits.per_ip.<target-prefix>` (longest prefix match wins),
 2. `client_rate_limits.tier.<name>` for the route's tier,
-3. the built-in per-endpoint refinement (keys/devices 120/60s, search 20/60s),
+3. the built-in per-endpoint refinement (keys/devices and `publicRooms` 120/60s, search 20/60s),
 4. the tier default; the `generic` tier resolves to
    `client_rate_limits.default_per_ip`.
 

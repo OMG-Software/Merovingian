@@ -587,11 +587,13 @@ the per-IP rate limiter still applies to the forwarded client address.
 
 All settings below require a restart, including the federation workers. The runtime copies these policies at startup; SIGHUP does not reconstruct their consumers. Existing config files keep their explicit values after upgrade: update those values or remove the overrides to use the defaults in 0.12.19.
 
-Client traffic has generic/media/sync/federation defaults of 600/120/3000/3000 requests per minute per source address. Login and registration retain 20/minute, administrative traffic retains 30/minute, key/device refinements allow 120/minute and thumbnails 240/minute. Explicit `client_rate_limits.per_ip`, `per_user` and `tier` overrides retain precedence. Several users behind one address share its bucket; prefer narrow prefix overrides when a particular route needs more capacity.
+Client traffic has generic/media/sync/federation defaults of 600/120/3000/3000 requests per minute per source address. Login and registration retain 20/minute, administrative traffic retains 30/minute, key/device and room directory refinements allow 120/minute and thumbnails 240/minute. Explicit `client_rate_limits.per_ip`, `per_user` and `tier` overrides retain precedence. Several users behind one address share its bucket; prefer narrow prefix overrides when a particular route needs more capacity.
 
 `server.client_api` budgets bound room timelines, paging, scan work, sliding-sync state and transient sessions. A higher timeline maximum allows a larger client-requested limit; it does not make the client request more messages automatically. Search context can multiply work by page size, so tune both together. A bounded `/sync` room list is not a capacity guarantee for a user's entire room set.
 
-A sliding-sync connection also keeps at most 64 KiB of its request's lists, and one device's connections 256 KiB together; a list may name at most 16 `room_types`, 16 `not_room_types` and 16 ranges, and a `conn_id` or list name is at most 255 bytes. Over any of these the request is `400 M_INVALID_PARAM`. These are fixed limits, not configuration keys (ADR-0663).
+A page of the public room list ends early when the state events it is made from reach 4 MiB, whatever `max_public_rooms_page_size` says; `next_batch` continues it (ADR-0976). It also ends at 1 MiB of answer. In the first requests after a start a page or a search covers fewer rooms, until the server has read the state of the published rooms once (ADR-0981).
+
+A sliding-sync connection also keeps at most 64 KiB of its request's lists, and one device's connections 256 KiB together; a list may name at most 16 `room_types`, 16 `not_room_types` and 16 ranges, and a `conn_id` or list name is at most 255 bytes. Over any of these the request is `400 M_INVALID_PARAM`. These are fixed limits, not configuration keys (ADR-0663). All that the connections of one user keep is limited to 128 MiB, and that of all users to 1 GiB. Over a limit the connections unused for the longest time are dropped, and their clients get a full response at the next request. Signing a device out drops its connections (ADR-0975).
 
 Notification history retains the newest `max_notifications_retained_per_user` rows per user (default 1,000), including when push delivery is disabled. Raising retention preserves future rows; it cannot restore entries already pruned.
 
@@ -633,7 +635,7 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_sync_rooms` | `1000` | 1..10,000; the joined rooms one `/sync` serves (ADR-0654) |
 | `max_sync_events_per_room` | `100` | 1..1,000 |
 | `max_search_events_scanned` | `10000` | 1..1,000,000; a search also stops at 16 MiB of event JSON (ADR-0922) |
-| `max_messages_events_examined` | `10000` | 1..1,000,000; also the rows `/context` (per side) and `/initialSync` examine (ADR-0656) |
+| `max_messages_events_examined` | `10000` | 1..1,000,000; also the rows `/context` (per side) and `/initialSync` examine (ADR-0656); a page also stops at 2 MiB of event JSON (ADR-0977). The same two limits hold for `/relations` (ADR-0990) |
 | `max_messages_page_size` | `500` | 1..1,000 |
 | `max_context_events` | `100` | 1..1,000 |
 | `max_search_page_size` | `100` | 1..1,000 |
@@ -642,8 +644,8 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `sliding_sync_max_room_subscriptions` | `100` | 1..4,096 (above 100 acts as 100: MSC4186 caps a request at 100 subscriptions) |
 | `sliding_sync_max_required_state_entries` | `256` | 1..4,096 |
 | `sliding_sync_connections_per_device` | `16` | 1..64 |
-| `max_registration_validation_sessions` | `1024` | 1..65,536 |
-| `max_registration_validation_sessions_per_remote` | `16` | 1..256; counted per client address as the rate limiter resolves it (ADR-0684) |
+| `max_registration_validation_sessions` | `1024` | 1..65,536; for each of registration, third-party addresses and password reset (ADR-0973) |
+| `max_registration_validation_sessions_per_remote` | `16` | 1..256; counted per client address as the rate limiter resolves it (ADR-0684). A password reset over either limit drops an older session and is never refused |
 | `max_uia_sessions` | `2048` | 1..65,536; one owner holds at most 16, and a full pool answers a new challenge 429 (ADR-0683) |
 | `max_safety_report_rows` | `1000` | 1..10,000 |
 | `max_notifications_page_size` | `1000` | 1..10,000; a page also ends at 2 MiB of event JSON, with a `next_token` (ADR-0923) |
@@ -651,7 +653,7 @@ Pending-join limits apply per room, except `pending_join_max_rooms`, which is pr
 | `max_public_rooms_page_size` | `1000` | 1..10,000 |
 | `max_create_room_invites` | `100` | 1..10,000 |
 | `max_create_room_initial_state` | `100` | 1..10,000 |
-| `max_hierarchy_rooms` | `1000` | 1..10,000; a page also ends after 1 MiB of state read, about 300 ordinary rooms, with a `next_batch` (ADR-0902) |
+| `max_hierarchy_rooms` | `1000` | 1..10,000; a page also ends after 1 MiB of state read, about 300 ordinary rooms, or 131,072 JSON values, with a `next_batch` (ADR-0902, ADR-0981) |
 | `max_threads_page_size` | `500` | 1..1,000 |
 | `max_notifications_retained_per_user` | `1000` | 1..100,000 |
 | `max_to_device_messages_per_user_device` | `10000` | 1..1,000,000 |
@@ -702,6 +704,9 @@ room's state or messages share it too (`/sync`, `/state`, `/members`, `/messages
 user has at most two large answers in progress, at most one of them over 64 MiB of memory, and a client that reads one
 very slowly is cut off after 60 s and 1 s more for each 128 KiB (ADR-0937).
 
+A client that reads nothing of a response for 30 s is cut off too. Responses that wait for slow clients hold no thread.
+Together they may take 512 MiB of memory; when that is full, the client with the most waiting loses one (ADR-0970).
+
 `server.http.*`:
 
 | Key suffix | Default | Valid range |
@@ -748,21 +753,25 @@ the pushers whose pushkeys it names. OUT-3, ADR-0151, ADR-0409.
 
 A quarter of `max_in_flight_deliveries` (none under 4) is kept for recipients whose
 gateway hosts have all answered promptly within the last hour, and one gateway host may
-carry at most an eighth of the batches in flight; a batch over either is dropped like one
-over the whole limit, with the reason in the `scope` of `push.delivery.dropped`, so
-gateways that never answer cannot hold every slot. A gateway never reached since the
+carry at most an eighth of the batches in flight; a batch over either waits like one
+over the whole limit, so gateways that never answer cannot hold every slot. A gateway never reached since the
 A gateway is proved by an answer within an eighth of `total_timeout_seconds`; one that answers more slowly (but within half) stops counting as reachable without being counted as a failed delivery, and while the reserve is in use one gateway host carries at most a thirty-second of the budget. ADR-0634, ADR-0721.
 
 The in-flight limit counts recipient batches, not whole events: gateways for one
 recipient run sequentially in that recipient's task. For global limit `G`, each
 recipient can hold at most `G > 1 ? min(8, G - 1) : 1` batches. A batch stops contacting
 gateways after twice `total_timeout_seconds` and queues the pushers it has not reached for
-retry (`push.delivery.deferred`), so it holds its slot for that and one attempt. At either bound,
-only that batch is dropped; dropped batches are not retried. At `G=1`, delivery
-remains serial and there is no reserved parallel capacity for another recipient.
-Use at least two slots for single-recipient isolation. Several recipients can
-still collectively fill the global budget; this is not a fairness guarantee.
-See [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md).
+retry (`push.delivery.deferred`), so it holds its slot for that and one attempt. At `G=1`, delivery
+is serial. See [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md).
+
+A batch that finds no slot waits in memory for one. The senders take turns: each local user, and each
+remote server, is one sender, so a user of this server who sends much to a large room does not hold up
+the notifications of others. The users of one remote server share its turn, so there one can delay the others. At most
+64 MiB wait, and 8,192 batches. Past that the sender with the most waiting loses the newest (`push.delivery.dropped`
+with `scope=waiting_line`). A restart forgets what waits. ADR-0978.
+
+A pusher may hold 4 KiB in the members of `data` other than `url` and `format`, and 2 KiB in each other text.
+`POST /pushers/set` answers more with 400.
 
 A notification the gateway answers with an HTTP error status, or that could not reach the
 gateway, is sent again 5 seconds later, then after 10, 20 and so on up to 10 minutes, and given up
@@ -1325,8 +1334,11 @@ in can reset the password from their client (`m.login.email.identity`, an 8-char
 account). The message holds the code and the server name only, and the endpoint answers alike whether or not an account
 holds the address. Without a relay `POST /account/password/email/requestToken` is `400 M_THREEPID_MEDIUM_NOT_SUPPORTED`.
 Phone-number reset is not supported (no SMS).
-A reset mail goes to one address at most once a minute and ten times a day, whoever asks; a session that asked inside the
-minute has no code of its own and is judged against the latest code mailed to the address (ADR-0685).
+A reset mail goes to one address at most ten times a day, whoever asks: the first five at least a minute apart, each later
+one 4 hours after the one before, and at most three for one client address. A mail that the relay was never handed does
+not count. A locked account is sent none, and its password cannot be reset; a suspended one can. A request that may
+not send a mail is still answered as usual. Every code mailed in the last 15 minutes is good in any session for the
+address (ADR-0973).
 
 Email pushers (`kind: "email"` in `POST /pushers/set`) are **refused unless
 `server.email.smtp_url` is set**; the section is independent of
@@ -2105,7 +2117,15 @@ media cannot make a local upload fail. Size the disk for both budgets together.
 Repeated requests for the same remote media
 within `remote_media_cache_ttl_seconds` are served from the stored copy without
 contacting the origin, including after a restart; remote media held in quarantine
-is answered `451` from the cache rather than fetched again. Media bytes live only in
+is answered `451` from the cache rather than fetched again. When you quarantine or
+remove a remote file yourself, it stays blocked until you end the decision, also after
+its stored copy is gone. Release it by its media ID while the copy is held. For a
+removed file, or when the copy is gone, find its rule in
+`GET /_matrix/client/v3/admin/safety/policy_rules` (scope `remote_media`) and delete it
+with `DELETE /_matrix/client/v3/admin/safety/policy_rules/remote_media/{server}%2F{mediaId}`,
+with the server name as the list shows it: in lower case, without `:8448` or a dot at the end, and an IP
+address in its usual form.
+Media bytes live only in
 the database and are read for each request, so memory use does not grow with stored
 media.
 
@@ -2231,6 +2251,7 @@ Default route-aware policies applied when no override is configured:
 | Media uploads and downloads | 120/60s per IP |
 | Media thumbnails | 240/60s per IP |
 | Search (`/_matrix/client/v3/search`) | 20/60s per IP |
+| Room directory (`/_matrix/client/v3/publicRooms`) | 120/60s per IP |
 | Classic sync (`/_matrix/client/v3/sync`) and unstable sliding-sync aliases | 3000/60s per IP |
 | Stable sliding sync (`/_matrix/client/v4/sync`) | 600/60s generic per-IP default |
 | Login token minting (`/_matrix/client/v1/login/get_token`) | 4/60s per user |
@@ -2469,14 +2490,21 @@ Remove or comment out the PostgreSQL keys when switching to SQLite. Only one
 ### PostgreSQL (production)
 
 Keep the default backend and store the connection URI in an owner-only secret
-file:
+file. The first command creates the file, empty, with its final owner and mode, so
+that no other local user can open it when the password goes in:
 
 ```sh
-echo "postgresql://merovingian:secret@localhost/merovingian" \
-  | sudo tee /etc/merovingian/db-uri
-sudo chmod 600 /etc/merovingian/db-uri
-sudo chown merovingian:merovingian /etc/merovingian/db-uri
+sudo install -m 0400 -o merovingian -g merovingian /dev/null /etc/merovingian/db-uri
+sudo tee /etc/merovingian/db-uri > /dev/null
 ```
+
+The second command reads the URI from the terminal, which keeps the password out of
+the shell's history. Type it on one line, such as
+`postgresql://merovingian:PASSWORD@localhost/merovingian`, then press Enter and Ctrl-D.
+
+**If you followed this section in 1.1.3 or older** and the host has other local accounts,
+change the password of the database role: the file was readable by all of them until the
+`chmod`. The old recipe also left the mode `0600`, which the server refuses; set `0400`.
 
 ```ini
 database.backend=postgresql

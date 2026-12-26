@@ -188,8 +188,9 @@ merovingian-server
     publish that concerns the user, or on the deadline, resubmits the poll to
     the sync pool. It never runs a request itself
   - connection dispatcher thread: holds every connection that is not being
-    served (before its first byte, between keep-alive requests) in one
-    `poll(2)` set and hands readable ones to the main pool (ADR-0077)
+    served (before its first byte, between keep-alive requests, or while its
+    client has not read the response, ADR-0970) in one `poll(2)` set and hands
+    ready ones to the main pool (ADR-0077)
   - client listener thread: plain TCP accept loop
   - client TLS listener thread: OpenSSL accept loop
   - federation listener thread: plain TCP accept loop
@@ -343,19 +344,19 @@ unboundedly over the runtime's lifetime. Push delivery additionally bounds
 two do not starve each other) checked against
 `server.push.max_in_flight_deliveries` (default 256) before a task is spawned.
 Each task holds one recipient's batch, avoiding same-event head-of-line blocking
-between recipients. Under `orphan_futures_mutex_`, global and shared per-recipient
+between recipients. Under `push_schedule_mutex_`, global and shared per-recipient
 atomic counters jointly admit work; a recipient's cap is
-`G > 1 ? min(8, G - 1) : 1`. Zero counter entries are swept on dispatch. A move-only
-RAII permit releases both counters on completion or unwind, not on destruction
+`G > 1 ? min(8, G - 1) : 1`. Zero counter entries are swept on admission. A move-only
+RAII permit releases both counters when the batch has been sent, not on destruction
 of the parked future. Parking capacity is reserved before launch, preventing an
 allocation failure after launch from waiting on work while a request owns the
-runtime mutex. At either budget, only the affected recipient batch is dropped.
-There is no new queue or fairness guarantee; `G=1` remains serial. See
+runtime mutex. A batch that finds no slot waits in `push_waiting_line_`
+(`push::PushWaitingLine`), where the senders take turns, and a task that has sent
+its batch gives its slot back and takes the next one under one hold of
+`push_schedule_mutex_` (ADR-0978, `PushDispatch.cpp`). `G=1` remains serial. See
 [ADR-0140](adr/0140-isolate-push-delivery-capacity-per-recipient.md) and
-`threat-model.md`, "Push delivery background tasks were unbounded". The
-dispatcher-side check-and-increment happens under `orphan_futures_mutex_`
-(already held there to reap `orphan_futures_`), but the background task's
-own decrement deliberately does not take that mutex: a task's completion
+`threat-model.md`, "Push delivery background tasks were unbounded". A task
+deliberately never takes `orphan_futures_mutex_`: a task's completion
 must never depend on acquiring a lock a waiter might be holding across a
 blocking `future.wait()` on that very task. Both waiters
 (`~HomeserverRuntime()` and the integration test's

@@ -9,7 +9,9 @@ This is the largest and most complex module — read this file carefully before 
 |---|---|
 | `ClientServerRuntime.cpp` | `handle_client_server_request()` — main dispatch for all `/_matrix/client/...` and `/_matrix/media/...` endpoints |
 | `HttpServer.cpp` | Binds sockets, accepts connections, dispatches to federation or client-server handlers; serves one request round on a connection (`detail::serve_request_round`, declared with the receive timeout and `resume_parked_poll` in the module-internal `HttpServerInternal.hpp`) |
-| `HttpConnectionDispatcher.cpp` | `HttpConnectionDispatcher` and its `Impl` (defined in `HttpConnectionDispatcher.hpp`): parks connections between requests and hands a readable one to the main pool (ADR-0077) |
+| `HttpConnectionDispatcher.cpp` | `HttpConnectionDispatcher` and its `Impl` (defined in `HttpConnectionDispatcher.hpp`): parks connections between requests, or with a response the client has not read (ADR-0970), and hands a ready one to the main pool (ADR-0077) |
+| `PendingResponse.cpp` | `PendingResponse`: one response and how much of it the client has taken; writes what the socket takes without waiting (ADR-0970) |
+| `ParkedResponseBudget.cpp` | `ParkedResponseBudget`: bounds the memory of the responses that wait for their clients; a full budget takes from the client that holds the most (ADR-0970) |
 | `HttpConnection.cpp` | `HttpConnection`: one client connection and what travels with it (socket, TLS state, per-IP slot, parking reservation); `ParkingReservation`, `ConnectionContext`, `ConnectionAdmission` and `RoundOutcome` each have their own header |
 | `LocalHttpRouter.cpp` | In-process HTTP router for inter-module calls (media, auth, sync); uses pipe-delimited internal format |
 | `LocalServices.cpp` | Wires local service instances (auth, media, sync, rooms) into the runtime |
@@ -26,7 +28,8 @@ This is the largest and most complex module — read this file carefully before 
 | `RegistrationTokens.cpp` | Registration tokens (ADR-0886): `mint_registration_token` (32 random bytes, at most 48 hours, optional use limit, audited), `revoke_registration_token`, `registration_token_is_valid` (the `/validity` endpoint; spends nothing), `claim_registration_token_use` and `release_registration_token_use` (the register path takes a use before `make_user` releases the lock and gives it back on failure), `registration_token_use_still_holds` (`make_user` asks it after the password hash, before the account commits, so a revoke or the expiry during the hash wins; seam `test_registration_password_hash_hook`), the clock `registration_token_clock_ms` (and its seam `test_registration_token_clock_ms`, a pinned time) and `seed_registration_token_for_tests`. Caller holds `runtime.mutex`; no Argon2id, no network. Never log a token or its hash |
 | `ClamdMediaScan.cpp` | `clamd_media_cleared` (G15, ADR-0565): the one place media is sent to clamd. Returns nullopt when no scan applies, else true only for a clean verdict; releases `runtime.mutex` for the scan, logs and audits `media.scan_infected` / `media.scan_failed`. Callers hold no runtime state across it |
 | `MediaService.cpp` | Media service entry point (delegates to `src/media/`), including remote media fetch, asynchronous uploads (`create_pending_media_upload`, `upload_pending_media`) and waits for not-yet-uploaded media (ADR-0212) |
-| `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `HttpServer.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
+| `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `PendingResponse.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
+| `RemoteMediaDecision.cpp` | An administrator's decision on a remote file (ADR-0974): its policy rule, its lookup by canonical server name (`canonical_media_server_name`, one name for every spelling that leads to the same server, ADR-0982), and the start-up step that writes the rules for earlier versions' decisions and gives stored rules the canonical name. Every path that serves or stores remote media asks `remote_media_decision_refusal` in `MediaService.cpp`, again after each release of `runtime.mutex` |
 | `MediaUploadNotifier.cpp` | `MediaUploadNotifier`: wakes downloads waiting for a reserved media ID's content. Leaf mutex: never waited on with `runtime.mutex` held (ADR-0212) |
 | `UnfinishedEvents.cpp` | Accepted events an earlier version stored without their bookkeeping: `event_is_unfinished`, `finish_event` (on re-delivery) and `finish_unfinished_events` (at start, full profile) (ADR-0953); an event that the limits of tips would keep out is none of them; `room_builds_on` (ADR-0919) |
 | `UrlPreviewService.cpp` | `GET .../preview_url` (ADR-0213): the SSRF gate (`gated_fetch`: resolve, check, pin, follow redirects itself) and the preview cache. Every fetch of a client-named URL goes through it |
@@ -77,7 +80,8 @@ This is the largest and most complex module — read this file carefully before 
 | `RemoteAliasLookup.cpp` | `look_up_remote_alias`: the room and at most `join_max_candidates` servers of a remote directory's answer, for a join by alias; asked and parsed with `runtime.mutex` released, at most 1 MiB (ADR-0915) |
 | `SearchRoomIndex.cpp` | `SearchRoomIndex`: the timelines of the rooms a `POST /search` page's matches are in, from one pass over the events, for `event_context` (F-31, ADR-0333) |
 | `UserDirectorySearch.cpp` | `matching_directory_profiles`: the profiles `POST /user_directory/search` matches, deactivated accounts read in one pass (F-50, ADR-0334) |
-| `PublicRooms.cpp` | The published room directory listing behind the client and federation `publicRooms` (ADR-0460): `public_rooms_response_json`, `public_rooms_scope`, `serve_federation_public_rooms`. Reads state by index, and bounds a page in rooms and bytes, and a filtered or searched request in the bytes of state it parses (`max_public_rooms_examined_bytes`, ADR-0724) |
+| `PublicRoomSummaryCache.cpp` | What the directory shows of each room's state, kept while the room holds the same events (ADR-0981). Checked by `database::room_state_revision`, then by event ID and a digest of the JSON, so a writer that changes a stored event in place must use `replace_event_json`. The room summary and the space hierarchy read through it too. Its own leaf mutex guards it, for the threads of a federation worker |
+| `PublicRooms.cpp` | The published room directory listing behind the client and federation `publicRooms` (ADR-0460): `public_rooms_response_json`, `public_rooms_scope`, `serve_federation_public_rooms`. Reads state by index, and bounds a page in rooms, bytes and the state bytes it is made from (`max_public_rooms_page_state_bytes`, ADR-0976; a text that an entry reads is in `entry_fields`), and a filtered or searched request in the bytes of state it parses (`max_public_rooms_examined_bytes`, ADR-0724). Both budgets also count JSON values (`max_public_rooms_parsed_values`, ADR-0981). Read state only through `PublicRoomSummaryCache` |
 | `RoomResidency.cpp` | `room_state_is_current()`: whether held room state is current, i.e. the create event is stored and a user of this server is joined (ADR-0301) |
 | `InvitePermission.cpp` | `invite_permission_blocks`: whether a local user's `m.invite_permission_config` says `default_action: "block"` (SS7, ADR-0552). Read through the account-data index. Enforced in `invite_handler` (main, before signing), `invite_user`, `send_event_as_user` (state PUT invite, local invitee) and createRoom; `M_INVITE_BLOCKED` travels in `OperationResult::errcode`. A remote server's block (`RemoteInviteResult::errcode`) is a refusal: never queue it. `/sync` and sliding sync withhold every stored invite while the user blocks (one check per request, never per invite) |
 | `SendJoinPlanCache.cpp` | `SendJoinPlanCache`: the synchronised, bounded cache of the room-wide part of send_join answers and of the membership before a stored join (ADR-0624). Its own mutex, taken with `runtime.mutex` held; its callbacks never take `runtime.mutex` |
@@ -91,10 +95,14 @@ This is the largest and most complex module — read this file carefully before 
 | `PushBadgeCount.cpp` | `count_push_badge`: the Push Gateway `counts.unread` from one walk of the events, newest first in stream order, that stops once every room is settled, at most 10000 rows (ADR-0207) and 2 MiB of event JSON (ADR-0904) |
 | `PushRuleUnreadClassifier.cpp` | `PushRuleUnreadClassifier`: counts unread events by the user's push rules, from the start of their current join (R15, ADR-0205) |
 | `PresenceService.cpp` | Presence (CS API "Presence", SS API `m.presence`): `read_presence` (GET), `apply_sync_presence` (the `/sync` `set_presence` parameter), `build_sync_presence_events` (`presence.events`), `accept_inbound_presence` (the EDU sink's presence case) and `record_presence`, the one place a presence row is stored. `expire_idle_presence` (the idle sweep, ADR-0492). `presence_limit_clock_ms`, the clock of `AccountPresenceTracker`. `presence.enabled=false` turns every entry point into a no-op. Sending the EDU stays in `ClientServerRuntime.cpp` (`broadcast_presence_edu`), beside the other outbound EDUs |
+| `PushDispatch.cpp` | `dispatch_push_batches`: the delivery slots of an event's push batches, the line of those that wait, and the tasks that send them (ADR-0140, ADR-0634, ADR-0978) |
+| `PushRecipientRulesCache.cpp` | The parsed push rules and ignore lists of recipients, kept by the revision of their account data, within the event's `PushFanoutBudget` (ADR-0979) |
 | `ToDeviceDeliveryBudget.cpp` | Counts the to-device deliveries of each sender in a minute (ADR-0961) |
 | `AnnouncedDeviceChanges.cpp` | The device keys, signatures and names of local users that were announced last (ADR-0962) |
 | `PushRetry.cpp` | `attempt_push_delivery` (every push attempt: circuit breaker, rejected pushkeys, scheduling retries) and `PushRetryJob`, the one thread that sends retries (R14, ADR-0206); a run is bounded by a time budget, takes retries one recipient at a time in turn and sends with a shorter timeout (ADR-0410), and a slow answer counts against the gateway's circuit (ADR-0409) |
 | `PasswordReset.cpp` | Password reset by email (ADR-0481): `make_password_reset_token` (8 characters, 40 bits), `normalize_password_reset_token`, `send_password_reset_email` (a background task parked in `orphan_futures_`, at most 8 in flight, no lock held while it sends). The endpoints are in `ClientServerRuntime.cpp` before the auth gate; `reset_local_user_password` is in `AuthService.cpp` |
+| `PasswordResetAddress.cpp` | `PasswordResetAddress`: the reset mails of one address in the last day, their pace, and the judging of a typed code (ADR-0973). Guarded by `runtime.mutex` |
+| `PasswordResetSid.cpp` | The `sid` of a password reset: time, nonce and keyed address hash under a MAC, so a session the pool dropped is known again (ADR-0973) |
 | `ClientServerRuntime.cpp` (MatrixRTC) | `GET /_matrix/client/v1/rtc/transports` and `GET /_matrix/client/unstable/org.matrix.msc4143/rtc/transports` advertise `server.rtc.livekit.service_url` as `{"type":"livekit","livekit_service_url":...}` (`livekit_transport_json`): `transports` and `[]` when none on the stable path, `rtc_transports` and `{}` on the unstable one; both flags `org.matrix.msc4143` and `org.matrix.msc4143.stable` are always in `/versions`, and the well-known document gains `org.matrix.msc4143.rtc_foci` only with a URL (ADR-0822). With the built-in token service instead (`server.rtc.livekit.url`, ADR-0829) they list `{"type":"livekit","url":...}` (`livekit_sfu_transport_json`), the stable path `m.livekit` after it, and `org.matrix.msc4195` and `.stable` are true; `rtc_foci` stays for the external service only. `voip/turnServer` returns `server.turn.server` or, when that is empty, each `server.turn.uris` entry in order (ADR-0821) |
 | `LiveKitTokenService.cpp` | `POST /_matrix/client/{v1,unstable/io.element.msc4195}/rtc/livekit/get_token` (`issue_client_livekit_token`, ADR-0829): reads the body strictly, compares `url` with `server.rtc.livekit.url` byte for byte, requires the caller's `memberships` row to say `join` (an unknown room is the same 403), reads the API secret per request, signs through `crypto/LiveKitToken` only, and creates the LiveKit room first under an ADR-0079 slot, one deadline and `RuntimeLockRelease{guard}`. Logs under `livekit` with `user_id` and `room_id` only: never the token, the secret, the slot or the member ID |
 | `LiveKitRoomService.cpp` | Every call to LiveKit's room service (ADR-0830): `livekit_create_room_request` and `livekit_get_participant_request` build the Twirp request to `server.rtc.livekit.api_url` only, each with its own 60-second token (`roomCreate` only; `roomAdmin` over the one room); `perform_livekit_request` resolves with the operator-trusted lookup, pins, and reads at most 16 KiB. `HomeserverRuntime::test_livekit_perform` replaces the network in tests. A new call is a row in ADR-0830 and a typed signer |
@@ -140,6 +148,13 @@ Media / Auth / Sync / Room services
 **Never** call `handle_local_http_request()` with a real client body. The internal format
 is `declared_mime|sniffed_mime|scanner_clean|bytes` — the pipe-delimited wrapper is built by
 `ClientServerRuntime.cpp` before the call.
+
+## Rewritten request targets
+
+`ClientServerRuntime.cpp` answers some routes by building a second target for `LocalHttpRouter.cpp`, which decodes it
+again. Encode every value that goes into one with `core::percent_encode_path_component`, a room ID that this server
+already knows included: another server may have chosen it. `join_room` refuses a locked or suspended user itself, so
+that no target can carry a join past the account gate.
 
 ## Adding a new client-server endpoint
 
@@ -314,15 +329,18 @@ and no access token are answered before the authentication gate. Rules for chang
   shape for an address with an account. The SMTP exchange is a background task for that reason; do not make it inline.
   Drawing a code, building the message and starting the task do run only for an address with an account (a small local
   difference, bounded by the rate limit); do not add more work there.
-- **One reset email per address per 60 seconds (`password_reset_address_interval_ms`), across sessions**, read from
-  `reset_sent_at_ms` on the sessions of the address (the list is capped). A throttled request answers as usual, keeps an
-  existing session's code and tries, and gives a new session no code. A session out of tries stays until it ages out
-  so the throttle record survives it.
-  A throttled session has no code of its own, and a code typed into a session is judged against its own code or the
-  latest one mailed to the address (`latest_password_reset_code`), so the owner can use a code another caller caused to
-  be sent; the code is spent from every session of the address once one session proves it, and a caller never sees
-  it. At most `password_reset_address_daily_cap` (10) mails go to one address a day (`password_reset_mail_times`).
-  Never key the throttle per client address: it multiplies the mail one address can be sent (ADR-0685).
+- **What an address was mailed is in its `PasswordResetAddress` (`ClientServerRuntime::password_reset_addresses`,
+  ADR-0973), never in a session.** It paces the mails (`may_mail`: a minute apart, five before the 4-hour spacing,
+  three for one client, `password_reset_address_daily_cap` (10) a day) and judges a typed code (`accept`) against every
+  code of the last 15 minutes, whichever session asked for it. Nothing a caller does to a session may take a code away.
+  Wrong guesses are capped with the code, for each client and in all; over a cap the answer is that to a wrong code.
+  Add a mail with `add`, never to `mails`: a mail that never left the server (`PasswordResetMail::never_left`) takes no
+  place, but its wrong guesses go to the next one.
+- **`password_may_be_reset` decides whether a password may be set without a session**: not for a locked account.
+- **The reset pool never refuses.** `admit_password_reset_session` drops the oldest open session of a client at its cap,
+  or of a full pool, and `find_or_restore_password_reset_session` makes it again from its `sid` (`PasswordResetSid.cpp`,
+  a MAC under the pagination token key). Every step that a caller can see, the reset of the tries by a higher
+  `send_attempt` included, must be the same for an address without an account.
 - **Reset sends are counted by `password_reset_sends_in_flight_`, never by `orphan_futures_.size()`**, which holds
   unrelated background tasks. The permit releases the slot on every exit path.
 - **Completion re-checks that `account_threepids` still binds the address to the session's user**; otherwise it spends
@@ -330,13 +348,15 @@ and no access token are answered before the authentication gate. Rules for chang
 - **Only an address on the account counts (ADR-0584).** A row with `added_at_ms` zero records a bind at an identity
   server, which takes nothing but an access token. The request and completion steps, `GET /account/3pid`,
   `owned_email_pusher_address` and `threepid_in_use` all ask `is_account_threepid`; a new reader of the table does too.
-- **A session exists for an unknown address too**, with an empty `reset_token`. The submit step compares against a
+- **A session exists for an unknown address too**, but no `PasswordResetAddress`. The submit step compares against a
   fixed dummy then, so it does the same work and gives the same `M_TOKEN_INCORRECT`.
 - **Constant-time comparison** (`crypto::constant_time_equal_variable_length`) is used for the code and for the
   `client_secret`. The `sid` is looked up with a plain comparison: it is sent to the client and useless without the
-  secret. A code is wrong five times at most (`password_reset_max_token_attempts`), then the session is dropped.
-- A session is consumed only by a successful reset, never by a refusal such as a weak password.
-- The code is never logged and never put in a response; `scrub_session_credentials` wipes it with the session.
+  secret. A session takes five wrong codes (`password_reset_max_token_attempts`) and is then over; its code is not.
+- A session is spent only by a successful reset (or when its address has left the account), never by a refusal such as a
+  weak password. A spent session stays, marked, until it ages out: without it the `sid` would open the session again.
+- The code is never logged and never put in a response; `PasswordResetAddress` wipes it when it is used, or at the first
+  reset request after it expired.
 - The unauthenticated form of `POST /account/password` is served only with no access token and only when
   `server.email.smtp_url` is set; otherwise the request reaches the authenticated handler and its `M_MISSING_TOKEN`.
 
@@ -950,6 +970,10 @@ and let the dispatcher wait. A connection is owned by exactly one of the dispatc
 one sync-pool task, one media-fetch-pool task or the notifier's parked-poll registry
 (`std::unique_ptr<HttpConnection>`); pass it on by moving it, never by sharing it.
 
+No thread of any pool waits for a client to read either (ADR-0970). Every response goes through `respond` (or
+`respond_error`), which writes what the socket takes at once and gives the rest to the dispatcher with the connection:
+after `RoundOutcome::transferred` neither `owner` nor the connection may be touched. Never add a write that polls.
+
 A `/sync` or sliding-sync long-poll with nothing to return does not keep its sync-pool thread (ADR-0569): the
 sync-pool task takes the user's cursor, reruns, and parks (`SyncNotifier::park`) its `ParkedSyncPoll` in
 `ParkedPollRegistry` with the deadline; a publish for that user, or the deadline, resumes it on the sync pool
@@ -1058,10 +1082,13 @@ client, sender or remote server controls, and per-user rows that requests scan m
 - `POST /rooms/{roomId}/report/{eventId}` and `POST /users/{userId}/report` go through `record_safety_report` and
   `ClientServerRuntime::safety_reports` (a `SafetyReportIndex`): never read `audit_log` (`load_audit_events_by_type_prefix`)
   on the request path to find a repeat. 20 a minute per user (`builtin_per_user`), 100 distinct a day (C26, ADR-0686).
-- The cap on open identity validation sessions (`record_identity_validation_session`) is counted per `rate_limit_client_key`,
+- The caps on open identity validation sessions (`record_identity_validation_session`) are for each purpose (ADR-0973), and
+  the per-client one is counted per `rate_limit_client_key`,
   never `req.remote_addr`: behind a proxy the raw peer is shared by every client (C10, ADR-0684).
 - `GET /relations?recurse=true` walks at most 3 levels and offers at most 2048 events beyond the first level; it
   continues only through events that pass the filters and `HistoryVisibility` (ADR-0475). Keep both bounds.
+  `sync::read_relations_page` chooses every `/relations` page from the relation index, from its start on, and ends it
+  after `max_messages_events_examined` rows or 2 MiB; `prev_batch` and `recurse` have 2 MiB each besides (ADR-0990).
 - `POST /upgrade` sends the tombstone, then moves the old room's aliases (`reassign_room_alias`) and tries to raise its
   `events_default` and `invite`, as the upgrader; the last step is best effort (ADR-0476).
   If the tombstone is refused (a power change raced `create_room`), the upgrader leaves the replacement room so it is
@@ -1172,7 +1199,9 @@ client, sender or remote server controls, and per-user rows that requests scan m
   cost under the lock is the keys the event names, never every room's state. `[create_room][state-index]` in
   `tests/integration/test_create_room_state_reads_flow.cpp` proves it with `state_rows_examined`.
 - `GET /rooms/{roomId}/threads` aggregates by root ID in a hash map over `EventTable::walk_room_newest_first`, at
-  most `max_thread_events_examined` events (ADR-0345); never walk `store.events` for one room.
+  most `max_thread_events_examined` events (ADR-0345); never walk `store.events` for one room. It asks
+  `EventTable::relation_of` for a row's thread and never parses it for that; the visibility check of the children has
+  2 MiB and the page has 2 MiB (ADR-0990).
 - `GET /rooms/{roomId}/members` collects the state-backed members in a set (F-10). With `at` it judges the one event
   the position resolves to (`sync::state_anchor_event`) with `HistoryVisibility::can_see` and answers 403 when it is
   not visible (ADR-0414); it never judges the members one by one.
@@ -1227,6 +1256,11 @@ client, sender or remote server controls, and per-user rows that requests scan m
 `PeriodicJob` in `main.cpp` runs `propagate_queued_profile`, one hold of `runtime.mutex` per room. Both go through
 `walk_rooms_for_profile`, which reads the profile and the user's membership in the hold that sends. Never queue a token or
 an event body: the queue holds a user ID and a position, and the job sends through `send_event_as_user`.
+
+A user's third change within `ProfileChangeWindows::window_ms` is only stored; the job sends it when the window ends,
+with the presence update (ADR-0980). A new way to change what member events carry goes through
+`propagate_profile_change`, never around the window. The job's pause comes from `profile_propagation_pause`: never
+return a fixed one. Tests move the clock with `test_presence_clock_advance_ms`.
 
 ## A room's version comes from its create event, through one accessor (ADR-0179)
 

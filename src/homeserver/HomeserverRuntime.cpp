@@ -32,6 +32,7 @@
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/RedactionService.hpp"
 #include "merovingian/homeserver/RegistrationTokens.hpp"
+#include "merovingian/homeserver/RemoteMediaDecision.hpp"
 #include "merovingian/homeserver/RoomService.hpp"
 #include "merovingian/homeserver/RuntimeLockRelease.hpp"
 #include "merovingian/homeserver/RuntimeStartOptions.hpp"
@@ -481,6 +482,16 @@ HomeserverRuntime::~HomeserverRuntime()
     // block every other thread trying to reap or park a future (e.g. a
     // concurrent dispatch_push_deliveries call) while this drain is in
     // progress, so it is released regardless.
+    //
+    // The line of batches waiting for a delivery slot is closed first, so a delivery task ends with the batch it is
+    // sending instead of taking the next one (ADR-0978). A runtime that was moved from has no line.
+    {
+        auto const schedule = std::lock_guard{push_schedule_mutex_};
+        if (push_waiting_line_ != nullptr)
+        {
+            std::ignore = push_waiting_line_->close();
+        }
+    }
     auto drained = std::vector<std::future<void>>{};
     {
         auto const lk = std::lock_guard{orphan_futures_mutex_};
@@ -548,6 +559,8 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , push_delivery_in_flight_by_user_(std::move(other.push_delivery_in_flight_by_user_))
     , push_gateway_breaker_(std::move(other.push_gateway_breaker_))
     , push_batch_admission_(std::move(other.push_batch_admission_))
+    , push_waiting_line_(std::move(other.push_waiting_line_))
+    , push_recipient_rules_(std::move(other.push_recipient_rules_))
 {
     // G3 (ADR-0887): the scrape token's hash is read once at start-up, before `main` moves the runtime to its final
     // place, so it must move with it; so do the step-ups, the throttle and the tests' clock.
@@ -569,6 +582,7 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     config = std::move(other.config);
     listeners = std::move(other.listeners);
     database = std::move(other.database);
+    public_room_summaries.clear();
     // `database` is now the new storage; re-seat the audit-sink
     // install on it. The old scope (which pointed at the previous
     // `database` address) is destroyed by `reset()` first; its dtor
@@ -618,6 +632,8 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     push_delivery_in_flight_by_user_ = std::move(other.push_delivery_in_flight_by_user_);
     push_gateway_breaker_ = std::move(other.push_gateway_breaker_);
     push_batch_admission_ = std::move(other.push_batch_admission_);
+    push_waiting_line_ = std::move(other.push_waiting_line_);
+    push_recipient_rules_ = std::move(other.push_recipient_rules_);
     admin_step_ups = std::move(other.admin_step_ups);
     admin_mfa_failures = std::move(other.admin_mfa_failures);
     test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
@@ -1287,6 +1303,14 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     if (runtime.media_repository.config.clamd.enabled())
     {
         runtime.clamd_scanner = std::make_unique<media::ClamdScanner>(runtime.media_repository.config.clamd);
+    }
+    // ADR-0974: main only; a federation worker serves no remote media and writes no moderation.
+    if (!opts.signing_disabled && !keep_earlier_remote_media_decisions(runtime.database.persistent_store))
+    {
+        log_diagnostic("start.rejected", {
+                                             {"reason", "decisions on remote media could not be stored", false}
+        });
+        return {false, "decisions on remote media could not be stored", {}};
     }
     hydrate_media_repository(runtime.media_repository, runtime.database.persistent_store,
                              runtime.config.server().server_name);

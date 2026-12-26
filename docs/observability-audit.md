@@ -40,10 +40,21 @@ state was not stored whole logs `room.join.rejected` with `verified_state`, `rec
 logs `room.join.state_entry_dropped` with its `event_id` (both under `rooms`, at warning).
 
 Push overload emits `push.delivery.dropped` at warning severity. Its `scope` is
-`global` or `recipient` for capacity drops, and `allocation` or `admission` for
-resource/launch failures. `in_flight`, `cap` and `deliveries` are numeric counts;
-capacity fields refer to the selected budget. Resource-failure fields use the
-global budget. No recipient identity, gateway URL or pusher credential is logged.
+`waiting_line` when the line of waiting batches was full (ADR-0978), `allocation` or
+`admission` for resource/launch failures, and `delivery` for a batch that failed with an
+exception. `batches`, or `deliveries` before they are batched, counts what was lost. A
+full retry queue that makes room for another sender logs `push.delivery.retry_displaced`
+(warning, with `for_recipient`). No other recipient identity, gateway URL or pusher credential is logged.
+`push.pusher_data.too_large` (warning, with `user_id` and `bytes`) means that a pusher stored
+by an earlier version holds more extra data than the gateway is sent (ADR-0978).
+
+Two events of `http_server`, both warnings, tell that responses which clients do not read fill
+their 512 MiB (ADR-0970): `response.parked_budget_full` (`bytes`) for a response that found no
+place, and `response.parked_evicted` (`responses`, `bytes`) for what was taken from the clients
+with the most waiting, at most one line a minute with the sum since the last.
+
+`password_reset.mail_paced` (debug, `user_id`) means that a reset mail was not sent because the
+address had its share (ADR-0973). Whoever asked is answered as usual, so only the log tells.
 Logging itself is best-effort on this already-persisted-event path.
 
 Push retries (R14, ADR-0206) log under the `rooms` logger, never with a gateway URL or pushkey:

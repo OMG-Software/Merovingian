@@ -24,10 +24,9 @@
 #include "merovingian/homeserver/LocalHttpRouter.hpp"
 #include "merovingian/homeserver/MediaFetchAdmissionCaps.hpp"
 #include "merovingian/homeserver/ParkingReservation.hpp"
+#include "merovingian/homeserver/PendingResponse.hpp"
 #include "merovingian/homeserver/RemoteMediaFetchMode.hpp"
 #include "merovingian/homeserver/RoundOutcome.hpp"
-#include "merovingian/homeserver/StreamedBody.hpp"
-#include "merovingian/homeserver/StreamedBodyResult.hpp"
 #include "merovingian/homeserver/SyncAdmissionCaps.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/homeserver/TlsConnection.hpp"
@@ -43,7 +42,6 @@
 #include "merovingian/http/RequestHead.hpp"
 #include "merovingian/http/RequestLimits.hpp"
 #include "merovingian/http/ResponseHead.hpp"
-#include "merovingian/http/ResponseWrite.hpp"
 #include "merovingian/net/ConnectionParker.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/Observability.hpp"
@@ -86,6 +84,7 @@ namespace merovingian::homeserver
 namespace
 {
 
+    using detail::continue_response;
     using detail::resume_parked_poll;
     using detail::serve_request_round;
 
@@ -198,21 +197,21 @@ namespace
             return false;
         }
         [[nodiscard]] virtual auto read(char* buffer, std::size_t capacity) noexcept -> std::ptrdiff_t = 0;
-        [[nodiscard]] virtual auto write(std::string_view data) noexcept -> std::ptrdiff_t = 0;
+        // One write that never waits: how much was taken, 0 when the socket takes none now, nullopt when the connection
+        // is lost. After 0 the next write begins with the same bytes (TlsConnection::write_some).
+        [[nodiscard]] virtual auto write_some(std::string_view data) noexcept -> std::optional<std::size_t> = 0;
     };
 
     // A plain-HTTP connection. The descriptor is non-blocking for the life of
-    // the connection (see make_connection_stream), so both directions retry
-    // against a deadline here rather than parking a worker in the kernel.
+    // the connection (see make_connection_stream), so a read retries against a
+    // deadline here rather than parking a worker in the kernel, and a write
+    // that finds no room returns at once (ADR-0970).
     //
     // ADR-0054 made TLS sockets non-blocking for life and stated the rule this
     // class now also obeys: no code below the HTTP layer may perform a blocking
     // I/O call on a connection descriptor, because every timeout above is
     // expressed as poll() on that descriptor and that is only a timeout if the
-    // call beneath it cannot block. Reads here were already guarded by the HTTP
-    // layer's poll(POLLIN); writes were not, so a peer that accepted a
-    // connection and then stopped reading held a worker inside ::send() for as
-    // long as it liked.
+    // call beneath it cannot block.
     class PlainConnectionStream final : public ConnectionStream
     {
     public:
@@ -254,7 +253,7 @@ namespace
             }
         }
 
-        [[nodiscard]] auto write(std::string_view data) noexcept -> std::ptrdiff_t override
+        [[nodiscard]] auto write_some(std::string_view data) noexcept -> std::optional<std::size_t> override
         {
             while (true)
             {
@@ -262,23 +261,14 @@ namespace
                 auto const sent = ::send(m_fd, data.data(), data.size(), MSG_NOSIGNAL);
                 if (sent >= 0)
                 {
-                    return sent;
+                    return static_cast<std::size_t>(sent);
                 }
                 if (errno == EINTR)
                 {
                     continue;
                 }
-                if (errno != EAGAIN && errno != EWOULDBLOCK)
-                {
-                    return -1;
-                }
-                // The peer's receive window is full. Wait for it to drain, but
-                // only for as long as the deadline allows: a client that never
-                // reads must cost one bounded timeout, not a parked worker.
-                if (!poll_for_plain_io(m_fd, POLLOUT, m_io_timeout_ms))
-                {
-                    return -1;
-                }
+                // The peer's receive window is full: no room now.
+                return errno == EAGAIN || errno == EWOULDBLOCK ? std::optional<std::size_t>{0U} : std::nullopt;
             }
         }
 
@@ -312,9 +302,9 @@ namespace
             return m_connection.read(buffer, capacity);
         }
 
-        [[nodiscard]] auto write(std::string_view data) noexcept -> std::ptrdiff_t override
+        [[nodiscard]] auto write_some(std::string_view data) noexcept -> std::optional<std::size_t> override
         {
-            return m_connection.write(data);
+            return m_connection.write_some(data);
         }
 
     private:
@@ -686,23 +676,9 @@ namespace
         return {"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", true};
     }
 
-    // Formats a full HTTP/1.1 response (http/ResponseHead.hpp). `connection` selects the framing declaration:
-    // keep_alive announces a persistent connection and adds the Keep-Alive timeout hint; error responses and every
-    // path that keeps one request per connection use the default `close`.
-    [[nodiscard]] auto format_for_wire(std::uint16_t status, std::string_view body,
-                                       std::vector<std::pair<std::string, std::string>> const& headers = {},
-                                       http::ConnectionPreference connection = http::ConnectionPreference::close,
-                                       std::uint32_t keep_alive_timeout_seconds = 0U) -> FormattedResponse
-    {
-        auto formatted = http::format_response(status, body, headers, connection, keep_alive_timeout_seconds);
-        if (auto* text = std::get_if<std::string>(&formatted))
-        {
-            return {std::move(*text), false};
-        }
-        return refused_response(std::get<core::Error>(formatted).message());
-    }
-
-    // The head alone, for a body of `body_length` bytes that is written after it.
+    // The head of a response (http/ResponseHead.hpp) whose body has `body_length` bytes. `connection` selects the
+    // framing declaration: keep_alive announces a persistent connection and adds the Keep-Alive timeout hint; error
+    // responses and every path that keeps one request per connection use `close`.
     [[nodiscard]] auto format_head_for_wire(std::uint16_t status, std::uint64_t body_length,
                                             std::vector<std::pair<std::string, std::string>> const& headers,
                                             http::ConnectionPreference connection,
@@ -717,93 +693,46 @@ namespace
         return refused_response(std::get<core::Error>(formatted).message());
     }
 
-    // Writes all of `data`, or false: the peer is gone, or did not take it before `deadline`.
-    auto send_all(ConnectionStream& stream, std::string_view data, std::chrono::steady_clock::time_point deadline)
-        -> bool
-    {
-        return http::write_in_pieces(
-            data,
-            [&stream](std::string_view piece) {
-                return stream.write(piece);
-            },
-            [deadline] {
-                return std::chrono::steady_clock::now() >= deadline;
-            });
-    }
-
-    [[nodiscard]] auto write_deadline(std::uint64_t body_bytes, HttpServeTuning const& tuning)
-        -> std::chrono::steady_clock::time_point
-    {
-        return std::chrono::steady_clock::now() +
-               http::response_write_allowance(body_bytes, tuning.response_write_grace,
-                                              tuning.response_min_bytes_per_second);
-    }
-
-    // The same within the time the size of `data` allows (http::response_write_allowance).
-    auto send_all(ConnectionStream& stream, std::string_view data) -> bool
-    {
-        return send_all(stream, data, std::chrono::steady_clock::now() + http::response_write_allowance(data.size()));
-    }
-
     // The size the "response_bytes" log field reports: a streamed body is not in `body`.
     [[nodiscard]] auto response_body_bytes(LocalHttpResponse const& response) -> std::uint64_t
     {
         return response.body_stream.has_value() ? response.body_stream->size_bytes : response.body.size();
     }
 
-    // Writes one response. A body held in memory goes out from where it is, and a small one in one write with its head:
-    // a copy of a large one would be held for as long as the peer reads (ADR-0937). A streamed body (ADR-0574)
-    // goes out as the head, then chunks read from the database one at a time with no runtime lock held: each read
-    // is on a connection closed before the chunk is written, so a client that stops reading holds no database
-    // connection. The write deadline and timeouts apply to each chunk. The status line is already sent when a read
-    // fails, so the only answer left is to report false and let the caller close the connection.
-    [[nodiscard]] auto write_response(ConnectionStream& stream, LocalHttpResponse const& response,
-                                      http::ConnectionPreference connection, std::uint32_t keep_alive_timeout_seconds,
-                                      HttpServeTuning const& tuning) -> bool
+    // Starts one response and writes what the socket takes of it without waiting; continue_response has the rest. The
+    // response may leave with the connection: `owner` is then empty and neither may be touched.
+    [[nodiscard]] auto respond(ConnectionContext& ctx, ConnectionOwner& owner, LocalHttpResponse response,
+                               http::ConnectionPreference preference, std::string client_key) -> RoundOutcome
     {
-        if (!response.body_stream.has_value())
+        auto head = format_head_for_wire(response.status, response_body_bytes(response), response.headers, preference,
+                                         keep_alive_policy_for(ctx).idle_timeout_seconds);
+        if (head.refused)
         {
-            auto const deadline = write_deadline(response.body.size(), tuning);
-            auto head = format_head_for_wire(response.status, response.body.size(), response.headers, connection,
-                                             keep_alive_timeout_seconds);
-            // A refused head was answered with a 500 that says Connection: close, so the connection is not kept.
-            if (head.refused)
-            {
-                std::ignore = send_all(stream, head.text, deadline);
-                return false;
-            }
-            if (response.body.size() <= http::response_write_piece_bytes)
-            {
-                return send_all(stream, head.text + response.body, deadline);
-            }
-            return send_all(stream, head.text, deadline) && send_all(stream, response.body, deadline);
+            // The text is the whole 500 that says Connection: close, so the connection is not kept.
+            response = LocalHttpResponse{};
+            preference = http::ConnectionPreference::close;
         }
-        auto const& source = *response.body_stream;
-        auto const head = format_head_for_wire(response.status, source.size_bytes, response.headers, connection,
-                                               keep_alive_timeout_seconds);
-        if (!send_all(stream, head.text) || head.refused)
-        {
-            // Refused: the 500 went out instead of the head, and the streamed body is not sent.
-            return false;
-        }
-        auto const result = write_streamed_body(
-            source.size_bytes, database::media_blob_chunk_bytes,
-            [&source](std::uint64_t offset, std::size_t length) {
-                return database::read_media_blob_chunk(source.blob, source.size_bytes, offset, length);
-            },
-            [&stream, &tuning](std::string_view chunk) {
-                return send_all(stream, chunk, write_deadline(chunk.size(), tuning));
-            });
-        if (result == StreamedBodyResult::read_failed)
-        {
-            log_diagnostic("response.stream_read_failed",
-                           {
-                               {"storage_id", source.blob.storage_id,            false},
-                               {"size_bytes", std::to_string(source.size_bytes), false}
-            },
-                           observability::LogEventSeverity::error);
-        }
-        return result == StreamedBodyResult::complete;
+        auto& connection = http_connection(owner);
+        connection.response_client_key = std::move(client_key);
+        connection.pending_response.emplace(std::move(head.text), std::move(response),
+                                            preference == http::ConnectionPreference::keep_alive, ctx.tuning);
+        return continue_response(ctx, owner);
+    }
+
+    // The client a response counts against when no request names it: the peer, whoever it carries (a trusted proxy has
+    // no key of its own).
+    [[nodiscard]] auto peer_client_key(HttpConnection const& connection) -> std::string
+    {
+        return connection.client_key.empty() ? connection.peer_addr : connection.client_key;
+    }
+
+    // An error the transport answers itself. The connection is closed after it.
+    [[nodiscard]] auto respond_error(ConnectionContext& ctx, ConnectionOwner& owner, std::uint16_t status,
+                                     std::string body, std::vector<std::pair<std::string, std::string>> headers)
+        -> RoundOutcome
+    {
+        return respond(ctx, owner, LocalHttpResponse{status, std::move(body), std::move(headers)},
+                       http::ConnectionPreference::close, peer_client_key(http_connection(owner)));
     }
 
     [[nodiscard]] auto find_header_value(http::RequestHead const& head, std::string_view name) -> std::string
@@ -1060,13 +989,6 @@ namespace
             }
         }
         return headers;
-    }
-
-    auto write_error_response(ConnectionStream& stream, std::uint16_t status, std::string_view body,
-                              std::vector<std::pair<std::string, std::string>> const& cors_headers) noexcept -> void
-    {
-        auto const response = format_for_wire(status, body, cors_headers);
-        std::ignore = send_all(stream, response.text);
     }
 
     // `GET /_merovingian/health` (ADR-0479). Matched on the path alone, so a probe that adds a query string is
@@ -1448,34 +1370,29 @@ namespace
         return outcome.client_gone ? PollStep::client_gone : PollStep::answer;
     }
 
-    // Writes the answer and hands a kept-alive connection back to the dispatcher.
-    auto finish_sync_handoff(SyncHandoff& handoff, DispatchResult const& final_result) -> void
+    // Writes the answer of a request that another pool ran, and hands a kept connection back to the dispatcher: the
+    // next request, and what the client has not read of this answer, are for a main-pool worker (pool separation
+    // preserved).
+    auto finish_handoff(ConnectionContext& ctx, ConnectionOwner& owner, LocalHttpRequest const& request,
+                        http::HttpVersion version, std::string_view connection_header, LocalHttpResponse response)
+        -> void
     {
-        auto& stats = handoff.ctx.stats;
-        auto& connection = http_connection(handoff.connection);
-        ++stats.completed_requests;
+        ++ctx.stats.completed_requests;
         log_diagnostic("request.completed",
                        {
-                           {"method",         handoff.request.method,                                       false},
-                           {"target",         observability::sanitized_http_target(handoff.request.target), false},
-                           {"status",         std::to_string(final_result.response.status),                 false},
-                           {"response_bytes", std::to_string(response_body_bytes(final_result.response)),   false}
+                           {"method",         request.method,                                       false},
+                           {"target",         observability::sanitized_http_target(request.target), false},
+                           {"status",         std::to_string(response.status),                      false},
+                           {"response_bytes", std::to_string(response_body_bytes(response)),        false}
         });
-        auto const decision = decide_connection(handoff.ctx, connection, handoff.version, handoff.connection_header);
-        auto stream = make_connection_stream(connection);
-        auto const written =
-            stream != nullptr &&
-            write_response(*stream, final_result.response, decision,
-                           keep_alive_policy_for(handoff.ctx).idle_timeout_seconds, handoff.ctx.tuning);
-        stream.reset();
-        if (written && decision == http::ConnectionPreference::keep_alive && handoff.ctx.dispatcher != nullptr)
+        auto const decision = decide_connection(ctx, http_connection(owner), version, connection_header);
+        auto const outcome = respond(ctx, owner, std::move(response), decision,
+                                     rate_limit_client_key(request, ctx.runtime.homeserver.config.server()));
+        if (outcome == RoundOutcome::continue_keep_alive && ctx.dispatcher != nullptr)
         {
-            // Back to the dispatcher for the next request: the next round runs
-            // on a main-pool worker (pool separation preserved).
-            handoff.ctx.dispatcher->park_for_next_request(std::move(handoff.connection));
-            return;
+            ctx.dispatcher->park_for_next_request(std::move(owner));
         }
-        handoff.connection.reset();
+        owner.reset();
     }
 
     // A sync-pool task: the first pass of a new long-poll, or the resumption of a woken or expired parked one.
@@ -1501,10 +1418,10 @@ namespace
             return;
         }
         auto& handoff = poll->handoff;
-        auto const final_result = answered.has_value()
-                                      ? std::move(*answered)
-                                      : rerun_waiting_sync(handoff.ctx.runtime, handoff.request, false);
-        finish_sync_handoff(handoff, final_result);
+        auto final_result = answered.has_value() ? std::move(*answered)
+                                                 : rerun_waiting_sync(handoff.ctx.runtime, handoff.request, false);
+        finish_handoff(handoff.ctx, handoff.connection, handoff.request, handoff.version, handoff.connection_header,
+                       std::move(final_result.response));
     }
 
 } // namespace
@@ -1600,29 +1517,8 @@ namespace
                                                     transport_cors_headers(handoff.ctx, handoff.origin)};
             }
         }
-        ++handoff.ctx.stats.completed_requests;
-        log_diagnostic("request.completed",
-                       {
-                           {"method",         handoff.request.method,                                       false},
-                           {"target",         observability::sanitized_http_target(handoff.request.target), false},
-                           {"status",         std::to_string(result.response.status),                       false},
-                           {"response_bytes", std::to_string(response_body_bytes(result.response)),         false}
-        });
-        auto const decision = decide_connection(handoff.ctx, connection, handoff.version, handoff.connection_header);
-        auto stream = make_connection_stream(connection);
-        auto const written =
-            stream != nullptr &&
-            write_response(*stream, result.response, decision, keep_alive_policy_for(handoff.ctx).idle_timeout_seconds,
-                           handoff.ctx.tuning);
-        stream.reset();
-        if (written && decision == http::ConnectionPreference::keep_alive && handoff.ctx.dispatcher != nullptr)
-        {
-            // Back to the dispatcher: the next request runs on a main-pool
-            // worker, as after a sync handoff.
-            handoff.ctx.dispatcher->park_for_next_request(std::move(handoff.connection));
-            return;
-        }
-        handoff.connection.reset();
+        finish_handoff(handoff.ctx, handoff.connection, handoff.request, handoff.version, handoff.connection_header,
+                       std::move(result.response));
     }
 
 } // namespace
@@ -1630,15 +1526,55 @@ namespace
 namespace detail
 {
 
+    auto continue_response(ConnectionContext& ctx, ConnectionOwner& owner) -> RoundOutcome
+    {
+        auto& connection = http_connection(owner);
+        if (!connection.pending_response.has_value())
+        {
+            return RoundOutcome::close_connection;
+        }
+        auto& response = *connection.pending_response;
+        auto progress = PendingResponse::Progress::failed;
+        if (auto const stream = make_connection_stream(connection); stream != nullptr)
+        {
+            auto const write = [&stream](std::string_view data) {
+                return stream->write_some(data);
+            };
+            progress = response.advance(write);
+            while (progress == PendingResponse::Progress::blocked && ctx.dispatcher == nullptr)
+            {
+                // Direct serve_one_http_connection callers have nobody to leave the connection with.
+                auto const now = std::chrono::steady_clock::now();
+                auto const left = std::min(response.deadline() - now,
+                                           std::chrono::steady_clock::duration{ctx.tuning.response_stall_timeout});
+                auto const left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(left).count();
+                progress = left_ms > 0 && poll_for_plain_io(connection.fd(), connection.awaited_events(),
+                                                            static_cast<int>(left_ms))
+                               ? response.advance(write)
+                               : PendingResponse::Progress::failed;
+            }
+        }
+        if (progress == PendingResponse::Progress::blocked)
+        {
+            ctx.dispatcher->park_unread_response(std::move(owner));
+            return RoundOutcome::transferred;
+        }
+        auto const keep = progress == PendingResponse::Progress::complete && response.keeps_connection();
+        connection.response_hold.reset();
+        connection.pending_response.reset();
+        return keep ? RoundOutcome::continue_keep_alive : RoundOutcome::close_connection;
+    }
+
     // Serves exactly one request round on `connection`: read the head, drain
     // the body exactly, route, write one response. Pipelined bytes past this
     // request's body stay in connection.leftover for the next round. The
     // connection's first round that gets zero bytes is a 408; a later one is a
     // client closing an idle kept-alive connection and is closed silently.
     //
-    // Returns close_connection / continue_keep_alive, or transferred when a
-    // long-poll was handed to the sync pool, which then owns the connection
-    // (`owner` is empty on return).
+    // Returns close_connection / continue_keep_alive, or transferred when
+    // somebody else owns the connection (`owner` is empty on return): the pool
+    // a long-poll or a remote media fetch was handed to, or the dispatcher
+    // while the client has not read the response.
     [[nodiscard]] auto serve_request_round(ConnectionContext& ctx, HttpConnection& connection, ConnectionOwner& owner)
         -> RoundOutcome
     {
@@ -1673,7 +1609,7 @@ namespace detail
                                                        {"limit_bytes",    std::to_string(head_cap),      false},
                                                        {"reason",         "request head too large",      false}
                 });
-                write_error_response(*stream, 413U, "request head too large",
+                return respond_error(ctx, owner, 413U, "request head too large",
                                      transport_cors_headers(ctx, origin_from_raw_head(buffer)));
             }
             else
@@ -1683,10 +1619,9 @@ namespace detail
                                                        {"received_bytes", std::to_string(buffer.size()),          false},
                                                        {"reason",         "request head incomplete or timed out", false}
                 });
-                write_error_response(*stream, 408U, "request head incomplete or timed out",
+                return respond_error(ctx, owner, 408U, "request head incomplete or timed out",
                                      transport_cors_headers(ctx, origin_from_raw_head(buffer)));
             }
-            return RoundOutcome::close_connection;
         }
 
         auto const parse = http::parse_request_head(std::string_view{buffer.data(), head_end}, head_limits);
@@ -1700,10 +1635,9 @@ namespace detail
                                {"status", std::to_string(http::request_error_status(parse.error)), false},
                                {"reason", http::request_error_name(parse.error),                   false}
             });
-            write_error_response(
-                *stream, http::request_error_status(parse.error), reason,
+            return respond_error(
+                ctx, owner, http::request_error_status(parse.error), reason,
                 transport_cors_headers(ctx, origin_from_raw_head(std::string_view{buffer.data(), head_end})));
-            return RoundOutcome::close_connection;
         }
 
         auto const connection_header = find_header_value(parse.request, "connection");
@@ -1737,9 +1671,7 @@ namespace detail
                                        {"expected_body_bytes", std::to_string(expected_body_bytes),                        false},
                                        {"reason",              "upload body refused before authentication",                false}
                     });
-                    std::ignore =
-                        send_all(*stream, format_for_wire(refusal->status, refusal->body, refusal->headers).text);
-                    return RoundOutcome::close_connection;
+                    return respond_error(ctx, owner, refusal->status, refusal->body, refusal->headers);
                 }
                 effective_cap = max_upload_bytes(ctx.runtime);
             }
@@ -1757,11 +1689,9 @@ namespace detail
                 });
                 // Matrix spec §10.5: every response MUST carry CORS headers or
                 // browsers surface the 413 as a CORS error instead of the real one.
-                auto const cors_hdrs = transport_cors_headers(ctx, find_header_value(parse.request, "origin"));
-                auto const rejection =
-                    format_for_wire(413U, R"({"errcode":"M_TOO_LARGE","error":"request body too large"})", cors_hdrs);
-                std::ignore = send_all(*stream, rejection.text);
-                return RoundOutcome::close_connection;
+                auto cors_hdrs = transport_cors_headers(ctx, find_header_value(parse.request, "origin"));
+                return respond_error(ctx, owner, 413U, R"({"errcode":"M_TOO_LARGE","error":"request body too large"})",
+                                     std::move(cors_hdrs));
             }
             // Drain the body exactly: read precisely Content-Length bytes and
             // keep any surplus (a pipelined next request) for the next round.
@@ -1779,9 +1709,8 @@ namespace detail
                                    {"received_body_bytes", std::to_string(body_result.body.size()),                    false},
                                    {"reason",              "request body incomplete or timed out",                     false}
                 });
-                write_error_response(*stream, 408U, "request body incomplete or timed out",
+                return respond_error(ctx, owner, 408U, "request body incomplete or timed out",
                                      transport_cors_headers(ctx, find_header_value(parse.request, "origin")));
-                return RoundOutcome::close_connection;
             }
             body = std::move(body_result.body);
             connection.leftover = std::move(body_result.leftover);
@@ -1834,10 +1763,10 @@ namespace detail
                                {
                                    {"target", observability::sanitized_http_target(local_request.target), false}
                 });
-                write_error_response(
-                    *stream, 429U, matrix_error("M_LIMIT_EXCEEDED", "too many concurrent remote media fetches", 1000U),
+                return respond_error(
+                    ctx, owner, 429U,
+                    matrix_error("M_LIMIT_EXCEEDED", "too many concurrent remote media fetches", 1000U),
                     transport_cors_headers(ctx, origin));
-                return RoundOutcome::close_connection;
             }
             auto handoff = std::make_shared<MediaFetchHandoff>(
                 MediaFetchHandoff{// SHARED_PTR: reviewed — copyable pool task
@@ -1854,9 +1783,9 @@ namespace detail
             // is released with the handoff.
             owner = std::move(handoff->connection);
             handoff.reset();
-            write_error_response(*stream, 429U, matrix_error("M_LIMIT_EXCEEDED", "media fetch pool unavailable", 1000U),
+            return respond_error(ctx, owner, 429U,
+                                 matrix_error("M_LIMIT_EXCEEDED", "media fetch pool unavailable", 1000U),
                                  transport_cors_headers(ctx, origin));
-            return RoundOutcome::close_connection;
         }
 
         if (result.status == DispatchResult::Status::needs_wait)
@@ -1864,9 +1793,8 @@ namespace detail
             auto* const notifier = ctx.runtime.sync_notifier.get();
             if (notifier == nullptr)
             {
-                write_error_response(*stream, 503U, matrix_error("M_UNKNOWN", "sync notifier unavailable"),
+                return respond_error(ctx, owner, 503U, matrix_error("M_UNKNOWN", "sync notifier unavailable"),
                                      transport_cors_headers(ctx, find_header_value(parse.request, "origin")));
-                return RoundOutcome::close_connection;
             }
 
             // Admit before submitting: queued waits count too. One account must
@@ -1884,10 +1812,9 @@ namespace detail
                     : std::nullopt;
             if (result.wait.user_id.empty() || !user_slot.has_value() || !device_slot.has_value())
             {
-                write_error_response(*stream, 429U,
+                return respond_error(ctx, owner, 429U,
                                      matrix_error("M_LIMIT_EXCEEDED", "too many concurrent sync waits", 1000U),
                                      transport_cors_headers(ctx, find_header_value(parse.request, "origin")));
-                return RoundOutcome::close_connection;
             }
 
             if (ctx.sync_pool != nullptr)
@@ -1910,9 +1837,8 @@ namespace detail
                 // A refused handoff is backpressure, never a reason to wait on
                 // a main request worker. Take ownership back before answering.
                 owner = std::move((*poll)->handoff.connection);
-                write_error_response(*stream, 429U, matrix_error("M_LIMIT_EXCEEDED", "sync pool unavailable", 1000U),
+                return respond_error(ctx, owner, 429U, matrix_error("M_LIMIT_EXCEEDED", "sync pool unavailable", 1000U),
                                      transport_cors_headers(ctx, find_header_value(parse.request, "origin")));
-                return RoundOutcome::close_connection;
             }
 
             // No sync pool (embedded callers and tests): wait until new
@@ -1945,13 +1871,8 @@ namespace detail
                            {"response_bytes", std::to_string(response_body_bytes(result.response)),       false}
         });
         auto const decision = decide_connection(ctx, connection, parse.request.version, connection_header);
-        if (!write_response(*stream, result.response, decision, keep_alive_policy_for(ctx).idle_timeout_seconds,
-                            ctx.tuning))
-        {
-            return RoundOutcome::close_connection;
-        }
-        return decision == http::ConnectionPreference::keep_alive ? RoundOutcome::continue_keep_alive
-                                                                  : RoundOutcome::close_connection;
+        return respond(ctx, owner, std::move(result.response), decision,
+                       rate_limit_client_key(local_request, ctx.runtime.homeserver.config.server()));
     }
 
 } // namespace detail

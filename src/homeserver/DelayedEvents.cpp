@@ -3,6 +3,7 @@
 
 #include "merovingian/homeserver/DelayedEvents.hpp"
 
+#include "merovingian/auth/AccountState.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
@@ -20,6 +21,7 @@
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/events/Event.hpp"
 #include "merovingian/events/Limits.hpp"
+#include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerRuntimeInternal.hpp"
 #include "merovingian/homeserver/LocalDatabase.hpp"
@@ -190,11 +192,12 @@ namespace
         {
             return refusal(403U, "M_USER_DEACTIVATED", "This account has been deactivated.");
         }
-        if (user->locked)
+        auto const state = account_state_for_user(runtime, user_id);
+        if (state == auth::AccountState::locked)
         {
             return refusal(401U, "M_USER_LOCKED", "This account has been locked");
         }
-        if (user->suspended)
+        if (state == auth::AccountState::suspended)
         {
             return refusal(403U, "M_USER_SUSPENDED", "You cannot perform this action while suspended.");
         }

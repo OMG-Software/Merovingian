@@ -135,6 +135,7 @@
 #include "merovingian/homeserver/OperatorAdmin.hpp"
 #include "merovingian/homeserver/OutboundDeadline.hpp"
 #include "merovingian/homeserver/PasswordReset.hpp"
+#include "merovingian/homeserver/PasswordResetSid.hpp"
 #include "merovingian/homeserver/PresenceReadStatus.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PresenceWrite.hpp"
@@ -199,6 +200,7 @@
 #include "merovingian/push/PushGatewayClient.hpp"
 #include "merovingian/push/PushRuleEditOutcome.hpp"
 #include "merovingian/push/PushRulePlacement.hpp"
+#include "merovingian/push/PusherLimits.hpp"
 #include "merovingian/push/UserPushRules.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 #include "merovingian/sync/AccountDataEvent.hpp"
@@ -220,9 +222,11 @@
 #include "merovingian/sync/RoomAccess.hpp"
 #include "merovingian/sync/RoomFilter.hpp"
 #include "merovingian/sync/RoomListResult.hpp"
+#include "merovingian/sync/RoomPageWalk.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSync.hpp"
+#include "merovingian/sync/SlidingSyncConnectionKey.hpp"
 #include "merovingian/sync/SlidingSyncConnectionState.hpp"
 #include "merovingian/sync/SlidingSyncExtensionResponses.hpp"
 #include "merovingian/sync/SlidingSyncExtensions.hpp"
@@ -236,11 +240,13 @@
 #include "merovingian/sync/SlidingSyncRoomList.hpp"
 #include "merovingian/sync/SlidingSyncRoomResponse.hpp"
 #include "merovingian/sync/SlidingSyncRoomSubscription.hpp"
+#include "merovingian/sync/SlidingSyncWindows.hpp"
 #include "merovingian/sync/StateGroupLookup.hpp"
 #include "merovingian/sync/StickySelection.hpp"
 #include "merovingian/sync/StreamToken.hpp"
 #include "merovingian/sync/SyncFilter.hpp"
 #include "merovingian/sync/SyncNotifier.hpp"
+#include "merovingian/sync/TimelineEventSelector.hpp"
 #include "merovingian/sync/TimelineExpansion.hpp"
 #include "merovingian/sync/TimelineWindow.hpp"
 #include "merovingian/sync/ViewerEventUnsigned.hpp"
@@ -2478,8 +2484,6 @@ namespace
         core::secure_zero(std::as_writable_bytes(
             std::span{session.identity_access_token.data(), session.identity_access_token.size()}));
         session.identity_access_token.clear();
-        core::secure_zero(std::as_writable_bytes(std::span{session.reset_token.data(), session.reset_token.size()}));
-        session.reset_token.clear();
     }
 
     auto prune_registration_validation_sessions(ClientServerRuntime& rt, std::uint64_t now_ms) -> void
@@ -2645,63 +2649,96 @@ namespace
         return iterator == rt.registration_validation_sessions.end() ? nullptr : &(*iterator);
     }
 
-    // The latest code this server mailed for `address` that is still held by a session (C17, ADR-0685), empty when
-    // none is. The code is the same for every session of the address that asks within the throttle interval.
-    [[nodiscard]] auto latest_password_reset_code(ClientServerRuntime const& rt, std::string_view address)
-        -> std::string
+    // The record of the mails sent to the address with this hash, or nullptr. Clears every record's expired codes on
+    // the way, at most once a minute. Nothing else does, so an expired code stays in memory, where it is good for
+    // nothing (PasswordResetAddress::accept), until a reset mail is due or a code is typed for any address.
+    [[nodiscard]] auto find_password_reset_address(ClientServerRuntime& rt, std::string const& address_hash,
+                                                   std::uint64_t now_ms) -> PasswordResetAddress*
     {
-        auto const* latest = static_cast<RegistrationValidationSession const*>(nullptr);
-        for (auto const& candidate : rt.registration_validation_sessions)
+        if (now_ms < rt.password_reset_swept_at_ms ||
+            now_ms - rt.password_reset_swept_at_ms >= password_reset_address_interval_ms)
         {
-            if (candidate.purpose == password_reset_purpose && candidate.address == address &&
-                !candidate.reset_token.empty() &&
-                (latest == nullptr || candidate.reset_sent_at_ms > latest->reset_sent_at_ms))
-            {
-                latest = &candidate;
-            }
+            rt.password_reset_swept_at_ms = now_ms;
+            std::erase_if(rt.password_reset_addresses, [now_ms](auto& entry) {
+                entry.second.forget_expired(now_ms);
+                return entry.second.mails.empty();
+            });
         }
-        return latest == nullptr ? std::string{} : latest->reset_token;
+        auto const found = rt.password_reset_addresses.find(address_hash);
+        return found == rt.password_reset_addresses.end() ? nullptr : &found->second;
     }
 
-    // A code is single use: once one session of the address has proved it, no session of the address holds it.
-    auto spend_password_reset_code(ClientServerRuntime& rt, std::string_view address, std::string_view code) -> void
+    // Puts a password-reset session in the pool, and never refuses one (ADR-0973). A client at its cap, or a full pool,
+    // drops the oldest open session of that client, or of the pool: a dropped session is known again by its `sid`, so
+    // nothing is lost with it but the wrong codes it had counted, and those are capped for each code as well. Whether
+    // an account holds the address changes nothing here (ADR-0481). A validated or spent session is neither counted nor
+    // dropped: each one took a mailed code, so there are few.
+    [[nodiscard]] auto admit_password_reset_session(ClientServerRuntime& rt, RegistrationValidationSession session)
+        -> RegistrationValidationSession&
     {
-        for (auto& candidate : rt.registration_validation_sessions)
+        auto& sessions = rt.registration_validation_sessions;
+        auto const is_open = [](RegistrationValidationSession const& candidate) {
+            return candidate.purpose == password_reset_purpose && candidate.validated_at_ms == 0U && !candidate.spent;
+        };
+        auto const is_open_of_client = [&](RegistrationValidationSession const& candidate) {
+            return is_open(candidate) && candidate.client_ip == session.client_ip;
+        };
+        auto const of_client = static_cast<std::size_t>(std::ranges::count_if(sessions, is_open_of_client));
+        auto const in_all = static_cast<std::size_t>(std::ranges::count_if(sessions, is_open));
+        auto dropped = sessions.end();
+        if (of_client >= rt.limits.max_registration_validation_sessions_per_remote)
         {
-            if (candidate.purpose == password_reset_purpose && candidate.address == address &&
-                candidate.reset_token == code)
-            {
-                core::secure_zero(
-                    std::as_writable_bytes(std::span{candidate.reset_token.data(), candidate.reset_token.size()}));
-                candidate.reset_token.clear();
-            }
+            dropped = std::ranges::find_if(sessions, is_open_of_client);
         }
+        else if (in_all >= rt.limits.max_registration_validation_sessions)
+        {
+            dropped = std::ranges::find_if(sessions, is_open);
+        }
+        if (dropped != sessions.end())
+        {
+            sessions.erase(dropped);
+        }
+        sessions.push_back(std::move(session));
+        return sessions.back();
     }
 
-    // Whether another reset mail may go to `address` today. Times older than a day are dropped as they are read.
-    // Only an address that was mailed has an entry, and only an address with an account is mailed.
-    [[nodiscard]] auto password_reset_mail_budget_left(ClientServerRuntime& rt, std::string const& address,
-                                                       std::uint64_t now_ms) -> bool
+    // The deployment key the `sid` of a password reset is made with, empty when the runtime has none: then no `sid` is.
+    [[nodiscard]] auto password_reset_sid_key(ClientServerRuntime const& rt) -> std::span<std::uint8_t const>
     {
-        auto const entry = rt.password_reset_mail_times.find(address);
-        if (entry == rt.password_reset_mail_times.end())
-        {
-            return true;
-        }
-        std::erase_if(entry->second, [now_ms](std::uint64_t sent) {
-            return now_ms > sent && now_ms - sent >= password_reset_address_window_ms;
-        });
-        if (entry->second.empty())
-        {
-            rt.password_reset_mail_times.erase(entry);
-            return true;
-        }
-        return entry->second.size() < password_reset_address_daily_cap;
+        auto const& key = rt.homeserver.database.mutual_rooms_token_key;
+        return key.has_value() ? key->bytes() : std::span<std::uint8_t const>{};
     }
 
-    auto note_password_reset_mail(ClientServerRuntime& rt, std::string const& address, std::uint64_t now_ms) -> void
+    // The session a password-reset `sid` and `client_secret` name. One the pool has dropped is made again from its
+    // `sid` as it was when it was opened, with no wrong codes counted. nullptr for a `sid` this server did not hand out
+    // for that secret, or one that is too old.
+    [[nodiscard]] auto find_or_restore_password_reset_session(ClientServerRuntime& rt, std::string_view sid,
+                                                              std::string_view client_secret,
+                                                              std::string_view client_key, std::uint64_t now_ms)
+        -> RegistrationValidationSession*
     {
-        rt.password_reset_mail_times[address].push_back(now_ms);
+        prune_registration_validation_sessions(rt, now_ms);
+        if (auto* const held =
+                find_registration_validation_session_by_sid(rt, password_reset_purpose, sid, client_secret);
+            held != nullptr)
+        {
+            return held;
+        }
+        auto const content = read_password_reset_sid(sid, client_secret, password_reset_sid_key(rt));
+        if (!content.has_value() ||
+            (now_ms > content->issued_at_ms && now_ms - content->issued_at_ms > registration_validation_session_ttl_ms))
+        {
+            return nullptr;
+        }
+        auto session = RegistrationValidationSession{};
+        session.sid = std::string{sid};
+        session.purpose = std::string{password_reset_purpose};
+        session.medium = "email";
+        session.client_secret = std::string{client_secret};
+        session.client_ip = std::string{client_key};
+        session.created_at_ms = content->issued_at_ms;
+        session.updated_at_ms = content->issued_at_ms;
+        return &admit_password_reset_session(rt, std::move(session));
     }
 
     // Records the validation session for a requestToken the identity server
@@ -2711,8 +2748,11 @@ namespace
     // identity server's base URL and the caller's access token for it, in memory,
     // to ask that server later. Every call creates a fresh session: a retry makes
     // the identity server issue a fresh sid, and de-duplicating against an older
-    // session would surface a stale one. Returns nullptr when the per-remote or
-    // global session cap is reached.
+    // session would surface a stale one.
+    //
+    // Each purpose has a pool of its own (ADR-0973), so requests for one kind of session never refuse another kind.
+    // Returns nullptr when this client is at its cap, or when the pool is full and no client holds clearly more of it
+    // than this one: otherwise the client that holds the most gives up its oldest session that is not validated.
     [[nodiscard]] auto record_identity_validation_session(
         ClientServerRuntime& rt, std::string_view purpose, std::string_view medium, std::string_view address,
         std::string_view client_secret, std::string_view client_ip, std::uint64_t send_attempt, std::string_view sid,
@@ -2722,14 +2762,41 @@ namespace
     {
         auto const now_ms = wall_clock_milliseconds();
         prune_registration_validation_sessions(rt, now_ms);
-        auto const per_remote_sessions = static_cast<std::size_t>(std::ranges::count_if(
-            rt.registration_validation_sessions, [client_ip](RegistrationValidationSession const& session) {
-                return session.client_ip == client_ip;
-            }));
-        if (per_remote_sessions >= rt.limits.max_registration_validation_sessions_per_remote ||
-            rt.registration_validation_sessions.size() >= rt.limits.max_registration_validation_sessions)
+        auto held = std::unordered_map<std::string_view, std::size_t>{};
+        auto in_pool = std::size_t{0U};
+        for (auto const& session : rt.registration_validation_sessions)
+        {
+            if (session.purpose == purpose)
+            {
+                ++held[session.client_ip];
+                ++in_pool;
+            }
+        }
+        auto const own = held.contains(client_ip) ? held.at(client_ip) : std::size_t{0U};
+        if (own >= rt.limits.max_registration_validation_sessions_per_remote)
         {
             return nullptr;
+        }
+        if (in_pool >= rt.limits.max_registration_validation_sessions)
+        {
+            auto const most = std::ranges::max_element(held, {}, [](auto const& entry) {
+                return entry.second;
+            });
+            if (most == held.end() || most->second <= own + 1U)
+            {
+                return nullptr;
+            }
+            auto const oldest = std::ranges::find_if(
+                rt.registration_validation_sessions, [&](RegistrationValidationSession const& session) {
+                    return session.purpose == purpose && session.client_ip == most->first &&
+                           session.validated_at_ms == 0U;
+                });
+            if (oldest == rt.registration_validation_sessions.end())
+            {
+                return nullptr;
+            }
+            scrub_session_credentials(*oldest);
+            rt.registration_validation_sessions.erase(oldest);
         }
         rt.registration_validation_sessions.push_back(
             {std::string{sid}, std::string{purpose}, std::string{medium}, std::string{address},
@@ -2753,6 +2820,21 @@ namespace
             }
             return matches;
         });
+    }
+
+    // Ends a password-reset session that has done its work. It stays in the pool until it ages out: without it the
+    // `sid` would look like one the pool dropped, and would open the session again (ADR-0973).
+    auto spend_password_reset_session(ClientServerRuntime& rt, std::string_view sid, std::string_view client_secret)
+        -> void
+    {
+        if (auto* const session =
+                find_registration_validation_session_by_sid(rt, password_reset_purpose, sid, client_secret);
+            session != nullptr)
+        {
+            session->spent = true;
+            session->validated_at_ms = 0U;
+            session->user_id.reset();
+        }
     }
 
     // A comparison form of a 3PID address. An email address is compared
@@ -3602,6 +3684,13 @@ namespace
         }
         auto const* data_format = string_member(*data, "format");
         auto const* profile_tag = string_member(*object, "profile_tag");
+        for (auto const* const text : {app_display_name, device_display_name, lang, data_url, data_format, profile_tag})
+        {
+            if (text != nullptr && text->size() > push::max_pusher_text_bytes)
+            {
+                return std::nullopt;
+            }
+        }
 
         // Capture every OTHER member of `data` besides url/format. Matrix
         // v1.19 Push Gateway API requires the homeserver to forward the whole
@@ -3619,6 +3708,11 @@ namespace
             }
             data_extra.push_back(member);
         }
+        auto data_extra_json = data_extra.empty() ? std::string{} : json_serialize(json_obj(std::move(data_extra)));
+        if (data_extra_json.size() > push::max_pusher_extra_data_bytes)
+        {
+            return std::nullopt;
+        }
 
         auto result = MatrixPusherSetBody{};
         result.app_id = *app_id;
@@ -3632,7 +3726,7 @@ namespace
         // data_url as empty for "email".
         result.data_url = (*kind_string == "http" && data_url != nullptr) ? *data_url : std::string{};
         result.data_format = data_format != nullptr ? *data_format : std::string{};
-        result.data_extra_json = data_extra.empty() ? std::string{} : json_serialize(json_obj(std::move(data_extra)));
+        result.data_extra_json = std::move(data_extra_json);
         result.append = append;
         return result;
     }
@@ -5947,36 +6041,6 @@ namespace
         return type == nullptr ? std::string{} : *type;
     }
 
-    // Whether a stored event passes a RoomEventFilter (/messages, /context). The content is
-    // parsed only when the filter asks about contains_url.
-    [[nodiscard]] auto passes_room_event_filter(sync::EventTypeFilter const& filter,
-                                                database::PersistentEvent const& event) -> bool
-    {
-        auto content_has_url = false;
-        if (filter.contains_url.has_value())
-        {
-            auto const parsed = canonicaljson::parse_lossless(event.json);
-            auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-            auto const* content = object == nullptr ? nullptr : object_member_as_object(*object, "content");
-            content_has_url = content != nullptr && object_member(*content, "url") != nullptr;
-        }
-        return sync::event_passes_room_event_filter(filter, stored_event_type(event), event.sender_user_id,
-                                                    content_has_url);
-    }
-
-    // Whether a stored event passes the RoomEventFilter a /sync request names for a room's timeline.
-    // The event's JSON is parsed only when the filter restricts types or asks about contains_url, so
-    // the common request, which restricts neither, costs no parse.
-    [[nodiscard]] auto passes_sync_timeline_filter(sync::EventTypeFilter const& filter,
-                                                   database::PersistentEvent const& event) -> bool
-    {
-        if (filter.types.empty() && filter.not_types.empty() && !filter.contains_url.has_value())
-        {
-            return sync::event_passes_filter(filter, std::string_view{}, event.sender_user_id);
-        }
-        return passes_room_event_filter(filter, event);
-    }
-
     using StateEntries = std::vector<database::PersistentStateGroupStateEntry>;
 
     // Adds to `chosen` the events of `entries` that the RoomEventFilter's types and senders and the selector keep.
@@ -7188,8 +7252,10 @@ namespace
         return state;
     }
 
+    // `timeline` judges the events of the room's timeline and charges its reads to `timeline_reads`.
     [[nodiscard]] auto build_left_room(database::PersistentStore const& store, sync::SyncFilter const& filter,
                                        sync::HistoryVisibility& history_visibility,
+                                       sync::TimelineEventSelector& timeline, sync::EventReadBudget& timeline_reads,
                                        sync::ViewerEventUnsigned& viewer_unsigned,
                                        std::unordered_set<std::string> const& ignored_senders,
                                        LeftRoomRequest const& request, LazySyncRequest& lazy, AnswerCost& cost,
@@ -7207,16 +7273,15 @@ namespace
         auto const since_ordering = request.since_ordering.value_or(std::uint64_t{0U});
 
         // Newest first, stopping once the window is full (ADR-0616), as a joined room's timeline is built.
+        timeline_reads.begin_room_walk(request.room_id);
         auto const window = sync::newest_timeline_window(
             store, request.room_id, request.since_ordering, upper_bound, request.timeline_cap,
             [&](database::PersistentEvent const& event) {
-                if (!passes_sync_timeline_filter(filter.room.timeline, event))
-                {
-                    return false;
-                }
                 auto const is_leave = leave_event != store.events.end() && event.event_id == leave_event->event_id;
-                return is_leave || (!withheld_as_ignored(ignored_senders, event) && history_visibility.can_see(event));
-            });
+                auto const verdict = is_leave ? timeline.judge_own_leave(event) : timeline.judge(event);
+                return verdict == sync::TimelineEventSelector::Verdict::shown;
+            },
+            &timeline_reads);
         auto const& matched = window.matched;
 
         auto const cut_by_cap = matched.size() > request.timeline_cap;
@@ -7636,6 +7701,11 @@ namespace
             PushRuleUnreadClassifier{store, user, rt.limits.max_push_rules_per_user, history_visibility};
         // What the read markers and unread counts of every room may read between them (ADR-0904).
         auto unread_reads = sync::EventReadBudget{};
+        // What choosing the events of every room's timeline may read between them, by the same rule (ADR-0977). Apart
+        // from the counts, so that neither takes from the other.
+        auto timeline_reads = sync::EventReadBudget{};
+        auto timeline_selector =
+            sync::TimelineEventSelector{filter.room, ignored_senders, history_visibility, timeline_reads};
         // The request's own `unsigned.transaction_id` and `unsigned.membership` on every timeline event.
         auto viewer_unsigned = sync::ViewerEventUnsigned{store, history_visibility, user, device_id};
         // The RoomEventFilter's `limit` bounds each room's timeline, and a `limit` of 0 asks for none.
@@ -7677,12 +7747,15 @@ namespace
             //   - a non-state event from an ignored sender. State events are still sent (spec: "Servers must still
             //     send state events sent by ignored users to clients");
             //   - an event the user may not see by Room History Visibility.
+            // It also stops when the budget refuses to read a row (ADR-0977).
+            timeline_reads.begin_room_walk(room.room_id);
             auto const window = sync::newest_timeline_window(
                 store, room.room_id, since_ordering > 0U ? std::optional<std::uint64_t>{since_ordering} : std::nullopt,
-                sync_position, timeline_cap, [&](database::PersistentEvent const& event) {
-                    return passes_sync_timeline_filter(filter.room.timeline, event) &&
-                           !withheld_as_ignored(ignored_senders, event) && history_visibility.can_see(event);
-                });
+                sync_position, timeline_cap,
+                [&](database::PersistentEvent const& event) {
+                    return timeline_selector.judge(event) == sync::TimelineEventSelector::Verdict::shown;
+                },
+                &timeline_reads);
             auto const& matched = window.matched;
 
             // Spec MUST: `limited` is true only when older events were dropped
@@ -7874,8 +7947,10 @@ namespace
             // the full membership state of every joined room on every 5-second
             // cycle, causing clients to receive the same stale payload repeatedly
             // and making it appear as if the room is stuck.
-            if (since_token.has_value() && window_begin == matched.end() && room_account_data.empty() &&
-                state.chosen.empty() && ephemeral_events.empty() && sticky_events.empty())
+            // A timeline that ended at its budget is news: `next_batch` passes the events it left out, so only
+            // `limited` and `prev_batch` tell the client of them (ADR-0977).
+            if (since_token.has_value() && window_begin == matched.end() && !window.budget_ran_out &&
+                room_account_data.empty() && state.chosen.empty() && ephemeral_events.empty() && sticky_events.empty())
             {
                 continue;
             }
@@ -8028,7 +8103,8 @@ namespace
                 if (leave_count < rt.limits.max_sync_rooms)
                 {
                     auto left_room = build_left_room(
-                        store, filter, history_visibility, viewer_unsigned, ignored_senders,
+                        store, filter, history_visibility, timeline_selector, timeline_reads, viewer_unsigned,
+                        ignored_senders,
                         {membership.room_id, user, membership.stream_ordering,
                          since_token.has_value() ? std::optional<std::uint64_t>{since_ordering} : std::nullopt,
                          sync_position, timeline_cap, sync::room_read_access_for(store, membership.room_id, user),
@@ -8611,23 +8687,6 @@ namespace
     // Evicts idle sliding-sync connection state, then bounds how many connections
     // one user/device may hold, discarding least-recently-used first. See the
     // call site in sliding_sync_json for why this is required (#487).
-    // Length-prefixes each component so the composed key is unambiguous. A plain
-    // "user/device/conn" join is not: a Matrix device ID may itself contain '/',
-    // so every connection belonging to device "A/B" also carries the prefix built
-    // for device "A", and pruning device A would count and evict A/B's state.
-    [[nodiscard]] auto sliding_sync_device_prefix(std::string_view user, std::string_view device_id) -> std::string
-    {
-        return std::to_string(user.size()) + ':' + std::string{user} + std::to_string(device_id.size()) + ':' +
-               std::string{device_id};
-    }
-
-    [[nodiscard]] auto sliding_sync_connection_key(std::string_view user, std::string_view device_id,
-                                                   std::string_view conn_id) -> std::string
-    {
-        return sliding_sync_device_prefix(user, device_id) + std::to_string(conn_id.size()) + ':' +
-               std::string{conn_id};
-    }
-
     auto prune_sliding_sync_connections(HomeserverRuntime& runtime, std::string_view user, std::string_view device_id,
                                         std::string const& conn_key, std::uint32_t max_per_device) -> void
     {
@@ -8648,7 +8707,7 @@ namespace
             return;
         }
 
-        auto const prefix = sliding_sync_device_prefix(user, device_id);
+        auto const prefix = sync::sliding_sync_device_prefix(user, device_id);
         auto const& states = connections.states();
         auto owned = std::vector<std::pair<std::chrono::steady_clock::time_point, std::string>>{};
         for (auto it = states.lower_bound(prefix); it != states.end() && it->first.starts_with(prefix); ++it)
@@ -8677,7 +8736,7 @@ namespace
                                                             std::string_view device_id, std::string const& conn_key)
         -> std::uint64_t
     {
-        auto const prefix = sliding_sync_device_prefix(user, device_id);
+        auto const prefix = sync::sliding_sync_device_prefix(user, device_id);
         auto total = std::uint64_t{0U};
         auto const& connections = runtime.sliding_sync_connections.states();
         for (auto it = connections.lower_bound(prefix); it != connections.end() && it->first.starts_with(prefix); ++it)
@@ -9299,7 +9358,7 @@ namespace
         // every room's timeline so its indexes over the store are built once.
         auto history_visibility = sync::HistoryVisibility{store, user};
 
-        auto const conn_key = sliding_sync_connection_key(
+        auto const conn_key = sync::sliding_sync_connection_key(
             user, device_id, ssreq.conn_id.has_value() ? std::string_view{*ssreq.conn_id} : "__default__");
 
         // MSC4186: a pos this server did not issue cannot be served
@@ -9448,11 +9507,9 @@ namespace
             request_lookups->include_departed_rooms(sliding_previously_sent_rooms(conn.rooms_seen), ignored_senders);
             for (auto const& [list_name, list] : ssreq.lists)
             {
-                auto const empty_prev = std::vector<std::string>{};
-                auto const it = conn.list_prev_windows.find(list_name);
-                auto const& prev_win = (it != conn.list_prev_windows.end()) ? it->second : empty_prev;
                 list_results[list_name] =
-                    sync::compute_room_list(user, list, prev_win, store, *unread_classifier, *request_lookups);
+                    sync::compute_room_list(user, list, conn.list_prev_windows.rooms_of(list_name), store,
+                                            *unread_classifier, *request_lookups);
             }
         };
         bool const list_config_changed = std::ranges::any_of(ssreq.lists, [&conn](auto const& entry) {
@@ -9475,9 +9532,9 @@ namespace
             }
             for (auto const& entry : ssreq.lists)
             {
-                if (auto const prev = conn.list_prev_windows.find(entry.first); prev != conn.list_prev_windows.end())
+                if (conn.list_prev_windows.contains(entry.first))
                 {
-                    windows.emplace(entry.first, prev->second);
+                    windows.emplace(entry.first, conn.list_prev_windows.rooms_of(entry.first));
                 }
             }
             return windows;
@@ -9910,13 +9967,15 @@ namespace
                                                   visible_event_ordering, device_id, &request_lookups.value());
             mark_sliding_summary_removals(conn.rooms_seen, room_id, room);
             // Per MSC4186, only include a room in rooms{} when it has actual
-            // changes: first appearance (initial), post-pos timeline events, changed
-            // required_state, a changed `is_dm`, or a changed or removed name or avatar
-            // (ADR-0865).  Unread counts are sent when the room is included for
+            // changes: first appearance (initial), post-pos timeline events or a
+            // timeline cut at its budget, which tells the client of the gap
+            // (ADR-0977), changed required_state, a changed `is_dm`, or a changed or
+            // removed name or avatar (ADR-0865).  Unread counts are sent when the room is included for
             // another reason; they must not pull an unchanged room back into the
             // response, otherwise the client receives identical data under the same
             // pos and may loop.
-            auto const has_room_updates = is_initial || !room.timeline_json.empty() || !room.required_state.empty() ||
+            auto const has_room_updates = is_initial || !room.timeline_json.empty() || room.timeline_cut ||
+                                          !room.required_state.empty() ||
                                           room.is_dm != conn.rooms_seen.contains(sliding_dm_seen_key(room_id)) ||
                                           sliding_summary_changed(conn.rooms_seen, room_id, room);
             fill_common_fields(room_id, "join", room);
@@ -10385,11 +10444,14 @@ namespace
             auto& sent = next_state.lazy_members_sent[room_id];
             sent.insert(included.begin(), included.end());
         }
-        for (auto const& [lname, result] : list_results)
-        {
-            next_state.list_prev_windows[lname] = result.windowed_room_ids;
-        }
+        next_state.list_prev_windows = sync::SlidingSyncWindows{list_results};
         conn.pending_response = std::move(next_state);
+        // ADR-0975: both copies of the state count, against the user's limit and the server's. Another connection makes
+        // room, and starts again with a full response; only one that is over the user's limit by itself is refused.
+        if (!rt.homeserver.sliding_sync_connections.retain(conn_key, rt.limits.sliding_sync))
+        {
+            return complete(err(400U, "M_INVALID_PARAM", "the lists of this connection hold too many rooms"));
+        }
 
         // ── Assemble response body ───────────────────────────────────────────
 
@@ -13263,25 +13325,6 @@ namespace
         // did not exist for pagination purposes) except state events, which
         // the spec requires servers to keep sending.
         auto const ignored_senders = trust_safety::resolve_ignored_users(store, user_id);
-        auto entries = std::vector<database::PersistentEvent const*>{};
-        // The room's own rows in stream order (ADR-0435); a room the filter excludes contributes none.
-        if (room_selected)
-        {
-            for (auto const& event : store.events.room_in_stream_order(room_id))
-            {
-                // ADR-0064 phase B2: /messages paginates the timeline, so a
-                // rejected or soft-failed event is excluded the same as sync's.
-                if (event.status == "rejected" || event.status == "soft_failed")
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, event))
-                {
-                    continue;
-                }
-                entries.push_back(&event);
-            }
-        }
         // Room History Visibility (CSAZ-3): an event the user may not see is skipped, but the
         // token still moves past it, so a page of hidden events yields a token to continue
         // from rather than repeating itself.
@@ -13291,22 +13334,27 @@ namespace
         auto chunk = canonicaljson::SerializedArrayWriter{};
         auto omitted = std::size_t{0U};
         auto start_token = std::string{};
-        auto end_token = std::string{};
-        auto examined = std::size_t{0U};
-        // True when the walk stopped with an event still to consider (page full, or examination budget
+        // What decides which events the page holds, and ends it when it has looked at enough rows or bytes (ADR-0977).
+        auto walk =
+            sync::RoomPageWalk{room_filter, ignored_senders, visibility, rt.limits.max_messages_events_examined};
+        // True when the walk stopped with an event still to consider (page full, or the walk's budget
         // spent); only then is there an `end` token to continue from (ADR-0470).
         auto more_events = false;
         // Senders appearing in the chunk, for lazy-loaded membership state below.
         auto chunk_senders = std::unordered_set<std::string>{};
-        // Returns false once the page is complete (full, or out of examination budget).
+        // Returns false once the page is complete (full, or out of budget).
         auto const consider = [&](database::PersistentEvent const& event) {
-            if (chunk.size() >= limit || examined >= rt.limits.max_messages_events_examined)
+            if (chunk.size() >= limit)
+            {
+                // Rows no client is ever sent are not worth another page, as long as the budget pays for them.
+                return (event.status == "rejected" || event.status == "soft_failed") && walk.examine(event).has_value();
+            }
+            auto const show = walk.examine(event);
+            if (!show.has_value())
             {
                 return false;
             }
-            ++examined;
-            end_token = std::to_string(event.stream_ordering);
-            if (!visibility.can_see(event) || !passes_room_event_filter(event_filter, event))
+            if (!*show)
             {
                 return true;
             }
@@ -13318,42 +13366,31 @@ namespace
             chunk_senders.insert(event.sender_user_id);
             return true;
         };
-        if (backwards)
+        // The room's own rows in stream order (ADR-0435), read in place from where the page starts: a page costs the
+        // rows it looks at, never a copy of the room (ADR-0656). A room the filter excludes contributes none.
+        auto const rows = store.events.room_in_stream_order(room_id);
+        auto const ordering = &database::PersistentEvent::stream_ordering;
+        if (room_selected && backwards)
         {
-            for (auto it = entries.rbegin(); it != entries.rend(); ++it)
+            auto const stop = to_boundary.has_value() ? std::ranges::upper_bound(rows, *to_boundary, {}, ordering)
+                                                      : std::ranges::begin(rows);
+            auto row = from_token.has_value() ? std::ranges::lower_bound(rows, *from_token, {}, ordering)
+                                              : std::ranges::end(rows);
+            while (row > stop && !more_events)
             {
-                if (from_token.has_value() && (*it)->stream_ordering >= *from_token)
-                {
-                    continue;
-                }
-                if (to_boundary.has_value() && (*it)->stream_ordering <= *to_boundary)
-                {
-                    break;
-                }
-                if (!consider(**it))
-                {
-                    more_events = true;
-                    break;
-                }
+                --row;
+                more_events = !consider(*row);
             }
         }
-        else
+        else if (room_selected)
         {
-            for (auto const* event : entries)
+            auto const stop = to_boundary.has_value() ? std::ranges::lower_bound(rows, *to_boundary, {}, ordering)
+                                                      : std::ranges::end(rows);
+            auto row = from_token.has_value() ? std::ranges::upper_bound(rows, *from_token, {}, ordering)
+                                              : std::ranges::begin(rows);
+            for (; row < stop && !more_events; ++row)
             {
-                if (from_token.has_value() && event->stream_ordering <= *from_token)
-                {
-                    continue;
-                }
-                if (to_boundary.has_value() && event->stream_ordering >= *to_boundary)
-                {
-                    break;
-                }
-                if (!consider(*event))
-                {
-                    more_events = true;
-                    break;
-                }
+                more_events = !consider(*row);
             }
         }
         if (chunk.size() == 0U && !from_text.empty())
@@ -13391,9 +13428,9 @@ namespace
         members.push_back(json_member("start", json_str(start_token)));
         // "If no further events are available ... this property is omitted": an empty token would be read back
         // as no `from` at all.
-        if (more_events && !end_token.empty())
+        if (auto const last_examined = walk.last_examined(); more_events && last_examined.has_value())
         {
-            members.push_back(json_member("end", json_str(end_token)));
+            members.push_back(json_member("end", json_str(std::to_string(*last_examined))));
         }
         members.push_back(json_member("state", canonicaljson::Value{*std::move(state_events)}));
         return stored_data_response(json_obj(std::move(members)), std::move(memory), cost.body_bytes());
@@ -13447,17 +13484,12 @@ namespace
         {
             ++target_index;
         }
-        // ADR-0064 phase B2: events_before/events_after page through the timeline, so a rejected or soft-failed event
-        // is excluded the same as sync's and /messages'. `target` itself is handled by the caller (a rejected or
-        // soft-failed target_event_id 404s before this function is even called).
-        auto const hidden_status = [](database::PersistentEvent const& event) {
-            return event.status == "rejected" || event.status == "soft_failed";
-        };
-        // Every row looked at, visible or not, counts against the examination budget /messages has, for each of the
-        // two walks (ADR-0656).
-        auto examined = std::size_t{0U};
-        auto examined_after = std::size_t{0U};
-        auto const examination_budget = rt.limits.max_messages_events_examined;
+        // Each of the two walks has the rows (ADR-0656) and the bytes (ADR-0977) of a page of /messages. `target`
+        // itself is handled by the caller (a rejected or soft-failed target_event_id 404s before this function is
+        // called).
+        auto const examination_budget = std::size_t{rt.limits.max_messages_events_examined};
+        auto walk_before = sync::RoomPageWalk{filter, ignored_senders, visibility, examination_budget};
+        auto walk_after = sync::RoomPageWalk{filter, ignored_senders, visibility, examination_budget};
 
         // RoomEventFilter.rooms/not_rooms gate the whole response: this
         // endpoint is inherently single-room, so a room list that excludes
@@ -13474,33 +13506,17 @@ namespace
         auto omitted = std::size_t{0U};
         auto events_before = canonicaljson::SerializedArrayWriter{};
         auto start_token = std::to_string(target.stream_ordering);
-        auto last_examined_before = target.stream_ordering;
-        auto last_examined_after = target.stream_ordering;
         if (room_allowed && target_index > 0U)
         {
             for (auto i = target_index; i > 0U && events_before.size() < before_limit; --i)
             {
-                if (examined >= examination_budget)
+                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i - 1U)];
+                auto const show = walk_before.examine(candidate);
+                if (!show.has_value())
                 {
                     break;
                 }
-                ++examined;
-                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i - 1U)];
-                if (hidden_status(candidate))
-                {
-                    last_examined_before = candidate.stream_ordering;
-                    continue;
-                }
-                last_examined_before = candidate.stream_ordering;
-                if (!passes_room_event_filter(filter.timeline, candidate))
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, candidate))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(candidate))
+                if (!*show)
                 {
                     continue;
                 }
@@ -13511,9 +13527,9 @@ namespace
             }
             // The budget ended the walk before the page was full: the token is the last row examined, so a
             // /messages request from it carries on (as /messages does when its own budget ends, ADR-0470).
-            if (examined >= examination_budget && events_before.size() < before_limit)
+            if (walk_before.ended())
             {
-                start_token = std::to_string(last_examined_before);
+                start_token = std::to_string(walk_before.last_examined().value_or(target.stream_ordering));
             }
         }
 
@@ -13529,26 +13545,13 @@ namespace
         {
             for (auto i = target_index + 1U; i < row_count && events_after.size() < after_limit; ++i)
             {
-                if (examined_after >= examination_budget)
+                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i)];
+                auto const show = walk_after.examine(candidate);
+                if (!show.has_value())
                 {
                     break;
                 }
-                ++examined_after;
-                auto const& candidate = rows[static_cast<std::ptrdiff_t>(i)];
-                last_examined_after = candidate.stream_ordering;
-                if (hidden_status(candidate))
-                {
-                    continue;
-                }
-                if (!passes_room_event_filter(filter.timeline, candidate))
-                {
-                    continue;
-                }
-                if (withheld_as_ignored(ignored_senders, candidate))
-                {
-                    continue;
-                }
-                if (!visibility.can_see(candidate))
+                if (!*show)
                 {
                     continue;
                 }
@@ -13558,9 +13561,9 @@ namespace
                 end_token = std::to_string(candidate.stream_ordering);
                 last_returned_event_id = candidate.event_id;
             }
-            if (examined_after >= examination_budget && events_after.size() < after_limit)
+            if (walk_after.ended())
             {
-                end_token = std::to_string(last_examined_after);
+                end_token = std::to_string(walk_after.last_examined().value_or(target.stream_ordering));
             }
         }
 
@@ -14092,6 +14095,11 @@ namespace
         auto scan_reads = sync::EventReadBudget{kSearchScanBytes, rt.limits.max_search_events_scanned};
         // Adds `candidate` to the matches when it is one. False when the budget ended before that was known.
         auto const examine = [&](database::PersistentEvent const& candidate) -> bool {
+            // The row holds the sender, so an event of a sender the filter leaves out costs no parse (ADR-0977).
+            if (!request.prepared_filter.event_passes({}, candidate.sender_user_id))
+            {
+                return true;
+            }
             auto const parsed = scan_reads.parse(candidate);
             if (!parsed.has_value())
             {
@@ -14413,26 +14421,24 @@ namespace
         auto omitted = std::size_t{0U};
         auto start_token = std::string{};
         auto end_token = std::string{};
-        auto last_examined = std::optional<std::uint64_t>{};
         auto const rows = store.events.room_in_stream_order(room_id);
-        auto const budget = rt.limits.max_messages_events_examined;
-        auto examined = std::size_t{0U};
+        auto const no_filter = sync::RoomFilter{};
+        // This deprecated endpoint does not apply the ignore list.
+        auto const nobody_ignored = std::unordered_set<std::string>{};
+        auto walk = sync::RoomPageWalk{no_filter, nobody_ignored, visibility, rt.limits.max_messages_events_examined};
         for (auto index = static_cast<std::size_t>(std::ranges::size(rows)); index > 0U; --index)
         {
-            if (chunk.size() >= limit || examined >= budget)
+            if (chunk.size() >= limit)
             {
                 break;
             }
-            ++examined;
             auto const& event = rows[static_cast<std::ptrdiff_t>(index - 1U)];
-            // ADR-0064 phase B2: a rejected or soft-failed event is never relayed to clients.
-            if (event.status == "rejected" || event.status == "soft_failed")
+            auto const show = walk.examine(event);
+            if (!show.has_value())
             {
-                last_examined = event.stream_ordering;
-                continue;
+                break;
             }
-            last_examined = event.stream_ordering;
-            if (!visibility.can_see(event))
+            if (!*show)
             {
                 continue;
             }
@@ -14444,7 +14450,7 @@ namespace
             write_event(chunk, client_event_with_id(store, event), omitted);
         }
         // The budget ended the walk before the page was full: the tokens stand at the last row examined.
-        if (examined >= budget && chunk.size() < limit && last_examined.has_value())
+        if (auto const last_examined = walk.last_examined(); walk.ended() && last_examined.has_value())
         {
             if (chunk.size() == 0U)
             {
@@ -18506,7 +18512,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return dispatch_resp(req, rt, 200U, body);
         }
         return dispatch_resp(req, rt, 200U,
-                             public_rooms_response_json(rt.homeserver.database, {}, *limit, since_offset));
+                             public_rooms_response_json(rt.homeserver.database, rt.homeserver.public_room_summaries, {},
+                                                        *limit, since_offset));
     }
     auto constexpr directory_room_prefix = std::string_view{"/_matrix/client/v3/directory/room/"};
     auto constexpr directory_list_room_prefix = std::string_view{"/_matrix/client/v3/directory/list/room/"};
@@ -18688,13 +18695,13 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     // ---- Password reset by email (ADR-0481) --------------------------------------------------------------------
     // Spec: POST /account/password/email/requestToken ("Requires authentication: No") "may" answer
     // M_THREEPID_NOT_FOUND for an address no account holds. This server never does: it answers every well-formed
-    // request alike, 200 with a fresh `sid`, and emails the code only when an active account holds the address, so
+    // request alike, 200 with a fresh `sid`, and emails the code only when password_may_be_reset for its holder, so
     // the endpoint tells a caller nothing about who has an account. The SMTP exchange runs in a background task, off
     // this thread; building the message and starting the task still happen only for an address with an account
-    // (a small local difference, and requestToken is rate limited). One email per address per
-    // password_reset_address_interval_ms across all sessions: a throttled request answers the same 200 with its
-    // `sid`, keeps an existing session's code and tries, and gives a new session no code. Runs under runtime.mutex;
-    // the scan is over registration_validation_sessions, which is capped; the send holds no lock.
+    // (a small local difference, and requestToken is rate limited). PasswordResetAddress::may_mail paces the mails of
+    // an address across all sessions. No request is refused for want of room, because the refusal of a full pool would
+    // let strangers stop every reset (ADR-0973). Runs under runtime.mutex; the scan is over
+    // registration_validation_sessions, which is capped; the send holds no lock.
     if (req.method == "POST" && request_path == "/_matrix/client/v3/account/password/email/requestToken")
     {
         auto const body = parse_register_email_request_body(req.body);
@@ -18724,71 +18731,84 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             return binding.is_account_threepid() && binding.medium == "email" && binding.address == address;
         });
         auto const owner =
-            holder != store.account_threepids.end() && asserted_user_is_active(rt.homeserver, holder->user_id)
+            holder != store.account_threepids.end() && password_may_be_reset(rt.homeserver, holder->user_id)
                 ? std::optional<std::string>{holder->user_id}
                 : std::nullopt;
         auto const now_ms = wall_clock_milliseconds();
         prune_registration_validation_sessions(rt, now_ms);
-        auto* session = static_cast<RegistrationValidationSession*>(nullptr);
-        auto throttled = false;
-        for (auto& candidate : rt.registration_validation_sessions)
-        {
-            if (candidate.purpose != password_reset_purpose || candidate.address != address)
-            {
-                continue;
-            }
-            throttled = throttled || (candidate.reset_sent_at_ms != 0U &&
-                                      now_ms - candidate.reset_sent_at_ms < password_reset_address_interval_ms);
-            if (session == nullptr &&
-                crypto::constant_time_equal_variable_length(candidate.client_secret, body->client_secret))
-            {
-                session = &candidate;
-            }
-        }
+        auto const client_key = rate_limit_client_key(req, rt.homeserver.config.server());
+        auto const sid_key = password_reset_sid_key(rt);
+        auto const address_hash = password_reset_address_hash(address, sid_key);
+        auto const known = std::ranges::find_if(
+            rt.registration_validation_sessions, [&](RegistrationValidationSession const& candidate) {
+                return candidate.purpose == password_reset_purpose && candidate.address == address &&
+                       !candidate.spent &&
+                       crypto::constant_time_equal_variable_length(candidate.client_secret, body->client_secret);
+            });
+        auto* session = known == rt.registration_validation_sessions.end() ? nullptr : &*known;
         // Spec (send_attempt): the server "will only send an email if the send_attempt is a number greater than the
         // most recent one"; otherwise it "should respond with success but not resend".
         auto send_code = false;
         if (session == nullptr)
         {
-            auto sid = crypto::secure_random_hex(16U);
+            auto sid = address_hash.has_value()
+                           ? make_password_reset_sid({*address_hash, now_ms}, body->client_secret, sid_key)
+                           : std::nullopt;
             if (!sid.has_value())
             {
-                return dispatch_err(req, rt, 500U, "M_UNKNOWN", "no randomness for a session ID");
+                return dispatch_err(req, rt, 500U, "M_UNKNOWN", "could not make a session ID");
             }
-            session = record_identity_validation_session(
-                rt, std::string{password_reset_purpose}, "email", address, body->client_secret,
-                rate_limit_client_key(req, rt.homeserver.config.server()), body->send_attempt, *sid, {}, {});
-            if (session == nullptr)
-            {
-                return dispatch_err(req, rt, 429U, "M_LIMIT_EXCEEDED", "too many outstanding validation sessions",
-                                    60000U);
-            }
-            // A new session is born throttled or not; either way it records the owner, and a throttled one has
-            // no code, so it fails like a wrong code.
-            session->user_id = owner;
+            auto opened = RegistrationValidationSession{};
+            opened.sid = std::move(*sid);
+            opened.purpose = std::string{password_reset_purpose};
+            opened.medium = "email";
+            opened.address = address;
+            opened.client_secret = body->client_secret;
+            opened.client_ip = client_key;
+            opened.user_id = owner;
+            opened.send_attempt = body->send_attempt;
+            opened.created_at_ms = now_ms;
+            opened.updated_at_ms = now_ms;
+            session = &admit_password_reset_session(rt, std::move(opened));
             send_code = true;
         }
         else if (body->send_attempt > session->send_attempt)
         {
+            // Asking for another mail starts the session's tries over, also when no mail goes out: a difference would
+            // tell a caller which addresses are mailed. The guesses at a code are capped with the code (ADR-0973).
             session->send_attempt = body->send_attempt;
+            session->token_attempts = 0U;
             send_code = session->validated_at_ms == 0U;
         }
-        // A day's mail to one address is capped as well as its pace (C17, ADR-0685); an address past the cap is
-        // answered as a throttled one is, and the code already mailed stays good for every session of the address.
-        if (send_code && !throttled && password_reset_mail_budget_left(rt, address, now_ms))
+        // The pace of an address's mails is kept in its record and not in its sessions (ADR-0973). A request that may
+        // not mail is answered like any other, and the codes already mailed stay good for every session of the address.
+        if (send_code && owner.has_value() && address_hash.has_value())
         {
-            session->user_id = owner;
-            session->reset_token.clear();
-            session->token_attempts = 0U;
-            if (owner.has_value())
+            auto const* const record = find_password_reset_address(rt, *address_hash, now_ms);
+            if (record == nullptr || record->may_mail(now_ms, client_key))
             {
                 auto token = make_password_reset_token();
-                if (token.has_value() && send_password_reset_email(rt.homeserver, address, *token))
+                auto fate = token.has_value() ? send_password_reset_email(rt.homeserver, address, *token) : nullptr;
+                if (fate != nullptr)
                 {
-                    session->reset_token = std::move(*token);
-                    session->reset_sent_at_ms = now_ms;
-                    note_password_reset_mail(rt, address, now_ms);
+                    session->user_id = owner;
+                    auto mail = PasswordResetMail{};
+                    mail.code = std::move(*token);
+                    mail.user_id = *owner;
+                    mail.requested_by = client_key;
+                    mail.sent_at_ms = now_ms;
+                    mail.fate = std::move(fate);
+                    auto& mailed = rt.password_reset_addresses[*address_hash];
+                    mailed.address = address;
+                    mailed.add(std::move(mail), now_ms);
                 }
+            }
+            else
+            {
+                // For the operator only: the answer must not tell that the address has an account.
+                log_diagnostic("password_reset.mail_paced", {
+                                                                {"user_id", *owner, false}
+                });
             }
         }
 
@@ -18827,9 +18847,9 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
     }
 
     // The `submit_url` requestToken returns: the identity-server shape (POST /validate/email/submitToken, ADR-0481).
-    // A code is judged against the session by constant-time comparison; a session takes
-    // password_reset_max_token_attempts wrong codes and is then dropped. A session opened for an address no account
-    // holds has no code and fails exactly as a wrong code does, so this endpoint leaks nothing either.
+    // A code is judged by constant-time comparison; a session takes password_reset_max_token_attempts wrong codes and
+    // is then over. An address no account holds has no code and fails exactly as a wrong code does, so this endpoint
+    // leaks nothing either.
     if (req.method == "POST" &&
         request_path == "/_matrix/client/unstable/org.merovingian/account/password/email/submitToken")
     {
@@ -18841,10 +18861,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         {
             return dispatch_err(req, rt, 400U, "M_INVALID_PARAM", "sid, client_secret and token are required strings");
         }
-        prune_registration_validation_sessions(rt, wall_clock_milliseconds());
-        auto* const session =
-            find_registration_validation_session_by_sid(rt, password_reset_purpose, *sid, *client_secret);
-        if (session == nullptr)
+        auto const now_ms = wall_clock_milliseconds();
+        auto const client_key = rate_limit_client_key(req, rt.homeserver.config.server());
+        auto* const session = find_or_restore_password_reset_session(rt, *sid, *client_secret, client_key, now_ms);
+        if (session == nullptr || session->spent)
         {
             return dispatch_err(req, rt, 400U, "M_SESSION_EXPIRED", "the validation session does not exist or expired");
         }
@@ -18854,35 +18874,26 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
         if (session->token_attempts >= password_reset_max_token_attempts)
         {
-            // Over its tries the session is dead, but it stays until it ages out: it carries the time its code was
-            // sent, which the per-address throttle reads. Its code goes now.
-            core::secure_zero(
-                std::as_writable_bytes(std::span{session->reset_token.data(), session->reset_token.size()}));
-            session->reset_token.clear();
+            // Only the session is over: the code belongs to the address, and its owner can use it in another session.
             return dispatch_err(req, rt, 400U, "M_SESSION_EXPIRED", "too many wrong codes; request a new one");
         }
         ++session->token_attempts;
-        // An empty stored code (no account) is compared like any other, so the work does not depend on it. The code
-        // judged is this session's own or the latest one mailed to the address, whichever session asked for it (C17,
-        // ADR-0685): the address keeps one code per throttle interval, so a session the throttle gave no code of its
-        // own is not locked out. Both comparisons always run.
-        auto const typed = normalize_password_reset_token(*token);
-        auto const dummy = std::string(password_reset_token_length, '-');
-        auto const latest = latest_password_reset_code(rt, session->address);
-        auto const own_matches = crypto::constant_time_equal_variable_length(
-                                     typed, session->reset_token.empty() ? dummy : session->reset_token) &&
-                                 !session->reset_token.empty();
-        auto const latest_matches =
-            crypto::constant_time_equal_variable_length(typed, latest.empty() ? dummy : latest) && !latest.empty();
-        auto const matches = own_matches | latest_matches;
-        if (!matches)
+        // The code is judged against every one mailed to the address that is still good, whichever session asked for it
+        // (ADR-0973). An address with no record is judged against an empty one, which does the same comparisons, so
+        // the answer and the work do not tell whether an account holds the address.
+        auto const content = read_password_reset_sid(*sid, *client_secret, password_reset_sid_key(rt));
+        auto no_mails = PasswordResetAddress{};
+        auto* const record =
+            content.has_value() ? find_password_reset_address(rt, content->address_hash, now_ms) : nullptr;
+        auto& mailed = record == nullptr ? no_mails : *record;
+        auto user_id = mailed.accept(normalize_password_reset_token(*token), client_key, now_ms);
+        if (!user_id.has_value())
         {
             return dispatch_err(req, rt, 400U, "M_TOKEN_INCORRECT", "the code is not correct");
         }
-        session->validated_at_ms = wall_clock_milliseconds();
-        spend_password_reset_code(rt, session->address, typed);
-        core::secure_zero(std::as_writable_bytes(std::span{session->reset_token.data(), session->reset_token.size()}));
-        session->reset_token.clear();
+        session->address = mailed.address;
+        session->user_id = std::move(user_id);
+        session->validated_at_ms = now_ms;
         return dispatch_resp(req, rt, 200U, R"({"success":true})");
     }
 
@@ -18922,7 +18933,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         prune_registration_validation_sessions(rt, wall_clock_milliseconds());
         auto const* const session =
             find_registration_validation_session_by_sid(rt, password_reset_purpose, *sid, *secret);
-        if (session == nullptr || session->validated_at_ms == 0U || !session->user_id.has_value())
+        if (session == nullptr || session->spent || session->validated_at_ms == 0U || !session->user_id.has_value())
         {
             return dispatch_resp(
                 req, rt, 401U,
@@ -18939,7 +18950,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         });
         if (!still_bound)
         {
-            consume_registration_validation_session(rt, password_reset_purpose, *sid, *secret);
+            spend_password_reset_session(rt, *sid, *secret);
             return dispatch_resp(
                 req, rt, 401U,
                 uia_failure_body(challenge, "M_SESSION_NOT_VALIDATED", "the email address is not validated"));
@@ -18959,7 +18970,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
             }
             return dispatch_err(req, rt, result.status, "M_FORBIDDEN", result.reason);
         }
-        consume_registration_validation_session(rt, password_reset_purpose, *sid, *secret);
+        spend_password_reset_session(rt, *sid, *secret);
         if (reset_logs_out)
         {
             // F-07: every session of the account was revoked, and the login tokens with them.
@@ -20746,7 +20757,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         }
         auto const scope = public_rooms_scope(rt.homeserver.appservices, include_all_networks, third_party_instance_id);
         return dispatch_resp(req, rt, 200U,
-                             public_rooms_response_json(rt.homeserver.database, filter, *limit, since_offset, scope));
+                             public_rooms_response_json(rt.homeserver.database, rt.homeserver.public_room_summaries,
+                                                        filter, *limit, since_offset, scope));
     }
 
     // GET /_matrix/client/v1/media/download/{serverName}/{mediaId}
@@ -21498,7 +21510,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
         if (!body.has_value())
         {
             return dispatch_err(req, rt, 400U, "M_BAD_JSON",
-                                "pusher body must contain app_id, pushkey, and kind with required fields");
+                                "pusher body must contain app_id, pushkey, and kind with required fields, "
+                                "each within its length limit");
         }
         // Matrix v1.19 defines kind "email" as a pusher that emails unread
         // notifications, its pushkey "the email address to send notifications
@@ -23764,8 +23777,9 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     return dispatch_err(req, rt, 400U, "M_BAD_JSON", "the request body must be a JSON object");
                 }
-                // Spec (account suspension): a suspended user may redact their own events only. The
-                // suspension gate lets the whole endpoint through because it cannot see the target.
+                // Spec (account suspension): a suspended user may redact their own events only, and an event counts
+                // only in its own room. The suspension gate lets the whole endpoint through because it cannot see
+                // the target.
                 auto const suspended = std::ranges::any_of(rt.homeserver.database.persistent_store.users,
                                                            [&user](database::PersistentUser const& account) {
                                                                return account.user_id == *user && account.suspended;
@@ -23774,7 +23788,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 {
                     auto const target_event = rt.homeserver.database.persistent_store.events.find(redact->event_id);
                     if (target_event == rt.homeserver.database.persistent_store.events.end() ||
-                        target_event->sender_user_id != *user)
+                        target_event->sender_user_id != *user || target_event->room_id != redact->room_id)
                     {
                         return dispatch_err(req, rt, 403U, "M_USER_SUSPENDED",
                                             "You cannot perform this action while suspended.");

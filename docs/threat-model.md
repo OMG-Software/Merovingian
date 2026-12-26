@@ -81,7 +81,7 @@ flowchart TB
 |---|---|---|
 | Malicious local user | Client-server API | Access-token auth, login-enumeration-resistant errors, rate limits, bounded parsers |
 | Malicious federated server | Federation transactions | X-Matrix verification, per-PDU content-hash + sender-domain Ed25519 checks, auth rules before persist, EDU origin-ownership checks, and per-room `m.room.server_acl` enforcement on protected endpoints and inbound PDUs/EDUs |
-| Remote exhaustion attacker | Listeners, queues, parsers | Bounded queues, rate limiting, resource limits, circuit breakers, connection dispatcher: no worker waits on an idle or unreadable connection, per-client worker share, minimum body rate, per-connection request and lifetime caps (ADR-0077) |
+| Remote exhaustion attacker | Listeners, queues, parsers | Bounded queues, rate limiting, resource limits, circuit breakers, connection dispatcher: no worker waits on an idle or unreadable connection or on a client that does not read its response (ADR-0970), per-client worker share, minimum body rate, per-connection request and lifetime caps (ADR-0077) |
 | Media upload attacker | Image decoding | Out-of-process seccomp/rlimit-sandboxed worker, pixel-count decode-bomb guard, MIME sniffing, quarantine |
 | Malicious reverse proxy | Header/transport trust | Production listener rejects test-only credential encodings; response header validation; public listeners require TLS and cannot declare a local reverse proxy, while loopback cleartext requires an explicit `reverse_proxy=true` declaration |
 | Malicious local process | IPC channel sniffing | Master-key-authenticated `crypto_kx` handshake (#318) + AEAD encryption; no filesystem socket path; signing key never loaded in worker and never forwarded over IPC (#317), and the worker holds no signing capability at all — no `sign_request` frame, a refusing provider (ADR-0078); main verifies inbound X-Matrix signatures and forwards only the verified peer identity — the raw peer `access_token`/`Authorization` never crosses IPC (#323) |
@@ -132,6 +132,10 @@ threat it closes; the controls above are the standing defences these reinforce.
   incoming event content. Focused regression and lifecycle tests pass;
   combined full-suite verification is pending.
 
+- **A secret file readable by local users while it was made (security audit run-1).** The manual wrote the PostgreSQL
+  URI, with its password, before it restricted the file, so a local user who watched the directory could open it in
+  between. Its recipes now create each secret file owner-only and empty first, and a test runs them (ADR-0972).
+  **Residual risk:** an operator who used the old recipe has to change the password.
 - **Database credentials absent at startup (DB-3, 0.12.16):** PostgreSQL is
   the production default, so silently replacing an unavailable connection with
   an in-memory store could acknowledge security-sensitive state that disappears
@@ -354,6 +358,16 @@ threat it closes; the controls above are the standing defences these reinforce.
   set the state with anti-enumeration ordering (admin auth before any target
   lookup), locality, and self/other-admin guards. No proactive token revocation,
   conforming to spec.
+
+- **A room ID that looks like a path changed the action (security audit run-1).** The dispatcher put a decoded room ID
+  into the target of a second, internal request. A suspended user could join rooms through the redaction endpoint, and
+  a room of another server, named after a room of the victim, sent the victim's messages and state there. Every value
+  in such a target is percent-encoded, and the join refuses a suspended user itself.
+
+- **A suspension took the lock off the ways to sign in (security audit run-1).** With both flags set, `/login`, OAuth
+  sign-in, the token grant and the account page read the account as suspended, and a suspended account may sign in. The
+  owner of a locked account could so make new sessions and change the password. One function now gives the state, the
+  lock first, and the account page changes a password only for an active account.
 
 - **Password change left other devices' tokens valid (#272):** `POST /account/password`
   ignored `logout_devices` (spec default `true`), so a token stolen from another
@@ -1176,7 +1190,7 @@ threat it closes; the controls above are the standing defences these reinforce.
   lock held
   across network I/O** — like the identity and federation clients,
   `PushGatewayClient` holds no lock of its own, and the routing that calls it
-  (`RoomService.cpp`'s `run_pending_push_deliveries`) never holds
+  (`PushDispatch.cpp` and `PushRetry.cpp`'s `attempt_push_delivery`) never holds
   `runtime.mutex` while it runs: gateway calls happen entirely on a detached
   `std::async` task parked in `HomeserverRuntime::orphan_futures_` (the same
   mechanism `join_room`'s background member-fill task uses — see
@@ -1232,8 +1246,9 @@ threat it closes; the controls above are the standing defences these reinforce.
   race cannot starve push delivery or vice versa — see the deadlock note
   below for why it is atomic rather than mutex-guarded), is
   checked against a validated configurable cap, `server.push.max_in_flight_deliveries` (256 by default,
-  `RoomService.cpp`) before a task is spawned. At capacity the delivery is
-  dropped — never spawned, never blocked on — and a warning is logged: a
+  `PushDispatch.cpp`) before a task is spawned. At capacity the delivery is
+  never spawned and never blocked on: it waits in a bounded line, and only a
+  full line drops it, with a warning (ADR-0978). A
   missed push is recoverable (the client still sees the event on its next
   `/sync`), an exhausted thread pool is not. This is the same "bound all
   resources, fail closed toward availability" trade-off as the `via`-list
@@ -1330,9 +1345,8 @@ threat it closes; the controls above are the standing defences these reinforce.
   would hang indefinitely on shutdown with a delivery still in flight. Fixed
   two ways: `push_delivery_in_flight_` is now a `std::atomic<std::size_t>`,
   so the background task's decrement never takes `orphan_futures_mutex_` at
-  all (the dispatcher-side check-and-increment still does, since that
-  read-modify-write against the cap must stay correct across concurrent
-  dispatchers); and both waiters now hold `orphan_futures_mutex_` only long
+  all (the check-and-increment is under `push_schedule_mutex_` since
+  ADR-0978, which nothing holds across a wait); and both waiters now hold `orphan_futures_mutex_` only long
   enough to move the parked futures out of `orphan_futures_`, waiting on the
   moved-out copies with the mutex released. This also means a runtime
   shutdown no longer blocks a concurrent `dispatch_push_deliveries` call
@@ -1917,10 +1931,48 @@ threats they represent, and the mitigations now in place:
   Suspended accounts are deliberately still served — see ADR-0058.
 - **A refresh token could resurrect a deleted device.** Mitigation: refresh
   requires the device row to still exist in the persistent store.
+- **One client's failed TLS connection ended other clients' connections (security audit run-1).** The error it left in
+  the thread's OpenSSL queue was read as the failure of the next connection that had to wait, so a client without an
+  account could break others' uploads and downloads on a direct TLS listener. Mitigation: the queue is emptied before
+  every call (ADR-0971).
+- **Strangers could stop every password reset by email (security audit run-1).** Sessions for addresses that nobody holds
+  filled the one pool, six wrong codes deleted a mailed code, and one client spent an address's ten mails of a day in ten
+  minutes. Mitigation: resets have a pool that refuses nobody, a code is kept with its address and not with a session, its
+  wrong guesses are capped for each client and in all, and the mails are paced (ADR-0973). A mail
+  that never left the server takes no place, and a locked account gets neither a mail nor a new password. The answers
+  still do not tell whether an address has an account. Residual: with two or more client addresses a stranger can make
+  the owner of one address wait up to 4 hours for the next mail, and with 512 can use up the guesses at one code. With
+  1024, and a token for a trusted identity server, strangers can still fill the pool for registration or for
+  third-party addresses.
 - **A slow-reading client could exhaust the worker pool over plain HTTP.**
   Accepted sockets were blocking on `send`. Mitigation: `SOCK_NONBLOCK` at
   `accept4`, and every send path waits for writability against a deadline —
   extending ADR-0054's rule from TLS to plaintext.
+- **Clients that do not read their responses held every thread (security audit run-1).** The wait above was on the
+  thread, 15 s for each piece. Four addresses, or one behind a trusted proxy, held the request pool; two requests held
+  the threads for long-polls or for remote media, which have no share for each client. Mitigation: no thread waits for
+  a client to read. The response waits with its connection, for 30 s without progress, in a budget of 512 MiB that
+  takes from the client that holds the most (ADR-0970). Residual: many addresses, each with as much unread as an honest
+  client, can push a slow honest reader out, and a request head or TLS handshake sent slowly still holds a worker of
+  its client's share (ADR-0077).
+- **A remote file came back after an administrator had blocked it (security audit run-1).** The quarantine or removal was
+  stored with the cached copy and ended with it, after a day at the latest, and another spelling of the server name was
+  never blocked. Mitigation: the decision is a policy rule for the canonical server name and the media ID, asked before the
+  cache and before any fetch (ADR-0974). The canonical name covers every spelling that leads to the same server: case, a
+  dot at the end, the default port, leading zeros and the forms of an address (ADR-0982). Residual: the origin can offer
+  the same bytes under a new media ID or under another server name.
+- **One account could fill the server's memory with sliding sync state (security audit run-1).** The budgets counted the
+  list definitions, not the windows, the rooms sent or the names of subscriptions, and signing out freed nothing.
+  Mitigation: all of it is counted, a user keeps at most 128 MiB and all users 1 GiB, the connections unused for the
+  longest time go first, and a removed device's connections go with it (ADR-0975). Residual: eight or more accounts can
+  reach the total, and then the connections of the users who keep the most start again with a full response.
+- **A request for the public room list parsed megabytes under the runtime lock (security audit run-1).** Each entry is made
+  from eight state events that a user can pad, and only filters and searches had a budget. Mitigation: a page is made from
+  at most 4 MiB of state and ends with a `next_batch` before a room that does not fit (ADR-0976). The bytes did not bound
+  events of many small members, and each request parsed again. What was read of a room is now kept until its state
+  changes, a request parses at most 131,072 JSON values for a filter and as many for its page, and an address may send
+  120 requests a minute (ADR-0981). Residual: a user who publishes many rooms with texts of 60 KB makes each search read
+  4 MiB, about 4 ms, and another server may send 3,000 a minute; more than about 50,000 published rooms empty the cache.
 - **A federation peer could flood forged PDUs without penalty.** Per-PDU trust
   failures were zeroed at transaction completion, so the backoff and circuit
   breaker never fired. Mitigation: the consecutive-failure count survives any
@@ -2445,9 +2497,8 @@ membership. No whole-finding or release acceptance is claimed. See proposed
   before leaving. `/notifications` rows are
   returned as recorded: they were created for a user who was joined at delivery, and are not
   re-filtered. `/messages` examines at most `server.client_api.max_messages_events_examined`
-  (default 10,000) events per
-  page, but each request still builds a sorted list of the room's events, so its cost grows
-  with room history, as before. The per-request indexes (events, state groups) are O(store)
+  (default 10,000) events and 2 MiB of their JSON per
+  page, read in place from where its token stands (ADR-0977). The per-request indexes (events, state groups) are O(store)
   to build, in line with the store's existing linear scans.
 
 ### Unauthenticated proxying pinned request workers; the remote-fetch opt-in was not enforced (audit HTTP-2, OUT-7)
@@ -2841,6 +2892,20 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share
   (ADR-0721). Residual risk: many host keys answering promptly some of the time can still take the reserve; the
   pusher caps per user bound the keys.
+- **Push delivery slots held by one sender's messages.** All users share the slots of the operator's gateway, and a
+  message makes a batch for each member of its room. A batch that found no slot was lost, so one user who wrote to a
+  large room made others lose most of their notifications. **Mitigation:** the batch waits, and the senders take turns;
+  a full line, or a full retry queue, takes a place from the sender with the most in it (ADR-0978). The data that a
+  client stores with a pusher, which each waiting notification holds, is limited to 4 KiB. **Residual risk:** the users of
+  one remote server are one sender, so one of them can delay or displace the notifications of the others there;
+  many accounts that send at once delay the others, because each has its own turn; a gateway that is slower than all
+  notifications together still makes some of them late, and then lost.
+- **The members of a room could make each message slow for everybody (ADR-0979).** Each message parsed the push rules and
+  ignore list of every local member again, up to 512 KB for each, and gave each member 2^21 matcher steps, all under the
+  runtime lock. The parsed rows are now kept until the user's account data changes, and one event has a budget over all its
+  recipients: what a member needs beyond an ordinary share comes from a pool. **Residual risk:** the own shares still add
+  up with the number of members; members who change large rows all the time are judged by the default rules for some
+  messages, which is logged; the kept rules take up to 128 MiB. Tests: `[adr-0979]`.
 - **Remote media owner forgery.** A local account named `remote-media` escaped local media quotas.
   **Mitigation:** cache membership is recorded per record and the name is reserved (ADR-0178).
 - **Room version divergence.** A resident server could seat a local user in a room whose create
@@ -3006,9 +3071,11 @@ nothing, all from trusting the worker's view or the hook's transport.
   before each parse; no parsed event is kept; a join rule is judged by its first 32 entries, as a join is, and each
   named room is read once (ADR-0902). A page ends at its limit, at the budget or at the calls it may make, and its
   token names a place in the space tree. **Residual risk:** a request may still hold the runtime lock for the parse of
-  about 1 MiB. A federation answer has no pages, so the largest links of a space with more than 1 MiB of links are
-  missing from it with no sign. The page token is not signed: every space it names is judged for the user, and it never
-  holds the ID of a link that was not read. Tests: `[byte-budget]`, `[allow-list]`, `[pagination]`.
+  about 1 MiB; it also counts JSON values, 131,072 for a request, and what it reads of a room is kept for the next one, as
+  for a room summary, which needs no account (ADR-0981). A federation answer has no pages, so the largest links of a
+  space with more than 1 MiB of links are missing from it with no sign. The page token is not signed: every space it
+  names is judged for the user, and it never holds the ID of a link that was not read. Tests: `[byte-budget]`,
+  `[allow-list]`, `[pagination]`.
 - **Our hierarchy disclosing restricted rooms to other servers.** `GET /_matrix/federation/v1/hierarchy`
   serves a restricted room only to an authenticated origin with a user joined to one of its
   allowed rooms; other known children are listed only by ID in `inaccessible_children`.
@@ -3125,7 +3192,9 @@ nothing, all from trusting the worker's view or the hook's transport.
   tree for every page, `/threads` parsed every event on the server and looked roots up linearly, and one long message
   multiplied body length, pattern length and rule count in push matching. **Mitigation:** a state index and a set
   (ADR-0344); a page-bounded walk of at most 4096 rooms and a 10000-event, per-room, hash-keyed thread scan
-  (ADR-0345); a 2^21-step budget per recipient and event over the first 4096 bytes of the body (ADR-0343); globs on other keys draw from the same budget and refuse a wildcard match on a value over 4096 bytes (ADR-0607).
+  (ADR-0345), which now parses no event to find the threads (ADR-0990); a 2^21-step budget per recipient and event
+  over the first 4096 bytes of the body (ADR-0343); globs on other keys draw from the same budget and refuse a
+  wildcard match on a value over 4096 bytes (ADR-0607).
   **Residual risk:** past those bounds a very large space or busy room is answered from its first rooms or newest
   events, and `/members` still walks the server-wide `memberships` vector once. A hierarchy request is also bounded
   in bytes (ADR-0902, see below). Tests: `[f10]`, `[f32]`, `[f33]`,
@@ -3225,9 +3294,13 @@ nothing, all from trusting the worker's view or the hook's transport.
 - **One user could hold the runtime lock for as long as they had rooms (F-11, ADR-0353).** The join sent to each room on a
   profile change ran under one hold, one database commit per room, and alternating two names repeated it. A request now sends
   to at most `profile_propagation_sends_per_request` rooms and the `profile-propagation` job takes the lock per room for the
-  rest. The queue holds a user ID and a position, never a token. **Residual risk:** an attacker alternating names can keep the
-  job busy and delay other users' changes, though not other requests; rooms queued at a restart wait for the next change; the
+  rest. The queue holds a user ID and a position, never a token. **Residual risk:** attackers alternating names can keep the
+  job busy and delay other users' changes; rooms queued at a restart wait for the next change; the
   number of rooms a user may join stays uncapped, as the spec sets no limit. Tests: `[f11]`.
+- **Changes repeated without a limit still delayed every request (run-1 M-54, ADR-0980).** A request's 16 rooms were 67 commits
+  in one hold, and each change had them again. A request now sends to 4 rooms, a user has two changes sent at once in 5 s and
+  any other when the 5 s end, and the job leaves the lock free for four times as long as it held it. **Residual risk:** each
+  account has its own two changes, so many accounts together still add up. Tests: `[adr-0980]`.
 
 ### A slow peer holding outbound federation (0.12.70, F-20)
 
@@ -3331,7 +3404,7 @@ nothing, all from trusting the worker's view or the hook's transport.
   (ADR-0500).
 - **Reading the published room directory over federation (0.12.75, ADR-0460, ADR-0461).** `GET` and `POST
   /_matrix/federation/v1/publicRooms` need X-Matrix authentication and count against the per-origin request cap. Only
-  published rooms are listed. A page holds at most 8 MiB of rooms. A worker relays the request to main and answers 503
+  published rooms are listed. A page holds at most 1 MiB of rooms (ADR-0981). A worker relays the request to main and answers 503
   rather than an empty directory if main gives no listing.
 - **A banned user reading past their leave in a lazy-loaded `state` (0.12.76, ADR-0450).** A left room's `state` never
   reads past the event that ended the user's join, on every read path including the current-event fallback.
@@ -3463,6 +3536,17 @@ remote member could make a restart outlast its time limit; it asks an index and 
   2 MiB of event JSON and never guesses `read` (ADR-0923). The state of `include_state` is part of what the answer asks
   memory for, together with the results. **Residual risk:** bundled aggregations are not limited by it before they are
   made.
+- **A search for events in a room of large events.** `/messages`, `/context`, `/initialSync` and the timelines of both
+  syncs limited the rows they look at, and the senders chose how large a row is: one request could parse 640 MB with the
+  runtime lock held. **Mitigation:** a page, or a side of `/context`, is chosen within 2 MiB of event JSON, and the timelines of a sync within
+  512 KiB for a room and 12 MiB for the request. The page ends early, and its token goes on from there (ADR-0977).
+  **Residual risk:** a filter that nothing passes still costs about 40 ms for each request, up to the request limit of
+  the account; the bundled aggregations of the returned events are not limited by it. `/relations` and `/threads` find
+  their events in an index, and a page of them ends at the same 2 MiB. Their visibility checks and `prev_batch` have
+  budgets of their own, so to choose the events of a page and read them for the answer takes at most 6 MiB and 4 MiB.
+  That is not all that such a request parses: the bundled aggregations come on top. For each returned event they read up
+  to 64 edits, each of up to 64 KiB, the latest reply of its thread, and what the visibility checks need (ADR-0430,
+  ADR-0990).
 - **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before

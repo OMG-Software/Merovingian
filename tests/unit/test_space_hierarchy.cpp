@@ -1056,6 +1056,72 @@ SCENARIO("A room summary reads each of the room's state events once", "[homeserv
     }
 }
 
+SCENARIO("A summary of an unchanged room parses nothing again, and one of many small values is cut short",
+         "[homeserver][room-summary][byte-budget][security][adr-0981]")
+{
+    GIVEN("a public room of whose state one event names two rooms in its join rule")
+    {
+        auto runtime = merovingian::homeserver::HomeserverRuntime{};
+        auto& store = runtime.database.persistent_store;
+        store.rooms.push_back({"!room:example.org", std::string{tree_owner}});
+        add_tree_state(store, "!room:example.org", "m.room.create", {}, R"({"room_version":"10"})");
+        add_tree_state(store, "!room:example.org", "m.room.join_rules", {},
+                       R"({"join_rule":"knock_restricted","allow":[{"type":"m.room_membership","room_id":"!a:x.org"},)"
+                       R"({"type":"m.room_membership","room_id":"!b:x.org"}]})");
+        add_tree_state(store, "!room:example.org", "m.room.history_visibility", {},
+                       R"({"history_visibility":"world_readable"})");
+        auto const summary = [&runtime] {
+            return merovingian::homeserver::handle_client_room_summary(runtime, {}, "!room:example.org", {}, "client");
+        };
+
+        WHEN("its summary is asked for twice")
+        {
+            auto const first = summary();
+            auto const parsed = runtime.public_room_summaries.parsed_events();
+            auto const second = summary();
+
+            THEN("the same is answered, and the second answer parsed no event and cost less")
+            {
+                REQUIRE(first.status == 200U);
+                REQUIRE(first.body.contains(R"("allowed_room_ids":["!a:x.org","!b:x.org"])"));
+                REQUIRE(first.body == second.body);
+                REQUIRE(parsed == 3U);
+                REQUIRE(runtime.public_room_summaries.parsed_events() == parsed);
+                REQUIRE(second.state_bytes_read < first.state_bytes_read);
+            }
+        }
+
+        WHEN("five of its state events are 60 KB of empty lists each, and the summary is asked for")
+        {
+            auto lists = std::string{"[]"};
+            while (lists.size() < 60'000U)
+            {
+                lists += ",[]";
+            }
+            for (auto const& [event_type, member] : {
+                     std::pair{"m.room.guest_access",    "guest_access"},
+                     std::pair{"m.room.name",            "name"        },
+                     std::pair{"m.room.topic",           "topic"       },
+                     std::pair{"m.room.avatar",          "url"         },
+                     std::pair{"m.room.canonical_alias", "alias"       }
+            })
+            {
+                add_tree_state(store, "!room:example.org", event_type, {},
+                               R"({")" + std::string{member} + R"(":"text","x":[)" + lists + "]}");
+            }
+            auto const result = summary();
+
+            THEN("the values run out long before the bytes, and what was left out is not there")
+            {
+                REQUIRE(result.status == 200U);
+                REQUIRE(result.body.contains(R"("name":"text")"));
+                REQUIRE_FALSE(result.body.contains("avatar_url"));
+                REQUIRE(result.state_bytes_read < merovingian::homeserver::max_hierarchy_state_bytes / 4U);
+            }
+        }
+    }
+}
+
 SCENARIO("A listed link keeps the whole content of its event", "[homeserver][space-hierarchy]")
 {
     GIVEN("a space with a link that carries a key of its sender's own")
