@@ -30,8 +30,10 @@ Chosen option: 1.
   read that kind.
 * A tag is a BLAKE2b digest of 128 bits. Senders choose these texts, and one who finds two with the same tag could fill
   pages with events that were not asked for, and lead a recursive walk through them. A short `std::hash` allowed that.
-  `fetch_relations` still compares the real `rel_type` and type in the event it is about to return, which it parses for
-  the answer anyway, because every tag is the same when libsodium fails.
+  When libsodium fails there is no tag, and `relation_tag_matches` lets an absent tag match nothing, not even another
+  absent one. A request with a filter then finds no events, where a common value for the failure would let the walk
+  through all of them. `fetch_relations` still compares the real `rel_type` and type in the event it is about to
+  return, which it parses for the answer anyway.
 * `sync::read_relations_page` takes the events from the index. The page ends at its `limit`, after
   `max_messages_events_examined` events, or after 2 MiB of the events it returns (`room_page_event_bytes`).
 * `/threads` finds the threads without a parse. The visibility check of the children has 2 MiB, and the roots and latest
@@ -47,7 +49,7 @@ Chosen option: 1.
 ### Negative Consequences
 
 * A page of large events is shorter than `limit`. The specification allows it.
-* Each event with a relation takes some 130 bytes more in memory.
+* Each event with a relation takes some 150 bytes more in memory.
 * When finding out what the caller may see costs more than 2 MiB, `/threads` leaves out the threads whose replies come
   after that, as it leaves out those older than the newest 10,000 events.
 

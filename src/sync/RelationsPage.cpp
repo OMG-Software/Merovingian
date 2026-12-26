@@ -3,7 +3,6 @@
 
 #include "merovingian/sync/RelationsPage.hpp"
 
-#include "merovingian/crypto/GenericHash.hpp"
 #include "merovingian/database/EventTable.hpp"
 #include "merovingian/database/RelationKind.hpp"
 #include "merovingian/database/RowRelation.hpp"
@@ -59,16 +58,19 @@ namespace
     // The tags of what a request filters by, made once for all the events it looks at.
     struct WantedTags final
     {
-        std::optional<crypto::Digest128> rel_type{};
-        std::optional<crypto::Digest128> event_type{};
+        std::optional<database::RelationTag> rel_type{};
+        std::optional<database::RelationTag> event_type{};
     };
 
     [[nodiscard]] auto passes(database::PersistentStore const& store, WantedTags const& wanted,
                               PersistentEvent const& child) -> bool
     {
         auto const* const relation = store.events.relation_of(child.event_id);
-        return relation != nullptr && (!wanted.rel_type.has_value() || relation->rel_type_tag == *wanted.rel_type) &&
-               (!wanted.event_type.has_value() || relation->event_type_tag == *wanted.event_type);
+        auto const matches = [](std::optional<database::RelationTag> const& asked, database::RelationTag const& held) {
+            return !asked.has_value() || database::relation_tag_matches(held, *asked);
+        };
+        return relation != nullptr && matches(wanted.rel_type, relation->rel_type_tag) &&
+               matches(wanted.event_type, relation->event_type_tag);
     }
 
     // The related events the filters pass, and how many levels were walked.

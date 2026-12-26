@@ -1055,6 +1055,35 @@ SCENARIO("An event table lists the children of an event without scanning its row
     }
 }
 
+// A tag is absent when libsodium fails. A filter must then take no event, and not every one (ADR-0990).
+SCENARIO("A relation tag that could not be made matches no filter", "[database][event-table][relations][security]")
+{
+    using merovingian::database::relation_tag_matches;
+    using merovingian::database::relation_text_tag;
+    using merovingian::database::RelationTag;
+
+    GIVEN("the tags of two texts, and one that could not be made")
+    {
+        auto const thread = relation_text_tag("m.thread");
+        auto const reference = relation_text_tag("m.reference");
+        auto const absent = RelationTag{};
+        REQUIRE(thread.has_value());
+
+        THEN("a filter takes the event with its own text only")
+        {
+            REQUIRE(relation_tag_matches(thread, relation_text_tag("m.thread")));
+            REQUIRE_FALSE(relation_tag_matches(reference, thread));
+        }
+
+        THEN("an absent tag matches on neither side, nor when both are absent")
+        {
+            REQUIRE_FALSE(relation_tag_matches(absent, thread));
+            REQUIRE_FALSE(relation_tag_matches(thread, absent));
+            REQUIRE_FALSE(relation_tag_matches(absent, absent));
+        }
+    }
+}
+
 // /relations and /threads choose their events by this, so it must follow every change of the table (ADR-0990).
 SCENARIO("An event table tells how a row relates to another without a parse", "[database][event-table][relations]")
 {
