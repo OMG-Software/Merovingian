@@ -167,7 +167,7 @@ namespace
     class RelatedRows final
     {
     public:
-        RelatedRows(database::RelationCursor direct, std::span<PersistentEvent const* const> indirect,
+        RelatedRows(database::RelationCursor const& direct, std::span<PersistentEvent const* const> indirect,
                     bool oldest_first, std::optional<std::uint64_t> from)
             : m_direct{direct}
             , m_indirect{indirect}
