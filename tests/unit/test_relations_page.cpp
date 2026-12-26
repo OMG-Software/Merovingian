@@ -376,7 +376,8 @@ SCENARIO("an event too large for the budget of a page is passed over, and paging
             {
                 auto const page = read_relations_page(store, visibility, query);
                 REQUIRE(page.bytes_spent <= merovingian::sync::room_page_event_bytes);
-                listed.append_range(ids_of(page));
+                auto const ids = ids_of(page);
+                listed.insert(listed.end(), ids.begin(), ids.end());
                 query.from = page.next;
                 ++pages;
             } while (query.from.has_value() && pages < 10U);
