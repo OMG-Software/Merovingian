@@ -108,6 +108,30 @@ public:
 
 } // namespace
 
+SCENARIO("A 128-bit digest is the same for the same text only", "[crypto]")
+{
+    GIVEN("texts of no, one and many bytes")
+    {
+        WHEN("they are digested")
+        {
+            auto const empty = merovingian::crypto::digest_128("");
+            auto const one = merovingian::crypto::digest_128("a");
+            auto const many = merovingian::crypto::digest_128(std::string(100'000U, 'a'));
+
+            THEN("each has a digest of its own, and has it every time")
+            {
+                REQUIRE(empty.has_value());
+                REQUIRE(one.has_value());
+                REQUIRE(many.has_value());
+                REQUIRE(empty != one);
+                REQUIRE(one != many);
+                REQUIRE(empty != std::optional{merovingian::crypto::Digest128{}});
+                REQUIRE(many == merovingian::crypto::digest_128(std::string(100'000U, 'a')));
+            }
+        }
+    }
+}
+
 SCENARIO("Crypto constant-time equality preserves exact comparison semantics", "[crypto]")
 {
     GIVEN("matching and non-matching byte strings")

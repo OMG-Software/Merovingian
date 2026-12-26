@@ -12,15 +12,12 @@
 #include "merovingian/homeserver/RestrictedJoin.hpp"
 
 #include <algorithm>
-#include <array>
-#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <tuple>
 #include <utility>
 #include <variant>
@@ -92,31 +89,6 @@ namespace
     [[nodiscard]] auto string_of(canonicaljson::Value const* value) noexcept -> std::string const*
     {
         return value == nullptr ? nullptr : std::get_if<std::string>(&value->storage());
-    }
-
-    using EventDigest = std::array<std::uint64_t, 2U>;
-
-    // The first 128 bits of the BLAKE2b digest of an event's JSON. A cryptographic one, because senders choose the
-    // JSON. nullopt when it cannot be made: what is read from the event is then not kept.
-    [[nodiscard]] auto digest_of(std::string_view json) -> std::optional<EventDigest>
-    {
-        constexpr auto digits = std::size_t{16U};
-        auto const hex = crypto::hash_bytes_to_hex(json);
-        if (!hex.has_value() || hex->size() < 2U * digits)
-        {
-            return std::nullopt;
-        }
-        auto digest = EventDigest{};
-        auto const* first = hex->data();
-        for (auto& part : digest)
-        {
-            if (std::from_chars(first, first + digits, part, 16).ec != std::errc{})
-            {
-                return std::nullopt;
-            }
-            first += digits;
-        }
-        return digest;
     }
 
     // The text of a JSON string, quotes included; nullopt when it is none.
@@ -215,8 +187,9 @@ auto PublicRoomSummaryCache::current(database::PersistentStore const& store, std
             return;
         }
         auto const* const event = current_event(store, room_id, field);
-        if (event == nullptr ? !kept->event_id.empty()
-                             : kept->event_id != event->event_id || digest_of(event->json) != kept->event_digest)
+        if (event == nullptr
+                ? !kept->event_id.empty()
+                : kept->event_id != event->event_id || crypto::digest_128(event->json) != kept->event_digest)
         {
             kept.reset();
         }
@@ -321,7 +294,7 @@ auto PublicRoomSummaryCache::read_event(database::PersistentStore const& store, 
     auto const* const content = event != nullptr && parsed.error == canonicaljson::ParseError::none
                                     ? member_of(&parsed.value, "content")
                                     : nullptr;
-    auto const digest = event == nullptr ? std::optional{EventDigest{}} : digest_of(event->json);
+    auto const digest = event == nullptr ? std::optional{crypto::Digest128{}} : crypto::digest_128(event->json);
     auto answer = std::optional<std::string>{};
     for (auto index = std::size_t{0U}; index < room.texts.size(); ++index)
     {
@@ -335,7 +308,7 @@ auto PublicRoomSummaryCache::read_event(database::PersistentStore const& store, 
         if (event != nullptr)
         {
             read.event_id = event->event_id;
-            read.event_digest = digest.value_or(EventDigest{});
+            read.event_digest = digest.value_or(crypto::Digest128{});
         }
         if (auto const* const text = string_of(member_of(content, other.key)); text != nullptr)
         {
@@ -364,7 +337,7 @@ auto PublicRoomSummaryCache::read_event(database::PersistentStore const& store, 
         if (event != nullptr)
         {
             list.event_id = event->event_id;
-            list.event_digest = digest.value_or(EventDigest{});
+            list.event_digest = digest.value_or(crypto::Digest128{});
         }
         read_allowed_rooms(member_of(content, "allow"), list);
         room.allow_list = std::move(list);

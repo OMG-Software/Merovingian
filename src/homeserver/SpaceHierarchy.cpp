@@ -772,6 +772,10 @@ namespace
     // The largest answer asked for: some thousand links and their rooms. The outbound default, 16 MiB, is far more than
     // may be parsed with the runtime lock held.
     constexpr auto max_remote_answer_bytes = std::uint64_t{2U} * 1024U * 1024U;
+    // The most JSON values in it, keys included. The smallest room or link takes some 11 bytes for each of its values,
+    // so an answer with more than one in 8 is no list of rooms, and is refused before anything is made of it
+    // (ADR-0981).
+    constexpr auto max_remote_answer_values = std::size_t{max_remote_answer_bytes / 8U};
 
     // One link to follow from a space, stored here or described by another server.
     struct WalkLink final
@@ -999,7 +1003,7 @@ namespace
                                            std::string_view requested_room_id, bool suggested_only)
         -> std::optional<RemoteAnswer>
     {
-        auto const parsed = canonicaljson::parse_lossless(body);
+        auto const parsed = canonicaljson::parse_lossless(body, max_remote_answer_values);
         if (parsed.error != canonicaljson::ParseError::none)
         {
             return std::nullopt;
@@ -1190,6 +1194,7 @@ namespace
                     return {};
                 }
                 // Its bytes only: it is parsed without the runtime lock, and the budget of values is for what holds it.
+                // The parse refuses more than max_remote_answer_values.
                 if (!m_budget.charge_answer({call.body.size(), 0U}))
                 {
                     return {std::nullopt, true, false};

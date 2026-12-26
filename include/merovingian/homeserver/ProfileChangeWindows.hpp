@@ -31,7 +31,8 @@ public:
     // Two, because a client that sets up a profile sets the name and then the avatar.
     static constexpr auto changes_per_window = std::uint32_t{2U};
 
-    // Notes a change of `user` at `now_ms`. True when it is to be sent now, and false when it waits for take_due().
+    // Notes a change of `user` at `now_ms`. True when it is to be sent now, and false when it waits for take_due(). A
+    // change of a user who waits already is never sent now: take_due() would lead to the same profile once more.
     [[nodiscard]] auto note_change(std::string_view user, std::int64_t now_ms) -> bool;
 
     // Removes and returns the users with a change that waited and whose window ended by `now_ms`.

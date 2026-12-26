@@ -53,7 +53,9 @@ worker that answer a hierarchy read the worker's store at the same time.
   use the kept texts, and beside them the room version, the encryption and the rooms that a join rule allows. An event
   that several of these come from is parsed and charged once. The budget of a hierarchy request (ADR-0902) counts values
   as well: 131,072 beside its 1 MiB, for the state and the links that it parses. The answer of another server counts its
-  bytes only, because it is parsed without the runtime lock and within the memory for large documents (ADR-0910).
+  bytes only, because it is parsed without the runtime lock and within the memory for large documents (ADR-0910). It may
+  have 262,144 values, one for each 8 of the 2 MiB it may be long, or it is not used. The smallest room or link takes
+  some 11 bytes for each value. With one value in 2 bytes, 2 MiB took 32 ms to parse, and ordinary rooms take 14 ms.
 * **The rate.** `/_matrix/client/v3/publicRooms` has a built-in limit of 120 requests per minute for each address,
   instead of the 600 of the generic tier, for what the bounds above leave. An operator's own setting still wins.
 

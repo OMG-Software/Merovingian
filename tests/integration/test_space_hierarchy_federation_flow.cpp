@@ -1051,6 +1051,41 @@ SCENARIO("A remote hierarchy answer over the cap is not used", "[integration][sp
     }
 }
 
+// The time and memory a parse takes go by the values, so their number is capped as well (ADR-0981).
+SCENARIO("A remote hierarchy answer with more values than a list of rooms has is not used",
+         "[integration][space-hierarchy][federation][security][adr-0981]")
+{
+    GIVEN("alice's space links to a remote room whose server answers with 300,000 numbers in 600 KB")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = merovingian::homeserver::start_client_server(test_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const alice = register_user(runtime, "alice");
+        auto const space = create_space(runtime, alice);
+        link_child(runtime, alice, space, "!remoteroom:remote.example.org");
+        auto numbers = std::string{"0"};
+        for (auto count = 1; count < 300'000; ++count)
+        {
+            numbers += ",0";
+        }
+        auto const answer = hierarchy_response(
+            summary_json("!remoteroom:remote.example.org", "public", false, R"("x":[)" + numbers + "]"));
+
+        WHEN("alice asks for the hierarchy")
+        {
+            auto remote = RemoteServer{runtime, {{"remoteroom", answer}}};
+            auto const response = hierarchy(runtime, alice, space);
+            std::ignore = remote.finish();
+
+            THEN("her own space is answered without that room")
+            {
+                REQUIRE(room_ids(response) == std::vector<std::string>{space});
+            }
+        }
+    }
+}
+
 // ADR-0910: a shortage of this server's memory says nothing of the room.
 SCENARIO("A remote answer that cannot be parsed for want of memory is not taken for an absent room",
          "[integration][space-hierarchy][room-summary][federation][parse-memory]")

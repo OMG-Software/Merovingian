@@ -3,6 +3,7 @@
 
 #include "merovingian/sync/RelationsPage.hpp"
 
+#include "merovingian/crypto/GenericHash.hpp"
 #include "merovingian/database/EventTable.hpp"
 #include "merovingian/database/RelationKind.hpp"
 #include "merovingian/database/RowRelation.hpp"
@@ -55,15 +56,19 @@ namespace
         return children;
     }
 
-    [[nodiscard]] auto passes(database::PersistentStore const& store, RelationsQuery const& query,
+    // The tags of what a request filters by, made once for all the events it looks at.
+    struct WantedTags final
+    {
+        std::optional<crypto::Digest128> rel_type{};
+        std::optional<crypto::Digest128> event_type{};
+    };
+
+    [[nodiscard]] auto passes(database::PersistentStore const& store, WantedTags const& wanted,
                               PersistentEvent const& child) -> bool
     {
         auto const* const relation = store.events.relation_of(child.event_id);
-        return relation != nullptr &&
-               (!query.rel_type.has_value() ||
-                relation->rel_type_tag == database::relation_text_tag(*query.rel_type)) &&
-               (!query.event_type.has_value() ||
-                relation->event_type_tag == database::relation_text_tag(*query.event_type));
+        return relation != nullptr && (!wanted.rel_type.has_value() || relation->rel_type_tag == *wanted.rel_type) &&
+               (!wanted.event_type.has_value() || relation->event_type_tag == *wanted.event_type);
     }
 
     // The related events the filters pass, and how many levels were walked.
@@ -83,6 +88,8 @@ namespace
     [[nodiscard]] auto related_events(database::PersistentStore const& store, HistoryVisibility& visibility,
                                       RelationsQuery const& query) -> Related
     {
+        auto const wanted = WantedTags{query.rel_type.transform(database::relation_text_tag),
+                                       query.event_type.transform(database::relation_text_tag)};
         auto related = Related{};
         auto reads = EventReadBudget{room_page_event_bytes};
         auto seen = std::unordered_set<std::string_view>{query.event_id};
@@ -104,7 +111,7 @@ namespace
                     {
                         return related;
                     }
-                    if (!passes(store, query, *child))
+                    if (!passes(store, wanted, *child))
                     {
                         continue;
                     }

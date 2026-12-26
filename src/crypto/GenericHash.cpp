@@ -3,10 +3,12 @@
 
 #include "merovingian/crypto/GenericHash.hpp"
 
-#include <array>
-#include <vector>
-
 #include <sodium.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <vector>
 
 namespace merovingian::crypto
 {
@@ -102,6 +104,18 @@ auto hash_bytes_to_hex(std::string_view input) -> std::optional<std::string>
     }
     output.pop_back();
     return output;
+}
+
+auto digest_128(std::string_view input) -> std::optional<Digest128>
+{
+    auto const digest = generic_hash_bytes({&input, 1U});
+    auto first = std::array<std::uint8_t, sizeof(Digest128)>{};
+    if (!digest.has_value() || digest->size() < first.size())
+    {
+        return std::nullopt;
+    }
+    std::ranges::copy_n(digest->begin(), first.size(), first.begin());
+    return std::bit_cast<Digest128>(first);
 }
 
 } // namespace merovingian::crypto

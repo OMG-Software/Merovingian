@@ -43,8 +43,8 @@ struct RelationsQuery final
 
 struct RelationsPage final
 {
-    // The page's events, in the order asked for. relation_text_tag() chose them, so the caller, which parses them for
-    // the answer, compares the `rel_type` and the type once more.
+    // The page's events, in the order asked for. relation_text_tag() chose them. The caller, which parses them for the
+    // answer, compares the `rel_type` and the type once more, in case libsodium could make no tags.
     std::vector<database::PersistentEvent const*> events{};
     // Where the next page starts: absent when nothing is left in the range asked for.
     std::optional<std::uint64_t> next{};

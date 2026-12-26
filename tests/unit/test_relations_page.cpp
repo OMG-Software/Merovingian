@@ -15,8 +15,10 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,7 +64,59 @@ constexpr auto large = std::size_t{60000U};
     return ids;
 }
 
+// Two texts that a 32-bit std::hash cannot tell apart, as a sender can find them in a moment.
+[[nodiscard]] auto texts_with_one_short_hash() -> std::pair<std::string, std::string>
+{
+    auto seen = std::unordered_map<std::uint32_t, std::string>{};
+    for (auto number = std::size_t{0U}; number < 4'000'000U; ++number)
+    {
+        auto text = "org.example.r" + std::to_string(number);
+        auto const hash = static_cast<std::uint32_t>(std::hash<std::string_view>{}(text));
+        if (auto const [found, added] = seen.try_emplace(hash, text); !added)
+        {
+            return {found->second, std::move(text)};
+        }
+    }
+    return {};
+}
+
 } // namespace
+
+SCENARIO("an event whose rel_type was made to look like another is not listed, nor what relates to it",
+         "[sync][relations][security][adr-0990]")
+{
+    GIVEN("a message with a relation of each of two rel_types with one short hash, and a reply to the second")
+    {
+        auto const [wanted, other] = texts_with_one_short_hash();
+        REQUIRE_FALSE(wanted.empty());
+        REQUIRE(wanted != other);
+        auto store = PersistentStore{};
+        store.events.push_back(related("$root", 1U, "", ""));
+        store.events.push_back(related("$wanted", 10U, "$root", wanted));
+        store.events.push_back(related("$other", 20U, "$root", other));
+        store.events.push_back(related("$below-other", 30U, "$other", wanted));
+        merovingian::tests::record_joined_state_for_room(store, room, alice);
+        auto visibility = HistoryVisibility{store, alice};
+        auto query = RelationsQuery{};
+        query.room_id = room;
+        query.event_id = "$root";
+        query.rel_type = wanted;
+        query.recurse = true;
+        query.limit = 1U;
+        query.rows = plenty;
+
+        WHEN("the relations of the first rel_type are asked for, one for each page")
+        {
+            auto const page = read_relations_page(store, visibility, query);
+
+            THEN("the one event is the whole answer")
+            {
+                REQUIRE(ids_of(page) == std::vector<std::string>{"$wanted"});
+                REQUIRE_FALSE(page.next.has_value());
+            }
+        }
+    }
+}
 
 SCENARIO("choosing the relations of an event reads none that are not returned", "[sync][relations][security][adr-0990]")
 {

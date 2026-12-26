@@ -329,6 +329,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   400. One stored with more still gets its notifications, without that data (ADR-0978).
 * Room summaries and space hierarchies use what the server already read of a room, and the values that such a request
   may parse are limited, not only the bytes (ADR-0981).
+* The answer of another server about a space is not used when it holds more than 262,144 JSON values.
 * A message no longer parses again the push rules and ignore list of every member of the room, and members who stored
   much share a fixed cost for each message, so they cannot make every request wait (ADR-0979).
 * A user who keeps changing their display name or avatar no longer slows every request: a change is sent to 4 rooms at

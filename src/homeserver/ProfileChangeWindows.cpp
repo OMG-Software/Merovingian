@@ -9,6 +9,10 @@ namespace merovingian::homeserver
 auto ProfileChangeWindows::note_change(std::string_view user, std::int64_t now_ms) -> bool
 {
     close_ended(now_ms);
+    if (m_waiting_users.contains(user))
+    {
+        return false; // sent with the change that waits, also when its window has ended and the job has not run yet
+    }
     auto found = m_windows.find(user);
     if (found == m_windows.end())
     {
@@ -21,10 +25,8 @@ auto ProfileChangeWindows::note_change(std::string_view user, std::int64_t now_m
         ++window.changes;
         return true;
     }
-    if (m_waiting_users.insert(found->first).second)
-    {
-        m_waiting.emplace(window.ends_at_ms, found->first);
-    }
+    m_waiting_users.insert(found->first);
+    m_waiting.emplace(window.ends_at_ms, found->first);
     return false;
 }
 

@@ -28,8 +28,10 @@ Chosen option: 1.
   a tag of the `rel_type` and of the event type. It is kept as the index of ADR-0430 is, so no writer can forget it.
   Relations of any other type, `m.annotation` included, are listed under the kind `other`. The bundled aggregations never
   read that kind.
-* A tag is a hash. It only chooses: `fetch_relations` compares the real `rel_type` and type in the event it is about to
-  return, which it parses for the answer anyway.
+* A tag is a BLAKE2b digest of 128 bits. Senders choose these texts, and one who finds two with the same tag could fill
+  pages with events that were not asked for, and lead a recursive walk through them. A short `std::hash` allowed that.
+  `fetch_relations` still compares the real `rel_type` and type in the event it is about to return, which it parses for
+  the answer anyway, because every tag is the same when libsodium fails.
 * `sync::read_relations_page` takes the events from the index. The page ends at its `limit`, after
   `max_messages_events_examined` events, or after 2 MiB of the events it returns (`room_page_event_bytes`).
 * `/threads` finds the threads without a parse. The visibility check of the children has 2 MiB, and the roots and latest
@@ -45,7 +47,7 @@ Chosen option: 1.
 ### Negative Consequences
 
 * A page of large events is shorter than `limit`. The specification allows it.
-* Each event with a relation takes some 100 bytes more in memory.
+* Each event with a relation takes some 130 bytes more in memory.
 * When finding out what the caller may see costs more than 2 MiB, `/threads` leaves out the threads whose replies come
   after that, as it leaves out those older than the newest 10,000 events.
 
