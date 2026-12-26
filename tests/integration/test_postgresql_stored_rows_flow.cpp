@@ -320,6 +320,7 @@ SCENARIO("a batch PostgreSQL refuses does not let a restart give its sync positi
                 REQUIRE(reloaded.store.to_device_messages.empty());
                 REQUIRE(reloaded.store.device_list_changes.empty());
                 REQUIRE(reloaded.store.receipts.empty());
+                REQUIRE(reloaded.store.presence_states.empty());
                 REQUIRE(reloaded.store.client_txn_ids.empty());
             }
         }
@@ -431,6 +432,51 @@ SCENARIO("PostgreSQL rows that harm the server are removed when the store is ope
                 REQUIRE(opened.store.key_backup_sessions.front().room_id == longest);
                 REQUIRE(run(conninfo, "SELECT event_type FROM account_data") == longest + "\n");
                 REQUIRE(run(conninfo, "SELECT event_type FROM room_account_data") == longest + "\n");
+            }
+        }
+    }
+}
+
+SCENARIO("PostgreSQL invites are held oldest first after a restart, whatever order the table has",
+         "[database][postgresql][integration][invite][adr-0965]")
+{
+    GIVEN("two invites, of which the later one was stored first")
+    {
+        auto const uri = postgresql_uri();
+        if (uri.empty())
+        {
+            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
+            return;
+        }
+        auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
+        REQUIRE(scratch.created());
+        {
+            auto opened = db::open_postgresql_persistent_store(scratch.conninfo());
+            REQUIRE(opened.ok);
+            for (auto const position : {2U, 1U})
+            {
+                auto const number = std::to_string(position);
+                REQUIRE(db::upsert_invite(opened.store, {"!room" + number + ":far.example",
+                                                         "@alice:example.org",
+                                                         "@a:far.example",
+                                                         "$invite" + number,
+                                                         R"({"type":"m.room.member"})",
+                                                         {},
+                                                         position}));
+            }
+        }
+
+        WHEN("the store is opened again")
+        {
+            auto reopened = db::open_postgresql_persistent_store(scratch.conninfo());
+            REQUIRE(reopened.ok);
+            db::rebuild_invite_indexes(reopened.store);
+
+            THEN("the oldest comes first")
+            {
+                REQUIRE(reopened.store.invites.size() == 2U);
+                REQUIRE(reopened.store.invites.front().event_id == "$invite1");
+                REQUIRE(reopened.store.invites.back().event_id == "$invite2");
             }
         }
     }

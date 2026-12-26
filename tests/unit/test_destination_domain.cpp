@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 
@@ -71,7 +71,7 @@ SCENARIO("All server names of one owner have one domain", "[federation][dispatch
                 for (auto const& [name, domain] : cases)
                 {
                     INFO(name);
-                    REQUIRE(merovingian::federation::destination_domain(name) == domain);
+                    REQUIRE(merovingian::core::destination_domain(name) == domain);
                 }
             }
         }

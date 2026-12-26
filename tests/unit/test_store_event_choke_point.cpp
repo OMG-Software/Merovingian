@@ -59,7 +59,7 @@ namespace
 
 // Every path here relative to the source root, and every count here, is a
 // call site reviewed against ADR-0064: it either has its own bookkeeping
-// (the choke point itself, membership_acceptor, the join event's snapshot-
+// (the choke points themselves, the join event's snapshot-
 // based seeding) or is a deliberate "outlier" event that must NOT get a
 // state group or forward extremity (ingest_send_join_state's state/
 // auth-chain events, invite_handler's auth-chain-lookup-only invite).
@@ -78,13 +78,11 @@ namespace
         // event, goes through homeserver::store_event_with_bookkeeping
         // (ADR-0228); the send_join snapshot is in the prepare list below.
         {"src/homeserver/RoomService.cpp",     1U},
-        // membership_acceptor (inbound send_join/send_leave/send_knock
-        // acceptance — has its own compute_state_before/record_event_state/
-        // recompute_current_state sequence, the same trust boundary as
-        // ingest_pdu_event), invite_handler (outlier) and
+        // invite_handler (outlier) and
         // rescind_invite_from_inviter (outlier: the leave that withdraws an invite for a room whose
-        // state this server does not hold, like the invite it replaces).
-        {"src/homeserver/LocalHttpRouter.cpp", 3U},
+        // state this server does not hold, like the invite it replaces). The membership acceptor goes through
+        // homeserver::store_received_event (ADR-0952).
+        {"src/homeserver/LocalHttpRouter.cpp", 2U},
     };
 }
 
@@ -94,13 +92,13 @@ namespace
 [[nodiscard]] auto reviewed_prepare_call_sites() -> std::map<std::string, std::size_t>
 {
     return {
-        // The choke point itself: homeserver::store_event_with_bookkeeping,
-        // which commits the event with its state group, mapping, forward
-        // extremities and current state in one transaction (ADR-0228).
-        {"src/homeserver/StateBookkeeping.cpp", 1U},
-        // Backfill (outliers that never become forward extremities) and
-        // ingest_pdu_event (records its own state group after the commit).
-        {"src/homeserver/LocalHttpRouter.cpp", 2U},
+        // The choke points themselves: homeserver::store_event_with_bookkeeping
+        // for an event this server places (ADR-0228) and
+        // homeserver::store_received_event for one it receives (ADR-0952:
+        // ingest_pdu_event, the membership acceptor and the backfill). Each
+        // commits the event with its state group, mapping, forward extremities
+        // and current state in one transaction.
+        {"src/homeserver/StateBookkeeping.cpp", 2U},
         // ingest_send_join_state: the send_join snapshot's events are outliers
         // (no state group, no forward extremity; join_room builds the join's
         // one snapshot group from them), prepared together and committed in

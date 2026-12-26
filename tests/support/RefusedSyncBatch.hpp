@@ -4,6 +4,7 @@
 
 #include "merovingian/database/PersistentClientTxnRecord.hpp"
 #include "merovingian/database/PersistentDeviceListChange.hpp"
+#include "merovingian/database/PersistentPresence.hpp"
 #include "merovingian/database/PersistentReceipt.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PersistentToDeviceMessage.hpp"
@@ -68,6 +69,16 @@ struct RefusedSyncBatch final
     });
     batches.emplace_back("store_receipt", [receipts](auto& store, std::string const& poison) {
         return database::store_receipt(store, receipts(poison).back());
+    });
+    batches.emplace_back("upsert_presence_states", [](auto& store, std::string const& poison) {
+        auto first = database::PersistentPresence{};
+        first.user_id = "@peer:remote.example.org";
+        first.presence = "online";
+        auto second = first;
+        second.user_id = "@peer2:remote.example.org";
+        second.status_msg = "away" + poison;
+        auto states = std::vector<database::PersistentPresence>{std::move(first), std::move(second)};
+        return database::upsert_presence_states(store, std::move(states));
     });
     return batches;
 }

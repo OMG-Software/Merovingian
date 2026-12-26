@@ -274,6 +274,58 @@ SCENARIO("one user's threaded receipts in one room are capped, oldest first", "[
             }
         }
 
+        WHEN("one batch names more threads than the cap allows")
+        {
+            auto batch = std::vector<db::PersistentReceipt>{};
+            for (auto thread = std::size_t{0U}; thread < cap + 2U; ++thread)
+            {
+                batch.push_back(
+                    make_receipt(room, alice, "$b" + std::to_string(thread), "$batch" + std::to_string(thread)));
+            }
+            // The first one was evicted by then, so this is a new row and evicts the third.
+            batch.push_back(make_receipt(room, alice, "$again", "$batch0"));
+            auto const stored = db::store_receipts(store, std::move(batch), 0U);
+            REQUIRE(stored);
+
+            THEN("the newest of the batch are held, up to the cap, and no older row")
+            {
+                REQUIRE(thread_rows(store, room, alice) == cap);
+                auto const held = [&](std::string const& thread) {
+                    auto const* row = db::find_receipt(store, make_receipt(room, alice, {}, thread));
+                    return row == nullptr ? std::string{"none"} : row->event_id;
+                };
+                REQUIRE(held("$root" + std::to_string(cap - 1U)) == "none");
+                REQUIRE(held("$batch0") == "$again");
+                REQUIRE(held("$batch1") == "none");
+                REQUIRE(held("$batch2") == "none");
+                REQUIRE(held("$batch3") == "$b3");
+                REQUIRE(held("$batch" + std::to_string(cap + 1U)) == "$b" + std::to_string(cap + 1U));
+                REQUIRE(store.receipts.size() == cap + 3U);
+            }
+        }
+
+        WHEN("a batch moves a held receipt and then names as many new threads as the cap allows")
+        {
+            auto batch = std::vector<db::PersistentReceipt>{};
+            batch.push_back(make_receipt(room, alice, "$moved", "$root5"));
+            for (auto thread = std::size_t{0U}; thread < cap; ++thread)
+            {
+                batch.push_back(
+                    make_receipt(room, alice, "$b" + std::to_string(thread), "$batch" + std::to_string(thread)));
+            }
+            auto const stored = db::store_receipts(store, std::move(batch), 0U);
+            REQUIRE(stored);
+
+            THEN("the moved one goes too, and the rows of others stay")
+            {
+                REQUIRE(thread_rows(store, room, alice) == cap);
+                REQUIRE_FALSE(db::has_receipt(store, make_receipt(room, alice, {}, "$root5")));
+                REQUIRE(db::has_receipt(store, make_receipt(room, alice, {}, "$batch0")));
+                REQUIRE(db::receipts_of_user_in_room(store, room, bob).size() == 1U);
+                REQUIRE(store.receipts.size() == cap + 3U);
+            }
+        }
+
         WHEN("the same number of threaded receipts is stored in another room")
         {
             for (auto thread = std::size_t{0U}; thread < cap; ++thread)

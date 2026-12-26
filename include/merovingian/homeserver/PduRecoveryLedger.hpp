@@ -91,7 +91,7 @@ public:
     [[nodiscard]] static auto process() -> PduRecoveryLedger&;
 
     // Whom a recovery from `server_name` counts for: its registered domain, the network of an IPv6 address (both
-    // federation::destination_domain), or an IPv4 address itself, however it is written, because
+    // core::destination_domain), or an IPv4 address itself, however it is written, because
     // neighbours there seldom have one owner.
     [[nodiscard]] static auto account_of(std::string_view server_name) -> std::string;
     // The one way to write `server_name`: in lower case, an IPv4 address in its usual form.
@@ -112,7 +112,7 @@ public:
     auto cancel(std::string_view server_name, Work work) noexcept -> void;
 
     [[nodiscard]] auto view(std::string_view server_name, Clock::time_point now) const -> View;
-    // Whether a name of `domain`, as federation::destination_domain writes it, is trusted. For what is shared between
+    // Whether a name of `domain`, as core::destination_domain writes it, is trusted. For what is shared between
     // domains only. A domain is one account, or all accounts of a /24 of IPv4 addresses, and only those are looked at.
     [[nodiscard]] auto has_trusted_name(std::string_view domain, Clock::time_point now) const -> bool;
     [[nodiscard]] auto accounts() const -> std::size_t;

@@ -6,6 +6,7 @@ federation_worker_lib = static_library(
     'StoreReadGuard.cpp',
     'WorkerDatabaseConfig.cpp',
     'RoomReloadCoalescer.cpp',
+    'RoomReloadThread.cpp',
     'WorkerEventLoop.cpp',
     'WorkerRelayFrame.cpp',
   ),

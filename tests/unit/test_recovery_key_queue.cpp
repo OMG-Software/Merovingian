@@ -121,8 +121,11 @@ SCENARIO("A queued key server is asked once, and longer only when it needs it", 
                 CHECK(found.patience == Patience::brief);
                 CHECK(!queue.take(start).has_value());
                 CHECK(!queue.waiting());
+                CHECK(queue.holds("A.Example"));
+                CHECK(!queue.holds("b.example"));
                 queue.done(found, Result::finished, start);
                 CHECK(queue.size() == 0U);
+                CHECK(!queue.holds("a.example"));
             }
         }
 

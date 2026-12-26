@@ -7,6 +7,7 @@
 #include "merovingian/canonicaljson/ParseError.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/core/Utf8.hpp"
 #include "merovingian/crypto/ConstantTime.hpp"
 #include "merovingian/crypto/GenericHash.hpp"
@@ -74,10 +75,13 @@
 #include "merovingian/database/PreparedCurrentState.hpp"
 #include "merovingian/database/PreparedStateGroup.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
+#include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
+#include "merovingian/database/RemoteInviteLedger.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
 #include "merovingian/database/RowGroupIndex.hpp"
 #include "merovingian/database/RowKeyIndex.hpp"
+#include "merovingian/database/TrialByteHolders.hpp"
 #include "merovingian/database/UnusableCredentials.hpp"
 #include "merovingian/events/Limits.hpp"
 #include "merovingian/observability/BoundedText.hpp"
@@ -1019,23 +1023,36 @@ namespace
             colon == std::string::npos ? std::string_view{} : std::string_view{row.user_id}.substr(colon + 1U);
         return server != store.local_server_name;
     }
-    [[nodiscard]] auto receipt_remote_index_in_step(PersistentStore const& store) noexcept -> bool
+    // A receipt filed under a thread root, not the main timeline or no thread (ADR-0737).
+    [[nodiscard]] auto is_threaded_receipt(PersistentReceipt const& receipt) noexcept -> bool
     {
-        return store.receipt_remote_indexed_rows == store.receipts.size() &&
-               store.receipt_remote_indexed_server == store.local_server_name;
+        return !receipt.thread_id.empty() && receipt.thread_id != main_receipt_thread_id;
     }
-    auto rebuild_receipt_remote_index(PersistentStore& store) -> void
+    // The four parts that make a receipt the same one (ADR-0959).
+    [[nodiscard]] auto receipt_key_of(PersistentReceipt const& row) -> std::string
     {
-        store.receipt_remote_by_stream.clear();
+        return composite_key({row.room_id, row.receipt_type, row.user_id, row.thread_id});
+    }
+    [[nodiscard]] auto receipt_order_row_of(PersistentStore const& store, PersistentReceipt const& row)
+        -> ReceiptOrderIndex::Row
+    {
+        return {row.stream_id, receipt_user_room_group_of(row), receipt_is_remote(store, row),
+                is_threaded_receipt(row)};
+    }
+    [[nodiscard]] auto receipt_order_index_in_step(PersistentStore const& store) noexcept -> bool
+    {
+        return store.receipt_order_index.in_step(store.receipts.size(), store.local_server_name);
+    }
+    auto rebuild_receipt_order_index(PersistentStore& store) -> void
+    {
+        store.receipt_order_index.clear();
+        auto position = std::size_t{0U};
         for (auto const& row : store.receipts)
         {
-            if (receipt_is_remote(store, row))
-            {
-                store.receipt_remote_by_stream.emplace(row.stream_id, receipt_user_room_group_of(row));
-            }
+            store.receipt_order_index.add(receipt_order_row_of(store, row), position);
+            ++position;
         }
-        store.receipt_remote_indexed_rows = store.receipts.size();
-        store.receipt_remote_indexed_server = store.local_server_name;
+        store.receipt_order_index.built_for(store.receipts.size(), store.local_server_name);
     }
     auto sync_receipt_indexes(PersistentStore& store) -> void
     {
@@ -1047,9 +1064,13 @@ namespace
         {
             store.receipt_user_room_index.rebuild(store.receipts, receipt_user_room_group_of);
         }
-        if (!receipt_remote_index_in_step(store))
+        if (!store.receipt_key_index.in_step(store.receipts.size()))
         {
-            rebuild_receipt_remote_index(store);
+            store.receipt_key_index.rebuild(store.receipts, receipt_key_of);
+        }
+        if (!receipt_order_index_in_step(store))
+        {
+            rebuild_receipt_order_index(store);
         }
     }
     // Erases the receipt row at `position` by moving the last row into its place, keeping the indexes in step. The
@@ -1058,43 +1079,45 @@ namespace
     {
         auto& rows = store.receipts;
         auto const old_count = rows.size();
+        auto const last = old_count - 1U;
         auto const erased_room = receipt_room_group_of(rows[position]);
         auto const last_room = receipt_room_group_of(rows.back());
-        auto const erased_user_room = receipt_user_room_group_of(rows[position]);
-        auto const last_user_room = receipt_user_room_group_of(rows.back());
-        if (receipt_remote_index_in_step(store) && receipt_is_remote(store, rows[position]))
+        auto const erased_key = receipt_key_of(rows[position]);
+        auto const last_key = receipt_key_of(rows.back());
+        auto const erased = receipt_order_row_of(store, rows[position]);
+        auto const moved = receipt_order_row_of(store, rows.back());
+        store.receipt_order_index.remove(erased, position);
+        if (position != last)
         {
-            store.receipt_remote_by_stream.erase({rows[position].stream_id, erased_user_room});
-        }
-        auto const remote_was_in_step = receipt_remote_index_in_step(store);
-        if (position + 1U != old_count)
-        {
+            store.receipt_order_index.remove(moved, last);
+            store.receipt_order_index.add(moved, position);
             rows[position] = std::move(rows.back());
         }
         rows.pop_back();
         store.receipt_room_index.erase_swap(position, erased_room, last_room, old_count);
-        store.receipt_user_room_index.erase_swap(position, erased_user_room, last_user_room, old_count);
-        if (remote_was_in_step)
-        {
-            store.receipt_remote_indexed_rows = rows.size();
-        }
+        store.receipt_user_room_index.erase_swap(position, erased.group, moved.group, old_count);
+        store.receipt_key_index.erase_swap(position, erased_key, last_key, old_count);
+        store.receipt_order_index.built_for(rows.size(), store.local_server_name);
     }
-    // Appends `row`, keeping the indexes in step.
+    // Appends `row`, keeping the indexes in step. The indexes must be in step.
     auto append_receipt_row(PersistentStore& store, PersistentReceipt row) -> void
     {
-        auto const remote_was_in_step = receipt_remote_index_in_step(store);
         store.receipts.push_back(std::move(row));
         auto const& added = store.receipts.back();
-        store.receipt_room_index.note_appended(store.receipts.size(), receipt_room_group_of(added));
-        store.receipt_user_room_index.note_appended(store.receipts.size(), receipt_user_room_group_of(added));
-        if (remote_was_in_step)
-        {
-            if (receipt_is_remote(store, added))
-            {
-                store.receipt_remote_by_stream.emplace(added.stream_id, receipt_user_room_group_of(added));
-            }
-            store.receipt_remote_indexed_rows = store.receipts.size();
-        }
+        auto const rows = store.receipts.size();
+        store.receipt_room_index.note_appended(rows, receipt_room_group_of(added));
+        store.receipt_user_room_index.note_appended(rows, receipt_user_room_group_of(added));
+        store.receipt_key_index.note_appended(rows, receipt_key_of(added));
+        store.receipt_order_index.add(receipt_order_row_of(store, added), rows - 1U);
+        store.receipt_order_index.built_for(rows, store.local_server_name);
+    }
+    // Puts `row` in the place of the row at `position`, which has the same key: only its order changes. The indexes
+    // must be in step.
+    auto replace_receipt_row(PersistentStore& store, std::size_t position, PersistentReceipt row) -> void
+    {
+        store.receipt_order_index.remove(receipt_order_row_of(store, store.receipts[position]), position);
+        store.receipts[position] = std::move(row);
+        store.receipt_order_index.add(receipt_order_row_of(store, store.receipts[position]), position);
     }
 
     // Erases the rows at `positions` (any order), each by moving the last row into its place, so
@@ -1248,99 +1271,70 @@ namespace
                    : std::optional<std::size_t>{static_cast<std::size_t>(it - store.server_signing_keys.begin())};
     }
 
-    // Adds (or, with `subtract`, removes) one record's bytes to the per-origin and total ledger of remote invites.
+    // Adds (or, with `subtract`, removes) one record's bytes to the ledger of remote invites.
     auto charge_invite_bytes(PersistentStore& store, std::string_view origin, std::uint64_t bytes, bool subtract)
         -> void
     {
-        if (origin.empty())
-        {
-            return;
-        }
         if (subtract)
         {
-            auto const held = store.invite_origin_bytes.find(std::string{origin});
-            if (held != store.invite_origin_bytes.end())
-            {
-                held->second = held->second > bytes ? held->second - bytes : 0U;
-                if (held->second == 0U)
-                {
-                    store.invite_origin_bytes.erase(held);
-                }
-            }
-            store.remote_invite_bytes_total =
-                store.remote_invite_bytes_total > bytes ? store.remote_invite_bytes_total - bytes : 0U;
+            store.remote_invite_ledger.release(origin, bytes);
             return;
         }
-        store.invite_origin_bytes[std::string{origin}] += bytes;
-        store.remote_invite_bytes_total += bytes;
+        store.remote_invite_ledger.charge(origin, bytes);
+    }
+
+    [[nodiscard]] auto remote_invite_ledger_of(PersistentStore const& store) -> RemoteInviteLedger
+    {
+        auto ledger = RemoteInviteLedger{};
+        for (auto const& invite : store.invites)
+        {
+            ledger.charge(invite_origin_group_of(store.local_server_name, invite), invite_bytes(invite));
+        }
+        return ledger;
     }
 
     auto rebuild_invite_byte_ledger(PersistentStore& store) -> void
     {
-        store.invite_origin_bytes.clear();
-        store.remote_invite_bytes_total = 0U;
-        for (auto const& invite : store.invites)
-        {
-            charge_invite_bytes(store, invite_origin_group_of(store.local_server_name, invite), invite_bytes(invite),
-                                false);
-        }
+        store.remote_invite_ledger = remote_invite_ledger_of(store);
         store.invite_bytes_rows = store.invites.size();
     }
 
-    // C04 (ADR-0707): whether storing a record of `incoming_bytes` from `origin` would take that sending server over
-    // the bytes one server may hold in all, or all remote invites over the total. The record it replaces (`held`) is
-    // not counted. Two lookups in the ledger; while the ledger is out of step (rows just loaded) the rows are added
-    // up instead.
-    [[nodiscard]] auto invite_bytes_over_origin_or_total_cap(PersistentStore const& store, PersistentInvite const* held,
-                                                             std::string const& origin, std::uint64_t incoming_bytes)
-        -> bool
+    // C04 (ADR-0707, ADR-0965): whether storing a record of `incoming_bytes` from `origin` would take that sending
+    // server or its registered domain over the bytes one may hold in all, or all remote invites over the total. The
+    // record it replaces (`held`) is not counted. A few lookups in the ledger; while the ledger is out of step (rows
+    // just loaded) the rows are added up instead.
+    [[nodiscard]] auto invite_bytes_over_shared_caps(PersistentStore const& store, PersistentInvite const* held,
+                                                     std::string const& origin, std::uint64_t incoming_bytes) -> bool
     {
         auto const max_origin = store.max_remote_invite_bytes_per_origin;
+        auto const max_domain = store.max_remote_invite_bytes_per_domain;
         auto const max_total = store.max_remote_invite_bytes_total;
-        if ((max_origin == 0U && max_total == 0U) || origin.empty())
+        if ((max_origin == 0U && max_domain == 0U && max_total == 0U) || origin.empty())
         {
             return false;
         }
-        auto const& local = store.local_server_name;
-        auto origin_held = std::uint64_t{0U};
-        auto total_held = std::uint64_t{0U};
-        if (store.invite_bytes_rows == store.invites.size())
-        {
-            auto const found = store.invite_origin_bytes.find(origin);
-            origin_held = found == store.invite_origin_bytes.end() ? 0U : found->second;
-            total_held = store.remote_invite_bytes_total;
-        }
-        else
+        auto counted = std::optional<RemoteInviteLedger>{};
+        if (store.invite_bytes_rows != store.invites.size())
         {
             store.invite_rows_examined.add(store.invites.size());
-            for (auto const& row : store.invites)
-            {
-                auto const row_origin = invite_origin_group_of(local, row);
-                if (row_origin.empty())
-                {
-                    continue;
-                }
-                total_held += invite_bytes(row);
-                if (row_origin == origin)
-                {
-                    origin_held += invite_bytes(row);
-                }
-            }
+            counted = remote_invite_ledger_of(store);
         }
+        auto const& ledger = counted.has_value() ? *counted : store.remote_invite_ledger;
+        auto const domain = core::destination_domain(origin);
+        auto origin_held = ledger.servers_of(domain).bytes_of(origin);
+        auto domain_held = ledger.domains().bytes_of(domain);
+        auto total_held = ledger.total();
         if (held != nullptr)
         {
-            auto const held_origin = invite_origin_group_of(local, *held);
-            if (!held_origin.empty())
-            {
-                auto const replaced = invite_bytes(*held);
-                total_held = total_held > replaced ? total_held - replaced : 0U;
-                if (held_origin == origin)
-                {
-                    origin_held = origin_held > replaced ? origin_held - replaced : 0U;
-                }
-            }
+            // Empty for an invite of this server, which the ledger does not count.
+            auto const held_origin = invite_origin_group_of(store.local_server_name, *held);
+            auto const replaced = held_origin.empty() ? std::uint64_t{0U} : invite_bytes(*held);
+            total_held -= std::min(total_held, replaced);
+            domain_held -= core::destination_domain(held_origin) == domain ? std::min(domain_held, replaced) : 0U;
+            origin_held -= held_origin == origin ? std::min(origin_held, replaced) : 0U;
         }
         return (max_origin > 0U && origin_held + incoming_bytes > max_origin) ||
+               (max_domain > 0U && domain_held + incoming_bytes > max_domain) ||
                (max_total > 0U && total_held + incoming_bytes > max_total);
     }
 
@@ -1586,7 +1580,8 @@ auto rebuild_key_indexes(PersistentStore& store) -> void
     store.to_device_user_index.rebuild(store.to_device_messages, to_device_user_group_of);
     store.receipt_room_index.rebuild(store.receipts, receipt_room_group_of);
     store.receipt_user_room_index.rebuild(store.receipts, receipt_user_room_group_of);
-    rebuild_receipt_remote_index(store);
+    store.receipt_key_index.rebuild(store.receipts, receipt_key_of);
+    rebuild_receipt_order_index(store);
     store.device_list_observer_index.rebuild(store.device_list_changes, device_list_observer_group_of);
     store.device_list_pair_index.rebuild(store.device_list_changes, device_list_pair_group_of);
     store.filter_user_index.rebuild(store.filters, filter_user_group_of);
@@ -3632,10 +3627,12 @@ namespace
                (!projection.invite.has_value() || membership_records_invite(projection.membership));
     }
 
-    // Would the invite record `projection` writes pass the store's limits (ADR-0619)? A projection may leave the
-    // record's room and user for the writer to fill in, so they are filled in here as the writer will.
-    [[nodiscard]] auto projection_is_over_store_caps(PersistentStore const& store, std::string_view room_id,
-                                                     MembershipProjection const& projection) -> bool
+    // Would the invite record `projection` writes pass the store's limits (ADR-0619) once the invites in `making_room`
+    // have ended? A projection may leave the record's room and user for the writer to fill in, so they are filled in
+    // here as the writer will.
+    [[nodiscard]] auto projection_is_over_store_caps(PersistentStore& store, std::string_view room_id,
+                                                     MembershipProjection const& projection,
+                                                     EndedInvites const& making_room) -> bool
     {
         if (!membership_records_invite(projection.membership) || !projection.invite.has_value())
         {
@@ -3644,7 +3641,14 @@ namespace
         auto candidate = *projection.invite;
         candidate.room_id = std::string{room_id};
         candidate.user_id = projection.user_id;
-        return invite_is_over_store_caps(store, candidate);
+        if (making_room.left.empty() && making_room.records_only.empty())
+        {
+            return invite_is_over_store_caps(store, candidate);
+        }
+        auto const needed = plan_remote_invite(store, candidate);
+        return !needed.has_value() || !std::ranges::all_of(*needed, [&making_room](InviteKey const& key) {
+            return std::ranges::contains(making_room.left, key) || std::ranges::contains(making_room.records_only, key);
+        });
     }
 
     // The statements that write `projection` for `room_id`. Upserts, so the
@@ -3758,6 +3762,43 @@ namespace
         });
     }
 
+    // The statements that end `ended`. False if one of them is not valid.
+    [[nodiscard]] auto append_ended_invites_statements(std::vector<PreparedStatement>& statements,
+                                                       EndedInvites const& ended) -> bool
+    {
+        for (auto const& [room_id, user_id] : ended.left)
+        {
+            if (!append_membership_projection_statements(statements, room_id,
+                                                         {user_id, "leave", ended.stream_ordering, std::nullopt}))
+            {
+                return false;
+            }
+        }
+        for (auto const& [room_id, user_id] : ended.records_only)
+        {
+            statements.push_back(record_statement("delete_invite",
+                                                  "DELETE FROM invites WHERE room_id = $1 AND user_id = $2",
+                                                  {public_value(room_id), public_value(user_id)}));
+        }
+        return true;
+    }
+
+    // Mirrors the committed statements of append_ended_invites_statements into the in-memory rows.
+    auto apply_ended_invites(PersistentStore& store, EndedInvites const& ended) -> void
+    {
+        for (auto const& [room_id, user_id] : ended.left)
+        {
+            apply_membership_projection(store, room_id, {user_id, "leave", ended.stream_ordering, std::nullopt});
+        }
+        for (auto const& [room_id, user_id] : ended.records_only)
+        {
+            if (auto const position = find_invite_position(store, room_id, user_id); position.has_value())
+            {
+                erase_invite_row(store, *position);
+            }
+        }
+    }
+
     // content.membership of an m.room.member event's JSON, or nullopt.
     [[nodiscard]] auto content_membership_of(std::string_view event_json) -> std::optional<std::string>
     {
@@ -3798,11 +3839,13 @@ namespace
 } // namespace
 
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection) -> bool
+                                               MembershipProjection const& projection, EndedInvites const& making_room)
+    -> bool
 {
     auto statements = std::vector<PreparedStatement>{};
     if (!sync_stream_has_write_reserve(store) || room_id.empty() || !membership_projection_is_valid(projection) ||
-        projection_is_over_store_caps(store, room_id, projection) ||
+        projection_is_over_store_caps(store, room_id, projection, making_room) ||
+        !append_ended_invites_statements(statements, making_room) ||
         !append_membership_projection_statements(statements, room_id, projection) ||
         !commit_persistent_transaction(store, statements))
     {
@@ -3813,6 +3856,7 @@ namespace
         });
         return false;
     }
+    apply_ended_invites(store, making_room);
     apply_membership_projection(store, room_id, projection);
     return true;
 }
@@ -4241,104 +4285,252 @@ namespace
     return position.has_value() ? &store.invites[*position] : nullptr;
 }
 
-[[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
+namespace
 {
-    auto const& local = store.local_server_name;
-    auto const quota_group = invite_quota_group_of(local, invite);
-    if (quota_group.empty())
+
+    // The limits that are the invite's own: those of the user it is stored for, and of the server that sent it. Nobody
+    // else can use them up, so nothing that others hold is ended for them. What a user's invites share is divided
+    // between registered domains, whose names cost nothing (ADR-0965).
+    [[nodiscard]] auto invite_is_over_own_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
     {
-        return false;
-    }
-    auto const quota_of = [&local](PersistentInvite const& row) {
-        return invite_quota_group_of(local, row);
-    };
-    // The record this one would replace is not counted: a re-sent invite is not one more.
-    auto const held_position = find_invite_position(store, invite.room_id, invite.user_id);
-    auto const* const held = held_position.has_value() ? &store.invites[*held_position] : nullptr;
-    auto const charged =
-        positions_in_group(store.invite_quota_index, store.invites, quota_group, quota_of, store.invite_rows_examined);
-    if (invite_is_knock(invite))
-    {
-        auto const others = charged.size() - (held != nullptr && quota_of(*held) == quota_group ? 1U : 0U);
-        if (store.max_remote_knocks_per_user > 0U && others + 1U > store.max_remote_knocks_per_user)
-        {
-            return true;
-        }
-        if (store.max_remote_knock_bytes_per_user == 0U)
+        auto const& local = store.local_server_name;
+        auto const quota_group = invite_quota_group_of(local, invite);
+        if (quota_group.empty())
         {
             return false;
         }
-        // C31: the bytes of the user's other knock records, at most `max_remote_knocks_per_user` rows.
-        auto knock_bytes = invite_bytes(invite);
+        auto const quota_of = [&local](PersistentInvite const& row) {
+            return invite_quota_group_of(local, row);
+        };
+        // The record this one would replace is not counted: a re-sent invite is not one more.
+        auto const held_position = find_invite_position(store, invite.room_id, invite.user_id);
+        auto const* const held = held_position.has_value() ? &store.invites[*held_position] : nullptr;
+        auto const charged = positions_in_group(store.invite_quota_index, store.invites, quota_group, quota_of,
+                                                store.invite_rows_examined);
+        if (invite_is_knock(invite))
+        {
+            auto const others = charged.size() - (held != nullptr && quota_of(*held) == quota_group ? 1U : 0U);
+            if (store.max_remote_knocks_per_user > 0U && others + 1U > store.max_remote_knocks_per_user)
+            {
+                return true;
+            }
+            if (store.max_remote_knock_bytes_per_user == 0U)
+            {
+                return false;
+            }
+            // C31: the bytes of the user's other knock records, at most `max_remote_knocks_per_user` rows.
+            auto knock_bytes = invite_bytes(invite);
+            for (auto const position : charged)
+            {
+                if (&store.invites[position] != held)
+                {
+                    knock_bytes += invite_bytes(store.invites[position]);
+                }
+            }
+            return knock_bytes > store.max_remote_knock_bytes_per_user;
+        }
+
+        auto const origin_group = invite_origin_group_of(local, invite);
+        auto const domain = core::destination_domain(origin_group);
+        auto user_count = std::uint64_t{0U};
+        auto user_bytes = std::uint64_t{0U};
+        auto domain_count = std::uint64_t{0U};
+        auto domain_bytes = std::uint64_t{0U};
         for (auto const position : charged)
         {
-            if (&store.invites[position] != held)
+            auto const& row = store.invites[position];
+            if (&row == held)
             {
-                knock_bytes += invite_bytes(store.invites[position]);
+                continue;
+            }
+            auto const bytes = invite_bytes(row);
+            ++user_count;
+            user_bytes += bytes;
+            auto const row_origin = invite_origin_group_of(local, row);
+            if (row_origin == origin_group || core::destination_domain(row_origin) == domain)
+            {
+                ++domain_count;
+                domain_bytes += bytes;
             }
         }
-        return knock_bytes > store.max_remote_knock_bytes_per_user;
+        auto const incoming_bytes = invite_bytes(invite);
+        auto const max_count = std::uint64_t{store.max_remote_invites_per_user};
+        auto const max_bytes = store.max_remote_invite_bytes_per_user;
+        if ((max_count > 0U && user_count + 1U > max_count) ||
+            (max_bytes > 0U && user_bytes + incoming_bytes > max_bytes))
+        {
+            return true;
+        }
+        auto const divisor = std::uint64_t{store.remote_invite_origin_share_divisor};
+        if (divisor > 0U && ((max_count > 0U && domain_count + 1U > std::max<std::uint64_t>(1U, max_count / divisor)) ||
+                             (max_bytes > 0U && domain_bytes + incoming_bytes > max_bytes / divisor)))
+        {
+            return true;
+        }
+        if (store.max_remote_invites_per_origin == 0U)
+        {
+            return false;
+        }
+        auto const origin_of = [&local](PersistentInvite const& row) {
+            return invite_origin_group_of(local, row);
+        };
+        auto origin_total = store.invite_origin_index.in_step(store.invites.size())
+                                ? store.invite_origin_index.count(origin_group)
+                                : positions_in_group(store.invite_origin_index, store.invites, origin_group, origin_of,
+                                                     store.invite_rows_examined)
+                                      .size();
+        if (held != nullptr && origin_of(*held) == origin_group)
+        {
+            --origin_total;
+        }
+        return origin_total + 1U > store.max_remote_invites_per_origin;
     }
 
-    auto const origin_group = invite_origin_group_of(local, invite);
-    auto user_count = std::uint64_t{0U};
-    auto user_bytes = std::uint64_t{0U};
-    auto origin_count = std::uint64_t{0U};
-    auto origin_bytes = std::uint64_t{0U};
-    for (auto const position : charged)
+} // namespace
+
+[[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool
+{
+    if (invite_is_over_own_caps(store, invite))
     {
-        auto const& row = store.invites[position];
-        if (&row == held)
+        return true;
+    }
+    auto const origin = invite_origin_group_of(store.local_server_name, invite);
+    return !origin.empty() &&
+           invite_bytes_over_shared_caps(store, find_invite_row(store, invite.room_id, invite.user_id), origin,
+                                         invite_bytes(invite));
+}
+
+[[nodiscard]] auto plan_remote_invite(PersistentStore& store, PersistentInvite const& invite)
+    -> std::optional<std::vector<InviteKey>>
+{
+    if (invite_is_over_own_caps(store, invite))
+    {
+        return std::nullopt;
+    }
+    auto const& local = store.local_server_name;
+    auto const origin = invite_origin_group_of(local, invite);
+    auto ended = std::vector<InviteKey>{};
+    if (origin.empty())
+    {
+        return ended;
+    }
+    sync_invite_indexes(store);
+    auto const& ledger = store.remote_invite_ledger;
+    auto const domain = core::destination_domain(origin);
+    auto domains = TrialByteHolders{ledger.domains()};
+    auto servers = std::map<std::string, TrialByteHolders>{};
+    auto const servers_of = [&](std::string const& name) -> TrialByteHolders& {
+        return servers.try_emplace(name, ledger.servers_of(name)).first->second;
+    };
+    auto total = ledger.total();
+    auto const free_row = [&](std::string const& server, std::uint64_t bytes) {
+        auto const its_domain = core::destination_domain(server);
+        auto& its_servers = servers_of(its_domain);
+        its_servers.set(server, its_servers.bytes_of(server) - bytes);
+        domains.set(its_domain, domains.bytes_of(its_domain) - bytes);
+        total -= bytes;
+    };
+    auto const held = find_invite_position(store, invite.room_id, invite.user_id);
+    if (held.has_value())
+    {
+        if (auto const held_origin = invite_origin_group_of(local, store.invites[*held]); !held_origin.empty())
         {
-            continue;
+            free_row(held_origin, invite_bytes(store.invites[*held]));
         }
-        auto const bytes = invite_bytes(row);
-        ++user_count;
-        user_bytes += bytes;
-        if (invite_origin_group_of(local, row) == origin_group)
+    }
+    auto const incoming = invite_bytes(invite);
+    // The rows of a server that gives, in the order they were stored, and how many of them it gave.
+    auto rows = std::map<std::string, std::pair<std::vector<std::size_t>, std::size_t>>{};
+    while (true)
+    {
+        auto const of_server = servers_of(domain).bytes_of(origin) + incoming;
+        auto const of_domain = domains.bytes_of(domain) + incoming;
+        if (store.max_remote_invite_bytes_per_origin > 0U && of_server > store.max_remote_invite_bytes_per_origin)
         {
-            ++origin_count;
-            origin_bytes += bytes;
+            return std::nullopt;
         }
+        auto const domain_is_full =
+            store.max_remote_invite_bytes_per_domain > 0U && of_domain > store.max_remote_invite_bytes_per_domain;
+        auto const all_is_full =
+            store.max_remote_invite_bytes_total > 0U && total + incoming > store.max_remote_invite_bytes_total;
+        if (!domain_is_full && !all_is_full)
+        {
+            return ended;
+        }
+        if (ended.size() == max_invites_ended_for_one)
+        {
+            return std::nullopt;
+        }
+        // The largest holder gives, and only while it holds more than the newcomer will: so nobody gives to one who
+        // holds as much, and two cannot push each other out in turn.
+        auto giver = domain;
+        if (auto const largest = domains.largest();
+            !domain_is_full && largest.has_value() && largest->first != domain && largest->second > of_domain)
+        {
+            giver = largest->first;
+        }
+        auto const server = servers_of(giver).largest();
+        if (!server.has_value() || (giver == domain && (server->first == origin || server->second <= of_server)))
+        {
+            return std::nullopt;
+        }
+        auto [found, added] = rows.try_emplace(server->first);
+        auto& [positions, given] = found->second;
+        if (added)
+        {
+            store.invite_origin_index.for_each(server->first, [&](std::size_t position) {
+                positions.push_back(position);
+                return positions.size() < max_invites_ended_for_one + std::size_t{1U};
+            });
+            store.invite_rows_examined.add(positions.size());
+        }
+        if (given < positions.size() && held.has_value() && positions[given] == *held)
+        {
+            ++given;
+        }
+        if (given == positions.size())
+        {
+            return std::nullopt;
+        }
+        auto const& row = store.invites[positions[given]];
+        ++given;
+        free_row(server->first, invite_bytes(row));
+        ended.emplace_back(row.room_id, row.user_id);
     }
-    auto const incoming_bytes = invite_bytes(invite);
-    auto const max_count = std::uint64_t{store.max_remote_invites_per_user};
-    auto const max_bytes = store.max_remote_invite_bytes_per_user;
-    if ((max_count > 0U && user_count + 1U > max_count) || (max_bytes > 0U && user_bytes + incoming_bytes > max_bytes))
-    {
+}
+
+[[nodiscard]] auto remote_invites_of_user(PersistentStore& store, std::string_view user_id) -> std::vector<InviteKey>
+{
+    sync_invite_indexes(store);
+    auto keys = std::vector<InviteKey>{};
+    store.invite_quota_index.for_each(composite_key({"remote", user_id}), [&](std::size_t position) {
+        keys.emplace_back(store.invites[position].room_id, store.invites[position].user_id);
         return true;
-    }
-    auto const divisor = std::uint64_t{store.remote_invite_origin_share_divisor};
-    if (divisor > 0U && ((max_count > 0U && origin_count + 1U > std::max<std::uint64_t>(1U, max_count / divisor)) ||
-                         (max_bytes > 0U && origin_bytes + incoming_bytes > max_bytes / divisor)))
+    });
+    return keys;
+}
+
+[[nodiscard]] auto end_invites(PersistentStore& store, EndedInvites const& ended) -> bool
+{
+    auto statements = std::vector<PreparedStatement>{};
+    if (!append_ended_invites_statements(statements, ended) || !sync_stream_has_write_reserve(store) ||
+        !commit_persistent_transaction(store, statements))
     {
-        return true;
-    }
-    if (invite_bytes_over_origin_or_total_cap(store, held, origin_group, incoming_bytes))
-    {
-        return true;
-    }
-    if (store.max_remote_invites_per_origin == 0U)
-    {
+        log_diagnostic("invite.end.rejected",
+                       {
+                           {"count", std::to_string(ended.left.size() + ended.records_only.size()), false}
+        });
         return false;
     }
-    auto const origin_of = [&local](PersistentInvite const& row) {
-        return invite_origin_group_of(local, row);
-    };
-    auto origin_total = store.invite_origin_index.in_step(store.invites.size())
-                            ? store.invite_origin_index.count(origin_group)
-                            : positions_in_group(store.invite_origin_index, store.invites, origin_group, origin_of,
-                                                 store.invite_rows_examined)
-                                  .size();
-    if (held != nullptr && origin_of(*held) == origin_group)
-    {
-        --origin_total;
-    }
-    return origin_total + 1U > store.max_remote_invites_per_origin;
+    apply_ended_invites(store, ended);
+    return true;
 }
 
 auto rebuild_invite_indexes(PersistentStore& store) -> void
 {
+    // The indexes name a server's invites in the order of the rows, and the first is the one that gives way (ADR-0965).
+    // A database gives the rows back in an order of its own.
+    std::ranges::stable_sort(store.invites, {}, &PersistentInvite::stream_ordering);
     store.invite_key_index.clear();
     store.invite_quota_index.clear();
     store.invite_origin_index.clear();
@@ -4575,16 +4767,16 @@ namespace
 
 } // namespace
 
-auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
-                               std::vector<std::pair<std::string, std::string>> const& keys,
-                               std::vector<MembershipProjection> const& memberships,
-                               std::uint64_t causing_stream_ordering) -> bool
+auto prepare_current_state_removal(std::string_view room_id,
+                                   std::vector<std::pair<std::string, std::string>> const& keys,
+                                   std::vector<MembershipProjection> const& memberships)
+    -> std::optional<std::vector<PreparedStatement>>
 {
-    auto statements = std::vector<PreparedStatement>{};
     if (room_id.empty())
     {
-        return false;
+        return std::nullopt;
     }
+    auto statements = std::vector<PreparedStatement>{};
     for (auto const& [event_type, state_key] : keys)
     {
         statements.push_back(
@@ -4597,22 +4789,39 @@ auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
         if (!membership_projection_is_valid(projection) ||
             !append_membership_projection_statements(statements, room_id, projection))
         {
-            return false;
+            return std::nullopt;
         }
     }
-    if (!commit_persistent_transaction(store, statements))
-    {
-        return false;
-    }
-    remove_state_rows_from_mirror(store, room_id, keys, causing_stream_ordering);
+    return statements;
+}
+
+auto apply_current_state_removal(PersistentStore& store, std::string_view room_id,
+                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                 std::vector<MembershipProjection> const& memberships,
+                                 std::uint64_t causing_stream_ordering) -> void
+{
     if (!keys.empty())
     {
+        remove_state_rows_from_mirror(store, room_id, keys, causing_stream_ordering);
         note_room_state_changed(store, std::string{room_id});
     }
     for (auto const& projection : memberships)
     {
         apply_membership_projection(store, room_id, projection);
     }
+}
+
+auto remove_current_state_rows(PersistentStore& store, std::string_view room_id,
+                               std::vector<std::pair<std::string, std::string>> const& keys,
+                               std::vector<MembershipProjection> const& memberships,
+                               std::uint64_t causing_stream_ordering) -> bool
+{
+    auto const statements = prepare_current_state_removal(room_id, keys, memberships);
+    if (!statements.has_value() || !commit_persistent_transaction(store, *statements))
+    {
+        return false;
+    }
+    apply_current_state_removal(store, room_id, keys, memberships, causing_stream_ordering);
     return true;
 }
 
@@ -5029,8 +5238,8 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 
 [[nodiscard]] auto prepare_store_event_with_state(PersistentStore& store, PersistentEvent event,
                                                   std::optional<PersistentStateEvent> state,
-                                                  std::optional<MembershipProjection> membership)
-    -> std::optional<PreparedStateUpdate>
+                                                  std::optional<MembershipProjection> membership,
+                                                  EndedInvites making_room) -> std::optional<PreparedStateUpdate>
 {
     if (!sync_stream_has_write_reserve(store))
     {
@@ -5049,7 +5258,7 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
         });
         return std::nullopt;
     }
-    if (membership.has_value() && projection_is_over_store_caps(store, event.room_id, *membership))
+    if (membership.has_value() && projection_is_over_store_caps(store, event.room_id, *membership, making_room))
     {
         log_diagnostic("event_state.rejected", {
                                                    {"event_id", event.event_id,                          false},
@@ -5074,6 +5283,11 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
     update.event = std::move(event);
     keep_storable_event_relations(update.event);
     update.state = std::move(state);
+    if (!append_ended_invites_statements(update.statements, making_room))
+    {
+        return std::nullopt;
+    }
+    update.ended_invites = std::move(making_room);
     update.statements.push_back(record_statement("insert_event",
                                                  "INSERT INTO events (event_id, room_id, sender_user_id, json, depth, "
                                                  "stream_ordering, status) VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -5196,6 +5410,7 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
         // between prepare and apply; they read the old row under that revision, and this move makes their stamp stale.
         note_room_state_changed(store, update.state->room_id);
     }
+    apply_ended_invites(store, update.ended_invites);
     if (update.membership.has_value())
     {
         apply_membership_projection(store, update.event.room_id, *update.membership);
@@ -5206,9 +5421,11 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 
 [[nodiscard]] auto store_event_with_state(PersistentStore& store, PersistentEvent event,
                                           std::optional<PersistentStateEvent> state,
-                                          std::optional<MembershipProjection> membership) -> bool
+                                          std::optional<MembershipProjection> membership, EndedInvites making_room)
+    -> bool
 {
-    auto prepared = prepare_store_event_with_state(store, std::move(event), std::move(state), std::move(membership));
+    auto prepared = prepare_store_event_with_state(store, std::move(event), std::move(state), std::move(membership),
+                                                   std::move(making_room));
     if (!prepared.has_value())
     {
         return false;
@@ -5453,90 +5670,109 @@ namespace
     return prepared->state_group_id;
 }
 
+namespace
+{
+
+    // The group for `full_state` as a delta of `parent`, whose full state is `parent_state`; a snapshot without one.
+    [[nodiscard]] auto state_group_on(PersistentStateGroup const* parent,
+                                      std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                      std::string_view room_id, std::string_view new_state_group_id,
+                                      std::vector<PersistentStateGroupStateEntry> const& full_state)
+        -> PreparedStateGroup
+    {
+        auto const requested_map = to_state_group_map(full_state);
+        auto const parent_map = to_state_group_map(parent_state);
+        if (parent != nullptr && requested_map == parent_map)
+        {
+            // Unchanged: reuse the parent group, writing nothing.
+            auto reused = PreparedStateGroup{};
+            reused.state_group_id = parent->state_group_id;
+            return reused;
+        }
+        auto write_snapshot = parent == nullptr || (parent->delta_depth + 1U) > events::max_state_group_delta_depth;
+        if (!write_snapshot)
+        {
+            for (auto const& parent_entry : parent_map)
+            {
+                if (!requested_map.contains(parent_entry.first))
+                {
+                    write_snapshot = true; // deltas never encode deletions
+                    break;
+                }
+            }
+        }
+
+        auto rows_to_persist = std::vector<PersistentStateGroupStateEntry>{};
+        if (write_snapshot)
+        {
+            rows_to_persist = full_state;
+        }
+        else
+        {
+            for (auto const& entry : full_state)
+            {
+                auto const key = state_group_entry_key(entry.event_type, entry.state_key);
+                auto const parent_it = parent_map.find(key);
+                if (parent_it == parent_map.end() || parent_it->second != entry.event_id)
+                {
+                    rows_to_persist.push_back(entry);
+                }
+            }
+        }
+
+        auto const new_depth = write_snapshot ? std::uint32_t{0U} : parent->delta_depth + 1U;
+        auto const parent_id = write_snapshot ? std::nullopt : std::optional<std::string>{parent->state_group_id};
+
+        auto prepared = PreparedStateGroup{};
+        prepared.state_group_id = std::string{new_state_group_id};
+        prepared.group =
+            PersistentStateGroup{std::string{new_state_group_id}, std::string{room_id}, parent_id, new_depth};
+        prepared.statements.push_back(record_statement(
+            "insert_state_group",
+            "INSERT INTO state_groups (state_group_id, room_id, parent_state_group_id, delta_depth) "
+            "VALUES ($1, $2, $3, $4)",
+            {public_value(new_state_group_id), public_value(room_id), public_value(parent_id.value_or(std::string{})),
+             public_value(std::to_string(new_depth))}));
+        for (auto row : rows_to_persist)
+        {
+            prepared.statements.push_back(
+                record_statement("insert_state_group_state", "INSERT INTO state_group_state VALUES ($1, $2, $3, $4)",
+                                 {public_value(new_state_group_id), public_value(row.event_type),
+                                  public_value(row.state_key), public_value(row.event_id)}));
+            row.state_group_id = std::string{new_state_group_id};
+            prepared.rows.push_back(std::move(row));
+        }
+        return prepared;
+    }
+
+} // namespace
+
 [[nodiscard]] auto prepare_state_group(PersistentStore const& store, std::string_view room_id,
                                        std::string_view new_state_group_id,
                                        std::optional<std::string> const& parent_state_group_id,
                                        std::vector<PersistentStateGroupStateEntry> const& full_state)
     -> std::optional<PreparedStateGroup>
 {
-    auto const requested_map = to_state_group_map(full_state);
-
-    auto parent_depth = std::uint32_t{0U};
-    auto parent_map = std::unordered_map<std::string, std::string>{};
-    if (parent_state_group_id.has_value())
+    if (!parent_state_group_id.has_value())
     {
-        auto const* parent_group = find_persistent_state_group(store, *parent_state_group_id);
-        auto const parent_full = read_state_group_full_state(store, *parent_state_group_id);
-        if (parent_group == nullptr || !parent_full.has_value())
-        {
-            return std::nullopt; // fail closed: cannot verify the parent
-        }
-        parent_depth = parent_group->delta_depth;
-        parent_map = to_state_group_map(*parent_full);
-        if (requested_map == parent_map)
-        {
-            // Unchanged: reuse the parent group, writing nothing.
-            auto reused = PreparedStateGroup{};
-            reused.state_group_id = *parent_state_group_id;
-            return reused;
-        }
+        return state_group_on(nullptr, {}, room_id, new_state_group_id, full_state);
     }
-
-    auto write_snapshot =
-        !parent_state_group_id.has_value() || (parent_depth + 1U) > events::max_state_group_delta_depth;
-    if (!write_snapshot)
+    auto const* parent = find_persistent_state_group(store, *parent_state_group_id);
+    auto const parent_state = read_state_group_full_state(store, *parent_state_group_id);
+    if (parent == nullptr || !parent_state.has_value())
     {
-        for (auto const& parent_entry : parent_map)
-        {
-            if (!requested_map.contains(parent_entry.first))
-            {
-                write_snapshot = true; // deltas never encode deletions
-                break;
-            }
-        }
+        return std::nullopt; // fail closed: cannot verify the parent
     }
+    return state_group_on(parent, *parent_state, room_id, new_state_group_id, full_state);
+}
 
-    auto rows_to_persist = std::vector<PersistentStateGroupStateEntry>{};
-    if (write_snapshot)
-    {
-        rows_to_persist = full_state;
-    }
-    else
-    {
-        for (auto const& entry : full_state)
-        {
-            auto const key = state_group_entry_key(entry.event_type, entry.state_key);
-            auto const parent_it = parent_map.find(key);
-            if (parent_it == parent_map.end() || parent_it->second != entry.event_id)
-            {
-                rows_to_persist.push_back(entry);
-            }
-        }
-    }
-
-    auto const new_depth = write_snapshot ? std::uint32_t{0U} : parent_depth + 1U;
-    auto const parent_column_value = write_snapshot ? std::string{} : *parent_state_group_id;
-
-    auto prepared = PreparedStateGroup{};
-    prepared.state_group_id = std::string{new_state_group_id};
-    prepared.group = PersistentStateGroup{std::string{new_state_group_id}, std::string{room_id},
-                                          write_snapshot ? std::nullopt : parent_state_group_id, new_depth};
-    prepared.statements.push_back(
-        record_statement("insert_state_group",
-                         "INSERT INTO state_groups (state_group_id, room_id, parent_state_group_id, delta_depth) "
-                         "VALUES ($1, $2, $3, $4)",
-                         {public_value(new_state_group_id), public_value(room_id), public_value(parent_column_value),
-                          public_value(std::to_string(new_depth))}));
-    for (auto row : rows_to_persist)
-    {
-        prepared.statements.push_back(record_statement("insert_state_group_state",
-                                                       "INSERT INTO state_group_state VALUES ($1, $2, $3, $4)",
-                                                       {public_value(new_state_group_id), public_value(row.event_type),
-                                                        public_value(row.state_key), public_value(row.event_id)}));
-        row.state_group_id = std::string{new_state_group_id};
-        prepared.rows.push_back(std::move(row));
-    }
-    return prepared;
+[[nodiscard]] auto prepare_state_group(PersistentStateGroup const& parent,
+                                       std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                       std::string_view new_state_group_id,
+                                       std::vector<PersistentStateGroupStateEntry> const& full_state)
+    -> PreparedStateGroup
+{
+    return state_group_on(&parent, parent_state, parent.room_id, new_state_group_id, full_state);
 }
 
 auto apply_state_group(PersistentStore& store, PreparedStateGroup const& prepared) -> void
@@ -5618,7 +5854,10 @@ auto apply_event_state_group(PersistentStore& store, std::string_view event_id, 
         return {};
     }
     auto statements = std::vector<PreparedStatement>{};
-    for (auto const& replaced_event_id : replaced_event_ids)
+    // In one order, so that two transactions that replace the same tips never wait for each other's row (ADR-0952).
+    auto in_order = replaced_event_ids;
+    std::ranges::sort(in_order);
+    for (auto const& replaced_event_id : in_order)
     {
         statements.push_back(record_statement("delete_forward_extremity",
                                               "DELETE FROM forward_extremities WHERE room_id = $1 AND event_id = $2",
@@ -5658,22 +5897,23 @@ auto rebuild_forward_extremity_servers(PersistentStore& store) -> void
     return store.forward_extremities.tips_of_room(room_id);
 }
 
-[[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool
+[[nodiscard]] auto prepare_event_status(PersistentStore const& store, std::string_view event_id,
+                                        std::string_view status) -> std::optional<PreparedStatement>
 {
-    if (!event_status_is_valid(status))
+    if (!event_status_is_valid(status) || !store.events.contains(event_id))
     {
-        return false;
+        return std::nullopt;
     }
+    return record_statement("update_event_status", "UPDATE events SET status = $2 WHERE event_id = $1",
+                            {public_value(event_id), public_value(status)});
+}
+
+auto apply_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> void
+{
     auto const existing = store.events.find(event_id);
     if (existing == store.events.end())
     {
-        return false;
-    }
-    if (!record_and_persist(store,
-                            record_statement("update_event_status", "UPDATE events SET status = $2 WHERE event_id = $1",
-                                             {public_value(event_id), public_value(status)})))
-    {
-        return false;
+        return;
     }
     // A resolution reads an event's status, so what it came to may no longer hold (ADR-0600).
     store.resolved_state_memo.forget_room(existing->room_id);
@@ -5682,6 +5922,16 @@ auto rebuild_forward_extremity_servers(PersistentStore& store) -> void
     store.events.modify(existing, [status](PersistentEvent& event) {
         event.status = std::string{status};
     });
+}
+
+[[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool
+{
+    auto statement = prepare_event_status(store, event_id, status);
+    if (!statement.has_value() || !record_and_persist(store, std::move(*statement)))
+    {
+        return false;
+    }
+    apply_event_status(store, event_id, status);
     return true;
 }
 
@@ -6132,6 +6382,22 @@ auto rebuild_key_signature_index(PersistentStore& store) -> void
 [[nodiscard]] auto store_key_signature(PersistentStore& store, PersistentKeySignature signature) -> bool
 {
     return store_key_signatures(store, std::vector<PersistentKeySignature>{std::move(signature)});
+}
+
+[[nodiscard]] auto holds_key_signatures(PersistentStore const& store,
+                                        std::span<PersistentKeySignature const> signatures) -> bool
+{
+    if (!key_signature_indexes_in_step(store))
+    {
+        return signatures.empty();
+    }
+    return std::ranges::all_of(signatures, [&store](PersistentKeySignature const& signature) {
+        auto const key = key_signature_key_of(signature);
+        auto const held = store.key_signature_key_index.find(key);
+        return held.has_value() && *held < store.key_signatures.size() &&
+               key_signature_key_of(store.key_signatures[*held]) == key &&
+               store.key_signatures[*held].json == signature.json;
+    });
 }
 
 [[nodiscard]] auto store_key_signatures(PersistentStore& store, std::vector<PersistentKeySignature> signatures) -> bool
@@ -8077,15 +8343,22 @@ namespace
                left.user_id == right.user_id && left.thread_id == right.thread_id;
     }
 
-    // A receipt filed under a thread root, not the main timeline or no thread (ADR-0737).
-    [[nodiscard]] auto is_threaded_receipt(PersistentReceipt const& receipt) noexcept -> bool
-    {
-        return !receipt.thread_id.empty() && receipt.thread_id != main_receipt_thread_id;
-    }
-
     [[nodiscard]] auto find_receipt_position(PersistentStore const& store, PersistentReceipt const& key)
         -> std::optional<std::size_t>
     {
+        if (store.receipt_key_index.in_step(store.receipts.size()))
+        {
+            store.receipt_rows_examined.add(1U);
+            auto const position = store.receipt_key_index.find(receipt_key_of(key));
+            if (!position.has_value())
+            {
+                return std::nullopt;
+            }
+            if (*position < store.receipts.size() && same_receipt_key(store.receipts[*position], key))
+            {
+                return position;
+            }
+        }
         return find_in_group(
             store.receipt_user_room_index, store.receipts, receipt_user_room_group_of(key), receipt_user_room_group_of,
             [&key](PersistentReceipt const& current) {
@@ -8108,13 +8381,6 @@ namespace
 namespace
 {
 
-    // One (user, room)'s receipt rows as the batch leaves them, beside the rows as the store holds them.
-    struct ReceiptGroupPlan final
-    {
-        std::vector<PersistentReceipt> original{};
-        std::vector<PersistentReceipt> rows{};
-    };
-
     [[nodiscard]] auto receipt_row_is_valid(PersistentReceipt const& receipt) noexcept -> bool
     {
         // Defence in depth (F-53): an event ID, and the thread root's event ID a receipt may be filed
@@ -8134,10 +8400,209 @@ namespace
              public_value(victim.thread_id)});
     }
 
+    // What a batch of receipts does to the rows that are held: which it replaces, which it adds and which go. It reads
+    // a row only when the batch names it or evicts it, so its cost follows the batch and never the rows that the users
+    // of the batch hold besides (ADR-0959). It changes nothing in the store; `apply` does, once the batch is committed.
+    // The store's indexes must be in step from the first call to `apply`.
+    class ReceiptBatchPlan final
+    {
+    public:
+        explicit ReceiptBatchPlan(PersistentStore const& store)
+            : m_store{store}
+        {
+        }
+
+        // The held row with `key`'s identity goes, if there is one.
+        auto remove(PersistentReceipt const& key) -> void
+        {
+            auto& group = group_of(key);
+            if (auto const position = find_receipt_position(m_store, key);
+                position.has_value() && m_removed.insert(*position).second && is_threaded_receipt(key))
+            {
+                --group.threaded;
+            }
+        }
+
+        // `receipt` is stored, in the place of the held or planned one with its identity. Returns the user's own oldest
+        // threaded row in the room when the receipt takes that one's place under the limit (ADR-0737).
+        [[nodiscard]] auto put(PersistentReceipt const& receipt) -> std::optional<PersistentReceipt>
+        {
+            auto evicted = std::optional<PersistentReceipt>{};
+            auto& group = group_of(receipt);
+            auto const key = receipt_key_of(receipt);
+            if (auto const named = m_planned_by_key.find(key); named != m_planned_by_key.end())
+            {
+                auto& planned = m_planned[named->second];
+                group.added.erase({planned.row.stream_id, named->second});
+                planned.row = receipt;
+                note_threaded(group, receipt, named->second);
+                return evicted;
+            }
+            auto position = find_receipt_position(m_store, receipt);
+            if (position.has_value() && m_removed.contains(*position))
+            {
+                position.reset(); // the held one is gone already
+            }
+            if (position.has_value())
+            {
+                m_replaced.insert(*position);
+            }
+            else if (is_threaded_receipt(receipt))
+            {
+                if (group.threaded >= max_threaded_receipt_rows_per_user_room)
+                {
+                    evicted = evict_oldest_threaded(group);
+                }
+                ++group.threaded;
+            }
+            m_planned.push_back({receipt, position, false});
+            m_planned_by_key.emplace(key, m_planned.size() - 1U);
+            note_threaded(group, receipt, m_planned.size() - 1U);
+            return evicted;
+        }
+
+        // Plans the removal of the oldest remote rows until at most `max_rows` are left, and returns them. No row that
+        // the batch stores is taken, nor one of a local user: those are their unread state, and a peer must not be able
+        // to erase them.
+        [[nodiscard]] auto evict_remote_past(std::size_t max_rows) -> std::vector<PersistentReceipt>
+        {
+            auto victims = std::vector<PersistentReceipt>{};
+            auto total = m_store.receipts.size() - m_removed.size();
+            for (auto const& planned : m_planned)
+            {
+                total += !planned.dropped && !planned.position.has_value() ? 1U : 0U;
+            }
+            for (auto const& [stream_id, position] : m_store.receipt_order_index.remote())
+            {
+                if (total <= max_rows)
+                {
+                    break;
+                }
+                m_store.receipt_rows_examined.add(1U);
+                if (m_replaced.contains(position) || !m_removed.insert(position).second)
+                {
+                    continue;
+                }
+                victims.push_back(m_store.receipts[position]);
+                --total;
+            }
+            return victims;
+        }
+
+        // Makes the change in `store`, the one the plan was made for.
+        auto apply(PersistentStore& store) && -> void
+        {
+            for (auto& planned : m_planned)
+            {
+                if (!planned.dropped && planned.position.has_value())
+                {
+                    replace_receipt_row(store, *planned.position, std::move(planned.row));
+                }
+            }
+            // Highest first, so the row moved into a gap is never one still to be erased.
+            for (auto const position : m_removed)
+            {
+                erase_receipt_position(store, position);
+            }
+            for (auto& planned : m_planned)
+            {
+                if (!planned.dropped && !planned.position.has_value())
+                {
+                    append_receipt_row(store, std::move(planned.row));
+                }
+            }
+        }
+
+    private:
+        struct Planned final
+        {
+            PersistentReceipt row{};
+            // The held row it replaces.
+            std::optional<std::size_t> position{};
+            // Evicted by a later receipt of the batch.
+            bool dropped{false};
+        };
+
+        // One (room, user)'s threaded rows.
+        struct Group final
+        {
+            // How many there are, as the plan leaves them.
+            std::size_t threaded{0U};
+            // The held ones, oldest first, from the first that was not looked at yet.
+            ReceiptOrderIndex::Entries const* held{nullptr};
+            ReceiptOrderIndex::Entries::const_iterator next{};
+            // The planned ones: stream position, then place in m_planned.
+            std::set<std::pair<std::uint64_t, std::size_t>> added{};
+        };
+
+        [[nodiscard]] auto group_of(PersistentReceipt const& receipt) -> Group&
+        {
+            auto const [entry, first] = m_groups.try_emplace(receipt_user_room_group_of(receipt));
+            auto& group = entry->second;
+            if (first)
+            {
+                group.held = &m_store.receipt_order_index.threaded(entry->first);
+                group.next = group.held->begin();
+                group.threaded = group.held->size();
+            }
+            return group;
+        }
+
+        static auto note_threaded(Group& group, PersistentReceipt const& receipt, std::size_t planned) -> void
+        {
+            if (is_threaded_receipt(receipt))
+            {
+                group.added.emplace(receipt.stream_id, planned);
+            }
+        }
+
+        [[nodiscard]] auto evict_oldest_threaded(Group& group) -> std::optional<PersistentReceipt>
+        {
+            // A replaced row counts by its new place in the order, among the added ones.
+            while (group.next != group.held->end() &&
+                   (m_removed.contains(group.next->second) || m_replaced.contains(group.next->second)))
+            {
+                ++group.next;
+            }
+            auto const held_is_oldest = group.next != group.held->end() &&
+                                        (group.added.empty() || group.next->first <= group.added.begin()->first);
+            if (held_is_oldest)
+            {
+                auto const position = group.next->second;
+                m_store.receipt_rows_examined.add(1U);
+                m_removed.insert(position);
+                --group.threaded;
+                return m_store.receipts[position];
+            }
+            if (group.added.empty())
+            {
+                return std::nullopt;
+            }
+            auto& planned = m_planned[group.added.begin()->second];
+            group.added.erase(group.added.begin());
+            planned.dropped = true;
+            m_planned_by_key.erase(receipt_key_of(planned.row));
+            if (planned.position.has_value())
+            {
+                m_replaced.erase(*planned.position);
+                m_removed.insert(*planned.position);
+            }
+            --group.threaded;
+            return planned.row;
+        }
+
+        PersistentStore const& m_store;
+        std::vector<Planned> m_planned{};
+        std::unordered_map<std::string, std::size_t> m_planned_by_key{};
+        std::unordered_map<std::string, Group> m_groups{};
+        // Places of held rows.
+        std::unordered_set<std::size_t> m_replaced{};
+        std::set<std::size_t, std::greater<>> m_removed{};
+    };
+
     // Commits `incoming` (and the deletion of `evicted`, and of the oldest remote rows when the table would pass
-    // `max_rows`) as one transaction, then applies it to the mirror. Every row of one (user, room) the batch touches
-    // is planned in memory first (at most the threaded cap and a few more rows), so the work is bounded by the batch
-    // and by the eviction, never by the table (ADR-0737, ADR-0652).
+    // `max_rows`) as one transaction, then applies it to the mirror. The work is bounded by the batch and by what it
+    // evicts, never by the table nor by what the users of the batch hold (ADR-0652, ADR-0959).
     [[nodiscard]] auto commit_receipts(PersistentStore& store, std::vector<PersistentReceipt> incoming,
                                        std::optional<PersistentReceipt> evicted, std::size_t max_rows) -> bool
     {
@@ -8150,30 +8615,11 @@ namespace
             return true;
         }
         sync_receipt_indexes(store);
-        auto plans = std::map<std::string, ReceiptGroupPlan>{};
-        auto const plan_for = [&](PersistentReceipt const& key) -> ReceiptGroupPlan& {
-            auto const group = receipt_user_room_group_of(key);
-            auto const found = plans.find(group);
-            if (found != plans.end())
-            {
-                return found->second;
-            }
-            auto& plan = plans[group];
-            for (auto const position : positions_in_group(store.receipt_user_room_index, store.receipts, group,
-                                                          receipt_user_room_group_of, store.receipt_rows_examined))
-            {
-                plan.original.push_back(store.receipts[position]);
-            }
-            plan.rows = plan.original;
-            return plan;
-        };
+        auto plan = ReceiptBatchPlan{store};
         auto statements = std::vector<PreparedStatement>{};
         if (evicted.has_value())
         {
-            auto& plan = plan_for(*evicted);
-            std::erase_if(plan.rows, [&](PersistentReceipt const& row) {
-                return same_receipt_key(row, *evicted);
-            });
+            plan.remove(*evicted);
             statements.push_back(receipt_delete_statement(*evicted));
         }
         // The batch takes its sync stream positions together and persists the counter once, inside its own
@@ -8187,38 +8633,11 @@ namespace
         for (auto& receipt : incoming)
         {
             receipt.stream_id = positions.take();
-            auto& plan = plan_for(receipt);
-            auto const existing = std::ranges::find_if(plan.rows, [&](PersistentReceipt const& row) {
-                return same_receipt_key(row, receipt);
-            });
-            if (existing != plan.rows.end())
+            // A new threaded row past the limit takes the place of the user's own oldest threaded row in the room
+            // (ADR-0737), so a user cannot grow the table by naming thread after thread.
+            if (auto const oldest = plan.put(receipt); oldest.has_value())
             {
-                *existing = receipt;
-            }
-            else
-            {
-                // A new threaded row past the cap takes the place of the user's own oldest threaded row in the
-                // room (ADR-0737), so a user cannot grow the table by naming thread after thread.
-                if (is_threaded_receipt(receipt) &&
-                    static_cast<std::size_t>(std::ranges::count_if(plan.rows, is_threaded_receipt)) >=
-                        max_threaded_receipt_rows_per_user_room)
-                {
-                    auto oldest = plan.rows.end();
-                    for (auto row = plan.rows.begin(); row != plan.rows.end(); ++row)
-                    {
-                        if (is_threaded_receipt(*row) &&
-                            (oldest == plan.rows.end() || row->stream_id < oldest->stream_id))
-                        {
-                            oldest = row;
-                        }
-                    }
-                    if (oldest != plan.rows.end())
-                    {
-                        statements.push_back(receipt_delete_statement(*oldest));
-                        plan.rows.erase(oldest);
-                    }
-                }
-                plan.rows.push_back(receipt);
+                statements.push_back(receipt_delete_statement(*oldest));
             }
             statements.push_back(record_statement(
                 "upsert_receipt",
@@ -8230,60 +8649,19 @@ namespace
                  public_value(std::to_string(receipt.ts)), public_value(std::to_string(receipt.stream_id))}));
         }
         // Past `max_rows` the oldest remote rows go: read from the ordered index, so the cost is the number evicted,
-        // not the table (a local user's receipts are their unread state; a peer must not be able to erase them).
-        auto victims = std::vector<PersistentReceipt>{};
+        // not the table.
         if (max_rows != 0U)
         {
-            auto total = store.receipts.size();
-            for (auto const& [group, plan] : plans)
+            for (auto const& victim : plan.evict_remote_past(max_rows))
             {
-                total = total + plan.rows.size() - plan.original.size();
-            }
-            auto need = total > max_rows ? total - max_rows : std::size_t{0U};
-            for (auto entry = store.receipt_remote_by_stream.begin();
-                 need > 0U && entry != store.receipt_remote_by_stream.end(); ++entry)
-            {
-                if (plans.contains(entry->second))
-                {
-                    continue;
-                }
-                for (auto const position :
-                     positions_in_group(store.receipt_user_room_index, store.receipts, entry->second,
-                                        receipt_user_room_group_of, store.receipt_rows_examined))
-                {
-                    auto const& row = store.receipts[position];
-                    if (row.stream_id == entry->first && receipt_is_remote(store, row))
-                    {
-                        victims.push_back(row);
-                        statements.push_back(receipt_delete_statement(row));
-                        --need;
-                        break;
-                    }
-                }
+                statements.push_back(receipt_delete_statement(victim));
             }
         }
         if (!positions.commit(std::move(statements)))
         {
             return false;
         }
-        for (auto& [group, plan] : plans)
-        {
-            auto rows = positions_in_group(store.receipt_user_room_index, store.receipts, group,
-                                           receipt_user_room_group_of, store.receipt_rows_examined);
-            std::ranges::sort(rows, std::greater<>{});
-            for (auto const position : rows)
-            {
-                erase_receipt_position(store, position);
-            }
-            for (auto& row : plan.rows)
-            {
-                append_receipt_row(store, std::move(row));
-            }
-        }
-        for (auto const& victim : victims)
-        {
-            erase_receipt_row(store, victim);
-        }
+        std::move(plan).apply(store);
         return true;
     }
 
@@ -8305,7 +8683,13 @@ namespace
 
 [[nodiscard]] auto has_receipt(PersistentStore const& store, PersistentReceipt const& key) -> bool
 {
-    return find_receipt_position(store, key).has_value();
+    return find_receipt(store, key) != nullptr;
+}
+
+[[nodiscard]] auto find_receipt(PersistentStore const& store, PersistentReceipt const& key) -> PersistentReceipt const*
+{
+    auto const position = find_receipt_position(store, key);
+    return position.has_value() ? &store.receipts[*position] : nullptr;
 }
 
 [[nodiscard]] auto remove_receipt(PersistentStore& store, PersistentReceipt const& receipt) -> bool
@@ -9182,32 +9566,54 @@ namespace
 
 [[nodiscard]] auto upsert_presence(PersistentStore& store, PersistentPresence state) -> bool
 {
-    if (state.user_id.empty() || state.presence.empty())
+    auto states = std::vector<PersistentPresence>{};
+    states.push_back(std::move(state));
+    return upsert_presence_states(store, std::move(states));
+}
+
+[[nodiscard]] auto upsert_presence_states(PersistentStore& store, std::vector<PersistentPresence> states) -> bool
+{
+    if (std::ranges::any_of(states, [](PersistentPresence const& state) {
+            return state.user_id.empty() || state.presence.empty();
+        }))
     {
         return false;
     }
-    state.stream_id = allocate_sync_stream_id(store);
-    if (!record_and_persist(
-            store, record_statement(
-                       "upsert_presence",
-                       "INSERT INTO presence_state (user_id, stream_id, presence, status_msg, last_active_ago, "
-                       "currently_active) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id) DO UPDATE SET "
-                       "stream_id = $2, presence = $3, status_msg = $4, last_active_ago = $5, currently_active = $6",
-                       {public_value(state.user_id), public_value(std::to_string(state.stream_id)),
-                        public_value(state.presence), public_value(state.status_msg),
-                        public_value(std::to_string(state.last_active_ago)),
-                        public_value(state.currently_active ? "true" : "false")})))
+    if (states.empty())
+    {
+        return true;
+    }
+    auto positions = SyncPositions{store};
+    auto statements = std::vector<PreparedStatement>{};
+    statements.reserve(states.size() + 1U);
+    for (auto& state : states)
+    {
+        state.stream_id = positions.take();
+        statements.push_back(record_statement(
+            "upsert_presence",
+            "INSERT INTO presence_state (user_id, stream_id, presence, status_msg, last_active_ago, "
+            "currently_active) VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT (user_id) DO UPDATE SET "
+            "stream_id = $2, presence = $3, status_msg = $4, last_active_ago = $5, currently_active = $6",
+            {public_value(state.user_id), public_value(std::to_string(state.stream_id)), public_value(state.presence),
+             public_value(state.status_msg), public_value(std::to_string(state.last_active_ago)),
+             public_value(state.currently_active ? "true" : "false")}));
+    }
+    if (!positions.commit(std::move(statements)))
     {
         return false;
     }
     sync_presence_index(store);
-    if (auto* const current = find_mutable_presence_state(store, state.user_id); current != nullptr)
+    for (auto& state : states)
     {
-        *current = std::move(state);
-        return true;
+        if (auto* const current = find_mutable_presence_state(store, state.user_id); current != nullptr)
+        {
+            state.stored_active_at_ms.reset();
+            *current = std::move(state);
+            continue;
+        }
+        store.presence_states.push_back(std::move(state));
+        store.presence_user_index.note_appended(store.presence_states.size(), store.presence_states.back().user_id);
     }
-    store.presence_states.push_back(std::move(state));
-    store.presence_user_index.note_appended(store.presence_states.size(), store.presence_states.back().user_id);
     return true;
 }
 
@@ -9359,6 +9765,17 @@ auto restore_sync_stream_id(PersistentStore& store) -> void
     // restart. A failed write is logged and the id is still issued (ADR-0540): most callers allocate after their own
     // commit, so refusing here would answer an error for work that is done.
     return SyncPositions{store}.take();
+}
+
+[[nodiscard]] auto allocate_sync_stream_ids(PersistentStore& store, std::size_t count) -> std::vector<std::uint64_t>
+{
+    auto const left = max_sync_stream_id - std::min(max_sync_stream_id, store.next_sync_stream_id);
+    auto ids = std::vector<std::uint64_t>(static_cast<std::size_t>(std::min<std::uint64_t>(count, left)));
+    auto positions = SyncPositions{store};
+    std::ranges::generate(ids, [&positions] {
+        return positions.take();
+    });
+    return ids;
 }
 
 [[nodiscard]] auto persist_event_stream_watermark(PersistentStore& store, std::uint64_t watermark) -> bool
@@ -10917,19 +11334,21 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
     // has a "state_key" field) but lack a store.state entry, and creates those
     // entries. For each (room_id, event_type, state_key) tuple with no entry the
     // highest-stream-ordering event is chosen as the current state.
-    struct StateTuple
+    //
+    // ADR-0957: it runs at every start, so it costs one index lookup for each stored state event and one commit,
+    // however many rows there are and whoever wrote them.
+    if (store.state_indexed_rows != store.state.size())
     {
-        std::string room_id;
-        std::string event_type;
-        std::string state_key;
-        [[nodiscard]] auto operator==(StateTuple const& other) const noexcept -> bool
-        {
-            return room_id == other.room_id && event_type == other.event_type && state_key == other.state_key;
-        }
+        rebuild_state_index(store);
+    }
+
+    // A row to add, and the stream ordering of the event it names.
+    struct MissingRow final
+    {
+        PersistentStateEvent row{};
+        std::uint64_t stream_ordering{0U};
     };
-
-    auto candidates = std::vector<std::pair<StateTuple, PersistentEvent const*>>{};
-
+    auto missing = std::unordered_map<std::string, MissingRow>{};
     for (auto const& event : store.events)
     {
         // FED-1 (ADR-0083): only an accepted event can be current state. An
@@ -10942,50 +11361,51 @@ auto repair_missing_state_entries(PersistentStore& store) -> std::size_t
         {
             continue;
         }
-        auto const json_state_key = top_level_json_string_field(event.json, "state_key");
-        if (!json_state_key.has_value())
+        auto state_key = top_level_json_string_field(event.json, "state_key");
+        if (!state_key.has_value())
         {
             continue; // state_key field absent — not a state event
         }
-        auto const json_event_type = top_level_json_string_field(event.json, "type");
-        if (!json_event_type.has_value() || json_event_type->empty())
+        auto event_type = top_level_json_string_field(event.json, "type");
+        if (!event_type.has_value() || event_type->empty() ||
+            find_current_state_event_id(store, event.room_id, *event_type, *state_key).has_value())
         {
             continue;
         }
-
-        auto const tuple = StateTuple{event.room_id, *json_event_type, *json_state_key};
-
-        // Skip tuples that already have a state entry.
-        if (std::ranges::any_of(store.state, [&tuple](PersistentStateEvent const& s) {
-                return s.room_id == tuple.room_id && s.event_type == tuple.event_type && s.state_key == tuple.state_key;
-            }))
+        auto& newest = missing[composite_key({event.room_id, *event_type, *state_key})];
+        if (newest.row.event_id.empty() || event.stream_ordering > newest.stream_ordering)
         {
-            continue;
-        }
-
-        // Track the highest-stream-ordering event for each unrepaired tuple.
-        auto it = std::ranges::find_if(candidates, [&tuple](auto const& pair) {
-            return pair.first == tuple;
-        });
-        if (it == candidates.end())
-        {
-            candidates.emplace_back(tuple, &event);
-        }
-        else if (event.stream_ordering > it->second->stream_ordering)
-        {
-            it->second = &event;
+            newest = {
+                {event.room_id, std::move(*event_type), std::move(*state_key), event.event_id},
+                event.stream_ordering
+            };
         }
     }
 
-    auto repaired = std::size_t{0U};
-    for (auto const& [tuple, event] : candidates)
+    auto repairs = std::vector<PreparedCurrentState>{};
+    auto statements = std::vector<PreparedStatement>{};
+    for (auto& [key, found] : missing)
     {
-        if (store_state(store, {tuple.room_id, tuple.event_type, tuple.state_key, event->event_id}))
+        // The state after this event is recorded, so the row is missing because the resolution of the room's forward
+        // extremities took the key out (ADR-0615), and putting it back would undo that.
+        if (find_event_state_group(store, found.row.event_id).has_value() ||
+            !state_matches_stored_event(store, found.row))
         {
-            ++repaired;
+            continue;
         }
+        auto repair = prepare_current_state(std::move(found.row), {});
+        statements.insert(statements.end(), repair.statements.begin(), repair.statements.end());
+        repairs.push_back(std::move(repair));
     }
-    return repaired;
+    if (repairs.empty() || !commit_persistent_transaction(store, statements))
+    {
+        return 0U;
+    }
+    for (auto const& repair : repairs)
+    {
+        apply_current_state(store, repair);
+    }
+    return repairs.size();
 }
 
 } // namespace merovingian::database

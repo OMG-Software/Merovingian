@@ -6123,6 +6123,44 @@ SCENARIO("A costly transaction is put off without blame while other documents ho
             }
         }
 
+        WHEN("the sink wants the EDUs of a transaction later, because their sender asked for too much")
+        {
+            others.reset();
+            auto const room_key = [](std::string const& id) {
+                return R"({"content":{"message_id":")" + id +
+                       R"(","messages":{},"sender":"@a:remote.example.org","type":"m.room_key"},)" +
+                       R"("edu_type":"m.direct_to_device"})";
+            };
+            auto to_device = signed_request(origin, key_id, token,
+                                            R"({"edus":[)" + room_key("m1") + "," + room_key("m2") + R"(],"origin":")" +
+                                                origin + R"(","origin_server_ts":1000,"pdus":[]})");
+            to_device.remote_addr = "203.0.113.7";
+            auto refuse = true;
+            auto offered = std::vector<std::string>{};
+            runtime.edu_sink = [&](merovingian::federation::InboundEduEnvelope const& envelope)
+                -> merovingian::federation::EduDispositionResult {
+                offered.push_back(envelope.content_json);
+                return {refuse ? merovingian::federation::EduDispositionStatus::rate_limited
+                               : merovingian::federation::EduDispositionStatus::accepted,
+                        "too many deliveries"};
+            };
+            auto const refused = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+            auto const offered_first = offered.size();
+            refuse = false;
+            auto const retried = merovingian::federation::handle_inbound_federation_request(runtime, to_device);
+
+            THEN(
+                "the sender is told to wait, the later EDU is not taken before the refused one, and the retry has both")
+            {
+                REQUIRE(refused.status == 429U);
+                REQUIRE(refused.body.contains("M_LIMIT_EXCEEDED"));
+                REQUIRE(offered_first == 1U);
+                REQUIRE(retried.status == 200U);
+                REQUIRE(offered.size() == 3U);
+                REQUIRE(runtime.remotes.front().trust.consecutive_failures == 0U);
+            }
+        }
+
         WHEN("main is to read the EDUs that a worker may relay for it")
         {
             THEN("it does not get an empty list, which would lose them")

@@ -46,7 +46,9 @@ public:
 
     // Whether the calling thread fetches missing history for a recovery.
     [[nodiscard]] static auto made_for_recovery() noexcept -> bool;
-    // The domain (RecoveryKeyServers::domain_of) of the server that delivers that history; empty outside a recovery.
+    // The server that delivers that history; empty outside a recovery.
+    [[nodiscard]] static auto delivering_server() -> std::string;
+    // Its domain (RecoveryKeyServers::domain_of).
     [[nodiscard]] static auto delivering_domain() -> std::string;
     // When the lookup the calling thread is making must have ended; nullopt when it is made outside any scope.
     [[nodiscard]] static auto lookup_deadline() noexcept -> std::optional<Clock::time_point>;

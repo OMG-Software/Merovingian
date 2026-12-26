@@ -91,6 +91,31 @@ namespace
         return subjects;
     }
 
+    // Whether a `/send` has no PDU and no to-device message.
+    [[nodiscard]] auto holds_replaceable_edus_only(std::string_view text) -> bool
+    {
+        // The body is canonical JSON made by this server: `edus` is its first key and `pdus` its last.
+        if (!text.starts_with(R"({"edus":[{)") || !text.ends_with(R"("pdus":[]})"))
+        {
+            return false;
+        }
+        if (!text.contains("m.direct_to_device"))
+        {
+            return true;
+        }
+        // The text may also be in the content of an EDU, which can be a client's.
+        auto const parsed = canonicaljson::parse_lossless(text);
+        auto const* body = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* edus = parsed.error == canonicaljson::ParseError::none && body != nullptr
+                               ? member_as<canonicaljson::Array>(*body, "edus")
+                               : nullptr;
+        return edus != nullptr && std::ranges::none_of(*edus, [](canonicaljson::Value const& value) {
+                   auto const* edu = std::get_if<canonicaljson::Object>(&value.storage());
+                   auto const* type = edu == nullptr ? nullptr : member_as<std::string>(*edu, "edu_type");
+                   return type != nullptr && *type == "m.direct_to_device";
+               });
+    }
+
 } // namespace
 
 auto admission_stamp(OutboundTransaction const& transaction) noexcept -> std::optional<std::uint64_t>
@@ -111,6 +136,7 @@ auto make_dispatch_queue_entry(OutboundTransaction transaction,
     auto entry = DispatchQueueEntry{};
     entry.admitted_at = admission_stamp(transaction);
     entry.send = transaction.target.starts_with("/_matrix/federation/v1/send/");
+    entry.replaceable = entry.send && holds_replaceable_edus_only(transaction.body);
     entry.slots = std::max<std::size_t>(1U, transaction.body.size() / dispatch_slot_body_bytes +
                                                 (transaction.body.size() % dispatch_slot_body_bytes != 0U ? 1U : 0U));
     if (entry.send && previous != nullptr && previous->send && previous->transaction.body == transaction.body)

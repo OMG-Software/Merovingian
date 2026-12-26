@@ -3,8 +3,8 @@
 
 #include "merovingian/homeserver/DeferredPduShares.hpp"
 
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/database/PersistentStore.hpp"
-#include "merovingian/federation/DestinationDomain.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -180,7 +180,7 @@ auto deferred_pdus_to_replace(
     auto domains = Numbering{};
     auto hosts = Numbering{};
     auto const shared = [&](database::PersistentDeferredPdu const& row) {
-        return SharedRow{.domain = domains.of(federation::destination_domain(row.origin)),
+        return SharedRow{.domain = domains.of(core::destination_domain(row.origin)),
                          .host = hosts.of(std::string{server_name_host(row.origin)}),
                          .bytes = row.pdu_json.size(),
                          .received_at_ms = row.received_at_ms,

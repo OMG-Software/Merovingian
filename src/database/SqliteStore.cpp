@@ -1,10 +1,6 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include "merovingian/canonicaljson/CanonicalJsonError.hpp"
-#include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Parser.hpp"
-#include "merovingian/canonicaljson/Serializer.hpp"
 #include "merovingian/core/FileDescriptor.hpp"
 #include "merovingian/core/Utf8.hpp"
 #include "merovingian/database/AdminTotpRowText.hpp"
@@ -37,8 +33,14 @@
 #include "merovingian/database/Schema.hpp"
 #include "merovingian/database/SchemaTableDefinition.hpp"
 #include "merovingian/database/SnapshotReaderConnections.hpp"
+#include "merovingian/database/SqliteChangeFeed.hpp"
 #include "merovingian/database/SqliteConnectionDeleter.hpp"
+#include "merovingian/database/SqliteExecution.hpp"
+#include "merovingian/database/SqliteLockWait.hpp"
+#include "merovingian/database/SqliteRoomReader.hpp"
+#include "merovingian/database/SqliteStatementDeleter.hpp"
 #include "merovingian/database/SqliteWritePool.hpp"
+#include "merovingian/database/SqliteWriterWatch.hpp"
 #include "merovingian/database/StickyEventRowText.hpp"
 #include "merovingian/database/StoredRowRepair.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
@@ -72,21 +74,26 @@ namespace merovingian::database
 namespace
 {
 
+    using detail::bind_text_params;
+    using detail::column_text;
+    using detail::execute_sql;
+    using detail::first_step;
+    using detail::parse_invite_state_events_json;
+    using detail::parse_u64;
+    using detail::prepare;
+    using detail::retry_false_hot_journal;
+    using detail::sqlite_transient_destructor;
+    using detail::SqliteStatement;
+    using detail::text_is_true;
+
+    // How long a reader connection waits for the lock while it is opened, and before it lists the rooms.
+    constexpr auto reader_lock_wait = std::chrono::milliseconds{detail::sqlite_busy_timeout_ms};
+
     auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
     {
         observability::log_diagnostic("sqlite_store", event, fields, severity);
     }
-
-    struct SqliteStatementDeleter final
-    {
-        auto operator()(sqlite3_stmt* statement) const noexcept -> void
-        {
-            sqlite3_finalize(statement);
-        }
-    };
-
-    using SqliteStatement = std::unique_ptr<sqlite3_stmt, SqliteStatementDeleter>;
 
     struct SqliteBlobDeleter final
     {
@@ -96,34 +103,6 @@ namespace
         }
     };
     using SqliteBlob = std::unique_ptr<sqlite3_blob, SqliteBlobDeleter>;
-
-    [[nodiscard]] auto execute_sql(sqlite3& connection, std::string const& sql) -> bool;
-
-    [[nodiscard]] auto parse_invite_state_events_json(std::string_view json) -> std::vector<std::string>
-    {
-        auto const parsed = canonicaljson::parse_lossless(json);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return {};
-        }
-        auto const* events = std::get_if<canonicaljson::Array>(&parsed.value.storage());
-        if (events == nullptr)
-        {
-            return {};
-        }
-        auto result = std::vector<std::string>{};
-        result.reserve(events->size());
-        for (auto const& event : *events)
-        {
-            auto serialized = canonicaljson::serialize_canonical(event);
-            if (serialized.error != canonicaljson::CanonicalJsonError::none)
-            {
-                return {};
-            }
-            result.push_back(std::move(serialized.output));
-        }
-        return result;
-    }
 
     class SqliteTransaction final
     {
@@ -166,49 +145,6 @@ namespace
         sqlite3& connection_;
         bool active_{false};
     };
-
-    // A deferred read transaction. Its first read takes SHARED and holds it to
-    // the end, so every statement in between reads one committed state of the
-    // database, and a writer's commit waits for it (ADR-0161). Ending it
-    // releases the lock; a read has nothing to commit.
-    class SqliteReadTransaction final
-    {
-    public:
-        explicit SqliteReadTransaction(sqlite3& connection)
-            : connection_{connection}
-        {
-            active_ = execute_sql(connection_, "BEGIN DEFERRED");
-        }
-
-        SqliteReadTransaction(SqliteReadTransaction const& other) = delete;
-        auto operator=(SqliteReadTransaction const& other) -> SqliteReadTransaction& = delete;
-        SqliteReadTransaction(SqliteReadTransaction&& other) noexcept = delete;
-        auto operator=(SqliteReadTransaction&& other) noexcept -> SqliteReadTransaction& = delete;
-
-        ~SqliteReadTransaction()
-        {
-            if (active_)
-            {
-                std::ignore = execute_sql(connection_, "ROLLBACK");
-            }
-        }
-
-        [[nodiscard]] auto active() const noexcept -> bool
-        {
-            return active_;
-        }
-
-    private:
-        sqlite3& connection_;
-        bool active_{false};
-    };
-
-    [[nodiscard]] auto sqlite_transient_destructor() noexcept -> sqlite3_destructor_type
-    {
-        // SQLite documents -1 as the special destructor value that copies the bound data immediately.
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        return reinterpret_cast<sqlite3_destructor_type>(-1);
-    }
 
     // Create each missing directory with its final mode, never chmod an
     // operator's existing directory, and never let the database file itself be
@@ -333,49 +269,14 @@ namespace
     // but starts no read transaction, so nothing has looked for WAL yet.
     [[nodiscard]] auto sqlite_file_uses_rollback_journal(sqlite3& connection) -> bool
     {
-        auto* file = static_cast<sqlite3_file*>(nullptr);
-        if (sqlite3_file_control(&connection, "main", SQLITE_FCNTL_FILE_POINTER, &file) != SQLITE_OK ||
-            file == nullptr || file->pMethods == nullptr)
+        auto* const file = detail::main_database_file(connection);
+        if (file == nullptr)
         {
             return false;
         }
         auto header = std::array<unsigned char, 20>{};
         return file->pMethods->xRead(file, header.data(), static_cast<int>(header.size()), 0) == SQLITE_OK &&
                header[18] == 1U && header[19] == 1U;
-    }
-
-    // SQLite looks for a hot journal whenever a connection takes its SHARED
-    // lock: it checks that the journal exists, then that no process holds
-    // RESERVED. A writer that deletes its journal and unlocks between those
-    // two checks makes a live commit look like a crashed one (SQLite ticket
-    // #3883). A read-write connection settles that under EXCLUSIVE; a read-only
-    // one, which the federation worker uses for every room reload, fails at
-    // once with SQLITE_READONLY_ROLLBACK and never reaches the busy handler.
-    // Retry that one result for a bounded time (ADR-0159). A journal that is
-    // really hot outlasts the budget, fails as before, and is rolled back by
-    // main's next read-write connection.
-    constexpr auto false_hot_journal_retry_budget = std::chrono::seconds{2};
-    constexpr auto false_hot_journal_retry_pause = std::chrono::milliseconds{10};
-
-    [[nodiscard]] auto is_false_hot_journal(sqlite3& connection, int result) -> bool
-    {
-        return result != SQLITE_OK && result != SQLITE_ROW && result != SQLITE_DONE &&
-               sqlite3_extended_errcode(&connection) == SQLITE_READONLY_ROLLBACK;
-    }
-
-    // Runs `operation`, which returns an SQLite result code, again while it
-    // fails only because a journal looked hot to a read-only connection.
-    template <typename Operation>
-    [[nodiscard]] auto retry_false_hot_journal(sqlite3& connection, Operation operation) -> int
-    {
-        auto const deadline = std::chrono::steady_clock::now() + false_hot_journal_retry_budget;
-        auto result = operation();
-        while (is_false_hot_journal(connection, result) && std::chrono::steady_clock::now() < deadline)
-        {
-            std::this_thread::sleep_for(false_hot_journal_retry_pause);
-            result = operation();
-        }
-        return result;
     }
 
     [[nodiscard]] auto open_sqlite_connection(std::string const& path, bool read_only = false)
@@ -413,8 +314,7 @@ namespace
             return std::nullopt;
         }
 
-        auto constexpr busy_timeout_ms = 5000;
-        if (sqlite3_busy_timeout(raw, busy_timeout_ms) != SQLITE_OK)
+        if (sqlite3_busy_timeout(raw, detail::sqlite_busy_timeout_ms) != SQLITE_OK)
         {
             sqlite3_close(raw);
             return std::nullopt;
@@ -437,7 +337,12 @@ namespace
             }
             return read_only ? SQLITE_OK : sqlite3_exec(raw, "PRAGMA journal_mode = DELETE", nullptr, nullptr, nullptr);
         };
-        if (retry_false_hot_journal(*raw, pin_pragmas) != SQLITE_OK)
+        auto const pin = [raw, &pin_pragmas] {
+            return retry_false_hot_journal(*raw, pin_pragmas);
+        };
+        // A reader waits its turn among this process's commits (ADR-0967).
+        auto const pinned = read_only ? detail::wait_for_shared_lock(*raw, reader_lock_wait, pin) : pin();
+        if (pinned != SQLITE_OK)
         {
             log_diagnostic("connection.rejected",
                            {
@@ -449,15 +354,12 @@ namespace
             return std::nullopt;
         }
 
-        return SqliteConnection{raw};
-    }
-
-    [[nodiscard]] auto execute_sql(sqlite3& connection, std::string const& sql) -> bool
-    {
-        auto* error = static_cast<char*>(nullptr);
-        auto const ok = sqlite3_exec(&connection, sql.c_str(), nullptr, nullptr, &error) == SQLITE_OK;
-        sqlite3_free(error);
-        return ok;
+        if (read_only)
+        {
+            return SqliteConnection{raw};
+        }
+        // A room read that is in progress learns from this what the connection's commits change (ADR-0967).
+        return SqliteConnection{raw, SqliteConnectionDeleter{std::make_unique<detail::SqliteWriterWatch>(*raw)}};
     }
 
     [[nodiscard]] auto create_table_if_missing_sql(SchemaTableDefinition const& table) -> std::optional<std::string>
@@ -476,64 +378,6 @@ namespace
         }
 
         return "CREATE TABLE IF NOT EXISTS " + std::move(*quoted) + " (" + std::string{table.columns_sql} + ")";
-    }
-
-    [[nodiscard]] auto prepare(sqlite3& connection, std::string const& sql) -> std::optional<SqliteStatement>
-    {
-        auto* raw = static_cast<sqlite3_stmt*>(nullptr);
-        // Preparing can read the schema, and so take a SHARED lock.
-        if (retry_false_hot_journal(connection, [&connection, &sql, &raw] {
-                return sqlite3_prepare_v2(&connection, sql.c_str(), -1, &raw, nullptr);
-            }) != SQLITE_OK)
-        {
-            return std::nullopt;
-        }
-        return SqliteStatement{raw};
-    }
-
-    // The first step of a read takes its SHARED lock, so only it can see a
-    // journal that looks hot; no row has been delivered yet, so rerunning it
-    // is the same read.
-    [[nodiscard]] auto first_step(sqlite3& connection, sqlite3_stmt& statement) -> int
-    {
-        return retry_false_hot_journal(connection, [&statement] {
-            std::ignore = sqlite3_reset(&statement);
-            return sqlite3_step(&statement);
-        });
-    }
-
-    [[nodiscard]] auto column_text(sqlite3_stmt& statement, int column) -> std::string
-    {
-        auto const* value = sqlite3_column_text(&statement, column);
-        if (value == nullptr)
-        {
-            return {};
-        }
-        // Length-based construction (#448): media blob bytes (and other
-        // binary payloads) may legitimately contain NUL, which a C-string
-        // constructor would silently truncate on reload.
-        auto const size = sqlite3_column_bytes(&statement, column);
-        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-reinterpret-cast)
-        return std::string{reinterpret_cast<char const*>(value), static_cast<std::size_t>(size)};
-    }
-
-    [[nodiscard]] auto text_is_true(std::string_view value) noexcept -> bool
-    {
-        return value == "true";
-    }
-
-    [[nodiscard]] auto parse_u64(std::string_view value) noexcept -> std::uint64_t
-    {
-        auto result = std::uint64_t{0U};
-        for (auto const character : value)
-        {
-            if (character < '0' || character > '9')
-            {
-                return 0U;
-            }
-            result = (result * 10U) + static_cast<std::uint64_t>(character - '0');
-        }
-        return result;
     }
 
     [[nodiscard]] auto load_table_names(sqlite3& connection) -> std::vector<std::string>
@@ -1487,23 +1331,6 @@ namespace
                });
     }
 
-    [[nodiscard]] auto bind_text_params(sqlite3_stmt& statement, std::vector<std::string> const& params) -> bool
-    {
-        for (auto i = std::size_t{0U}; i < params.size(); ++i)
-        {
-            if (params[i].size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
-            {
-                return false;
-            }
-            if (sqlite3_bind_text(&statement, static_cast<int>(i + 1U), params[i].c_str(),
-                                  static_cast<int>(params[i].size()), sqlite_transient_destructor()) != SQLITE_OK)
-            {
-                return false;
-            }
-        }
-        return true;
-    }
-
     // Like load_rows, but binds `params` positionally ($1, $2, ...) before
     // stepping. Used by the room-scoped reload queries below so room_id and
     // event_id values are always bound, never interpolated into SQL text.
@@ -1524,217 +1351,17 @@ namespace
         return step == SQLITE_DONE;
     }
 
-    [[nodiscard]] auto load_room_snapshot_impl(sqlite3& connection, std::string_view room_id,
-                                               detail::RoomSnapshotReadHook const& after_table)
-        -> std::optional<RoomReloadSnapshot>
+    // The same for a reader connection without parameters, which waits its turn among this process's commits
+    // (ADR-0967). The lock is taken before the first row, so a read that is run again has delivered none.
+    template <typename RowLoader>
+    [[nodiscard]] auto load_rows_in_turn(sqlite3& connection, std::string const& sql, RowLoader const& load_row) -> bool
     {
-        auto const params = std::vector<std::string>{std::string{room_id}};
-        // Reads one table's rows of this room, then tells the hook. False when the read failed: the
-        // caller then returns no snapshot, so no later table is read. Not generic, so the eleven
-        // reads share one instantiation, and the SQL text and parameters are built here, not at
-        // each call.
-        auto const read_table = [&connection, &params,
-                                 &after_table](std::string_view table, std::string_view sql,
-                                               std::function<void(sqlite3_stmt&)> const& load_row) {
-            if (!load_rows_bound(connection, std::string{sql}, params, load_row))
-            {
-                return false;
-            }
-            if (after_table)
-            {
-                after_table(table);
-            }
-            return true;
-        };
-        auto snapshot = RoomReloadSnapshot{};
-
-        if (!read_table("rooms", "SELECT room_id, creator_user_id, directory_public FROM rooms WHERE room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& room = snapshot.room.emplace();
-                            room.room_id = column_text(row, 0);
-                            room.creator_user_id = column_text(row, 1);
-                            room.directory_public = text_is_true(column_text(row, 2));
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("membership",
-                        "SELECT room_id, user_id, membership, stream_ordering FROM membership WHERE room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& membership = snapshot.memberships.emplace_back();
-                            membership.room_id = column_text(row, 0);
-                            membership.user_id = column_text(row, 1);
-                            membership.membership = column_text(row, 2);
-                            membership.stream_ordering = parse_u64(column_text(row, 3));
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("invites",
-                        "SELECT room_id, user_id, sender_user_id, event_id, signed_event_json, "
-                        "invite_state_json, stream_ordering, resident_server FROM invites WHERE room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& invite = snapshot.invites.emplace_back();
-                            invite.room_id = column_text(row, 0);
-                            invite.user_id = column_text(row, 1);
-                            invite.sender_user_id = column_text(row, 2);
-                            invite.event_id = column_text(row, 3);
-                            invite.signed_event_json = column_text(row, 4);
-                            invite.invite_state_events_json = parse_invite_state_events_json(column_text(row, 5));
-                            invite.stream_ordering = parse_u64(column_text(row, 6));
-                            invite.resident_server = column_text(row, 7);
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("events",
-                        "SELECT event_id, room_id, sender_user_id, json, depth, stream_ordering, status "
-                        "FROM events WHERE room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& event = snapshot.events.emplace_back();
-                            event.event_id = column_text(row, 0);
-                            event.room_id = column_text(row, 1);
-                            event.sender_user_id = column_text(row, 2);
-                            event.json = column_text(row, 3);
-                            event.depth = parse_u64(column_text(row, 4));
-                            event.stream_ordering = parse_u64(column_text(row, 5));
-                            event.status = column_text(row, 6);
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("current_state",
-                        "SELECT room_id, event_type, state_key, event_id FROM current_state WHERE "
-                        "room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& entry = snapshot.state.emplace_back();
-                            entry.room_id = column_text(row, 0);
-                            entry.event_type = column_text(row, 1);
-                            entry.state_key = column_text(row, 2);
-                            entry.event_id = column_text(row, 3);
-                        }))
-        {
-            return std::nullopt;
-        }
-        // The room's state groups, their own entries and its events' group mappings (ADR-0064), read in
-        // the same transaction as the rows above. Federation reads judge an event on the group recorded
-        // for it and treat one without a group as invisible, so these must travel with the events.
-        if (!read_table("state_groups",
-                        "SELECT state_group_id, room_id, parent_state_group_id, delta_depth FROM state_groups "
-                        "WHERE room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            PersistentStateGroup group{};
-                            group.state_group_id = column_text(row, 0);
-                            group.room_id = column_text(row, 1);
-                            auto const parent_text = column_text(row, 2);
-                            group.parent_state_group_id =
-                                parent_text.empty() ? std::nullopt : std::optional<std::string>{parent_text};
-                            group.delta_depth = static_cast<std::uint32_t>(parse_u64(column_text(row, 3)));
-                            snapshot.state_groups.push_back(std::move(group));
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("state_group_state",
-                        "SELECT s.state_group_id, s.event_type, s.state_key, s.event_id FROM state_group_state s "
-                        "INNER JOIN state_groups g ON g.state_group_id = s.state_group_id WHERE g.room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& entry = snapshot.state_group_state.emplace_back();
-                            entry.state_group_id = column_text(row, 0);
-                            entry.event_type = column_text(row, 1);
-                            entry.state_key = column_text(row, 2);
-                            entry.event_id = column_text(row, 3);
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("event_state_groups",
-                        "SELECT m.event_id, m.state_group_id FROM event_state_groups m "
-                        "INNER JOIN events ev ON ev.event_id = m.event_id WHERE ev.room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& mapping = snapshot.event_state_groups.emplace_back();
-                            mapping.event_id = column_text(row, 0);
-                            mapping.state_group_id = column_text(row, 1);
-                        }))
-        {
-            return std::nullopt;
-        }
-        // The room's tips (ADR-0733): a federation worker no longer loads the table whole, so a room's own snapshot
-        // brings them, from the same read as the events they name.
-        if (!read_table("forward_extremities",
-                        "SELECT room_id, event_id FROM forward_extremities WHERE room_id = ?1 ORDER BY event_id",
-                        [&](sqlite3_stmt& row) {
-                            snapshot.forward_extremities.push_back({column_text(row, 0), column_text(row, 1)});
-                        }))
-        {
-            return std::nullopt;
-        }
-        // The room's sticky events (ADR-0858), read as hydration reads them; a row that cannot be read exactly is
-        // left out, never repaired.
-        if (!read_table("sticky_events",
-                        "SELECT event_id, room_id, sender, received_at_ms, expires_at_ms FROM sticky_events "
-                        "WHERE room_id = ?1 ORDER BY event_id",
-                        [&](sqlite3_stmt& row) {
-                            auto columns = std::array<std::string, sticky_event_row_columns>{};
-                            for (auto index = std::size_t{0U}; index < columns.size(); ++index)
-                            {
-                                columns[index] = column_text(row, static_cast<int>(index));
-                            }
-                            if (auto parsed = parse_sticky_event_row(columns); parsed.has_value())
-                            {
-                                snapshot.sticky_events.push_back(std::move(*parsed));
-                            }
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (snapshot.events.empty())
-        {
-            return snapshot;
-        }
-
-        // DB-2: scope the relation-table reads to this room using a JOIN on
-        // events.room_id, not by binding one placeholder per loaded event.
-        auto relations = PersistentStore{};
-        std::ignore = relations.events.insert_all(std::move(snapshot.events));
-        if (!read_table("event_edges",
-                        "SELECT e.event_id, e.prev_event_id FROM event_edges e "
-                        "INNER JOIN events ev ON ev.event_id = e.event_id WHERE ev.room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& edge = relations.event_edges.emplace_back();
-                            edge.event_id = column_text(row, 0);
-                            edge.prev_event_id = column_text(row, 1);
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("event_auth",
-                        "SELECT e.event_id, e.auth_event_id FROM event_auth e "
-                        "INNER JOIN events ev ON ev.event_id = e.event_id WHERE ev.room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& auth = relations.event_auth.emplace_back();
-                            auth.event_id = column_text(row, 0);
-                            auth.auth_event_id = column_text(row, 1);
-                        }))
-        {
-            return std::nullopt;
-        }
-        if (!read_table("event_signatures",
-                        "SELECT e.event_id, e.server_name, e.key_id, e.signature FROM event_signatures e "
-                        "INNER JOIN events ev ON ev.event_id = e.event_id WHERE ev.room_id = ?1",
-                        [&](sqlite3_stmt& row) {
-                            auto& signature = relations.event_signatures.emplace_back();
-                            signature.event_id = column_text(row, 0);
-                            signature.server_name = column_text(row, 1);
-                            signature.key_id = column_text(row, 2);
-                            signature.signature = column_text(row, 3);
-                        }))
-        {
-            return std::nullopt;
-        }
-        reconstruct_event_relations(relations);
-        snapshot.events = relations.events.extract();
-        return snapshot;
+        auto loaded = false;
+        std::ignore = detail::wait_for_shared_lock(connection, reader_lock_wait, [&] {
+            loaded = load_rows_bound(connection, sql, {}, load_row);
+            return loaded ? SQLITE_OK : sqlite3_errcode(&connection);
+        });
+        return loaded;
     }
 
     [[nodiscard]] auto bind_statement_parameters(sqlite3_stmt& statement, PreparedStatement const& prepared) -> bool
@@ -1802,6 +1429,7 @@ namespace
     [[nodiscard]] auto execute_transaction(sqlite3& connection, std::vector<PreparedStatement> const& statements)
         -> bool
     {
+        detail::SqliteChangeFeed::of(connection).reader_turns().let_waiting_readers_start();
         auto transaction = SqliteTransaction{connection};
         if (!transaction.active())
         {
@@ -2199,7 +1827,7 @@ namespace detail
         // A first read now (ADR-0739): it proves the reader works while a failure can still be fixed, before main
         // enters a sandbox that forbids opening files, and opens whatever SQLite opens lazily on a first read.
         if (!connection.has_value() || !execute_sql(**connection, "PRAGMA foreign_keys = ON") ||
-            !load_rows_bound(**connection, "SELECT 1 FROM rooms LIMIT 1", {}, [](sqlite3_stmt& /*row*/) {
+            !load_rows_in_turn(**connection, "SELECT 1 FROM rooms LIMIT 1", [](sqlite3_stmt& /*row*/) {
             }))
         {
             log_diagnostic("room_snapshot.read_failed",
@@ -2216,21 +1844,9 @@ namespace detail
                                                    RoomSnapshotReadHook const& after_table)
         -> std::optional<RoomReloadSnapshot>
     {
-        // One room's rows, read as one committed state: separate autocommit
-        // reads could mix rows from before and after one of main's commits.
-        // The transaction ends before this returns, so a reused connection
-        // holds no snapshot between reads.
-        auto const read = SqliteReadTransaction{*connection};
-        if (!read.active())
-        {
-            log_diagnostic("room_snapshot.read_failed",
-                           {
-                               {"stage", "begin", false}
-            },
-                           observability::LogEventSeverity::warning);
-            return std::nullopt;
-        }
-        auto snapshot = load_room_snapshot_impl(*connection, room_id, after_table);
+        // One room's rows as one commit left them, whatever is committed meanwhile. No lock is held afterwards, so a
+        // reused connection holds no snapshot between reads.
+        auto snapshot = SqliteRoomReader{*connection, room_id, after_table}.read();
         if (!snapshot.has_value())
         {
             // The extended code names the cause (busy, I/O, a journal that
@@ -2444,10 +2060,10 @@ namespace detail
     auto load_room_ids_from_sqlite_connection(SqliteConnection& connection) -> std::optional<std::vector<std::string>>
     {
         auto room_ids = std::vector<std::string>{};
-        if (!load_rows_bound(*connection, "SELECT room_id FROM rooms ORDER BY room_id", {},
-                             [&room_ids](sqlite3_stmt& row) {
-                                 room_ids.push_back(column_text(row, 0));
-                             }))
+        if (!load_rows_in_turn(*connection, "SELECT room_id FROM rooms ORDER BY room_id",
+                               [&room_ids](sqlite3_stmt& row) {
+                                   room_ids.push_back(column_text(row, 0));
+                               }))
         {
             return std::nullopt;
         }

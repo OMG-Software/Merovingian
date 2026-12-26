@@ -1,6 +1,6 @@
 # Keep backfill key admission and local-denial provenance inside recovery
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0966](0966-key-lookups-that-a-server-causes-are-counted-for-its-domain.md)
 * Date: 2026-10-11
 
 ## Context and Problem Statement

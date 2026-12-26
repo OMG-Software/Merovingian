@@ -729,14 +729,59 @@ quickly finding everything a given `AGENTS.md` file contributed.
 - **The federation worker opens no database, on either backend; every row it reads comes from main over its IPC channel,
   and main reads a room for it only under a permit main issued on that channel, once.** The worker's configuration copy
   is switched to the memory backend with every database location cleared before its Landlock rules are built and before
-  its runtime starts. Main reads on its snapshot pool, never under `runtime.mutex`, in one read transaction that has
-  ended before the first page is sent. Never give the worker a database path, URI, descriptor, credential or
-  Landlock grant, and never add a worker read that does not come through main; the 1.0.0 keys that configured a
+  its runtime starts. Main reads on its snapshot pool, never under `runtime.mutex`, and every read transaction has
+  ended before the first page is sent: one on PostgreSQL, short ones on SQLite (next rule). Never give the worker a
+  database path, URI, descriptor, credential or Landlock grant, and never add a worker read that does not come through main; the 1.0.0 keys that configured a
   worker login are refused at parse (ADR-0736).
   Why: read-only stops writes, not locks: a SHARED lock the worker held on main's SQLite file made every write in main
   wait its busy timeout and fail, and its PostgreSQL login could exhaust connections, hold advisory locks and pin the
   xmin horizon (run-3 C44; ADR-0733, ADR-0735, ADR-0736).
   Source: `src/federation_worker/AGENTS.md`, `src/homeserver/AGENTS.md`.
+
+- **No read of SQLite holds its transaction for a time that grows with what users store.** A room is read by
+  `SqliteRoomReader` in slices of a bounded size, and what commits changed meanwhile is read again, so the result is the
+  room as one commit left it. Every table of a room snapshot keeps its rowid, no statement changes one with `REPLACE` or
+  deletes all of its rows, and every writing connection has a `SqliteWriterWatch`.
+  Why: in rollback-journal mode a commit waits for every reader, and main commits under `runtime.mutex`, so one large
+  room stopped every user's requests (GHSA-v27q-94w8-86hv, CWE-400; ADR-0967).
+  Source: `src/database/AGENTS.md`.
+
+- **A received event and everything it changes is one transaction, and a failed commit is never answered as handled.**
+  Store it through `store_received_event`. Whoever makes an event a tip later (`event_is_unfinished`) asks the limits of
+  the room's tips first.
+  Why: a stop between two commits undid a ban for good, since its repetition was answered as already stored (ADR-0952,
+  ADR-0953).
+  Source: `src/homeserver/AGENTS.md`.
+
+- **A state that one server listed is added to what is known here and never replaces it.** Place an event on it only
+  through `compute_state_before_with_list`. An event that cannot be verified here stops neither the event after it nor
+  the list that names it, but its key takes the value held here.
+  Why: a list can leave out a ban or the power levels, and an unverifiable event could keep out every later one
+  (ADR-0956).
+  Source: `src/homeserver/AGENTS.md`.
+
+- **An invite of another server ends for a newcomer only if its domain holds more than the newcomer's will.** Ask
+  `database::plan_remote_invite`, which counts by registered domain and takes the oldest first; `end_remote_invites` is
+  the one place that ends them, and the user is told in `/sync`. The limits of the invited user and of the sending
+  server never make room. Whether a user is invited to a room this server is in is what the room's state says, not
+  whether a copy of the invite is stored: judge (`m.ignored_user_list`, rejection) and show it from there.
+  Why: a few free names filled the total and stopped every other server's invites, and without the rule a sender could
+  push out a user's real ones (CWE-770; ADR-0965).
+  Source: `src/homeserver/AGENTS.md`, `src/database/AGENTS.md`.
+
+- **A key lookup that a server caused is counted for that server, as main verified it.** Use
+  `resolve_verification_key_caused_by` with `verified_relay_origin`, or with the server a fetched event came from; never
+  an empty source, and never the `origin` that a worker's frame claims.
+  Why: all servers shared one bucket, so one that invented key IDs made main refuse the events of all others (CWE-400;
+  ADR-0966).
+  Source: `src/homeserver/AGENTS.md`.
+
+- **Traffic that a later message makes good leaves a quarter of the outbound queue to events.** `make_dispatch_queue_entry`
+  decides from the body whether a transaction is `replaceable`; never set it by hand, and count a new kind of EDU whose
+  loss nothing repairs as not replaceable.
+  Why: one user's typing and receipts could fill the queue, and an event that finds no place is lost to that server
+  (ADR-0963).
+  Source: `src/federation/AGENTS.md`.
 
 - **An inbound event's tip status is asked of `homeserver::event_may_become_forward_extremity`, and its limit is per sender's
   server, never per room.** An event that cites a current tip is never refused. An accepted event that is not a tip writes
@@ -807,7 +852,11 @@ quickly finding everything a given `AGENTS.md` file contributed.
   `/get_missing_events` redact (never drop) an event none of the origin's users could see
   under the history visibility in the state AT that event (`ServerEventFilter`), and `shared`
   needs a user of the origin joined now or in that state (ADR-0585); `/state`,
-  `/state_ids` and `/event_auth` stay whole because state is part of the room's authorisation.
+  `/state_ids` and `/event_auth` stay whole because state is part of the room's authorisation. So only state events
+  may be in them: write the auth chain of `/event_auth` and `/state` with `append_auth_chain`, which leaves out rejected
+  events and those without a `state_key`, and never follow the `auth_events` of a rejected event, which are its sender's
+  words. The chain of a `send_join` answer has no such check, so it starts only from the current state and the accepted
+  join (ADR-0960).
   Source: `src/federation/AGENTS.md`.
 
 - **An event builds only on events of its own room.** Every path that takes a PDU refuses a
@@ -989,6 +1038,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
   transaction has its own transaction ID. Never discard `DispatchWorker::enqueue`'s result.**
   Why: one dead or hostile peer filled the shared queue and starved every other peer; a shared
   transaction ID collapsed a fan-out into one durable row (CWE-400; ADR-0177).
+  EDUs go through one `OutboundEduBatch` for each request or pass of a job, and what changes nothing sends nothing. "It
+  is stored already" does not prove that others were told (ADR-0319): ask `AnnouncedDeviceChanges` too (ADR-0962).
   Source: `src/federation/AGENTS.md`.
 
 - **Never store a received PDU's `unsigned`, and never build a client's `unsigned` from a stored copy.**
@@ -1057,7 +1108,8 @@ quickly finding everything a given `AGENTS.md` file contributed.
   inbound `m.presence` EDU is kept only for a user of its origin who shares a joined room with a local
   user.** `read_presence` answers 403 for both; `accept_inbound_presence` looks at the first
   `max_inbound_presence_entries` (100) entries, refuses a `presence` outside the enumeration and a
-  `status_msg` over 1024 bytes, and does one pass over the memberships per EDU, not per entry.
+  `status_msg` over 1024 bytes, and does one pass over the memberships per EDU, not per entry. The rows of an EDU, or
+  of an idle pass, are one commit, and an entry that changes nothing writes nothing and wakes nobody (ADR-0958).
   Why: a 404 for a missing user would let any caller enumerate accounts, and unbounded rows keyed by
   a remote server's invented users would grow memory and the database without limit (CWE-204,
   CWE-770).
@@ -1559,6 +1611,8 @@ media-fetch-pool task.
   (400 `M_BAD_JSON`), and `device_keys`, a cross-signing key or a signed key is at most 16 KiB (ADR-0338).
   The `eventType` and `txnId` of `/send`, `/redact` and `/sendToDevice` are at most 255 bytes (400 `M_INVALID_PARAM`),
   and the to-device transaction records they leave are deleted after 7 days (ADR-0381).
+  Every path that queues to-device messages for local devices charges their number to the sender in
+  `ToDeviceDeliveryBudget`, a remote server as a whole, and refuses with a 429 before it stores any (ADR-0961).
   Why: account-data reads scan every row under the lock, so one user adding types without bound
   slowed every request that reads them (CWE-770; security audit run-1, ADR-0173). Room rows
   multiply by rooms, so they need both bounds (conformance audit R10, ADR-0197).

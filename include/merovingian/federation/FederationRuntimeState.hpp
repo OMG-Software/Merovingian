@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <functional>
 #include <list>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <type_traits>
@@ -78,6 +79,8 @@ struct FederationRuntimeState final
     // resolver call itself runs unlocked, so this is incremented before the
     // call and decremented after by a scope guard.
     std::uint32_t key_resolutions_in_flight{0U};
+    // Of those, the ones a server caused outside a recovery, by its domain (ADR-0966). Only domains that have one.
+    std::map<std::string, std::uint32_t> key_resolutions_in_flight_by_domain{};
     // Notified after key_resolutions_in_flight is decremented, for the one
     // admission path that waits for a slot (resolve_join_state_key).
     core::CopyableConditionVariable key_resolution_slot_released{};

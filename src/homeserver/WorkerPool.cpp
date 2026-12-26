@@ -559,6 +559,9 @@ namespace
         case federation::EduDispositionStatus::memory_unavailable:
             status_str = "memory_unavailable";
             break;
+        case federation::EduDispositionStatus::rate_limited:
+            status_str = "rate_limited";
+            break;
         }
         auto body = std::string{R"({"type":"edu_ingest_result","status":)"};
         body += json_str(status_str);
@@ -750,13 +753,24 @@ namespace
         std::string sender{};
     };
 
+    // Looks up the keys for what a worker relayed of a request from `verified_origin`, which is empty when main has no
+    // live request of the origin that the frame names. Only a test passes none (ADR-0991).
+    [[nodiscard]] auto relay_key_resolver(HomeserverRuntime& runtime, std::string_view verified_origin)
+    {
+        return [&runtime, verified_origin](std::string_view server_name, std::string_view key_id) {
+            auto const unlocked = RuntimeLockRelease{};
+            return federation::resolve_verification_key_caused_by(runtime.federation, verified_origin, server_name,
+                                                                  key_id);
+        };
+    }
+
     // `authorised_here` is this server's name when the relay is a send_join
     // the membership acceptor may co-sign as a restricted join's authorising
     // server (R04, ADR-0185): such an event cannot carry our signature yet, and
     // the acceptor checks the allow conditions before it adds one. Empty for
     // every other relay, which must already carry every signature it needs.
     [[nodiscard]] auto verify_relayed_event_signature(HomeserverRuntime& runtime, std::string_view event_json,
-                                                      std::string const& room_version,
+                                                      std::string const& room_version, std::string_view verified_origin,
                                                       std::string_view authorised_here = {}) -> RelayedSignature
     {
         auto pdu = federation::parse_federation_pdu(event_json, [&room_version](std::string_view) {
@@ -778,14 +792,9 @@ namespace
         {
             return {{}, "server is denied by operator policy", false, true};
         }
-        // No trustworthy client address travels in these relay frames. All
-        // main relay misses share the bounded unknown-source bucket; never let
-        // a worker choose a source to evade main's quota. Each lookup may go to
-        // the network, so runtime.mutex is released around it.
-        auto const resolve = [&runtime](std::string_view server_name, std::string_view key_id) {
-            auto const unlocked = RuntimeLockRelease{};
-            return federation::resolve_verification_key(runtime.federation, {}, server_name, key_id);
-        };
+        // The lookups count for the server whose request main verified, never for one that only the worker names
+        // (ADR-0966). Each may go to the network, so runtime.mutex is released around it.
+        auto const resolve = relay_key_resolver(runtime, verified_origin);
         // R05: every key ID listed for the sender's server, not only the first.
         auto const decision = federation::authorize_federation_pdu_sender(pdu, std::nullopt, resolve);
         if (decision.status == 503U)
@@ -843,10 +852,12 @@ namespace
     // again) is taken from the frame.
     [[nodiscard]] auto reverify_relayed_envelope(HomeserverRuntime& runtime,
                                                  federation::InboundPduEnvelope const& frame,
+                                                 std::string_view verified_origin,
                                                  std::string_view authorised_here = {}) -> RelayedEnvelope
     {
         auto const room_version = relayed_room_version(runtime, frame.room_id, frame.room_version);
-        auto const signature = verify_relayed_event_signature(runtime, frame.json, room_version, authorised_here);
+        auto const signature =
+            verify_relayed_event_signature(runtime, frame.json, room_version, verified_origin, authorised_here);
         if (!signature.refusal.empty())
         {
             return {std::nullopt, signature.refusal, signature.locally_denied, signature.policy_refused};
@@ -918,6 +929,9 @@ namespace
         return {};
     }
 
+    // Why a relayed event is refused whose frame names no request that main verified for its origin (ADR-0991).
+    constexpr auto relay_without_request = std::string_view{"no live verified request of the relay's origin"};
+
     // Both checks that need only the frame: the policy rule for the transport origin, then the room ACL for it.
     [[nodiscard]] auto relay_origin_refusal(HomeserverRuntime& runtime, std::string_view origin,
                                             std::string_view room_id) -> std::string
@@ -962,8 +976,57 @@ auto federation_worker_shard_for(std::string_view room_id, std::uint32_t shards)
     return static_cast<std::size_t>(fnv1a_32(room_id) % shards);
 }
 
-auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json)
-    -> federation::PduIngestionResult
+auto verified_relay_origin(ipc::IpcChannel const& receiving_channel, std::string_view request_json) -> std::string
+{
+    auto origin = json_get_str(request_json, "origin");
+    auto const parent_request_id = ipc::ipc_json_get_u64(request_json, "parent_request_id");
+    return receiving_channel.matches_pending_origin(parent_request_id, origin) ? origin : std::string{};
+}
+
+auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                               ipc::IpcChannel const& receiving_channel) -> federation::PduIngestionResult
+{
+    auto const origin = verified_relay_origin(receiving_channel, request_json);
+    if (origin.empty())
+    {
+        log_relay_refused("pdu_ingest", json_get_str(request_json, "event_id"), relay_without_request);
+        return {federation::PduIngestionStatus::main_overloaded, std::string{relay_without_request}};
+    }
+    return handle_pdu_ingest_request(runtime, request_json, origin);
+}
+
+auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                      ipc::IpcChannel const& receiving_channel) -> std::string
+{
+    auto const origin = verified_relay_origin(receiving_channel, request_json);
+    if (origin.empty())
+    {
+        log_relay_refused("membership_ingest", json_get_str(request_json, "event_id"), relay_without_request);
+        auto refused = federation::MembershipAcceptResult{};
+        refused.status = 503U;
+        refused.reason = std::string{relay_without_request};
+        return serialize_membership_ingest_result(refused);
+    }
+    return handle_membership_ingest_request(runtime, request_json, origin);
+}
+
+auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                  ipc::IpcChannel const& receiving_channel) -> std::string
+{
+    auto const origin = verified_relay_origin(receiving_channel, request_json);
+    if (origin.empty())
+    {
+        log_relay_refused("invite_ingest", json_get_str(request_json, "event_id"), relay_without_request);
+        auto refused = federation::InviteAcceptResult{};
+        refused.status = 503U;
+        refused.reason = std::string{relay_without_request};
+        return serialize_invite_ingest_result(refused);
+    }
+    return handle_invite_ingest_request(runtime, request_json, origin);
+}
+
+auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                               std::string_view verified_origin) -> federation::PduIngestionResult
 {
     // TRUST BOUNDARY (ADR-0071): the frame comes from the worker, the process
     // most exposed to hostile input. Main re-verifies the event's signature
@@ -993,7 +1056,7 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     {
         return {federation::PduIngestionStatus::already_stored, "event already stored"};
     }
-    auto const relayed = reverify_relayed_envelope(runtime, frame);
+    auto const relayed = reverify_relayed_envelope(runtime, frame, verified_origin);
     if (!relayed.envelope.has_value())
     {
         log_relay_refused("pdu_ingest", frame.event_id, relayed.refusal);
@@ -1021,7 +1084,8 @@ auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     return runtime.federation.pdu_sink(*relayed.envelope);
 }
 
-auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json) -> std::string
+auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                      std::string_view verified_origin) -> std::string
 {
     // send_join/send_leave/send_knock accepted by a worker must be persisted
     // through main's own store, not the worker's — see docs/architecture.md,
@@ -1056,7 +1120,7 @@ auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_vi
     auto const our_server = endpoint == federation::FederationEndpoint::send_join
                                 ? std::string{runtime.config.server().server_name}
                                 : std::string{};
-    auto const relayed = reverify_relayed_envelope(runtime, frame, our_server);
+    auto const relayed = reverify_relayed_envelope(runtime, frame, verified_origin, our_server);
     if (!relayed.envelope.has_value())
     {
         log_relay_refused("membership_ingest", frame.event_id, relayed.refusal);
@@ -1181,7 +1245,8 @@ auto handle_edu_ingest_request(HomeserverRuntime& runtime, std::string_view requ
     return answer(std::move(result));
 }
 
-auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json) -> std::string
+auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                  std::string_view verified_origin) -> std::string
 {
     // A federated invite accepted by a worker must be persisted through
     // main's own store, not the worker's — see docs/architecture.md,
@@ -1221,7 +1286,8 @@ auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view r
     // it under the frame's event_id, so that must be the ID the signed event
     // hashes to.
     auto const room_version = relayed_room_version(runtime, request.room_id, request.room_version);
-    auto const signature = verify_relayed_event_signature(runtime, request.invite_event_json, room_version);
+    auto const signature =
+        verify_relayed_event_signature(runtime, request.invite_event_json, room_version, verified_origin);
     auto const refusal = !signature.refusal.empty() ? signature.refusal
                          : signature.event_id != request.event_id
                              ? std::string{"relayed frame does not match the signed event it carries"}
@@ -1246,12 +1312,9 @@ auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view r
     // The stripped state travels in the same frame, so a compromised worker cannot hand main an
     // invite_room_state the worker did not check: the same validation (a create event, every
     // entry a signed PDU of this room) runs here with main's own key resolution.
-    auto const state_decision = federation::validate_invite_room_state(
-        request.room_id, room_version, request.invite_room_state_json, std::nullopt,
-        [&runtime](std::string_view server_name, std::string_view key_id) {
-            auto const unlocked = RuntimeLockRelease{};
-            return federation::resolve_verification_key(runtime.federation, {}, server_name, key_id);
-        });
+    auto const state_decision =
+        federation::validate_invite_room_state(request.room_id, room_version, request.invite_room_state_json,
+                                               std::nullopt, relay_key_resolver(runtime, verified_origin));
     if (!state_decision.accepted)
     {
         log_relay_refused("invite_ingest", request.event_id, state_decision.reason);
@@ -1634,7 +1697,7 @@ WorkerPool::WorkerPool(config::FederationWorkerConfig const& cfg, HomeserverRunt
                 {
                     if (!submit_limited(handler_pool_, ch, [this, ch, id, room_id, json = std::move(json)]() mutable {
                             auto const guard = InFlightGuard{*ch};
-                            auto const result = handle_pdu_ingest_request(runtime_, json);
+                            auto const result = handle_pdu_ingest_request(runtime_, json, *ch);
                             if (result.status == federation::PduIngestionStatus::accepted)
                             {
                                 // Push the just-committed event back down to whichever
@@ -1662,7 +1725,7 @@ WorkerPool::WorkerPool(config::FederationWorkerConfig const& cfg, HomeserverRunt
                 {
                     if (!submit_limited(handler_pool_, ch, [this, ch, id, json = std::move(json)]() mutable {
                             auto const guard = InFlightGuard{*ch};
-                            ch->send_response(id, handle_membership_ingest_request(runtime_, json));
+                            ch->send_response(id, handle_membership_ingest_request(runtime_, json, *ch));
                         }))
                     {
                         ch->send_response(id, overload_response_for(type));
@@ -1682,7 +1745,7 @@ WorkerPool::WorkerPool(config::FederationWorkerConfig const& cfg, HomeserverRunt
                 {
                     if (!submit_limited(handler_pool_, ch, [this, ch, id, json = std::move(json)]() mutable {
                             auto const guard = InFlightGuard{*ch};
-                            ch->send_response(id, handle_invite_ingest_request(runtime_, json));
+                            ch->send_response(id, handle_invite_ingest_request(runtime_, json, *ch));
                         }))
                     {
                         ch->send_response(id, overload_response_for(type));

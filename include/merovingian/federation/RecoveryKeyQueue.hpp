@@ -80,6 +80,8 @@ public:
     [[nodiscard]] auto take(Clock::time_point now) -> std::optional<Item>;
     auto done(Item const& item, Result result, Clock::time_point now) -> void;
 
+    // Whether the name is queued or being looked up, so that its keys may still come (ADR-0956).
+    [[nodiscard]] auto holds(std::string_view server_name) const -> bool;
     // Whether a name waits that is not being looked up.
     [[nodiscard]] auto waiting() const -> bool;
     [[nodiscard]] auto size() const -> std::size_t;

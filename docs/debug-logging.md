@@ -91,6 +91,9 @@ local send leaves its cause in a default log. All are module `rooms`, except
   current state was left as it was plus each accepted event's own row (ADR-0375).
   Fields `room_id` and `reason`. Logged by `recompute_current_state` and
   `store_event_with_bookkeeping`; the inbound PDU path adds a line naming the event.
+- `event.bookkeeping.finished`, `event.bookkeeping.unfinished`: at start, an accepted
+  event that an earlier version stored without its state or its place in the room's
+  history was completed, or could not be (ADR-0953). Fields `room_id` and `event_id`.
 - `event.prev_events.unresolvable`: no forward extremity has a readable state;
   the local event is refused. Fields `room_id`, `extremities`, `reason`.
 - `event.store.failed`: `store_local_event` refused a local event, and wrote

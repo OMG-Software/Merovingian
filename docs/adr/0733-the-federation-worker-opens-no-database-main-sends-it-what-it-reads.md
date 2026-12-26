@@ -1,6 +1,6 @@
 # The federation worker opens no database; main sends it what it reads
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0967](0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)
 * Deciders: owner (option and both backends, 2026-11-12), workstream S8
 * Date: 2026-11-12
 
@@ -67,10 +67,12 @@ master-key path is cleared); it is given no database path, URI, descriptor or La
   from rows that hold the secret (FED-1, ADR-0083), which a PostgreSQL worker never had and a SQLite worker no longer
   has.
 * **Main's side.** Main reads a room with `database::load_room_snapshot` from its own database on a snapshot thread,
-  never under `runtime.mutex`, in one read transaction that is closed before the first page is sent: a worker that reads
-  slowly cannot hold a lock in main's database through main.
-* **Snapshot contents.** A room's snapshot now carries its forward extremities as well, read in the same transaction,
-  since start-up no longer loads that table whole.
+  never under `runtime.mutex`, and has closed its last read transaction before the first page is sent: a worker that reads
+  slowly cannot hold a lock in main's database through main. On PostgreSQL that is one transaction; on SQLite it is many
+  short ones, and what changed between them is read again
+  ([ADR-0967](0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)).
+* **Snapshot contents.** A room's snapshot now carries its forward extremities as well, as the same commit left
+  them, since start-up no longer loads that table whole.
 * **What the worker no longer holds.** On SQLite: users, token hashes, the sealed signing secret, account data, keys,
   to-device rows and policy rules. On both: any database credential. The worker's policy view was already advisory
   (ADR-0358, ADR-0359); it now holds no policy rules on either backend.

@@ -31,6 +31,7 @@ This is the largest and most complex module — read this file carefully before 
 | `StreamedBody.cpp` | `write_streamed_body`: sends a response body of known length as chunks, one read then one write at a time, stopping at the first failure. Used by `PendingResponse.cpp` for `MediaBodyStream` downloads (ADR-0574). No download holds a lock or a database connection while a chunk is written |
 | `RemoteMediaDecision.cpp` | An administrator's decision on a remote file (ADR-0974): its policy rule, its lookup by canonical server name (`canonical_media_server_name`, one name for every spelling that leads to the same server, ADR-0982), and the start-up step that writes the rules for earlier versions' decisions and gives stored rules the canonical name. Every path that serves or stores remote media asks `remote_media_decision_refusal` in `MediaService.cpp`, again after each release of `runtime.mutex` |
 | `MediaUploadNotifier.cpp` | `MediaUploadNotifier`: wakes downloads waiting for a reserved media ID's content. Leaf mutex: never waited on with `runtime.mutex` held (ADR-0212) |
+| `UnfinishedEvents.cpp` | Accepted events an earlier version stored without their bookkeeping: `event_is_unfinished`, `finish_event` (on re-delivery) and `finish_unfinished_events` (at start, full profile) (ADR-0953); an event that the limits of tips would keep out is none of them; `room_builds_on` (ADR-0919) |
 | `UrlPreviewService.cpp` | `GET .../preview_url` (ADR-0213): the SSRF gate (`gated_fetch`: resolve, check, pin, follow redirects itself) and the preview cache. Every fetch of a client-named URL goes through it |
 | `RoomService.cpp` | Room operations, event persistence, signing-key lifecycle, appservice and push delivery |
 | `AppserviceDelivery.cpp` | Application Service API outbound queue (ADR-0163): `enqueue_appservice_delivery` (request path, no network) and `drain_appservice_queues` (the one drainer thread, run by a `PeriodicJob` from `main.cpp`) |
@@ -96,6 +97,8 @@ This is the largest and most complex module — read this file carefully before 
 | `PresenceService.cpp` | Presence (CS API "Presence", SS API `m.presence`): `read_presence` (GET), `apply_sync_presence` (the `/sync` `set_presence` parameter), `build_sync_presence_events` (`presence.events`), `accept_inbound_presence` (the EDU sink's presence case) and `record_presence`, the one place a presence row is stored. `expire_idle_presence` (the idle sweep, ADR-0492). `presence_limit_clock_ms`, the clock of `AccountPresenceTracker`. `presence.enabled=false` turns every entry point into a no-op. Sending the EDU stays in `ClientServerRuntime.cpp` (`broadcast_presence_edu`), beside the other outbound EDUs |
 | `PushDispatch.cpp` | `dispatch_push_batches`: the delivery slots of an event's push batches, the line of those that wait, and the tasks that send them (ADR-0140, ADR-0634, ADR-0978) |
 | `PushRecipientRulesCache.cpp` | The parsed push rules and ignore lists of recipients, kept by the revision of their account data, within the event's `PushFanoutBudget` (ADR-0979) |
+| `ToDeviceDeliveryBudget.cpp` | Counts the to-device deliveries of each sender in a minute (ADR-0961) |
+| `AnnouncedDeviceChanges.cpp` | The device keys, signatures and names of local users that were announced last (ADR-0962) |
 | `PushRetry.cpp` | `attempt_push_delivery` (every push attempt: circuit breaker, rejected pushkeys, scheduling retries) and `PushRetryJob`, the one thread that sends retries (R14, ADR-0206); a run is bounded by a time budget, takes retries one recipient at a time in turn and sends with a shorter timeout (ADR-0410), and a slow answer counts against the gateway's circuit (ADR-0409) |
 | `PasswordReset.cpp` | Password reset by email (ADR-0481): `make_password_reset_token` (8 characters, 40 bits), `normalize_password_reset_token`, `send_password_reset_email` (a background task parked in `orphan_futures_`, at most 8 in flight, no lock held while it sends). The endpoints are in `ClientServerRuntime.cpp` before the auth gate; `reset_local_user_password` is in `AuthService.cpp` |
 | `PasswordResetAddress.cpp` | `PasswordResetAddress`: the reset mails of one address in the last day, their pace, and the judging of a typed code (ADR-0973). Guarded by `runtime.mutex` |
@@ -636,9 +639,13 @@ on that record, each by the inviter's server, which the spec calls a resident se
 (Rejecting Invites)", "Joining Rooms"):
 
 - `leave_room` rejects it with `make_leave` / `send_leave` to `invite_sender_server` (a version 12 room ID
-  names no server). If that server answers `make_leave` with 403 or 404 (it left the room), no leave can be
-  authored; the invite is ended as a local `leave` row and nothing is sent. Any other failure is a 502 and
-  the invite stays.
+  names no server). If that server cannot be reached, answers with an error or does not take the leave, the invite is
+  ended as a local `leave` row: it must not depend on the server that sent it (ADR-0965). A template that is refused is
+  a 502 and the invite stays, but the next rejection of the same invite does not ask again (`failed_invite_rejections`
+  holds its event ID).
+- `end_remote_invites` (`RemoteInviteEnding.cpp`) ends invites without an event: to make room for another
+  (`database::plan_remote_invite`) and with a deactivated account. The one place that does it (ADR-0965).
+  Room for a new invite is made in the transaction that stores it: pass `remote_invites_to_end` to the writer.
 - `join_room` with no `via` uses `invite_sender_server` as the candidate, with the room ID's domain behind it.
 - An invite this server sends to another server's user (`invite_user`, createRoom's `invite` list) is offered
   to that server first (`deliver_remote_invite`, ADR-0293) and stored and sent to the room's other servers only
@@ -668,6 +675,8 @@ on that record, each by the inviter's server, which the spec calls a resident se
   transaction's copy places it) and `/sync` and sliding sync hide the invite until the state has it
   (`InviteRoomStateIndex`, built once per request: never scan the store's state per invite).
   Do not store the event in the handler, or make the invite visible before the state has it.
+- An invite whose event is stored already is answered as the first time and writes nothing (`classify_repeated_invite`,
+  ADR-0964). Keep it after every check that refuses the user and before the limits: a 5xx makes the sender repeat it.
 - The leave that rejects an invite is stored as an outlier (ADR-0294), or `/sync` has no leave event to report.
   Always, whatever the room's residency: the resident's fan-out of an accepted `send_leave` excludes the server
   that sent it, so no transaction brings it back. Never make keeping it depend on `room_state_is_current`.
@@ -807,8 +816,11 @@ re-verifies the sender server's signature with main's own
 anything is persisted (ADR-0071). It also verifies a restricted join's
 authorising-server signature (`federation::verify_join_authorising_server_signature`,
 ADR-0171), as backfill ingestion does. Do it before taking `runtime.mutex`: resolving
-a key may go to the network. A new relay that carries a PDU follows the same
-pattern. `invite_ingest` also refuses a frame with a blank `origin` (so the invite handler's sender-equals-origin guard
+a key may go to the network. That lookup counts for `verified_relay_origin`, the server whose request main verified and
+the worker is serving, never for the `origin` the frame claims (`resolve_verification_key_caused_by`, ADR-0966). Without
+that server the frame is refused before anything else, with an answer the sender tries again after (ADR-0991): in
+production call only the overload of a handler that takes the channel. A new
+relay that carries a PDU follows the same pattern. `invite_ingest` also refuses a frame with a blank `origin` (so the invite handler's sender-equals-origin guard
 always runs) and judges the verified inviter's server against the room's ACL, as `pdu_ingest` and `membership_ingest` do (F-14).
 
 An EDU relay (`edu_ingest`, `handle_edu_ingest_request`) carries no signature, so it is bound to the body main
@@ -846,7 +858,16 @@ missing-history fetch and before the ordering is reserved; that one is the race-
 applies its event to the in-memory store before it releases the stripe. The exception: an `outlier` in a resident room
 that is not the current state of its key is judged when the server of its sender delivers it
 (`awaits_its_own_delivery`, ADR-0919). Keep nothing between that check and
-`prepare_store_event_with_state` that releases either lock.
+`store_received_event` that releases either lock. An event an earlier version stored without its bookkeeping
+(`event_is_unfinished`, ADR-0953) is finished before it is answered; a check that skips a stored PDU asks this too.
+
+## A received event is one transaction (ADR-0952)
+
+Every path that places a remote event in a room goes through `store_received_event`, and so does the backfill: the
+event or its new status, its state groups, the forward extremities and all that the resolution changes in current
+state. Never commit one of them on its own, and never answer a PDU as handled when that commit failed. The caller's
+commit function releases `runtime.mutex` only when it is told that no shared row is written (ADR-0696); do not
+remember a resolution, or skip the recomputation, after a commit that let a local send in between.
 
 The lock order is the room stripe, then `runtime.mutex` (ADR-0848). `ingest_pdu_event` releases and re-takes
 `runtime.mutex` with the stripe held, so it refuses (`internal_error`, nothing done, an error logged) a caller that holds
@@ -893,6 +914,16 @@ the PDU is retained and nothing is fetched. All PDUs of one request share `backf
   it (neither held nor stored since) ends before it fetches any of its events. Only `backfill_state_ids_snapshot`'s listed-event fetch records or consults the set: the
   per-reference fetch and a snapshot's target fetch ask as before, since the target is fetched again once its state is
   known (ADR-0069). The set lives only as long as the recovery's `BackfillBudget`; the deferred retry asks again.
+- An event whose signature does not verify with any key this server can get goes into
+  `BackfillBudget::unverifiable_events` and never into the store (ADR-0956). The state is asked at the held PDUs above
+  it, never at it, and a list is used without it (`may_leave_out`), unless it is the listing server's own. Its key
+  then takes the value held here: never just omit it, since a list could so drop the power levels. A refused or late
+  key lookup (503, 504) does not make an event unverifiable, nor does one while the server's name is in the
+  `RecoveryKeyQueue`, until the PDU has failed `max_attempts_awaiting_key` retries.
+- Never place an event on a listed state directly, only through `compute_state_before_with_list`: it resolves the list
+  with the states after the `prev_events` known here and fills in what the list leaves out. An accepted event retires the
+  extremities it cites, so whatever its state lacks of them, a ban for one, is undone (ADR-0956). The result is not
+  remembered as the resolution of the known groups.
 - `verify_and_store_backfilled_event` is called with `runtime.mutex` released. It takes the room stripe and then
   `runtime.mutex` itself once its last signature check (which may fetch a key) is done, and holds them through the
   authorization reads and the write. Never read the store in it before that point.
@@ -987,7 +1018,12 @@ client, sender or remote server controls, and per-user rows that requests scan m
   `store.devices`; never scan the device table per entry. The database layer reads a batch's recipient users through
   the per-user index (`index_to_device_recipients`, ADR-0618) and never walks the queue per message. It names at most
   256 remote servers that share no room with the sender (ADR-0924). Send the EDUs of a request through one
-  `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921).
+  `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921). The batch puts all EDUs for one server
+  into one transaction, so use one for a whole job pass too (ADR-0962). Its local deliveries are charged to the sender
+  in `HomeserverRuntime::to_device_deliveries`, as are those of a remote server in the EDU sink; charge after the commit, never before (ADR-0961).
+- A device change that is repeated is announced again unless it is both stored and in
+  `HomeserverRuntime::announced_device_changes`; note it there only after the record and the broadcast succeeded
+  (ADR-0319, ADR-0962). Ask and note with the audience of the servers that the broadcast goes to, read once.
 - The invite handler asks `database::invite_is_over_store_caps` before it signs and again on the signed record, and answers
   403 `M_FORBIDDEN` past the limits (ADR-0619). `knock_room` asks it before the exchange. What a knock keeps of the
   resident's answer goes through `bounded_knock_room_state` before any signature check (ADR-0620); it keeps one entry
@@ -1481,10 +1517,13 @@ The routes (`ClientServerRuntime.cpp`, ADR-0823) only parse a request and call t
 Sending a message does not end the sender's typing (ADR-0298): typing ends only on the client's
 `typing: false`, the timeout, or the expiry job. Do not add a clear-on-send path.
 
+Other servers are told when a local user starts or stops, and every `typing_announcement_interval` while a client repeats
+`typing: true`, because they forget it by themselves (`announced_at`, ADR-0962).
+
 Every path that sets a typing entry to `typing: true` sets its `expires_at`: the client's
 `timeout` (default `default_typing_timeout`, at most `max_typing_timeout`), or
 `federation_typing_timeout` from an inbound EDU. `expire_typing_notifications` removes expired
-entries, advances the room's typing stream position and sends `typing: false` for local users; it
+entries, advances the typing stream positions of the rooms (one commit) and sends `typing: false` for local users; it
 runs on the "typing-expiry" `PeriodicJob` in `main.cpp`. A new path that adds a typing entry must
 set `expires_at`, or it never expires, and call `wake_typing_expiry` so an earlier deadline than the
 job's current sleep is not missed. The inbound typing case of `edu_sink` ignores (accepts, changes nothing) an EDU
@@ -1506,8 +1545,8 @@ event ID's `+` and `/`.
 
 ## Presence
 
-Every presence row is written through `record_presence` (it stamps `observed_at_ms`, stores, tells
-appservices) and every entry point checks `presence_enabled` first: a path that stores or sends presence
+Every presence row is written through `record_presence` or, for more than one, `record_presence_batch` (they stamp
+`observed_at_ms`, store in one commit, then tell appservices; never call the first in a loop, ADR-0958) and every entry point checks `presence_enabled` first: a path that stores or sends presence
 without that check ignores `presence.enabled=false`. Rules:
 
 - `GET /presence/{userId}/status` answers 403 for a user the caller shares no joined room with, whether or
@@ -1531,7 +1570,9 @@ without that check ignores `presence.enabled=false`. Rules:
   never wake a poll for what its response does not send.
 - `accept_inbound_presence` binds `user_id` to the sending origin, bounds the entries it looks at, and keeps
   only users who share a joined room with a local user (one pass over the memberships per EDU). A new field
-  accepted from the EDU needs a bound.
+  accepted from the EDU needs a bound. The last entry of a user counts, and an entry that says what is stored is not
+  written: only its last activity is kept, in memory (`presence_differs`, ADR-0958), judged against that of the stored
+  row (`stored_active_at_ms`). It wakes the sync notifier itself, and only when it stored a row: a caller never does.
 - A local user who is `online` and has been inactive over `presence_idle_timeout_ms` (5 minutes) is set `unavailable`
   by `expire_idle_presence`, run every `presence_idle_sweep_interval` (30 s) by the `presence-idle` `PeriodicJob`
   (`run_presence_idle_sweep` in `ClientServerRuntime.cpp`: it takes `runtime.mutex` for one pass, queues the EDUs, makes no

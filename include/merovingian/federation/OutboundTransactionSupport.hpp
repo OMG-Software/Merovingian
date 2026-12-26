@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -41,6 +42,16 @@ namespace merovingian::federation
 // failure yields std::nullopt.
 [[nodiscard]] auto build_edu_transaction_body(std::string_view origin, std::string_view edu_type,
                                               std::string_view edu_content_json) -> std::optional<std::string>;
+
+// One EDU as canonical JSON, `{"content":...,"edu_type":...}`, for build_edus_transaction_body. Fails as
+// build_edu_transaction_body does.
+[[nodiscard]] auto build_edu_json(std::string_view edu_type, std::string_view edu_content_json)
+    -> std::optional<std::string>;
+
+// The same body as build_edu_transaction_body's, for the EDUs `edus` in their order (ADR-0962). Each comes from
+// build_edu_json. The caller keeps to `max_federation_transaction_edus`. nullopt without an origin or an EDU.
+[[nodiscard]] auto build_edus_transaction_body(std::string_view origin, std::span<std::string_view const> edus)
+    -> std::optional<std::string>;
 
 // Builds a PUT /send/{txnId} body carrying one PDU (`pdu_json`, re-serialized canonically)
 // with the Matrix-required top-level `origin` and `origin_server_ts`, and an empty `edus`

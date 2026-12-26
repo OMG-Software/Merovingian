@@ -8,6 +8,7 @@
 #include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/database/PersistentInvite.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
+#include "merovingian/sync/InviteInRoomState.hpp"
 #include "merovingian/sync/RoomReadAccess.hpp"
 #include "merovingian/sync/RoomReadKind.hpp"
 #include "merovingian/sync/SlidingSyncRoomBuilder.hpp"
@@ -142,12 +143,14 @@ namespace
     // told about, from the source its `stripped_state` is built from (`build_knock_state_events_array`): the user's
     // invite record when it has one (an invite, or a knock on a room on another server, ADR-0243), else, for a knock on
     // a room this server holds, the room's current state. A local knock has no invite record, and reading the record
-    // alone left its `is_encrypted`, `room_types` and name empty (PR #608 review).
+    // alone left its `is_encrypted`, `room_types` and name empty (PR #608 review). The same for an invite whose record
+    // gave way to another while the room's state still holds it (ADR-0965).
     [[nodiscard]] auto stripped_summary_event(database::PersistentStore const& store, std::string_view room_id,
                                               std::string_view user, std::string_view type, bool knocked)
         -> std::string const*
     {
-        if (database::find_invite_row(store, room_id, user) != nullptr || !knocked)
+        if (database::find_invite_row(store, room_id, user) != nullptr ||
+            (!knocked && invite_in_room_state(store, room_id, user) == nullptr))
         {
             return invite_state_event(store, room_id, user, type);
         }

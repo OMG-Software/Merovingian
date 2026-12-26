@@ -78,6 +78,7 @@
 #include "merovingian/events/Limits.hpp"
 #include "merovingian/events/StickyEvent.hpp"
 #include "merovingian/federation/DeviceDisplayNames.hpp"
+#include "merovingian/federation/DispatchQueueEntry.hpp"
 #include "merovingian/federation/EduIdempotenceWindow.hpp"
 #include "merovingian/federation/EventQuery.hpp"
 #include "merovingian/federation/KeyQuery.hpp"
@@ -88,6 +89,7 @@
 #include "merovingian/federation/PublicRoomsFilter.hpp"
 #include "merovingian/federation/PublicRoomsRefusal.hpp"
 #include "merovingian/federation/Security.hpp"
+#include "merovingian/federation/Transactions.hpp"
 #include "merovingian/homeserver/AccountPage.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AdminSecondFactor.hpp"
@@ -168,6 +170,7 @@
 #include "merovingian/homeserver/StoredDeviceDisplayName.hpp"
 #include "merovingian/homeserver/StoredPushRules.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
 #include "merovingian/homeserver/TurnCredentials.hpp"
 #include "merovingian/homeserver/UiaSession.hpp"
 #include "merovingian/homeserver/UrlPreviewService.hpp"
@@ -209,6 +212,7 @@
 #include "merovingian/sync/ExtensionScopeSource.hpp"
 #include "merovingian/sync/GroupLookup.hpp"
 #include "merovingian/sync/HistoryVisibility.hpp"
+#include "merovingian/sync/InviteInRoomState.hpp"
 #include "merovingian/sync/LazyMemberTracker.hpp"
 #include "merovingian/sync/NotificationCounts.hpp"
 #include "merovingian/sync/PreparedRoomEventFilter.hpp"
@@ -512,9 +516,11 @@ namespace
         return servers;
     }
 
-    // The outbound EDUs of one request. Each goes to one server as a federation transaction of its own, with no PDUs,
-    // and the dispatch worker takes them together: it makes one commit for each `max_transactions`, not one for each
-    // server (ADR-0441, ADR-0921). Call `flush` after the last `add`. The caller holds runtime.mutex.
+    // The outbound EDUs of one request, or of one pass of a job. All that go to one server share a federation
+    // transaction with no PDUs, in the order they were added, as far as one transaction and one slot of the queue hold
+    // them (ADR-0962). The dispatch worker takes the transactions together: it makes one commit for each
+    // `max_transactions`, not one for each server (ADR-0441, ADR-0921). Call `flush` after the last `add`. The caller
+    // holds runtime.mutex.
     class OutboundEduBatch final
     {
     public:
@@ -533,47 +539,58 @@ namespace
             {
                 return;
             }
-            // Build the transaction body through the shared federation helper so the EDU is
-            // keyed by "edu_type" per spec; a bare "type" key makes Synapse 500 the transaction.
-            auto const& server_name = m_runtime.config.server().server_name;
-            auto const body = federation::build_edu_transaction_body(server_name, edu_type, edu_content_json);
+            // Built by the shared federation helper so the EDU is keyed by "edu_type" per spec; a bare "type" key makes
+            // Synapse 500 the transaction.
+            auto edu = m_runtime.dispatch_worker == nullptr ? std::nullopt
+                                                            : federation::build_edu_json(edu_type, edu_content_json);
+            auto const position = m_edus.size();
+            if (edu.has_value())
+            {
+                m_edus.push_back(*std::move(edu));
+            }
             for (auto const& destination : destinations)
             {
                 if (!federation::federation_server_policy(m_runtime.federation.config, destination).allowed)
                 {
                     continue;
                 }
-                if (!body.has_value() || m_runtime.dispatch_worker == nullptr)
+                if (position == m_edus.size())
                 {
                     ++m_refused;
                     continue;
                 }
-                // One transaction ID per destination: it keys the durable queue row.
-                auto const tx_id = federation::make_federation_transaction_id();
-                auto transaction = federation::make_outbound_transaction(
-                    destination, "PUT", "/_matrix/federation/v1/send/" + tx_id, server_name, *body);
-                transaction.transaction_id = tx_id;
-                m_transactions.push_back(std::move(transaction));
-                if (m_transactions.size() >= max_transactions)
+                auto const [entry, first] = m_place_of.try_emplace(destination, m_waiting.size());
+                if (first)
                 {
-                    flush();
+                    m_waiting.push_back({destination, {}, 0U});
                 }
+                auto& waiting = m_waiting[entry->second];
+                auto const bytes = m_edus[position].size() + 1U;
+                if (waiting.edus.size() == federation::max_federation_transaction_edus ||
+                    (!waiting.edus.empty() && waiting.bytes + bytes > max_edu_bytes))
+                {
+                    close(waiting);
+                }
+                waiting.edus.push_back(position);
+                waiting.bytes += bytes;
             }
         }
 
         // Hands what was added to the dispatch worker.
         auto flush() -> void
         {
-            if (m_transactions.empty())
+            for (auto& waiting : m_waiting)
             {
-                return;
+                close(waiting);
             }
-            for (auto const accepted : m_runtime.dispatch_worker->enqueue_batch(std::exchange(m_transactions, {})))
-            {
-                ++(accepted ? m_queued : m_refused);
-            }
+            enqueue();
+            m_waiting.clear();
+            m_place_of.clear();
+            m_edus.clear();
+            m_last_edus.clear();
         }
 
+        // The EDUs queued, each counted once for each server.
         [[nodiscard]] auto queued() const noexcept -> std::size_t
         {
             return m_queued;
@@ -585,12 +602,84 @@ namespace
         }
 
     private:
-        // Each transaction holds its own copy of the EDU. A user with many devices in rooms with many servers would
+        // The EDUs of one server that are in no transaction yet, as positions in m_edus.
+        struct Waiting final
+        {
+            std::string destination{};
+            std::vector<std::size_t> edus{};
+            std::size_t bytes{0U};
+        };
+
+        // Each transaction holds its own copy of its body. A user with many devices in rooms with many servers would
         // otherwise build tens of thousands of copies before the queue, which takes 4096, could refuse them.
         static constexpr std::size_t max_transactions{512U};
+        // What one slot of the queue pays for (ADR-0947), less the transaction around the EDUs, which is below 400
+        // bytes with the longest server name. An EDU that is larger has a transaction of its own.
+        static constexpr std::size_t max_edu_bytes{federation::dispatch_slot_body_bytes - 512U};
+
+        // Makes the transaction of what waits for one server.
+        auto close(Waiting& waiting) -> void
+        {
+            if (waiting.edus.empty())
+            {
+                return;
+            }
+            auto const& server_name = m_runtime.config.server().server_name;
+            // Most servers of a request get the same EDUs, and then the same body.
+            if (waiting.edus != m_last_edus)
+            {
+                auto edus = std::vector<std::string_view>{};
+                for (auto const position : waiting.edus)
+                {
+                    edus.push_back(m_edus[position]);
+                }
+                m_last_body = federation::build_edus_transaction_body(server_name, edus);
+                m_last_edus = waiting.edus;
+            }
+            auto const count = waiting.edus.size();
+            waiting.edus.clear();
+            waiting.bytes = 0U;
+            if (!m_last_body.has_value())
+            {
+                m_refused += count;
+                return;
+            }
+            // One transaction ID per destination: it keys the durable queue row.
+            auto const tx_id = federation::make_federation_transaction_id();
+            auto transaction = federation::make_outbound_transaction(
+                waiting.destination, "PUT", "/_matrix/federation/v1/send/" + tx_id, server_name, *m_last_body);
+            transaction.transaction_id = tx_id;
+            m_transactions.push_back(std::move(transaction));
+            m_edus_of_transaction.push_back(count);
+            if (m_transactions.size() >= max_transactions)
+            {
+                enqueue();
+            }
+        }
+
+        auto enqueue() -> void
+        {
+            if (m_transactions.empty())
+            {
+                return;
+            }
+            auto const counts = std::exchange(m_edus_of_transaction, {});
+            auto count = counts.begin();
+            for (auto const accepted : m_runtime.dispatch_worker->enqueue_batch(std::exchange(m_transactions, {})))
+            {
+                (accepted ? m_queued : m_refused) += *count++;
+            }
+        }
 
         HomeserverRuntime& m_runtime;
+        std::vector<std::string> m_edus{};
+        std::vector<Waiting> m_waiting{};
+        std::unordered_map<std::string, std::size_t> m_place_of{};
+        // The last body made, and the EDUs it holds.
+        std::vector<std::size_t> m_last_edus{};
+        std::optional<std::string> m_last_body{};
         std::vector<federation::OutboundTransaction> m_transactions{};
+        std::vector<std::size_t> m_edus_of_transaction{};
         std::size_t m_queued{0U};
         std::size_t m_refused{0U};
     };
@@ -604,6 +693,19 @@ namespace
         edus.add(remote_servers_in_room(runtime, room), edu_type, edu_content_json);
         edus.flush();
         return edus.queued();
+    }
+
+    // What AnnouncedDeviceChanges calls the identity keys of one device.
+    [[nodiscard]] auto device_keys_subject(std::string_view device_id) -> std::string
+    {
+        return "device_keys/" + std::string{device_id};
+    }
+
+    [[nodiscard]] auto is_joined_member(LocalDatabase const& database, std::string_view room_id,
+                                        std::string_view user_id) -> bool
+    {
+        auto const room = std::ranges::find(database.rooms, room_id, &LocalRoom::room_id);
+        return room != database.rooms.end() && room->members.contains(user_id);
     }
 
     // Collect all unique remote server names across every room that user_id is
@@ -638,12 +740,13 @@ namespace
         return servers;
     }
 
-    // Send one local user's presence to every server that shares a room with them, as an
+    // Adds one local user's presence to `edus` for every server that shares a room with them, as an
     // m.presence EDU (SS API "m.presence": "Servers should only send presence updates for users that
     // the receiving server would be interested in. Such as the receiving server sharing a room with
     // a given user"). Called by the caller holding runtime.mutex after a stored change of state, never
     // per /sync poll. Does nothing with presence off.
-    auto broadcast_presence_edu(HomeserverRuntime& runtime, database::PersistentPresence const& state) -> void
+    auto add_presence_edu(HomeserverRuntime& runtime, OutboundEduBatch& edus, database::PersistentPresence const& state)
+        -> void
     {
         if (!presence_enabled(runtime))
         {
@@ -659,32 +762,47 @@ namespace
         {
             return;
         }
-        auto edus = OutboundEduBatch{runtime};
         edus.add(destinations, "m.presence", content);
+    }
+
+    // Sends what add_presence_edu collected about `actor`, or about the users of an idle pass.
+    auto send_presence_edus(OutboundEduBatch& edus, std::string_view actor) -> void
+    {
         edus.flush();
         if (edus.refused() > 0U)
         {
-            log_diagnostic("presence.outbound.refused",
-                           {
-                               {"actor",   state.user_id,                  false},
-                               {"refused", std::to_string(edus.refused()), false}
+            log_diagnostic(
+                "presence.outbound.refused",
+                {
+                    {"actor",   std::string{actor},             false},
+                    {"refused", std::to_string(edus.refused()), false}
             },
-                           observability::LogEventSeverity::warning);
+                observability::LogEventSeverity::warning);
         }
+    }
+
+    auto broadcast_presence_edu(HomeserverRuntime& runtime, database::PersistentPresence const& state) -> void
+    {
+        auto edus = OutboundEduBatch{runtime};
+        add_presence_edu(runtime, edus, state);
+        send_presence_edus(edus, state.user_id);
     }
 
     // Send m.device_list_update EDUs for every device the user owns to each
     // server in destinations. Called after key upload or room join so remote
     // servers learn about the local user's devices and can establish Olm
     // sessions (Matrix spec v1.19 device-list-updates-between-servers).
-    // `only_device` limits the EDUs to one device, for a change that touched only it (a rename).
+    // `only_device` limits the EDUs to one device, for a change that touched only it (a rename). With `signing_keys`
+    // the same transaction tells of the user's new cross-signing keys. False when the outbound queue refused one of
+    // them.
     auto broadcast_device_list_updates(ClientServerRuntime& rt, std::string_view user_id,
                                        std::vector<std::string> const& destinations,
-                                       std::optional<std::string_view> only_device = std::nullopt) -> void
+                                       std::optional<std::string_view> only_device = std::nullopt,
+                                       bool signing_keys = false) -> bool
     {
         if (destinations.empty())
         {
-            return;
+            return true;
         }
         auto const& store = rt.homeserver.database.persistent_store;
         // stream_id is a monotonic counter remote servers use to detect gaps;
@@ -707,29 +825,16 @@ namespace
         {
             edus.add(destinations, "m.device_list_update", entry.content);
         }
-        edus.flush();
-    }
-
-    // Send an m.signing_key_update EDU announcing user_id's current master and
-    // self-signing keys to each server in destinations, so remote servers that
-    // cache the user's keys pick up the change (Matrix spec v1.19
-    // §m.signing_key_update). Called after /keys/device_signing/upload.
-    auto broadcast_signing_key_update(ClientServerRuntime& rt, std::string_view user_id,
-                                      std::vector<std::string> const& destinations) -> void
-    {
-        if (destinations.empty())
+        // An m.signing_key_update EDU announces user_id's current master and self-signing keys, so remote servers that
+        // cache the user's keys pick up the change (Matrix spec v1.19 §m.signing_key_update).
+        if (auto const content =
+                signing_keys ? federation::build_signing_key_update_content(store, user_id) : std::nullopt;
+            content.has_value())
         {
-            return;
+            edus.add(destinations, "m.signing_key_update", *content);
         }
-        auto const content =
-            federation::build_signing_key_update_content(rt.homeserver.database.persistent_store, user_id);
-        if (!content.has_value())
-        {
-            return;
-        }
-        auto edus = OutboundEduBatch{rt.homeserver};
-        edus.add(destinations, "m.signing_key_update", *content);
         edus.flush();
+        return edus.refused() == 0U;
     }
 
     // The members of `before` (device IDs `user_id` owned when a request began) that the device table
@@ -779,8 +884,8 @@ namespace
     // POST /logout and POST /logout/all - calls this once with the devices it removed.
     //
     // The caller computes `destinations` (remote_servers_for_user) before the removal, and calls this with
-    // runtime.mutex held. It only enqueues: no network I/O. Cost is the devices removed times the servers,
-    // each enqueue bounded by the dispatch queue's per-destination share (ADR-0177).
+    // runtime.mutex held. It only enqueues: no network I/O. Cost is the devices removed times the servers, in one
+    // commit for the positions and one transaction for each server and hundred devices (ADR-0962).
     //
     // Each EDU takes its own stream position from the sync counter that numbers every other device-list
     // change, so `stream_id` is unique for the user. `prev_id` names the EDU announced just before it in
@@ -796,27 +901,23 @@ namespace
             return;
         }
         auto& store = rt.homeserver.database.persistent_store;
+        auto const positions = database::allocate_sync_stream_ids(store, device_ids.size());
+        if (positions.size() < device_ids.size())
+        {
+            // At the counter's ceiling no position is left (ADR-0315). The removal stands.
+            log_diagnostic(
+                "device_list.deletion_unannounced",
+                {
+                    {"user_id", std::string{user_id},              false},
+                    {"reason",  "the sync stream counter is full", false}
+            },
+                observability::LogEventSeverity::warning);
+        }
         auto previous = std::vector<std::int64_t>{};
         auto edus = OutboundEduBatch{rt.homeserver};
-        for (auto const& device_id : device_ids)
+        for (auto const& [device_id, position] : std::views::zip(device_ids, positions))
         {
-            auto stream_id = std::int64_t{0};
-            try
-            {
-                stream_id = static_cast<std::int64_t>(database::allocate_sync_stream_id(store));
-            }
-            catch (std::overflow_error const&)
-            {
-                // At the counter's ceiling no position is left (ADR-0315). The removal stands.
-                log_diagnostic(
-                    "device_list.deletion_unannounced",
-                    {
-                        {"user_id", std::string{user_id},              false},
-                        {"reason",  "the sync stream counter is full", false}
-                },
-                    observability::LogEventSeverity::warning);
-                break;
-            }
+            auto const stream_id = static_cast<std::int64_t>(position);
             auto const content =
                 federation::build_device_deleted_update_content(user_id, device_id, stream_id, previous);
             previous = {stream_id};
@@ -1594,6 +1695,32 @@ namespace
         std::map<std::string, std::string, std::less<>> member_event_by_room_{};
     };
 
+    // The stripped state of a room this server holds, for a user who is invited to it or knocks on it.
+    [[nodiscard]] auto stripped_state_of_held_room(database::PersistentStore const& store, std::string_view room_id,
+                                                   std::string_view user_id) -> canonicaljson::Array
+    {
+        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state. A row says what
+        // its event is, so the few that are shown are the only ones parsed (ADR-0936).
+        auto result = canonicaljson::Array{};
+        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
+            if (!is_stripped_state_key(state.event_type, state.state_key, user_id))
+            {
+                return;
+            }
+            auto const event_json = event_json_for_id(store, state.event_id);
+            if (!event_json.has_value())
+            {
+                return;
+            }
+            auto stripped = stripped_state_event_value(*event_json, user_id);
+            if (stripped.has_value())
+            {
+                result.push_back(std::move(*stripped));
+            }
+        });
+        return result;
+    }
+
     [[nodiscard]] auto build_invite_state_events_array(database::PersistentStore const& store, std::string_view room_id,
                                                        std::string_view user_id) -> canonicaljson::Array
     {
@@ -1603,7 +1730,10 @@ namespace
         auto const* const invite = database::find_invite_row(store, room_id, user_id);
         if (invite == nullptr)
         {
-            return result;
+            // The record gave way to another invite, but the room still says that the user is invited (ADR-0965).
+            return sync::invite_in_room_state(store, room_id, user_id) != nullptr
+                       ? stripped_state_of_held_room(store, room_id, user_id)
+                       : std::move(result);
         }
 
         auto seen_state = std::vector<std::pair<std::string, std::string>>{};
@@ -1633,6 +1763,26 @@ namespace
         return result;
     }
 
+    // Whether a user whom `user_id` ignores sent the invite. `record` is the stored invite, or nullptr if it gave way
+    // to another (ADR-0965): the room's state then says who sent it. False if nothing says so.
+    [[nodiscard]] auto invite_is_from_ignored_user(database::PersistentStore const& store,
+                                                   database::PersistentInvite const* record, std::string_view room_id,
+                                                   std::string_view user_id,
+                                                   std::unordered_set<std::string> const& ignored_senders) -> bool
+    {
+        auto sender = std::string_view{};
+        if (record != nullptr)
+        {
+            sender = record->sender_user_id;
+        }
+        else if (auto const* const placed = sync::invite_in_room_state(store, room_id, user_id); placed != nullptr)
+        {
+            sender = placed->sender_user_id;
+        }
+        return trust_safety::is_delivery_suppressed(ignored_senders, sender, /*is_state_event=*/true,
+                                                    /*is_new_room_invite=*/true);
+    }
+
     [[nodiscard]] auto build_knock_state_events_array(database::PersistentStore const& store, std::string_view room_id,
                                                       std::string_view user_id) -> canonicaljson::Array
     {
@@ -1644,26 +1794,7 @@ namespace
         {
             return build_invite_state_events_array(store, room_id, user_id);
         }
-        // The room's own state rows, through its index (ADR-0654), never a walk of every room's state. A row says what
-        // its event is, so the few that are shown are the only ones parsed (ADR-0936).
-        auto result = canonicaljson::Array{};
-        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& state) {
-            if (!is_stripped_state_key(state.event_type, state.state_key, user_id))
-            {
-                return;
-            }
-            auto const event_json = event_json_for_id(store, state.event_id);
-            if (!event_json.has_value())
-            {
-                return;
-            }
-            auto stripped = stripped_state_event_value(*event_json, user_id);
-            if (stripped.has_value())
-            {
-                result.push_back(std::move(*stripped));
-            }
-        });
-        return result;
+        return stripped_state_of_held_room(store, room_id, user_id);
     }
 
     [[nodiscard]] auto ascii_equal_case_insensitive(std::string_view left, std::string_view right) noexcept -> bool
@@ -5653,6 +5784,14 @@ namespace
                sync::event_relates_to(store, room_id, *object, thread_id);
     }
 
+    enum class LocalReceiptWrite : std::uint8_t
+    {
+        stored,
+        // The receipt was at this event already.
+        unchanged,
+        failed,
+    };
+
     // Sets one of the user's receipts and wakes /sync. Spec (Receipts): "Each user_id,
     // receipt_type, and categorisation (unthreaded, or thread_id) tuple must be associated with
     // only a single event_id"; database::store_receipt keys the row that way and commits it, so
@@ -5661,7 +5800,7 @@ namespace
     [[nodiscard]] auto store_local_receipt(ClientServerRuntime& runtime, std::string_view room_id,
                                            std::string_view user_id, std::string_view receipt_type,
                                            std::string_view event_id, std::string_view thread_id, std::int64_t ts)
-        -> bool
+        -> LocalReceiptWrite
     {
         auto receipt = database::PersistentReceipt{};
         receipt.room_id = std::string{room_id};
@@ -5670,9 +5809,15 @@ namespace
         receipt.event_id = std::string{event_id};
         receipt.ts = ts > 0 ? static_cast<std::uint64_t>(ts) : 0U;
         receipt.thread_id = std::string{thread_id};
+        // Set already: nothing to store or to tell anybody (ADR-0962).
+        if (auto const* const held = database::find_receipt(runtime.homeserver.database.persistent_store, receipt);
+            held != nullptr && held->event_id == event_id)
+        {
+            return LocalReceiptWrite::unchanged;
+        }
         if (!database::store_receipt(runtime.homeserver.database.persistent_store, receipt))
         {
-            return false;
+            return LocalReceiptWrite::failed;
         }
         // Appservices that receive ephemeral data are told once the receipt is durable (R08).
         queue_appservice_receipt(runtime.homeserver, receipt);
@@ -5681,7 +5826,7 @@ namespace
             runtime.sync_notifier->publish(visible_stream_position(runtime.homeserver.database),
                                            runtime.homeserver.database.persistent_store.next_sync_stream_id);
         }
-        return true;
+        return LocalReceiptWrite::stored;
     }
 
     // ── Lazy-loading of room members on /sync (ADR-0450 to ADR-0452) ────────────────────────────────────────
@@ -7916,10 +8061,8 @@ namespace
                 // be resolved (no matching PersistentInvite row) is passed
                 // through unfiltered — fail safe, never drop a legitimate
                 // invite because of a lookup gap.
-                auto const invite_record = database::find_invite(store, membership.room_id, user);
-                if (invite_record.has_value() &&
-                    trust_safety::is_delivery_suppressed(ignored_senders, invite_record->sender_user_id,
-                                                         /*is_state_event=*/true, /*is_new_room_invite=*/true))
+                auto const* const invite_record = database::find_invite_row(store, membership.room_id, user);
+                if (invite_is_from_ignored_user(store, invite_record, membership.room_id, user, ignored_senders))
                 {
                     continue;
                 }
@@ -7930,7 +8073,7 @@ namespace
                 {
                     invite_room_state.emplace(store, user);
                 }
-                if (invite_record.has_value() &&
+                if (invite_record != nullptr &&
                     invite_room_state->awaits_room_state(membership.room_id, invite_record->event_id))
                 {
                     continue;
@@ -9081,15 +9224,14 @@ namespace
                                                      std::unordered_set<std::string> const& ignored_senders) -> bool
     {
         auto const* const invite = database::find_invite_row(store, room_id, user);
-        if (invite == nullptr)
-        {
-            // An invite row with no record: nothing to judge it by; it is sent with empty stripped state, as before.
-            return true;
-        }
-        if (trust_safety::is_delivery_suppressed(ignored_senders, invite->sender_user_id, /*is_state_event=*/true,
-                                                 /*is_new_room_invite=*/true))
+        if (invite_is_from_ignored_user(store, invite, room_id, user, ignored_senders))
         {
             return false;
+        }
+        if (invite == nullptr)
+        {
+            // The room's state holds the invite, or there is nothing to judge it by: sent.
+            return true;
         }
         if (!database::find_current_state_event_id(store, room_id, "m.room.create", "").has_value())
         {
@@ -11177,8 +11319,14 @@ namespace
         {
             return err(400U, "M_BAD_JSON", "a one-time or fallback key is not canonical JSON");
         }
+        auto announcement = std::string{};
+        auto announced_before = false;
+        auto servers = std::vector<std::string>{};
+        auto audience = std::string{};
         if (device_keys_object != nullptr)
         {
+            servers = remote_servers_for_user(rt.homeserver, user);
+            audience = AnnouncedDeviceChanges::audience_of(servers);
             auto normalized_device_keys = *device_keys_object;
             normalize_device_key_object_for_client(normalized_device_keys, user, device_id,
                                                    runtime_device_display_name(rt, user, device_id));
@@ -11190,12 +11338,18 @@ namespace
                 return err(400U, "M_TOO_LARGE",
                            "device_keys may be at most " + std::to_string(max_uploaded_key_document_bytes) + " bytes");
             }
+            auto const held = database::find_device_key(store, user, device_id);
+            announced_before = held.has_value() && held->json == serialized.output &&
+                               rt.homeserver.announced_device_changes.is_repeat(user, device_keys_subject(device_id),
+                                                                                held->json, audience);
             if (serialized.error != canonicaljson::CanonicalJsonError::none ||
                 !database::sync_stream_has_write_reserve(store) ||
-                !database::store_device_key(store, {std::string{user}, std::string{device_id}, serialized.output}))
+                (!announced_before &&
+                 !database::store_device_key(store, {std::string{user}, std::string{device_id}, serialized.output})))
             {
                 return err(500U, "M_UNKNOWN", "device key persistence failed");
             }
+            announcement = serialized.output;
         }
         // One transaction for every key of the upload, not one for each key (ADR-0901).
         if (!database::store_uploaded_keys(store, std::move(*one_time_rows), std::move(*fallback_rows)))
@@ -11208,17 +11362,22 @@ namespace
         // verification (e.g. Element X verifying a new login from an
         // existing device) relies on each device learning about new or
         // updated devices via device_lists.changed and then querying
-        // /keys/query.
-        if (device_keys_object != nullptr)
+        // /keys/query. The keys that were announced last tell nobody anything (ADR-0962).
+        if (device_keys_object != nullptr && !announced_before)
         {
             auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
 
             // Notify remote servers so they can fetch the updated keys and
             // deliver room keys to this device (spec v1.19 SS4.1).
-            broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
+            auto const sent = broadcast_device_list_updates(rt, user, servers);
             if (!recorded)
             {
                 return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
+            }
+            if (sent)
+            {
+                rt.homeserver.announced_device_changes.note(user, device_keys_subject(device_id), announcement,
+                                                            audience);
             }
         }
         auto const counts = one_time_key_counts(rt, user, device_id);
@@ -12160,6 +12319,22 @@ namespace
                            " remote servers whose users share no room with you");
         }
 
+        // ADR-0961: the request limits count messages, and one to "*" is a delivery for each device. Refused before
+        // anything is queued or stored, so the request can be sent again as it is.
+        auto const deliveries_asked_at = ToDeviceDeliveryBudget::Clock::now();
+        auto const local_deliveries = local_messages.size();
+        if (local_deliveries != 0U)
+        {
+            auto const wait = rt.homeserver.to_device_deliveries.wait_for(sender, deliveries_asked_at);
+            if (wait != std::chrono::milliseconds::zero())
+            {
+                auto const retry_after = static_cast<std::uint32_t>(wait.count());
+                return {429U,
+                        matrix_error("M_LIMIT_EXCEEDED", "too many to-device deliveries, retry shortly", retry_after),
+                        {{"Retry-After", std::to_string((retry_after + 999U) / 1000U)}}};
+            }
+        }
+
         // R02: remote first, then local. The EDUs go out before anything local is
         // committed, and a destination that cannot be queued fails the request
         // with nothing committed and the transaction unrecorded. A retry sends the
@@ -12221,7 +12396,6 @@ namespace
         // retry never finds the transaction recorded without its messages (or the
         // messages queued twice). room_id is "" and event_id is empty for
         // to-device entries. Nothing is recorded if the commit fails.
-        auto const queued_locally = !local_messages.empty();
         if (!database::enqueue_to_device_messages_with_client_txn(
                 rt.homeserver.database.persistent_store, std::move(local_messages),
                 {std::string{sender}, "", std::string{event_type}, std::string{txn_id}, "",
@@ -12229,9 +12403,13 @@ namespace
         {
             return err(500U, "M_UNKNOWN", "The to-device message could not be stored");
         }
+        // Only what was stored: a request that failed above is sent again, and must not find its budget used up by
+        // itself. The caller has held runtime.mutex since the look-up of the transaction above, and nothing here lets
+        // it go, so no other request can have recorded it and this one did store the messages.
+        rt.homeserver.to_device_deliveries.charge(sender, local_deliveries, deliveries_asked_at);
         // Wake parked /sync requests only after the commit, and only when a
         // message was queued (ADR-0105: a discarded delivery changes nothing).
-        if (queued_locally)
+        if (local_deliveries != 0U)
         {
             std::ignore = ensure_sync_notifier(rt);
         }
@@ -15964,21 +16142,11 @@ namespace
         return std::nullopt;
     }
 
-    // POST /_matrix/client/v3/keys/device_signing/upload: stores the uploaded cross-signing keys in one transaction.
-    [[nodiscard]] auto store_cross_signing_key_upload(ClientServerRuntime& rt, std::string_view user,
-                                                      LocalHttpRequest const& req) -> bool
+    // The cross-signing keys of a POST /_matrix/client/v3/keys/device_signing/upload, or nullopt when one is not
+    // canonical JSON.
+    [[nodiscard]] auto read_cross_signing_upload(std::string_view user, canonicaljson::Object const& body)
+        -> std::optional<std::vector<database::PersistentCrossSigningKey>>
     {
-        auto& store = rt.homeserver.database.persistent_store;
-        auto const parsed = canonicaljson::parse_lossless(req.body);
-        if (parsed.error != canonicaljson::ParseError::none)
-        {
-            return false;
-        }
-        auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
-        if (obj == nullptr)
-        {
-            return false;
-        }
         auto keys = std::vector<database::PersistentCrossSigningKey>{};
         for (auto const& [key_type, key_name] : {
                  std::pair<std::string_view, std::string_view>{"master_key",       "master"      },
@@ -15986,7 +16154,7 @@ namespace
                  std::pair<std::string_view, std::string_view>{"user_signing_key", "user_signing"},
         })
         {
-            auto const* value = object_member(*obj, key_type);
+            auto const* value = object_member(body, key_type);
             if (value == nullptr)
             {
                 continue;
@@ -15994,27 +16162,53 @@ namespace
             auto const serialized = canonicaljson::serialize_canonical(*value);
             if (serialized.error != canonicaljson::CanonicalJsonError::none)
             {
-                return false;
+                return std::nullopt;
             }
             keys.push_back({std::string{user}, std::string{key_name}, serialized.output});
         }
-        // One transaction: a failed write leaves the previous set of keys intact.
-        return database::store_cross_signing_keys(store, std::move(keys));
+        return keys;
     }
 
-    // POST /_matrix/client/v3/keys/signatures/upload: stores the key signatures of `body`.
-    [[nodiscard]] auto store_key_signature_upload(ClientServerRuntime& rt, std::string_view user,
-                                                  canonicaljson::Object const& body) -> bool
+    [[nodiscard]] auto cross_signing_subject(database::PersistentCrossSigningKey const& key) -> std::string
     {
-        auto& store = rt.homeserver.database.persistent_store;
-        auto stored = true;
-        auto rows = std::vector<database::PersistentKeySignature>{};
+        return "cross_signing/" + key.key_type;
+    }
+
+    // Whether each of `keys` is stored so and was announced so to `audience` (ADR-0962). True for none.
+    [[nodiscard]] auto cross_signing_keys_were_announced(HomeserverRuntime const& runtime, std::string_view user,
+                                                         std::vector<database::PersistentCrossSigningKey> const& keys,
+                                                         std::string_view audience) -> bool
+    {
+        return std::ranges::all_of(keys, [&runtime, user, audience](database::PersistentCrossSigningKey const& key) {
+            auto held = false;
+            database::for_each_user_cross_signing_key(runtime.database.persistent_store, user,
+                                                      [&held, &key](database::PersistentCrossSigningKey const& row) {
+                                                          held = row.key_type == key.key_type && row.json == key.json;
+                                                          return !held;
+                                                      });
+            return held &&
+                   runtime.announced_device_changes.is_repeat(user, cross_signing_subject(key), key.json, audience);
+        });
+    }
+
+    // The key signatures of a POST /_matrix/client/v3/keys/signatures/upload.
+    struct KeySignatureUpload final
+    {
+        std::vector<database::PersistentKeySignature> rows{};
+        // Whether every part of the body is one of `rows`.
+        bool complete{true};
+    };
+
+    [[nodiscard]] auto read_key_signature_upload(std::string_view user, canonicaljson::Object const& body)
+        -> KeySignatureUpload
+    {
+        auto upload = KeySignatureUpload{};
         for (auto const& user_member : body)
         {
             auto const* signed_keys = std::get_if<canonicaljson::Object>(&user_member.value->storage());
             if (signed_keys == nullptr)
             {
-                stored = false;
+                upload.complete = false;
                 continue;
             }
             for (auto const& key_member : *signed_keys)
@@ -16022,14 +16216,18 @@ namespace
                 auto const serialized = canonicaljson::serialize_canonical(*key_member.value);
                 if (serialized.error != canonicaljson::CanonicalJsonError::none)
                 {
-                    stored = false;
+                    upload.complete = false;
                     continue;
                 }
-                rows.push_back({std::string{user}, user_member.key, key_member.key, serialized.output});
+                upload.rows.push_back({std::string{user}, user_member.key, key_member.key, serialized.output});
             }
         }
-        // One transaction for the whole upload, not one commit per signature (run-3 C14, ADR-0672).
-        return database::store_key_signatures(store, std::move(rows)) && stored;
+        return upload;
+    }
+
+    [[nodiscard]] auto signature_subject(database::PersistentKeySignature const& row) -> std::string
+    {
+        return "signature/" + row.target_user_id + "/" + row.target_device_id;
     }
 
     [[nodiscard]] auto store_key_api_payload(ClientServerRuntime& rt, auth::KeyApiEndpoint endpoint,
@@ -16040,7 +16238,6 @@ namespace
         switch (endpoint)
         {
         case auth::KeyApiEndpoint::upload_cross_signing_keys:
-            return store_cross_signing_key_upload(rt, user, req);
         case auth::KeyApiEndpoint::create_key_backup_version:
             // A new version's number is chosen by database::create_key_backup_version, in one transaction with
             // its counter (F-60, ADR-0384); the route handler calls it directly.
@@ -16593,6 +16790,11 @@ namespace
                 }
             }
         }
+        // Both ways above need a body to get here; nothing below reads one that is not there.
+        if (!cs_body.has_value())
+        {
+            return err(400U, "M_BAD_JSON", "the request body must be a JSON object");
+        }
         for (auto const* key_type : {"master_key", "self_signing_key", "user_signing_key"})
         {
             if (auto const* key = object_member(*cs_body, key_type); key != nullptr && key_document_too_large(*key))
@@ -16610,8 +16812,15 @@ namespace
         {
             return err(403U, "M_FORBIDDEN", "a cross-signing key may not have the ID of one of the user's devices");
         }
-        if (!database::sync_stream_has_write_reserve(rt.homeserver.database.persistent_store) ||
-            !store_key_api_payload(rt, route.endpoint, user, device_id, req, {}))
+        auto& store = rt.homeserver.database.persistent_store;
+        auto const keys = read_cross_signing_upload(user, *cs_body);
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
+        auto const repeated =
+            keys.has_value() && cross_signing_keys_were_announced(rt.homeserver, user, *keys, audience);
+        // One transaction: a failed write leaves the previous set of keys intact.
+        if (!keys.has_value() || !database::sync_stream_has_write_reserve(store) ||
+            (!repeated && !database::store_cross_signing_keys(store, *keys)))
         {
             return err(500U, "M_UNKNOWN", "key API persistence failed");
         }
@@ -16622,22 +16831,26 @@ namespace
         // Spec §11.11.1: cross-signing key change MUST appear in device_lists.changed.
         // Self-notify so the user's own other devices re-query the new keys (required
         // for verification to complete). Also fan out to room-sharing local users and
-        // remote servers.
+        // remote servers. The keys that were announced last tell nobody anything (ADR-0962).
+        if (!repeated)
         {
             auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
-            auto const destinations = remote_servers_for_user(rt.homeserver, user);
-            broadcast_device_list_updates(rt, user, destinations);
             // Spec v1.19 §m.signing_key_update: remote servers learn of a
             // new master or self-signing key through this EDU. An upload of
             // only the private user-signing key changes nothing they can see.
-            if (object_member(*cs_body, "master_key") != nullptr ||
-                object_member(*cs_body, "self_signing_key") != nullptr)
-            {
-                broadcast_signing_key_update(rt, user, destinations);
-            }
+            auto const public_change = object_member(*cs_body, "master_key") != nullptr ||
+                                       object_member(*cs_body, "self_signing_key") != nullptr;
+            auto const sent = broadcast_device_list_updates(rt, user, servers, std::nullopt, public_change);
             if (!recorded)
             {
                 return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
+            }
+            for (auto const& key : *keys)
+            {
+                if (sent)
+                {
+                    rt.homeserver.announced_device_changes.note(user, cross_signing_subject(key), key.json, audience);
+                }
             }
         }
         return resp(200U, key_api_success_body(route.endpoint));
@@ -16996,6 +17209,16 @@ namespace
         {
             return err(400U, "M_TOO_LARGE", device_display_name_too_large_reason);
         }
+        // The name that was announced last tells nobody anything (ADR-0962).
+        auto& announced = rt.homeserver.announced_device_changes;
+        auto const subject = "device_name/" + device->device_id;
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
+        if (device->display_name == body->display_name &&
+            announced.is_repeat(user, subject, body->display_name, audience))
+        {
+            return resp(200U, "{}");
+        }
         if (!database::sync_stream_has_write_reserve(rt.homeserver.database.persistent_store) ||
             !database::update_device_display_name(rt.homeserver.database.persistent_store, user, device_id_from_path,
                                                   body->display_name))
@@ -17009,13 +17232,16 @@ namespace
         // Spec (SS API, "Device Management"): m.device_list_update EDUs go to every server that
         // shares a room with the user "whenever that user's device list changes ... or changes
         // in device information such as the device's human-readable name".
-        broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user),
-                                      std::string_view{device->device_id});
+        auto const sent = broadcast_device_list_updates(rt, user, servers, std::string_view{device->device_id});
         append_local_audit(rt.homeserver.database, observability::AuditCategory::auth, "device.updated", user,
                            device->device_id, "display_name_updated");
         if (!recorded)
         {
             return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
+        }
+        if (sent)
+        {
+            announced.note(user, subject, body->display_name, audience);
         }
         return resp(200U, "{}");
     }
@@ -17047,18 +17273,45 @@ namespace
                        "signature upload would exceed the per-user limit of " +
                            std::to_string(rt.limits.max_key_signatures_per_user));
         }
-        if (!database::sync_stream_has_write_reserve(rt.homeserver.database.persistent_store) ||
-            !store_key_signature_upload(rt, user, *body))
+        auto const upload = read_key_signature_upload(user, *body);
+        auto& store = rt.homeserver.database.persistent_store;
+        auto& announced = rt.homeserver.announced_device_changes;
+        if (!database::sync_stream_has_write_reserve(store))
+        {
+            return err(500U, "M_UNKNOWN", "key API persistence failed");
+        }
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
+        // Signatures that were announced already tell nobody anything (ADR-0962).
+        if (upload.complete && !upload.rows.empty() && database::holds_key_signatures(store, upload.rows) &&
+            std::ranges::all_of(upload.rows,
+                                [&announced, &audience, user](database::PersistentKeySignature const& row) {
+                                    return announced.is_repeat(user, signature_subject(row), row.json, audience);
+                                }))
+        {
+            return resp(200U, key_api_success_body(route.endpoint));
+        }
+        // One transaction for the whole upload, not one commit per signature (run-3 C14, ADR-0672).
+        if (!database::store_key_signatures(store, upload.rows) || !upload.complete)
         {
             return err(500U, "M_UNKNOWN", "key API persistence failed");
         }
         // Spec §11.11.1: signature upload changes the verified key graph; MUST propagate
         // device_lists.changed so other devices discover the self-signed state.
         auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
-        broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
+        // An upload of no signatures changes nothing that another server could fetch, so none is told (ADR-0962). Local
+        // users are, as before: that is one commit, and takes no place in the outbound queue.
+        auto const sent = upload.rows.empty() || broadcast_device_list_updates(rt, user, servers);
         if (!recorded)
         {
             return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
+        }
+        if (sent)
+        {
+            for (auto const& row : upload.rows)
+            {
+                announced.note(user, signature_subject(row), row.json, audience);
+            }
         }
         return resp(200U, key_api_success_body(route.endpoint));
     }
@@ -23755,6 +24008,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                {"room_id", room_id,                                          false},
                                {"target",  observability::sanitized_http_target(req.target), false}
             });
+            auto const was_joined = is_joined_member(rt.homeserver.database, room_id, *user);
             auto const result = wrap(call_local(req), "room_id");
             log_diagnostic(result.status == 200U ? "room.join.accepted" : "room.join.rejected",
                            {
@@ -23764,10 +24018,11 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                                {"reason",  result.status == 200U ? std::string{"ok"} : result.body, false}
             });
             // Notify remote servers that this user's devices now share the room
-            // so they can fetch keys and deliver encrypted room keys (spec v1.19).
-            if (result.status == 200U)
+            // so they can fetch keys and deliver encrypted room keys (spec v1.19). A join of a room the user is in
+            // already changes nothing, and they know (ADR-0962).
+            if (result.status == 200U && !was_joined)
             {
-                broadcast_device_list_updates(rt, *user, remote_servers_for_user(rt.homeserver, *user));
+                std::ignore = broadcast_device_list_updates(rt, *user, remote_servers_for_user(rt.homeserver, *user));
             }
             return complete(result);
         }
@@ -24360,14 +24615,27 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                     }
                     timeout = std::min(std::chrono::milliseconds{*timeout_val}, max_typing_timeout);
                 }
-                auto const expires_at = std::chrono::steady_clock::now() + timeout;
+                auto const now = std::chrono::steady_clock::now();
+                auto const expires_at = now + timeout;
                 log_diagnostic("room.typing.accepted",
                                {
                                    {"actor",   *user,           false},
                                    {"room_id", typing->room_id, false}
                 });
+                auto const held =
+                    std::ranges::find_if(rt.homeserver.typing_users, [&typing, user](InboundTypingUser const& entry) {
+                        return entry.room_id == typing->room_id && entry.user_id == *user;
+                    });
+                auto const was_typing = held != rt.homeserver.typing_users.end() && held->typing;
+                // The other servers are told of a change, and again from time to time while the user types, because
+                // each forgets it by itself after a while (ADR-0962).
+                auto const announced_at =
+                    was_typing ? held->announced_at : std::chrono::steady_clock::time_point::min();
+                auto const tell_servers =
+                    is_typing ? !was_typing || now >= announced_at + typing_announcement_interval : was_typing;
                 // Federate the typing EDU. Spec §11.12: `typing` MUST be a JSON
                 // boolean, not a string.
+                if (tell_servers)
                 {
                     auto const edu_content = json_serialize(json_obj({
                         json_member("room_id", json_str(typing->room_id)),
@@ -24399,11 +24667,12 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                     {
                         existing->typing = is_typing;
                         existing->expires_at = expires_at;
+                        existing->announced_at = tell_servers ? now : announced_at;
                     }
                     else if (is_typing)
                     {
                         rt.homeserver.typing_users.push_back(
-                            {typing->room_id, std::string{*user}, true, std::uint64_t{0U}, expires_at});
+                            {typing->room_id, std::string{*user}, true, std::uint64_t{0U}, expires_at, now});
                     }
                     if (is_typing)
                     {
@@ -24797,12 +25066,15 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 auto const* m_read = string_member(*body_obj, "m.read");
                 if (m_read != nullptr && !m_read->empty())
                 {
-                    if (!store_local_receipt(rt, room_id, *user, "m.read", *m_read, {}, now_ts))
+                    auto const written = store_local_receipt(rt, room_id, *user, "m.read", *m_read, {}, now_ts);
+                    if (written == LocalReceiptWrite::failed)
                     {
                         return dispatch_err(req, rt, 500U, "M_UNKNOWN", "failed to persist the read receipt");
                     }
                     auto const edu_content_opt =
-                        federation::build_receipt_edu_content(room_id, "m.read", *user, *m_read, now_ts, {});
+                        written == LocalReceiptWrite::stored
+                            ? federation::build_receipt_edu_content(room_id, "m.read", *user, *m_read, now_ts, {})
+                            : std::nullopt;
                     if (edu_content_opt.has_value())
                     {
                         auto const enqueued =
@@ -24833,7 +25105,8 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                 // m.read.private — local-only receipt, MUST NOT be federated.
                 auto const* m_read_private = string_member(*body_obj, "m.read.private");
                 if (m_read_private != nullptr && !m_read_private->empty() &&
-                    !store_local_receipt(rt, room_id, *user, "m.read.private", *m_read_private, {}, now_ts))
+                    store_local_receipt(rt, room_id, *user, "m.read.private", *m_read_private, {}, now_ts) ==
+                        LocalReceiptWrite::failed)
                 {
                     return dispatch_err(req, rt, 500U, "M_UNKNOWN", "failed to persist the read receipt");
                 }
@@ -24956,14 +25229,16 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                             }
                             return dispatch_resp(req, rt, 200U, json_serialize(json_obj({})));
                         }
-                        if (!store_local_receipt(rt, room_id, *user, receipt_type, event_id, thread_id, now_ts))
+                        auto const written =
+                            store_local_receipt(rt, room_id, *user, receipt_type, event_id, thread_id, now_ts);
+                        if (written == LocalReceiptWrite::failed)
                         {
                             return dispatch_err(req, rt, 500U, "M_UNKNOWN", "failed to persist the read receipt");
                         }
                         // Spec (S-S API, m.receipt): "only a single <receipt_type> should be used:
                         // m.read. m.read.private MUST NOT appear in this federated m.receipt EDU."
                         // m.fully_read is private room account data, so it is not federated either.
-                        if (receipt_type == "m.read")
+                        if (receipt_type == "m.read" && written == LocalReceiptWrite::stored)
                         {
                             auto const edu_content_opt = federation::build_receipt_edu_content(
                                 room_id, receipt_type, *user, event_id, now_ts, thread_id);
@@ -25481,6 +25756,7 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                            {"target",           observability::sanitized_http_target(req.target),       false},
                            {"rewritten_target", observability::sanitized_http_target(rewritten.target), false}
         });
+        auto const was_joined = is_joined_member(rt.homeserver.database, resolved_room_id, *user);
         auto const result = wrap(call_local(rewritten), "room_id");
         log_diagnostic(result.status == 200U ? "room.join_by_id.accepted" : "room.join_by_id.rejected",
                        {
@@ -25490,10 +25766,10 @@ static auto handle_client_server_request_impl(ClientServerRuntime& rt, LocalHttp
                            {"reason",           result.status == 200U ? std::string{"ok"} : result.body, false}
         });
         // Notify remote servers that this user's devices now share the room
-        // so they can fetch keys and deliver encrypted room keys (spec v1.19).
-        if (result.status == 200U)
+        // so they can fetch keys and deliver encrypted room keys (spec v1.19). Not for a room the user was in already.
+        if (result.status == 200U && !was_joined)
         {
-            broadcast_device_list_updates(rt, *user, remote_servers_for_user(rt.homeserver, *user));
+            std::ignore = broadcast_device_list_updates(rt, *user, remote_servers_for_user(rt.homeserver, *user));
         }
         return complete(result);
     }
@@ -26492,13 +26768,16 @@ auto run_presence_idle_sweep(ClientServerRuntime& runtime) -> std::chrono::milli
 {
     auto guard = RuntimeLock{runtime.homeserver.mutex};
     auto const changed = expire_idle_presence(runtime.homeserver, presence_now_ms());
+    // One batch for the pass, so a server that many of the users share a room with gets one transaction (ADR-0962).
+    auto edus = OutboundEduBatch{runtime.homeserver};
     for (auto const& state : changed)
     {
         log_diagnostic("presence.idle", {
                                             {"actor", state.user_id, false}
         });
-        broadcast_presence_edu(runtime.homeserver, state);
+        add_presence_edu(runtime.homeserver, edus, state);
     }
+    send_presence_edus(edus, "idle sweep");
     if (!changed.empty())
     {
         // Wakes long-polling syncs of the users who share a room with the ones now idle.
@@ -26566,6 +26845,7 @@ auto expire_typing_notifications(ClientServerRuntime& runtime, std::chrono::stea
     }
     // Remote servers learnt of this typing from our EDU and have no timeout of their own for
     // it, so they are told it stopped, as when the user sends typing:false.
+    auto edus = OutboundEduBatch{runtime.homeserver};
     for (auto const& entry : expiry.expired_local)
     {
         auto const room = std::ranges::find_if(runtime.homeserver.database.rooms, [&entry](LocalRoom const& r) {
@@ -26580,8 +26860,9 @@ auto expire_typing_notifications(ClientServerRuntime& runtime, std::chrono::stea
             json_member("user_id", json_str(entry.user_id)),
             json_member("typing", canonicaljson::Value{false}),
         }));
-        std::ignore = dispatch_outbound_edu(runtime.homeserver, *room, "m.typing", edu_content);
+        edus.add(remote_servers_in_room(runtime.homeserver, *room), "m.typing", edu_content);
     }
+    edus.flush();
     if (!expiry.next_expiry.has_value())
     {
         return longest_wait;

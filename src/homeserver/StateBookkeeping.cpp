@@ -8,6 +8,7 @@
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/FederationStateResolutionConfig.hpp"
 #include "merovingian/database/PreparedStateGroup.hpp"
+#include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
 #include "merovingian/events/AuthChainEvents.hpp"
 #include "merovingian/events/AuthChainFacts.hpp"
@@ -22,8 +23,11 @@
 #include "merovingian/homeserver/CurrentStateRecomputeStatus.hpp"
 #include "merovingian/homeserver/EventBookkeeping.hpp"
 #include "merovingian/homeserver/NewEventBasis.hpp"
+#include "merovingian/homeserver/ReceivedEvent.hpp"
+#include "merovingian/homeserver/ReceivedEventOutcome.hpp"
 #include "merovingian/homeserver/RoomPowerJudge.hpp"
 #include "merovingian/homeserver/StateBeforeResult.hpp"
+#include "merovingian/homeserver/StoredReceivedEvent.hpp"
 #include "merovingian/homeserver/StoredWithBookkeeping.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
@@ -225,20 +229,36 @@ namespace
         return candidate;
     }
 
+    // The group a new one is a delta of.
+    struct ParentGroup final
+    {
+        // nullopt for none: the new group is a snapshot.
+        std::optional<std::string> id{};
+        // The group's row and full state when it is only prepared, to be stored in the same transaction (ADR-0952).
+        std::optional<database::PersistentStateGroup> unstored{};
+        std::vector<database::PersistentStateGroupStateEntry> unstored_state{};
+    };
+
     // database::prepare_state_group, which reuses the parent when nothing changed, except that a state one peer
     // asserted always comes to a marked group: where the unmarked parent holds the same state, its one marked copy.
     [[nodiscard]] auto prepare_group(database::PersistentStore const& store, std::string_view room_id,
-                                     std::string const& group_id, std::optional<std::string> const& parent,
+                                     std::string const& group_id, ParentGroup const& parent,
                                      std::vector<database::PersistentStateGroupStateEntry> const& state, bool asserted)
         -> std::optional<database::PreparedStateGroup>
     {
+        auto const on_parent = [&](std::string const& wanted) -> std::optional<database::PreparedStateGroup> {
+            auto const new_id = unused_state_group_id(store, wanted);
+            if (parent.unstored.has_value())
+            {
+                return database::prepare_state_group(*parent.unstored, parent.unstored_state, new_id, state);
+            }
+            return database::prepare_state_group(store, room_id, new_id, parent.id, state);
+        };
         if (!asserted)
         {
-            return database::prepare_state_group(store, room_id, unused_state_group_id(store, group_id), parent, state);
+            return on_parent(group_id);
         }
-        auto marked_id = std::string{asserted_group_prefix} + group_id;
-        auto prepared =
-            database::prepare_state_group(store, room_id, unused_state_group_id(store, marked_id), parent, state);
+        auto prepared = on_parent(std::string{asserted_group_prefix} + group_id);
         if (!prepared.has_value() || prepared->group.has_value() ||
             state_group_is_asserted(store, prepared->state_group_id))
         {
@@ -252,21 +272,6 @@ namespace
             return reused;
         }
         return database::prepare_state_group(store, room_id, copy_id, std::nullopt, state);
-    }
-
-    // prepare_group, committed and mirrored in memory. The ID of the group that holds the state.
-    [[nodiscard]] auto store_group(database::PersistentStore& store, std::string_view room_id,
-                                   std::string const& group_id, std::optional<std::string> const& parent,
-                                   std::vector<database::PersistentStateGroupStateEntry> const& state, bool asserted)
-        -> std::optional<std::string>
-    {
-        auto const prepared = prepare_group(store, room_id, group_id, parent, state, asserted);
-        if (!prepared.has_value() || !database::commit_persistent_transaction(store, prepared->statements))
-        {
-            return std::nullopt;
-        }
-        database::apply_state_group(store, *prepared);
-        return prepared->state_group_id;
     }
 
 } // namespace
@@ -316,6 +321,138 @@ auto make_store_event_lookup(database::PersistentStore const& store) -> events::
     };
 }
 
+namespace
+{
+
+    // The states after an event's prev_events, by the ID of the group that holds each.
+    struct PrevStates final
+    {
+        std::unordered_map<std::string, std::vector<database::PersistentStateGroupStateEntry>> by_group{};
+        // The distinct IDs in the order the prev_events name them.
+        std::vector<std::string> group_ids{};
+        // What of the state-resolution budget they take.
+        std::size_t total_state_events{0U};
+    };
+
+    // Reads them, each group once however many prev_events name it. The budget is still charged once per prev_event,
+    // as resolving every copy was, so what is refused does not change (ADR-0694). Why it failed, or nullopt.
+    [[nodiscard]] auto read_prev_states(database::PersistentStore const& store,
+                                        std::vector<std::string> const& prev_event_ids,
+                                        events::StateResolutionLimits const& limits, PrevStates& states)
+        -> std::optional<std::string>
+    {
+        for (auto const& prev_event_id : prev_event_ids)
+        {
+            auto const group_id = database::find_event_state_group(store, prev_event_id);
+            if (!group_id.has_value())
+            {
+                return "prev_event " + prev_event_id + " has no recorded state";
+            }
+            auto held = states.by_group.find(*group_id);
+            if (held == states.by_group.end())
+            {
+                auto full_state = database::read_state_group_full_state(store, *group_id);
+                if (!full_state.has_value())
+                {
+                    return "state group " + *group_id + " could not be read";
+                }
+                held = states.by_group.emplace(*group_id, std::move(*full_state)).first;
+                states.group_ids.push_back(*group_id);
+            }
+            if (!add_state_group_budget(held->second.size(), limits, states.total_state_events))
+            {
+                return "state groups exceed the state-resolution budget";
+            }
+        }
+        return std::nullopt;
+    }
+
+    // Why the prev_events, or the groups of their states, cannot lend their state to this room; nullopt when they can.
+    // An event builds on its own room only (ADR-0583). Every path that resolves state before an event comes through
+    // here, so a foreign prev_event or group cannot do that whatever a caller checked.
+    [[nodiscard]] auto foreign_prev_state(database::PersistentStore const& store, std::string_view room_id,
+                                          std::vector<std::string> const& prev_event_ids) -> std::optional<std::string>
+    {
+        if (auto const foreign = database::find_event_in_other_room(store, room_id, prev_event_ids);
+            foreign.has_value())
+        {
+            return "prev_event " + *foreign + " belongs to another room";
+        }
+        for (auto const& prev_event_id : prev_event_ids)
+        {
+            auto const group_id = database::find_event_state_group(store, prev_event_id);
+            auto const group = group_id.has_value() ? database::find_state_group(store, *group_id) : std::nullopt;
+            if (group.has_value() && group->room_id != room_id)
+            {
+                return "state group " + *group_id + " belongs to another room";
+            }
+        }
+        return std::nullopt;
+    }
+
+    // `listed`, with an event of the known states for each key it has none for. A key that has a value keeps one, so a
+    // list without it is incomplete, or its server resolved the key away. It must not count as a branch of the room
+    // that never had the key: the event would then be judged again by the auth rules, and a member who joined before
+    // the room was closed is not allowed in again (ADR-0956).
+    [[nodiscard]] auto with_what_it_leaves_out(std::vector<database::PersistentStateGroupStateEntry> listed,
+                                               PrevStates const& known)
+        -> std::vector<database::PersistentStateGroupStateEntry>
+    {
+        auto keys = std::unordered_set<events::StateKey, events::StateKeyHash>{};
+        for (auto const& entry : listed)
+        {
+            keys.insert(events::StateKey{entry.event_type, entry.state_key});
+        }
+        for (auto const& group_id : known.group_ids)
+        {
+            for (auto const& entry : known.by_group.at(group_id))
+            {
+                if (keys.insert(events::StateKey{entry.event_type, entry.state_key}).second)
+                {
+                    listed.push_back(entry);
+                }
+            }
+        }
+        return listed;
+    }
+
+    // Resolves the states. The result has `ok`, `state` and `reason` only.
+    [[nodiscard]] auto resolve_states(database::PersistentStore const& store, std::string_view room_id,
+                                      rooms::RoomVersionPolicy const& policy,
+                                      events::StateResolutionLimits const& limits, PrevStates const& states)
+        -> StateBeforeResult
+    {
+        auto parsed = ParsedEvents{};
+        auto const lookup = parse_once(make_store_event_lookup(store), parsed);
+        auto groups = std::vector<events::StateGroup>{};
+        groups.reserve(states.group_ids.size());
+        for (auto const& group_id : states.group_ids)
+        {
+            auto refs = to_state_event_references(states.by_group.at(group_id), lookup);
+            if (!refs.has_value())
+            {
+                return {false, {}, "state group " + group_id + " names an event missing from the store"};
+            }
+            groups.push_back(events::StateGroup{group_id, std::move(*refs)});
+        }
+
+        auto request = events::StateResolutionRequest{};
+        request.room_version = std::string{policy.id};
+        request.state_groups = std::move(groups);
+        request.event_lookup = lookup;
+        request.room_id = std::string{room_id};
+        request.limits = limits;
+
+        auto const result = events::resolve_state_v2(request, policy);
+        if (!result.resolved)
+        {
+            return {false, {}, "state resolution failed: " + result.reason};
+        }
+        return {true, to_state_group_entries(result.resolved_state)};
+    }
+
+} // namespace
+
 auto compute_state_before(database::PersistentStore const& store, std::string_view room_id,
                           rooms::RoomVersionPolicy const& policy, std::vector<std::string> const& prev_event_ids,
                           events::StateResolutionLimits const& limits) -> StateBeforeResult
@@ -328,30 +465,15 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
     {
         return {false, {}, "more prev_events than the state-resolution budget allows"};
     }
-
-    // An event builds on its own room only (ADR-0583). Every path that resolves state before an event comes
-    // through here, so a foreign prev_event or group cannot lend its state to this room whatever a caller checked.
-    if (auto const foreign = database::find_event_in_other_room(store, room_id, prev_event_ids); foreign.has_value())
+    if (auto foreign = foreign_prev_state(store, room_id, prev_event_ids); foreign.has_value())
     {
-        return {false, {}, "prev_event " + *foreign + " belongs to another room"};
+        return {false, {}, std::move(*foreign)};
     }
-    auto asserted = false;
-    for (auto const& prev_event_id : prev_event_ids)
-    {
+    auto const asserted = std::ranges::any_of(prev_event_ids, [&store](std::string const& prev_event_id) {
         auto const group_id = database::find_event_state_group(store, prev_event_id);
-        if (!group_id.has_value())
-        {
-            continue; // The reads below report it.
-        }
-        asserted = asserted || state_group_is_asserted(store, *group_id);
-        auto const group = database::find_state_group(store, *group_id);
-        if (group.has_value() && group->room_id != room_id)
-        {
-            return {false, {}, "state group " + *group_id + " belongs to another room"};
-        }
-    }
+        return group_id.has_value() && state_group_is_asserted(store, *group_id);
+    });
 
-    auto total_state_events = std::size_t{0U};
     if (prev_event_ids.size() == 1U)
     {
         auto const group_id = database::find_event_state_group(store, prev_event_ids.front());
@@ -369,41 +491,19 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
         return result;
     }
 
-    // Each prev_event's group, read once however many prev_events name it. The budget is still charged once per
-    // prev_event, as resolving every copy was, so what is refused does not change (ADR-0694).
-    auto full_states = std::unordered_map<std::string, std::vector<database::PersistentStateGroupStateEntry>>{};
-    auto distinct_group_ids = std::vector<std::string>{};
-    for (auto const& prev_event_id : prev_event_ids)
+    auto states = PrevStates{};
+    if (auto failure = read_prev_states(store, prev_event_ids, limits, states); failure.has_value())
     {
-        auto const group_id = database::find_event_state_group(store, prev_event_id);
-        if (!group_id.has_value())
-        {
-            return {false, {}, "prev_event " + prev_event_id + " has no recorded state"};
-        }
-        auto held = full_states.find(*group_id);
-        if (held == full_states.end())
-        {
-            auto full_state = database::read_state_group_full_state(store, *group_id);
-            if (!full_state.has_value())
-            {
-                return {false, {}, "state group " + *group_id + " could not be read"};
-            }
-            held = full_states.emplace(*group_id, std::move(*full_state)).first;
-            distinct_group_ids.push_back(*group_id);
-        }
-        if (!add_state_group_budget(held->second.size(), limits, total_state_events))
-        {
-            return {false, {}, "state groups exceed the state-resolution budget"};
-        }
+        return {false, {}, std::move(*failure)};
     }
-    std::ranges::sort(distinct_group_ids);
+    std::ranges::sort(states.group_ids);
 
     // Every prev_event names one group: resolving copies of one state set gives that set back (nothing conflicts and
     // the auth difference is empty), so it is the state before, as with one prev_event.
-    if (distinct_group_ids.size() == 1U)
+    if (states.group_ids.size() == 1U)
     {
-        auto only = std::move(full_states.begin()->second);
-        auto result = StateBeforeResult{true, std::move(only), {}, distinct_group_ids.front()};
+        auto only = std::move(states.by_group.begin()->second);
+        auto result = StateBeforeResult{true, std::move(only), {}, states.group_ids.front()};
         result.asserted = asserted;
         return result;
     }
@@ -411,7 +511,7 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
     // An earlier event named exactly these groups, and the group it stored its state before in holds what resolving
     // them gives: groups are immutable, and anything that changes an event they name forgets the room (ADR-0694).
     auto context = resolution_context(policy, limits);
-    if (auto const* remembered = store.state_before_memo.find(room_id, context, distinct_group_ids);
+    if (auto const* remembered = store.state_before_memo.find(room_id, context, states.group_ids);
         remembered != nullptr)
     {
         if (auto state = database::read_state_group_full_state(store, *remembered); state.has_value())
@@ -422,39 +522,75 @@ auto compute_state_before(database::PersistentStore const& store, std::string_vi
         }
     }
 
-    auto parsed = ParsedEvents{};
-    auto const lookup = parse_once(make_store_event_lookup(store), parsed);
-    auto groups = std::vector<events::StateGroup>{};
-    groups.reserve(distinct_group_ids.size());
-    for (auto const& group_id : distinct_group_ids)
+    auto result = resolve_states(store, room_id, policy, limits, states);
+    if (result.ok)
     {
-        auto refs = to_state_event_references(full_states.at(group_id), lookup);
-        if (!refs.has_value())
+        result.resolved_group_ids = std::move(states.group_ids);
+        result.resolution_context = std::move(context);
+        result.asserted = asserted;
+    }
+    return result;
+}
+
+auto compute_state_before_with_list(database::PersistentStore const& store, std::string_view room_id,
+                                    rooms::RoomVersionPolicy const& policy,
+                                    std::vector<std::string> const& prev_event_ids,
+                                    std::vector<database::PersistentStateGroupStateEntry> const& listed,
+                                    events::StateResolutionLimits const& limits) -> StateBeforeResult
+{
+    auto known = std::vector<std::string>{};
+    for (auto const& prev_event_id : prev_event_ids)
+    {
+        if (store.event_state_groups.contains(prev_event_id))
         {
-            return {false, {}, "state group " + group_id + " names an event missing from the store"};
+            known.push_back(prev_event_id);
         }
-        groups.push_back(events::StateGroup{group_id, std::move(*refs)});
+        else if (store.forward_extremities.contains(room_id, prev_event_id))
+        {
+            // The event would take its place, and nothing would be left of a state this server cannot read.
+            return {false, {}, "forward extremity " + prev_event_id + " has no recorded state"};
+        }
     }
-
-    auto request = events::StateResolutionRequest{};
-    request.room_version = std::string{policy.id};
-    request.state_groups = std::move(groups);
-    request.event_lookup = lookup;
-    request.room_id = std::string{room_id};
-    request.limits = limits;
-
-    auto const result = events::resolve_state_v2(request, policy);
-    if (!result.resolved)
+    if (known.size() == prev_event_ids.size())
     {
-        return {false, {}, "state resolution failed: " + result.reason};
+        return compute_state_before(store, room_id, policy, prev_event_ids, limits);
     }
-    return {true,
-            to_state_group_entries(result.resolved_state),
-            {},
-            std::nullopt,
-            std::move(distinct_group_ids),
-            std::move(context),
-            asserted};
+    if (auto foreign = foreign_prev_state(store, room_id, prev_event_ids); foreign.has_value())
+    {
+        return {false, {}, std::move(*foreign)};
+    }
+
+    // Also a list that is used alone: the state it gives is stored, and later resolved, like any other.
+    if (auto total = std::size_t{0U}; !add_state_group_budget(listed.size(), limits, total))
+    {
+        return {false, {}, "the listed state exceeds the state-resolution budget"};
+    }
+    auto result = StateBeforeResult{true, listed};
+    if (!known.empty())
+    {
+        auto states = PrevStates{};
+        if (auto failure = read_prev_states(store, known, limits, states); failure.has_value())
+        {
+            return {false, {}, std::move(*failure)};
+        }
+        auto nearest = states.group_ids.front();
+        auto list = with_what_it_leaves_out(listed, states);
+        auto const list_size = list.size();
+        auto const list_id = std::string{"the listed state"};
+        states.by_group.emplace(list_id, std::move(list));
+        states.group_ids.push_back(list_id);
+        if (states.group_ids.size() > limits.max_state_groups ||
+            !add_state_group_budget(list_size, limits, states.total_state_events))
+        {
+            return {false, {}, "state groups exceed the state-resolution budget"};
+        }
+        result = resolve_states(store, room_id, policy, limits, states);
+        // `resolved_group_ids` stays empty: this is not the resolution of the known groups alone, and must not be
+        // remembered as that (ADR-0694).
+        result.nearest_group_id = std::move(nearest);
+    }
+    result.asserted = true;
+    return result;
 }
 
 namespace
@@ -614,6 +750,97 @@ namespace
 
 } // namespace
 
+namespace
+{
+
+    // What records the state before and after an event, prepared.
+    struct EventGroups final
+    {
+        // The new groups in the order they are stored: a delta comes after its parent.
+        std::vector<database::PreparedStateGroup> groups{};
+        std::string state_after_group_id{};
+        // Unset when the event is mapped to that group already.
+        std::optional<database::PreparedStatement> mapping{};
+        // The group that holds a freshly resolved state before, to be remembered once stored (ADR-0694).
+        std::optional<std::string> state_before_group_id{};
+    };
+
+    // Adds the group of the state after the event, on `parent`. False when the parent cannot be read.
+    [[nodiscard]] auto prepare_state_after(database::PersistentStore const& store, std::string_view room_id,
+                                           std::string const& event_id, ParentGroup const& parent,
+                                           std::vector<database::PersistentStateGroupStateEntry> const& state_after,
+                                           bool asserted, EventGroups& result) -> bool
+    {
+        if (auto recorded = recorded_group_with_state(store, event_id, state_after, asserted); recorded.has_value())
+        {
+            result.state_after_group_id = std::move(*recorded);
+            return true;
+        }
+        auto after =
+            prepare_group(store, room_id, std::string{after_event_prefix} + event_id, parent, state_after, asserted);
+        if (!after.has_value())
+        {
+            return false;
+        }
+        result.state_after_group_id = after->state_group_id;
+        result.mapping = database::prepare_event_state_group(event_id, after->state_group_id);
+        result.groups.push_back(std::move(*after));
+        return result.mapping.has_value();
+    }
+
+    [[nodiscard]] auto statements_of(EventGroups const& groups) -> std::vector<database::PreparedStatement>
+    {
+        auto statements = std::vector<database::PreparedStatement>{};
+        for (auto const& group : groups.groups)
+        {
+            statements.insert(statements.end(), group.statements.begin(), group.statements.end());
+        }
+        if (groups.mapping.has_value())
+        {
+            statements.push_back(*groups.mapping);
+        }
+        return statements;
+    }
+
+    // Mirrors committed groups and the mapping in memory.
+    auto apply_groups(database::PersistentStore& store, std::string const& event_id, EventGroups const& groups) -> void
+    {
+        for (auto const& group : groups.groups)
+        {
+            database::apply_state_group(store, group);
+        }
+        if (groups.mapping.has_value())
+        {
+            database::apply_event_state_group(store, event_id, groups.state_after_group_id);
+        }
+    }
+
+    // Commits the groups and, for an accepted event, its place among the forward extremities, in one transaction.
+    [[nodiscard]] auto store_groups(database::PersistentStore& store, std::string_view room_id,
+                                    std::string const& event_id, std::vector<std::string> const& prev_event_ids,
+                                    EventGroups const& groups, bool accepted) -> bool
+    {
+        auto statements = statements_of(groups);
+        if (accepted)
+        {
+            auto extremity = database::prepare_forward_extremities_update(room_id, event_id, prev_event_ids);
+            statements.insert(statements.end(), std::make_move_iterator(extremity.begin()),
+                              std::make_move_iterator(extremity.end()));
+        }
+        if (!database::commit_persistent_transaction(store, statements))
+        {
+            return false;
+        }
+        apply_groups(store, event_id, groups);
+        if (accepted)
+        {
+            database::apply_forward_extremities_update(store, room_id, event_id, prev_event_ids);
+        }
+        return true;
+    }
+
+} // namespace
+
 auto record_event_state_with_parent(database::PersistentStore& store, std::string_view room_id,
                                     std::string_view event_id,
                                     std::vector<std::string> const& prev_event_ids_for_extremities,
@@ -621,21 +848,14 @@ auto record_event_state_with_parent(database::PersistentStore& store, std::strin
                                     std::vector<database::PersistentStateGroupStateEntry> const& state_after,
                                     bool accepted, bool asserted) -> std::optional<std::string>
 {
-    auto group_id = recorded_group_with_state(store, event_id, state_after, asserted);
-    if (!group_id.has_value())
-    {
-        group_id = store_group(store, room_id, std::string{after_event_prefix} + std::string{event_id}, parent_group_id,
-                               state_after, asserted);
-        if (!group_id.has_value() || !database::set_event_state_group(store, event_id, *group_id))
-        {
-            return std::nullopt;
-        }
-    }
-    if (!database::update_forward_extremities(store, room_id, event_id, prev_event_ids_for_extremities, accepted))
+    auto const id = std::string{event_id};
+    auto groups = EventGroups{};
+    if (!prepare_state_after(store, room_id, id, ParentGroup{parent_group_id, {}, {}}, state_after, asserted, groups) ||
+        !store_groups(store, room_id, id, prev_event_ids_for_extremities, groups, accepted))
     {
         return std::nullopt;
     }
-    return group_id;
+    return groups.state_after_group_id;
 }
 
 auto record_event_state(database::PersistentStore& store, std::string_view room_id, std::string_view event_id,
@@ -682,6 +902,55 @@ namespace
                                                  : std::optional<std::string>{before.resolved_group_ids.front()};
     }
 
+    // The groups of an event whose state before is `before`. nullopt when a group they build on cannot be read.
+    [[nodiscard]] auto prepare_event_groups(database::PersistentStore const& store, std::string_view room_id,
+                                            std::string const& event_id, std::vector<std::string> const& prev_event_ids,
+                                            StateBeforeResult const& before,
+                                            std::vector<database::PersistentStateGroupStateEntry> const& state_after)
+        -> std::optional<EventGroups>
+    {
+        auto result = EventGroups{};
+        auto parent = ParentGroup{before.state_group_id, {}, {}};
+        if (!parent.id.has_value() && !before.resolved_group_ids.empty())
+        {
+            // A fresh resolution: keep its result as a group of its own, once, and remember it for the groups resolved,
+            // so the next event naming them reads it rather than resolving and storing it again.
+            auto prepared =
+                prepare_group(store, room_id, std::string{resolved_before_prefix} + event_id,
+                              ParentGroup{state_before_parent(store, before), {}, {}}, before.state, before.asserted);
+            if (!prepared.has_value())
+            {
+                return std::nullopt;
+            }
+            result.state_before_group_id = prepared->state_group_id;
+            parent = ParentGroup{prepared->state_group_id, prepared->group, before.state};
+            result.groups.push_back(std::move(*prepared));
+        }
+        if (!parent.id.has_value())
+        {
+            parent.id = before.nearest_group_id;
+        }
+        if (!parent.id.has_value() && !prev_event_ids.empty())
+        {
+            parent.id = database::find_event_state_group(store, prev_event_ids.front());
+        }
+
+        return prepare_state_after(store, room_id, event_id, parent, state_after, before.asserted, result)
+                   ? std::optional{std::move(result)}
+                   : std::nullopt;
+    }
+
+    // Remembers the group that holds a freshly resolved state before (ADR-0694).
+    auto remember_state_before(database::PersistentStore& store, std::string_view room_id,
+                               StateBeforeResult const& before, EventGroups const& groups) -> void
+    {
+        if (groups.state_before_group_id.has_value())
+        {
+            store.state_before_memo.remember(room_id, before.resolution_context, before.resolved_group_ids,
+                                             *groups.state_before_group_id);
+        }
+    }
+
 } // namespace
 
 auto record_event_state(database::PersistentStore& store, std::string_view room_id, std::string_view event_id,
@@ -689,30 +958,14 @@ auto record_event_state(database::PersistentStore& store, std::string_view room_
                         std::vector<database::PersistentStateGroupStateEntry> const& state_after, bool accepted)
     -> std::optional<std::string>
 {
-    auto parent = state_before.state_group_id;
-    if (!parent.has_value() && !state_before.resolved_group_ids.empty())
+    auto const id = std::string{event_id};
+    auto const groups = prepare_event_groups(store, room_id, id, prev_event_ids, state_before, state_after);
+    if (!groups.has_value() || !store_groups(store, room_id, id, prev_event_ids, *groups, accepted))
     {
-        // A fresh resolution: keep its result as a group of its own, once, and remember it for the groups resolved,
-        // so the next event naming them reads it rather than resolving and storing it again.
-        parent = store_group(store, room_id, std::string{resolved_before_prefix} + std::string{event_id},
-                             state_before_parent(store, state_before), state_before.state, state_before.asserted);
-        if (!parent.has_value())
-        {
-            return std::nullopt;
-        }
-        store.state_before_memo.remember(room_id, state_before.resolution_context, state_before.resolved_group_ids,
-                                         *parent);
+        return std::nullopt;
     }
-    if (!parent.has_value())
-    {
-        parent = state_before.nearest_group_id;
-    }
-    if (!parent.has_value() && !prev_event_ids.empty())
-    {
-        parent = database::find_event_state_group(store, prev_event_ids.front());
-    }
-    return record_event_state_with_parent(store, room_id, event_id, prev_event_ids, parent, state_after, accepted,
-                                          state_before.asserted);
+    remember_state_before(store, room_id, state_before, *groups);
+    return groups->state_after_group_id;
 }
 
 namespace
@@ -724,25 +977,134 @@ namespace
         std::string state_group_id{};
         std::vector<database::PersistentStateGroupStateEntry> entries{};
     };
-    using ExtremityStateFn = std::function<std::optional<ExtremityState>(std::string const& extremity)>;
-    // The id of the group that holds an extremity's after-state: a lookup, no state read.
-    using ExtremityGroupFn = std::function<std::optional<std::string>(std::string const& extremity)>;
 
-    [[nodiscard]] auto recorded_extremity_state(database::PersistentStore const& store, std::string const& extremity)
-        -> std::optional<ExtremityState>
+    // An event whose transaction is being prepared, with what that transaction records of it.
+    struct PendingEvent final
     {
-        auto const group_id = database::find_event_state_group(store, extremity);
-        if (!group_id.has_value())
+        database::PersistentEvent const& event;
+        std::string const& state_group_id;
+        std::vector<database::PersistentStateGroupStateEntry> const& state_after;
+        // Its own current-state row and membership, when the transaction writes them.
+        std::optional<database::PersistentStateEvent> const& row;
+        std::optional<database::MembershipProjection> const& membership;
+    };
+
+    // The store as it will be once the transaction of `pending` is applied, for what is computed from it before the
+    // commit: the event and all that follows from it are one transaction (ADR-0228, ADR-0952). Without a pending event
+    // it is the store as it is. Refers to both, which must outlive it.
+    class StoreAfter final
+    {
+    public:
+        explicit StoreAfter(database::PersistentStore const& store, PendingEvent const* pending = nullptr)
+            : m_store{store}
+            , m_pending{pending}
         {
-            return std::nullopt;
         }
-        auto full_state = database::read_state_group_full_state(store, *group_id);
-        if (!full_state.has_value())
+
+        [[nodiscard]] auto event(std::string_view event_id) const -> database::PersistentEvent const*
         {
-            return std::nullopt;
+            if (is_pending(event_id))
+            {
+                return &m_pending->event;
+            }
+            auto const found = m_store.events.find(event_id);
+            return found == m_store.events.end() ? nullptr : &*found;
         }
-        return ExtremityState{*group_id, std::move(*full_state)};
-    }
+
+        [[nodiscard]] auto is_pending(std::string_view event_id) const -> bool
+        {
+            return m_pending != nullptr && m_pending->event.event_id == event_id;
+        }
+
+        // The ID of the group that holds the state after the event: a lookup, no state read.
+        [[nodiscard]] auto group_of(std::string_view event_id) const -> std::optional<std::string>
+        {
+            return is_pending(event_id) ? std::optional{m_pending->state_group_id}
+                                        : database::find_event_state_group(m_store, event_id);
+        }
+
+        [[nodiscard]] auto state_after(std::string_view event_id) const -> std::optional<ExtremityState>
+        {
+            auto group_id = group_of(event_id);
+            if (!group_id.has_value())
+            {
+                return std::nullopt;
+            }
+            auto state = is_pending(event_id) ? std::optional{m_pending->state_after}
+                                              : database::read_state_group_full_state(m_store, *group_id);
+            return state.has_value() ? std::optional{ExtremityState{std::move(*group_id), std::move(*state)}}
+                                     : std::nullopt;
+        }
+
+        // The rows of the room's current state.
+        [[nodiscard]] auto state_rows(std::string_view room_id) const -> std::vector<database::PersistentStateEvent>
+        {
+            auto rows = std::vector<database::PersistentStateEvent>{};
+            database::for_each_room_state_row(m_store, room_id, [&rows](database::PersistentStateEvent const& row) {
+                rows.push_back(row);
+            });
+            if (m_pending == nullptr || !m_pending->row.has_value())
+            {
+                return rows;
+            }
+            auto const& own = *m_pending->row;
+            auto const replaced = std::ranges::find_if(rows, [&own](database::PersistentStateEvent const& row) {
+                return row.event_type == own.event_type && row.state_key == own.state_key;
+            });
+            if (replaced == rows.end())
+            {
+                rows.push_back(own);
+            }
+            else
+            {
+                replaced->event_id = own.event_id;
+            }
+            return rows;
+        }
+
+        // The user's membership row, or nullopt.
+        [[nodiscard]] auto membership(std::string_view room_id, std::string_view user_id) const
+            -> std::optional<database::MembershipProjection>
+        {
+            if (m_pending != nullptr && m_pending->membership.has_value() && m_pending->membership->user_id == user_id)
+            {
+                return m_pending->membership;
+            }
+            auto const* row = database::find_membership_row(m_store, room_id, user_id);
+            return row == nullptr ? std::nullopt
+                                  : std::optional{
+                                        database::MembershipProjection{row->user_id, row->membership,
+                                                                       row->stream_ordering, std::nullopt}
+            };
+        }
+
+        // The events state resolution asks for.
+        [[nodiscard]] auto event_lookup() const -> events::EventLookupFn
+        {
+            auto base = make_store_event_lookup(m_store);
+            if (m_pending == nullptr)
+            {
+                return base;
+            }
+            return [base = std::move(base),
+                    &pending = m_pending->event](std::string_view id) -> std::optional<events::StateEventReference> {
+                if (id != pending.event_id)
+                {
+                    return base(id);
+                }
+                auto reference = parse_state_event_reference(pending.event_id, pending.json, pending.depth);
+                if (reference.has_value())
+                {
+                    reference->rejected = pending.status == "rejected";
+                }
+                return reference;
+            };
+        }
+
+    private:
+        database::PersistentStore const& m_store;
+        PendingEvent const* m_pending;
+    };
 
     // What resolving a room's forward extremities came to.
     struct ExtremityResolution final
@@ -781,7 +1143,7 @@ namespace
     // cache of. A refusal (F-49) means leave the cache as it is: an extremity with
     // no readable state, more distinct states than the limit, the work budget, or a
     // resolution that fails closed. No extremity is not a refusal: nothing to
-    // resolve. `make_lookup` is called only when there is something to resolve.
+    // resolve.
     //
     // Extremities held in one state group are one state (ADR-0374): a message adds
     // no state, so it shares its prev_event's group, and a thousand forks of
@@ -792,16 +1154,14 @@ namespace
     [[nodiscard]] auto resolve_extremity_states(database::ResolvedStateMemo& memo, std::string_view room_id,
                                                 rooms::RoomVersionPolicy const& policy,
                                                 events::StateResolutionLimits const& limits,
-                                                std::vector<std::string> const& extremities,
-                                                ExtremityGroupFn const& group_of, ExtremityStateFn const& state_of,
-                                                std::function<events::EventLookupFn()> const& make_lookup)
+                                                std::vector<std::string> const& extremities, StoreAfter const& after)
         -> ExtremityResolution
     {
         auto distinct = std::vector<std::string>{};
         auto seen_groups = std::unordered_set<std::string>{};
         for (auto const& extremity : extremities)
         {
-            auto group_id = group_of(extremity);
+            auto group_id = after.group_of(extremity);
             if (!group_id.has_value())
             {
                 return refused_resolution("extremity " + extremity + " has no readable state");
@@ -817,7 +1177,7 @@ namespace
         }
         if (distinct.size() == 1U)
         {
-            auto state = state_of(distinct.front());
+            auto state = after.state_after(distinct.front());
             if (!state.has_value())
             {
                 return refused_resolution("extremity " + distinct.front() + " has no readable state");
@@ -837,13 +1197,13 @@ namespace
             return {*remembered, std::nullopt, {}};
         }
         auto parsed = ParsedEvents{};
-        auto const lookup = parse_once(make_lookup(), parsed);
+        auto const lookup = parse_once(after.event_lookup(), parsed);
         auto total_state_events = std::size_t{0U};
         auto groups = std::vector<events::StateGroup>{};
         groups.reserve(distinct.size());
         for (auto const& extremity : distinct)
         {
-            auto state = state_of(extremity);
+            auto state = after.state_after(extremity);
             if (!state.has_value())
             {
                 return refused_resolution("extremity " + extremity + " has no readable state");
@@ -908,7 +1268,8 @@ namespace
     // The rows of `room_id` whose key the resolution does not hold and that came from the room's graph (ADR-0615). A
     // row whose event has no state group came from the graph only if a tip's state names it, as a snapshot's events do;
     // otherwise it is an outlier invite or leave the resolution cannot speak to.
-    [[nodiscard]] auto rows_the_resolution_dropped(database::PersistentStore const& store, std::string_view room_id,
+    [[nodiscard]] auto rows_the_resolution_dropped(StoreAfter const& after,
+                                                   std::vector<database::PersistentStateEvent> const& rows,
                                                    std::vector<std::string> const& extremities,
                                                    std::unordered_set<std::string> const& resolved_keys)
         -> std::vector<database::PersistentStateEvent>
@@ -919,14 +1280,13 @@ namespace
         {
             return dropped;
         }
-        database::for_each_room_state_row(store, room_id, [&](database::PersistentStateEvent const& row) {
-            if (resolved_keys.contains(state_entry_key(row.event_type, row.state_key)))
+        for (auto const& row : rows)
+        {
+            if (!resolved_keys.contains(state_entry_key(row.event_type, row.state_key)))
             {
-                return;
+                (after.group_of(row.event_id).has_value() ? dropped : without_group).push_back(row);
             }
-            (database::find_event_state_group(store, row.event_id).has_value() ? dropped : without_group)
-                .push_back(row);
-        });
+        }
         if (without_group.empty())
         {
             return dropped;
@@ -941,17 +1301,17 @@ namespace
         auto groups_read = std::unordered_set<std::string>{};
         for (auto const& extremity : extremities)
         {
-            auto const group = database::find_event_state_group(store, extremity);
+            auto const group = after.group_of(extremity);
             if (!group.has_value() || !groups_read.insert(*group).second)
             {
                 continue;
             }
-            auto const state = database::read_state_group_full_state(store, *group);
+            auto const state = after.state_after(extremity);
             if (!state.has_value())
             {
                 continue;
             }
-            for (auto const& entry : *state)
+            for (auto const& entry : state->entries)
             {
                 if (unnamed.erase(entry.event_id) != 0U)
                 {
@@ -986,25 +1346,25 @@ namespace
     // anything; an empty `resolved_event_id` is a key removed. A row that says other than `join` and is newer than both
     // events was written with no state behind it (an invite, a federated leave) and stays, as in
     // reconcile_memberships_with_current_state.
-    [[nodiscard]] auto membership_correction(database::PersistentStore const& store, std::string_view room_id,
+    [[nodiscard]] auto membership_correction(StoreAfter const& after, std::string_view room_id,
                                              std::string const& user_id, std::string_view previous_event_id,
                                              std::string_view resolved_event_id, std::uint64_t causing_stream_ordering)
         -> std::optional<database::MembershipProjection>
     {
-        auto const* row = database::find_membership_row(store, room_id, user_id);
+        auto const row = after.membership(room_id, user_id);
         auto membership = std::optional<std::string>{"leave"};
         auto newest_event = std::uint64_t{0U};
         if (resolved_event_id.empty())
         {
-            if (row == nullptr)
+            if (!row.has_value())
             {
                 return std::nullopt;
             }
         }
         else
         {
-            auto const resolved = store.events.find(resolved_event_id);
-            if (resolved == store.events.end())
+            auto const* resolved = after.event(resolved_event_id);
+            if (resolved == nullptr)
             {
                 return std::nullopt;
             }
@@ -1015,16 +1375,16 @@ namespace
         {
             return std::nullopt;
         }
-        if (auto const previous = store.events.find(previous_event_id); previous != store.events.end())
+        if (auto const* previous = after.event(previous_event_id); previous != nullptr)
         {
             newest_event = std::max(newest_event, previous->stream_ordering);
         }
-        if (row != nullptr &&
+        if (row.has_value() &&
             (row->membership == *membership || (row->membership != "join" && row->stream_ordering > newest_event)))
         {
             return std::nullopt;
         }
-        auto const row_ordering = row == nullptr ? newest_event : row->stream_ordering;
+        auto const row_ordering = row.has_value() ? row->stream_ordering : newest_event;
         return database::MembershipProjection{user_id, std::move(*membership),
                                               std::max(row_ordering, causing_stream_ordering), std::nullopt};
     }
@@ -1268,87 +1628,153 @@ auto with_listed_auth_events(database::PersistentStore const& store, rooms::Room
     return held;
 }
 
+namespace
+{
+
+    // What brings a room's current state to the resolution of its forward extremities, prepared.
+    struct CurrentStatePlan final
+    {
+        std::vector<database::PreparedCurrentState> changes{};
+        std::vector<std::pair<std::string, std::string>> removed_keys{};
+        std::vector<database::MembershipProjection> memberships{};
+        std::vector<database::PreparedStatement> statements{};
+        // Why the extremities could not be resolved (F-49); there is then nothing to write.
+        std::optional<std::string> refusal{};
+        // What a fresh resolution came to and the groups to remember it under (ADR-0600).
+        std::vector<std::string> sorted_group_ids{};
+        std::vector<database::PersistentStateGroupStateEntry> entries{};
+    };
+
+    // Resolves `extremities` and compares the result with the room's rows, both as `after` shows them. Each changed key
+    // costs one lookup, and all of them are one transaction with whatever the caller adds to it (ADR-0952).
+    [[nodiscard]] auto plan_current_state(database::PersistentStore& store, StoreAfter const& after,
+                                          std::string_view room_id, rooms::RoomVersionPolicy const& policy,
+                                          events::StateResolutionLimits const& limits,
+                                          std::vector<std::string> const& extremities,
+                                          std::uint64_t causing_stream_ordering) -> CurrentStatePlan
+    {
+        auto plan = CurrentStatePlan{};
+        auto resolution =
+            resolve_extremity_states(store.resolved_state_memo, room_id, policy, limits, extremities, after);
+        if (resolution.refusal.has_value())
+        {
+            plan.refusal = std::move(resolution.refusal);
+            return plan;
+        }
+
+        auto const rows = after.state_rows(room_id);
+        auto current = std::unordered_map<std::string, std::string_view>{};
+        current.reserve(rows.size());
+        for (auto const& row : rows)
+        {
+            current.insert_or_assign(state_entry_key(row.event_type, row.state_key), row.event_id);
+        }
+        auto const correct_membership = [&](std::string const& user_id, std::string_view previous_event_id,
+                                            std::string_view resolved_event_id) {
+            auto correction = membership_correction(after, room_id, user_id, previous_event_id, resolved_event_id,
+                                                    causing_stream_ordering);
+            // One that cannot be stored must not keep the rest from being stored.
+            if (correction.has_value() &&
+                database::prepare_current_state_removal(room_id, {}, {*correction}).has_value())
+            {
+                plan.memberships.push_back(std::move(*correction));
+            }
+        };
+        auto resolved_keys = std::unordered_set<std::string>{};
+        resolved_keys.reserve(resolution.entries.size());
+        for (auto const& entry : resolution.entries)
+        {
+            auto key = state_entry_key(entry.event_type, entry.state_key);
+            auto const held = current.find(key);
+            auto const previous = held == current.end() ? std::string_view{} : held->second;
+            if (previous != entry.event_id)
+            {
+                auto row = database::PersistentStateEvent{std::string{room_id}, entry.event_type, entry.state_key,
+                                                          entry.event_id};
+                if (!after.is_pending(entry.event_id) && !database::state_matches_stored_event(store, row))
+                {
+                    auto refused = CurrentStatePlan{};
+                    refused.refusal = "the resolved state names " + entry.event_id + ", which is not stored";
+                    return refused;
+                }
+                plan.changes.push_back(database::prepare_current_state(std::move(row), std::string{previous}));
+                if (entry.event_type == "m.room.member")
+                {
+                    correct_membership(entry.state_key, previous, entry.event_id);
+                }
+            }
+            resolved_keys.insert(std::move(key));
+        }
+        for (auto& row : rows_the_resolution_dropped(after, rows, extremities, resolved_keys))
+        {
+            if (row.event_type == "m.room.member")
+            {
+                correct_membership(row.state_key, row.event_id, {});
+            }
+            plan.removed_keys.emplace_back(std::move(row.event_type), std::move(row.state_key));
+        }
+
+        for (auto const& change : plan.changes)
+        {
+            plan.statements.insert(plan.statements.end(), change.statements.begin(), change.statements.end());
+        }
+        auto removal = database::prepare_current_state_removal(room_id, plan.removed_keys, plan.memberships)
+                           .value_or(std::vector<database::PreparedStatement>{});
+        plan.statements.insert(plan.statements.end(), std::make_move_iterator(removal.begin()),
+                               std::make_move_iterator(removal.end()));
+        plan.sorted_group_ids = std::move(resolution.sorted_group_ids);
+        plan.entries = std::move(resolution.entries);
+        return plan;
+    }
+
+    // Remembers what the plan resolved, once what it resolved is in the store.
+    auto remember_resolution(database::PersistentStore& store, std::string_view room_id,
+                             rooms::RoomVersionPolicy const& policy, events::StateResolutionLimits const& limits,
+                             CurrentStatePlan& plan) -> void
+    {
+        if (!plan.sorted_group_ids.empty())
+        {
+            store.resolved_state_memo.remember(room_id, resolution_context(policy, limits),
+                                               std::move(plan.sorted_group_ids), std::move(plan.entries));
+        }
+    }
+
+    // Mirrors a committed plan in memory, and says how the recomputation ended.
+    [[nodiscard]] auto apply_plan(database::PersistentStore& store, std::string_view room_id, CurrentStatePlan plan,
+                                  std::uint64_t causing_stream_ordering) -> CurrentStateRecompute
+    {
+        if (plan.refusal.has_value())
+        {
+            // F-49: leave the cached current state untouched, and say so.
+            log_refused_resolution(room_id, *plan.refusal);
+            return {CurrentStateRecomputeStatus::refused, std::move(*plan.refusal), {}};
+        }
+        for (auto const& change : plan.changes)
+        {
+            database::apply_current_state(store, change, causing_stream_ordering);
+        }
+        database::apply_current_state_removal(store, room_id, plan.removed_keys, plan.memberships,
+                                              causing_stream_ordering);
+        return {CurrentStateRecomputeStatus::resolved, {}, std::move(plan.memberships)};
+    }
+
+} // namespace
+
 auto recompute_current_state(database::PersistentStore& store, std::string_view room_id,
                              rooms::RoomVersionPolicy const& policy, events::StateResolutionLimits const& limits,
                              std::uint64_t causing_stream_ordering) -> CurrentStateRecompute
 {
-    auto const extremities = database::find_forward_extremities(store, room_id);
-    auto resolution = resolve_extremity_states(
-        store.resolved_state_memo, room_id, policy, limits, extremities,
-        [&store](std::string const& extremity) {
-            return database::find_event_state_group(store, extremity);
-        },
-        [&store](std::string const& extremity) {
-            return recorded_extremity_state(store, extremity);
-        },
-        [&store] {
-            return make_store_event_lookup(store);
-        });
-    if (resolution.refusal.has_value())
+    auto plan = plan_current_state(store, StoreAfter{store}, room_id, policy, limits,
+                                   database::find_forward_extremities(store, room_id), causing_stream_ordering);
+    if (!plan.refusal.has_value())
     {
-        // F-49: leave the cached current state untouched, and say so.
-        log_refused_resolution(room_id, *resolution.refusal);
-        return {CurrentStateRecomputeStatus::refused, std::move(*resolution.refusal), {}};
-    }
-    if (!resolution.sorted_group_ids.empty())
-    {
-        store.resolved_state_memo.remember(room_id, resolution_context(policy, limits),
-                                           std::move(resolution.sorted_group_ids), resolution.entries);
-    }
-
-    // The room's current state in one pass over the room's rows, so each resolved entry is a lookup and
-    // not a pass of its own.
-    auto current = std::unordered_map<std::string, std::string>{};
-    database::for_each_room_state_row(store, room_id, [&current](database::PersistentStateEvent const& row) {
-        current[state_entry_key(row.event_type, row.state_key)] = row.event_id;
-    });
-    auto corrections = std::vector<database::MembershipProjection>{};
-    auto const correct_membership = [&](std::string const& user_id, std::string_view previous_event_id,
-                                        std::string_view resolved_event_id) {
-        if (auto correction = membership_correction(store, room_id, user_id, previous_event_id, resolved_event_id,
-                                                    causing_stream_ordering);
-            correction.has_value())
+        remember_resolution(store, room_id, policy, limits, plan);
+        if (!database::commit_persistent_transaction(store, plan.statements))
         {
-            corrections.push_back(std::move(*correction));
+            return {CurrentStateRecomputeStatus::write_failed, {}, {}};
         }
-    };
-    auto resolved_keys = std::unordered_set<std::string>{};
-    resolved_keys.reserve(resolution.entries.size());
-    for (auto const& entry : resolution.entries)
-    {
-        auto key = state_entry_key(entry.event_type, entry.state_key);
-        auto const held = current.find(key);
-        if (held == current.end() || held->second != entry.event_id)
-        {
-            if (!database::store_state(store, {std::string{room_id}, entry.event_type, entry.state_key, entry.event_id},
-                                       causing_stream_ordering))
-            {
-                return {CurrentStateRecomputeStatus::write_failed, {}, {}};
-            }
-            if (entry.event_type == "m.room.member")
-            {
-                correct_membership(entry.state_key, held == current.end() ? std::string_view{} : held->second,
-                                   entry.event_id);
-            }
-        }
-        resolved_keys.insert(std::move(key));
     }
-
-    auto removed_keys = std::vector<std::pair<std::string, std::string>>{};
-    for (auto& row : rows_the_resolution_dropped(store, room_id, extremities, resolved_keys))
-    {
-        if (row.event_type == "m.room.member")
-        {
-            correct_membership(row.state_key, row.event_id, {});
-        }
-        removed_keys.emplace_back(std::move(row.event_type), std::move(row.state_key));
-    }
-    if ((!removed_keys.empty() || !corrections.empty()) &&
-        !database::remove_current_state_rows(store, room_id, removed_keys, corrections, causing_stream_ordering))
-    {
-        return {CurrentStateRecomputeStatus::write_failed, {}, {}};
-    }
-    return {CurrentStateRecomputeStatus::resolved, {}, std::move(corrections)};
+    return apply_plan(store, room_id, std::move(plan), causing_stream_ordering);
 }
 
 auto forward_extremities_stay_bounded(database::PersistentStore const& store, std::string_view room_id,
@@ -1568,6 +1994,27 @@ auto basis_for_new_event(database::PersistentStore const& store, std::string_vie
     return {false, std::move(extremities), {}, {}, std::move(all.reason)};
 }
 
+namespace
+{
+
+    // The room's forward extremities once `event_id` has replaced `replaced`.
+    [[nodiscard]] auto extremities_with(database::PersistentStore const& store, std::string_view room_id,
+                                        std::string const& event_id, std::vector<std::string> const& replaced)
+        -> std::vector<std::string>
+    {
+        auto extremities = database::find_forward_extremities(store, room_id);
+        std::erase_if(extremities, [&replaced](std::string const& extremity) {
+            return std::ranges::contains(replaced, extremity);
+        });
+        if (!std::ranges::contains(extremities, event_id))
+        {
+            extremities.push_back(event_id);
+        }
+        return extremities;
+    }
+
+} // namespace
+
 auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomVersionPolicy const& policy,
                                   database::PersistentEvent event, std::optional<database::PersistentStateEvent> state,
                                   std::optional<database::MembershipProjection> membership,
@@ -1586,9 +2033,9 @@ auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomV
     {
         return {false, "event", "the event, its state row or its membership was refused"};
     }
-    auto const prepared_group =
-        prepare_group(store, room_id, std::string{after_event_prefix} + event_id, bookkeeping.parent_state_group_id,
-                      bookkeeping.state_after, bookkeeping.state_is_asserted);
+    auto const prepared_group = prepare_group(store, room_id, std::string{after_event_prefix} + event_id,
+                                              ParentGroup{bookkeeping.parent_state_group_id, {}, {}},
+                                              bookkeeping.state_after, bookkeeping.state_is_asserted);
     if (!prepared_group.has_value())
     {
         return {false, "state_group", "the parent of the event's after-state group could not be read"};
@@ -1602,41 +2049,11 @@ auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomV
     // The room's forward extremities once the event is stored, and the
     // resolution of their states, with the event standing in for itself: it
     // is in neither store.events nor any recorded group until the commit.
-    auto extremities_after = database::find_forward_extremities(store, room_id);
-    std::erase_if(extremities_after, [&bookkeeping](std::string const& extremity) {
-        return std::ranges::find(bookkeeping.replaced_extremities, extremity) != bookkeeping.replaced_extremities.end();
-    });
-    if (std::ranges::find(extremities_after, event_id) == extremities_after.end())
-    {
-        extremities_after.push_back(event_id);
-    }
-    auto const& pending = prepared_event->event;
-    auto resolution = resolve_extremity_states(
-        store.resolved_state_memo, room_id, policy, limits, extremities_after,
-        [&](std::string const& extremity) -> std::optional<std::string> {
-            if (extremity == event_id)
-            {
-                return prepared_group->state_group_id;
-            }
-            return database::find_event_state_group(store, extremity);
-        },
-        [&](std::string const& extremity) -> std::optional<ExtremityState> {
-            if (extremity == event_id)
-            {
-                return ExtremityState{prepared_group->state_group_id, bookkeeping.state_after};
-            }
-            return recorded_extremity_state(store, extremity);
-        },
-        [&store, &pending] {
-            return events::EventLookupFn{[base = make_store_event_lookup(store),
-                                          &pending](std::string_view id) -> std::optional<events::StateEventReference> {
-                if (id == pending.event_id)
-                {
-                    return parse_state_event_reference(pending.event_id, pending.json, pending.depth);
-                }
-                return base(id);
-            }};
-        });
+    auto const extremities_after = extremities_with(store, room_id, event_id, bookkeeping.replaced_extremities);
+    auto const pending = PendingEvent{prepared_event->event, prepared_group->state_group_id, bookkeeping.state_after,
+                                      prepared_event->state, prepared_event->membership};
+    auto resolution = resolve_extremity_states(store.resolved_state_memo, room_id, policy, limits, extremities_after,
+                                               StoreAfter{store, &pending});
 
     // Current state as it will be once the event's own row is written, so the
     // diff below writes only what the resolution changes beyond it.
@@ -1707,6 +2124,150 @@ auto store_event_with_bookkeeping(database::PersistentStore& store, rooms::RoomV
         return {true, {}, {}, true, *resolution.refusal};
     }
     return {true, {}, {}, false, {}};
+}
+
+namespace
+{
+
+    // Whether the commit writes a row that a local send, which takes runtime.mutex but no room stripe, writes too
+    // (ADR-0696): current state, a membership, the status of a stored event, or the one marked copy of a group, which
+    // every event with that state shares.
+    [[nodiscard]] auto writes_shared_rows(std::optional<database::PreparedStateUpdate> const& update,
+                                          EventGroups const& groups, CurrentStatePlan const& plan) -> bool
+    {
+        return !update.has_value() || update->state.has_value() || update->membership.has_value() ||
+               !plan.statements.empty() ||
+               std::ranges::any_of(groups.groups, [](database::PreparedStateGroup const& group) {
+                   return group.group.has_value() && group.state_group_id.starts_with(asserted_copy_prefix);
+               });
+    }
+
+} // namespace
+
+auto store_received_event(database::PersistentStore& store, rooms::RoomVersionPolicy const& policy,
+                          ReceivedEvent received, events::StateResolutionLimits const& limits,
+                          std::uint64_t causing_stream_ordering, CommitReceivedEventFn const& commit)
+    -> StoredReceivedEvent
+{
+    auto const room_id = received.event.room_id;
+    auto const event_id = received.event.event_id;
+    auto const prev_event_ids = received.event.prev_event_ids;
+    auto const status = received.event.status;
+
+    // The event itself, or the new status of one that is stored already.
+    auto statements = std::vector<database::PreparedStatement>{};
+    auto update = std::optional<database::PreparedStateUpdate>{};
+    auto event = database::PersistentEvent{};
+    auto status_changes = false;
+    if (auto const stored = store.events.find(event_id); stored == store.events.end())
+    {
+        update = database::prepare_store_event_with_state(store, std::move(received.event), std::move(received.state),
+                                                          std::move(received.membership));
+        if (!update.has_value())
+        {
+            return {ReceivedEventOutcome::refused, {}};
+        }
+        statements = update->statements;
+        event = update->event;
+    }
+    else
+    {
+        event = *stored;
+        status_changes = event.status != status;
+        if (status_changes)
+        {
+            auto statement = database::prepare_event_status(store, event_id, status);
+            if (!statement.has_value())
+            {
+                return {ReceivedEventOutcome::refused, {}};
+            }
+            statements.push_back(std::move(*statement));
+            event.status = status;
+        }
+    }
+
+    auto groups = EventGroups{};
+    if (received.state_before.has_value())
+    {
+        auto prepared = prepare_event_groups(store, room_id, event_id, prev_event_ids, *received.state_before,
+                                             received.state_after);
+        if (!prepared.has_value())
+        {
+            return {ReceivedEventOutcome::refused, {}};
+        }
+        groups = std::move(*prepared);
+        auto of_groups = statements_of(groups);
+        statements.insert(statements.end(), std::make_move_iterator(of_groups.begin()),
+                          std::make_move_iterator(of_groups.end()));
+    }
+
+    auto const tips_before = database::find_forward_extremities(store, room_id);
+    if (received.becomes_extremity)
+    {
+        auto extremity = database::prepare_forward_extremities_update(room_id, event_id, prev_event_ids);
+        statements.insert(statements.end(), std::make_move_iterator(extremity.begin()),
+                          std::make_move_iterator(extremity.end()));
+    }
+
+    auto plan = CurrentStatePlan{};
+    if (received.recomputes_current_state)
+    {
+        auto const no_row = std::optional<database::PersistentStateEvent>{};
+        auto const no_membership = std::optional<database::MembershipProjection>{};
+        auto const pending = PendingEvent{event, groups.state_after_group_id, received.state_after,
+                                          update.has_value() ? update->state : no_row,
+                                          update.has_value() ? update->membership : no_membership};
+        plan = plan_current_state(
+            store, StoreAfter{store, &pending}, room_id, policy, limits,
+            received.becomes_extremity ? extremities_with(store, room_id, event_id, prev_event_ids) : tips_before,
+            causing_stream_ordering);
+        statements.insert(statements.end(), plan.statements.begin(), plan.statements.end());
+    }
+
+    auto const revision_before = database::room_state_revision(store, room_id);
+    if (!commit(statements, writes_shared_rows(update, groups, plan)))
+    {
+        return {ReceivedEventOutcome::not_committed, {}};
+    }
+    // A local send may have come in between when the commit let go of runtime.mutex. What was resolved here is then not
+    // what the room's extremities come to.
+    auto const room_changed = database::room_state_revision(store, room_id) != revision_before ||
+                              database::find_forward_extremities(store, room_id) != tips_before;
+
+    if (status_changes)
+    {
+        database::apply_event_status(store, event_id, status);
+    }
+    // Before the event is applied: applying a redaction overwrites its target and forgets the room, and what was
+    // resolved here read the target as it was (ADR-0600).
+    if (!room_changed)
+    {
+        remember_resolution(store, room_id, policy, limits, plan);
+        if (received.state_before.has_value())
+        {
+            remember_state_before(store, room_id, *received.state_before, groups);
+        }
+    }
+    if (update.has_value())
+    {
+        database::apply_store_event_with_state(store, *update);
+    }
+    apply_groups(store, event_id, groups);
+    if (received.becomes_extremity)
+    {
+        database::apply_forward_extremities_update(store, room_id, event_id, prev_event_ids);
+    }
+    auto recomputed = apply_plan(store, room_id, std::move(plan), causing_stream_ordering);
+    if (room_changed && received.recomputes_current_state)
+    {
+        recomputed = recompute_current_state(store, room_id, policy, limits, causing_stream_ordering);
+        if (recomputed.status == CurrentStateRecomputeStatus::write_failed)
+        {
+            // The event and its place are stored, so the next event of the room brings its state up to date.
+            log_refused_resolution(room_id, "the database did not take the recomputed state");
+        }
+    }
+    return {ReceivedEventOutcome::stored, std::move(recomputed.membership_changes)};
 }
 
 auto store_local_event(database::PersistentStore& store, rooms::RoomVersionPolicy const& policy,

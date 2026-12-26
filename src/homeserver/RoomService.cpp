@@ -119,6 +119,7 @@
 #include "merovingian/homeserver/PushRoomFacts.hpp"
 #include "merovingian/homeserver/PushRuleUnreadClassifier.hpp"
 #include "merovingian/homeserver/RedactionService.hpp"
+#include "merovingian/homeserver/RemoteInviteEnding.hpp"
 #include "merovingian/homeserver/RemoteInviteResult.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
 #include "merovingian/homeserver/RestrictedJoin.hpp"
@@ -7465,12 +7466,30 @@ namespace
     // (its user sent the invite), and a version 12 room ID names no server at all, so it comes first.
     // A server that is in the room (another of its users is joined) composes the leave itself.
     auto const rejecting_invite = membership_it->membership == "invite";
-    if (rejecting_invite && !this_server_is_in_room(runtime, room_id))
+    auto const composes_rejection = rejecting_invite && this_server_is_in_room(runtime, room_id);
+    // The invite that a rejection ends here, whatever the server that sent it answers (ADR-0965). That server chose to
+    // send it, so it must not decide whether the user can be rid of it.
+    auto const invite_key = std::pair{std::string{room_id}, *user_id};
+    auto const* const stored_invite =
+        rejecting_invite ? database::find_invite_row(runtime.database.persistent_store, room_id, *user_id) : nullptr;
+    auto const ends_here = stored_invite != nullptr;
+    // Copied: the exchange below releases the lock.
+    auto const stored_invite_event_id = ends_here ? stored_invite->event_id : std::string{};
+    if (composes_rejection && ends_here &&
+        current_state_membership(runtime.database.persistent_store, room_id, *user_id) != "invite")
+    {
+        // The room's state has no invite of the user, so there is nothing in the room to leave (ADR-0301). An earlier
+        // invite counts: the stored one replaced its record, and the room still has to learn of the rejection.
+        return end_remote_invites(runtime, {invite_key})
+                   ? make_operation_result(true, std::string{room_id})
+                   : make_operation_result(false, {}, "membership persistence failed", 500U);
+    }
+    if (rejecting_invite && !composes_rejection)
     {
         remote_server = invite_sender_server(runtime, room_id, *user_id);
     }
     if (auto const room_domain = server_name_from_room_id(room_id);
-        remote_server.empty() && !room_domain.empty() && room_domain != our_server)
+        remote_server.empty() && !composes_rejection && !room_domain.empty() && room_domain != our_server)
     {
         remote_server = std::string{room_domain};
     }
@@ -7491,10 +7510,11 @@ namespace
         // under rooms.leave (Client-Server API, GET /sync: `timeline` is "the timeline of messages and
         // state changes in the room up to the point when the user left").
         auto leave_outlier = std::optional<database::PersistentEvent>{};
-        // An invite whose inviting server no longer has the room, or will not take the leave (403,
-        // 404), cannot be rejected through a resident: no leave event can be authored without a
-        // template from one. The spec defines no other route, so the invite is dropped here, as a
-        // leave in this server's own records, and nothing is sent.
+        // An invite whose inviting server no longer has the room, will not take the leave (403, 404) or
+        // gives no usable answer cannot be rejected through a resident: no leave event can be authored
+        // without a template from one. The spec defines no other route, so the invite is dropped here,
+        // as a leave in this server's own records, and nothing is sent. A template that is refused is
+        // still reported (F-13); the next rejection then does not ask again (ADR-0965).
         auto reject_locally = false;
         auto const outbound_slot = admit_leave_exchange(runtime, std::string{client_key}, *user_id);
         if (!outbound_slot.has_value())
@@ -7502,6 +7522,20 @@ namespace
             return client_outbound_limit_result(runtime);
         }
         auto const exchange = MembershipExchangeClaim{runtime, room_id, *user_id};
+        if (ends_here)
+        {
+            // Bounded: the entries of invites that ended in another way are dropped with the rest.
+            constexpr auto max_failed_rejections = std::size_t{4096U};
+            if (runtime.failed_invite_rejections.size() >= max_failed_rejections)
+            {
+                runtime.failed_invite_rejections.clear();
+            }
+            auto const [asked, first] =
+                runtime.failed_invite_rejections.try_emplace(invite_key, stored_invite_event_id);
+            reject_locally = !first && asked->second == stored_invite_event_id;
+            asked->second = stored_invite_event_id;
+            send_ok = reject_locally;
+        }
 
         // The whole remote-leave exchange runs with runtime.mutex released:
         // three federation round trips must not freeze every other request.
@@ -7523,14 +7557,20 @@ namespace
             // Two outbound calls need the same key; make the second copy before
             // moving the first into the make_leave call.
             auto secret_key_for_send = core::SecretBuffer{secret_key.bytes()};
-            auto const make_leave_call = perform_outbound_call(
-                runtime, OutboundAnswerTrust::unverified, room_id, make_leave_tx, key_id, std::move(secret_key),
-                "room.leave.remote.make_leave_failed", runtime.federation.config.remote_timeout_seconds,
-                membership_template_max_response_bytes, std::nullopt);
+            auto const make_leave_call =
+                reject_locally
+                    ? OutboundCallResult{}
+                    : perform_outbound_call(runtime, OutboundAnswerTrust::unverified, room_id, make_leave_tx, key_id,
+                                            std::move(secret_key), "room.leave.remote.make_leave_failed",
+                                            runtime.federation.config.remote_timeout_seconds,
+                                            membership_template_max_response_bytes, std::nullopt);
             auto const make_ok = make_leave_call.ok;
             auto const& make_body = make_leave_call.body;
+            // An answer whose body was refused unread, too large or a redirect, is a template that was refused.
+            auto const answer_refused = make_leave_call.remote_answered && make_leave_call.remote_status == 0U;
             if (!make_ok && rejecting_invite &&
-                (make_leave_call.remote_status == 403U || make_leave_call.remote_status == 404U))
+                ((ends_here && !answer_refused) || make_leave_call.remote_status == 403U ||
+                 make_leave_call.remote_status == 404U))
             {
                 reject_locally = true;
                 send_ok = true;
@@ -7715,7 +7755,8 @@ namespace
             }
         }
 
-        if (!send_ok)
+        // A leave that rejects a stored invite counts here also when the other server did not take it.
+        if (!send_ok && !ends_here)
         {
             log_diagnostic("room.leave.rejected",
                            {
@@ -7754,6 +7795,7 @@ namespace
             });
             return make_operation_result(false, {}, "membership persistence failed", 500U);
         }
+        runtime.failed_invite_rejections.erase(invite_key);
         if (!record_room_share_ended_device_changes(runtime, room_id, *user_id))
         {
             log_diagnostic("room.leave.rejected", {

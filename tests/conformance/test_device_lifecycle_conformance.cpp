@@ -12,6 +12,11 @@
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "merovingian/canonicaljson/CanonicalJsonError.hpp"
+#include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/ListenersConfig.hpp"
@@ -35,6 +40,7 @@
 #include <string_view>
 #include <tuple>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace
@@ -126,21 +132,39 @@ auto install_unstarted_dispatch_worker(ClientServerRuntime& runtime) -> void
         &runtime.homeserver.database.persistent_store);
 }
 
-// Bodies of the queued federation transactions addressed to `destination` that carry an EDU of
-// `edu_type`.
+// The EDUs of `edu_type` in the queued federation transactions addressed to `destination`, in order. A transaction may
+// carry up to 100 of them (SS API, "Transactions").
 [[nodiscard]] auto queued_edus(ClientServerRuntime const& runtime, std::string_view destination,
                                std::string_view edu_type) -> std::vector<std::string>
 {
-    auto const marker = std::string{R"("edu_type":")"} + std::string{edu_type} + "\"";
-    auto bodies = std::vector<std::string>{};
+    namespace json = merovingian::canonicaljson;
+    auto edus = std::vector<std::string>{};
     for (auto const& transaction : runtime.homeserver.database.persistent_store.federation_transactions)
     {
-        if (transaction.server_name == destination && transaction.body.find(marker) != std::string::npos)
+        if (transaction.server_name != destination)
         {
-            bodies.push_back(transaction.body);
+            continue;
+        }
+        auto const body = json::parse_lossless(transaction.body);
+        REQUIRE(body.error == json::ParseError::none);
+        for (auto const& member : std::get<json::Object>(body.value.storage()))
+        {
+            if (member.key != "edus")
+            {
+                continue;
+            }
+            for (auto const& edu : std::get<json::Array>(member.value->storage()))
+            {
+                auto const text = json::serialize_canonical(edu);
+                REQUIRE(text.error == json::CanonicalJsonError::none);
+                if (text.output.ends_with(R"("edu_type":")" + std::string{edu_type} + "\"}"))
+                {
+                    edus.push_back(text.output);
+                }
+            }
         }
     }
-    return bodies;
+    return edus;
 }
 
 // The queued deletion announcements for `device_id`, as EDU bodies.

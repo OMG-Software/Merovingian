@@ -18,6 +18,7 @@
 // Tags: [worker_relay_signature].
 
 #include "../FederationSigningTestSupport.hpp"
+#include "../support/EduRelayContext.hpp"
 #include "../support/JoiningThreads.hpp"
 #include "../support/RemoteRoomFixture.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
@@ -32,6 +33,7 @@
 #include "merovingian/federation/InboundPduEnvelope.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
 #include "merovingian/federation/InboundIngestion.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 #include "merovingian/homeserver/KeyServerCache.hpp"
 #include "merovingian/homeserver/RuntimeStartResult.hpp"
@@ -780,6 +782,167 @@ SCENARIO("main worker relays bound negative-cache entries per server and key",
     }
 }
 
+SCENARIO("main accepts what one server relays although another has used up its key lookups",
+         "[integration][federation-worker][worker_relay_signature][adr-0966]")
+{
+    GIVEN("a main process that makes two key lookups for one source, and a server that has used its part")
+    {
+        auto const relay_path = GENERATE(MainRelayPath::pdu, MainRelayPath::membership, MainRelayPath::invite);
+        CAPTURE(relay_path);
+        auto const db_path = unique_sqlite_path("main-relay-shares");
+        std::filesystem::remove(db_path);
+        auto started = homeserver::start_runtime(config_with_sqlite(db_path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto raw_calls = std::atomic<std::size_t>{0U};
+        prepare_main_relay(runtime, raw_calls);
+        runtime.federation.config.key_resolution_per_ip_rate = {2U, 3600U};
+        // Relays a new event that needs a lookup, for `server`, whose request main verified.
+        auto sequence = std::int64_t{900};
+        auto const relay = [&](std::string_view server) {
+            auto const event = make_main_relay_event(runtime, relay_path, sequence++);
+            if (relay_path == MainRelayPath::pdu)
+            {
+                auto const status = homeserver::handle_pdu_ingest_request(runtime, event.frame, server).status;
+                return std::string{status == PduIngestionStatus::accepted          ? R"({"status":"accepted"})"
+                                   : status == PduIngestionStatus::main_overloaded ? R"({"status":"main_overloaded"})"
+                                                                                   : R"({"status":"rejected"})"};
+            }
+            return relay_path == MainRelayPath::membership
+                       ? homeserver::handle_membership_ingest_request(runtime, event.frame, server)
+                       : homeserver::handle_invite_ingest_request(runtime, event.frame, server);
+        };
+        REQUIRE(relay_accepted(relay_path, relay("m1.evil.example")));
+        REQUIRE(relay_accepted(relay_path, relay("m2.evil.example")));
+        REQUIRE(relay_overloaded(relay_path, relay("m3.evil.example")));
+
+        WHEN("another server relays an event of a third one whose key main does not have")
+        {
+            auto const answer = relay("honest.example.net");
+
+            THEN("it is accepted")
+            {
+                CAPTURE(answer);
+                CHECK(relay_accepted(relay_path, answer));
+                CHECK(raw_calls.load() == 3U);
+            }
+        }
+        federation::RecoveryKeyQueue::process().forget();
+        std::filesystem::remove(db_path);
+    }
+}
+
+SCENARIO("main counts a relayed frame's key lookups for the server whose request it verified, and no other",
+         "[integration][federation-worker][worker_relay_signature][adr-0966]")
+{
+    GIVEN("a request of one server that main has verified and that a worker is serving")
+    {
+        auto channels = tests::make_edu_relay_channels();
+        auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+        REQUIRE(context.establish("honest.example.net"));
+
+        WHEN("the worker relays frames for it")
+        {
+            auto const own = context.wrap(R"({"origin":"honest.example.net"})");
+            auto const other = context.wrap(R"({"origin":"evil.example"})");
+
+            THEN("only the server of that request is taken for the origin, and only by the request's own ID")
+            {
+                CHECK(homeserver::verified_relay_origin(*channels.main, own) == "honest.example.net");
+                CHECK(homeserver::verified_relay_origin(*channels.main, other).empty());
+                CHECK(homeserver::verified_relay_origin(*channels.main, R"({"origin":"honest.example.net"})").empty());
+            }
+        }
+
+        WHEN("the request is over")
+        {
+            auto const own = context.wrap(R"({"origin":"honest.example.net"})");
+            REQUIRE(context.finish());
+
+            THEN("its name is worth nothing any more")
+            {
+                CHECK(homeserver::verified_relay_origin(*channels.main, own).empty());
+            }
+        }
+    }
+}
+
+SCENARIO("main does nothing for a relayed event whose frame names no request it verified for that origin",
+         "[integration][federation-worker][worker_relay_signature][security][adr-0991]")
+{
+    GIVEN("a main process with a room, and an event with a genuine signature that a worker relays")
+    {
+        auto const relay_path = GENERATE(MainRelayPath::pdu, MainRelayPath::membership, MainRelayPath::invite);
+        CAPTURE(relay_path);
+        auto const db_path = unique_sqlite_path("main-relay-origin");
+        std::filesystem::remove(db_path);
+        auto started = homeserver::start_runtime(config_with_sqlite(db_path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto raw_calls = std::atomic<std::size_t>{0U};
+        prepare_main_relay(runtime, raw_calls);
+        auto channels = tests::make_edu_relay_channels();
+        auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+        auto const event = make_main_relay_event(runtime, relay_path, 1200);
+        auto const before = main_relay_state(runtime);
+        auto const relay = [&](std::string const& frame) {
+            if (relay_path == MainRelayPath::pdu)
+            {
+                auto const status = homeserver::handle_pdu_ingest_request(runtime, frame, *channels.main).status;
+                return std::string{status == PduIngestionStatus::accepted          ? R"({"status":"accepted"})"
+                                   : status == PduIngestionStatus::main_overloaded ? R"({"status":"main_overloaded"})"
+                                                                                   : R"({"status":"rejected"})"};
+            }
+            return relay_path == MainRelayPath::membership
+                       ? homeserver::handle_membership_ingest_request(runtime, frame, *channels.main)
+                       : homeserver::handle_invite_ingest_request(runtime, frame, *channels.main);
+        };
+
+        WHEN("the request the worker serves is of the event's own server")
+        {
+            REQUIRE(context.establish(remote_server));
+            auto const answer = relay(context.wrap(event.frame));
+
+            THEN("the event is accepted")
+            {
+                CAPTURE(answer);
+                CHECK(relay_accepted(relay_path, answer));
+                check_relay_mutation(runtime, relay_path, event);
+            }
+        }
+
+        WHEN("the request is of another server, or the frame names none")
+        {
+            REQUIRE(context.establish("evil.example"));
+            auto const other = relay(context.wrap(event.frame));
+            auto const none = relay(event.frame);
+
+            THEN("the sender is told to try again, no key is looked up and nothing is stored")
+            {
+                CHECK(relay_overloaded(relay_path, other));
+                CHECK(relay_overloaded(relay_path, none));
+                CHECK(raw_calls.load() == 0U);
+                CHECK(main_relay_state(runtime) == before);
+            }
+        }
+
+        WHEN("the request is over")
+        {
+            REQUIRE(context.establish(remote_server));
+            auto const frame = context.wrap(event.frame);
+            REQUIRE(context.finish());
+            auto const answer = relay(frame);
+
+            THEN("the event is refused in the same way")
+            {
+                CHECK(relay_overloaded(relay_path, answer));
+                CHECK(main_relay_state(runtime) == before);
+            }
+        }
+        std::filesystem::remove(db_path);
+    }
+}
+
 SCENARIO("main re-verifies the signature of a /send PDU relayed by a federation worker",
          "[integration][federation-worker][worker_relay_signature]")
 {
@@ -954,7 +1117,7 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
         runtime.database.users.push_back({invitee, "", false, false, false});
         auto const remote_room_id = std::string{"!remote-room:remote.example.org"};
 
-        auto const invite_frame = [&](std::string_view key_seed) {
+        auto const invite_frame = [&](std::string_view key_seed, std::string const& claimed_event_id = {}) {
             auto content = canonicaljson::Object{};
             content.push_back(canonicaljson::make_member("membership", canonicaljson::Value{std::string{"invite"}}));
             auto const event_json =
@@ -963,8 +1126,9 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
             auto obj = canonicaljson::Object{};
             obj.push_back(canonicaljson::make_member("type", canonicaljson::Value{std::string{"invite_ingest"}}));
             obj.push_back(canonicaljson::make_member("room_id", canonicaljson::Value{remote_room_id}));
-            obj.push_back(
-                canonicaljson::make_member("event_id", canonicaljson::Value{parse_envelope(event_json).event_id}));
+            obj.push_back(canonicaljson::make_member(
+                "event_id", canonicaljson::Value{claimed_event_id.empty() ? parse_envelope(event_json).event_id
+                                                                          : claimed_event_id}));
             obj.push_back(canonicaljson::make_member("room_version", canonicaljson::Value{std::string{room_version}}));
             obj.push_back(canonicaljson::make_member("invite_event_json", canonicaljson::Value{event_json}));
             obj.push_back(canonicaljson::make_member("origin", canonicaljson::Value{std::string{remote_server}}));
@@ -995,6 +1159,24 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
             {
                 INFO("response: " << response);
                 REQUIRE(response.find(R"("accepted":false)") != std::string::npos);
+                REQUIRE(membership_of(runtime, remote_room_id, invitee).empty());
+            }
+        }
+
+        // An invite that arrives again is found by its ID and signed again (ADR-0964), so an ID must stand for one
+        // event.
+        WHEN("the worker relays a genuinely signed invite under an ID that is not the hash of the event")
+        {
+            auto const forged = std::string{"$forged-event-id"};
+            auto const response =
+                homeserver::handle_invite_ingest_request(runtime, invite_frame(remote_key_seed, forged));
+
+            THEN("it is refused, nothing is signed and no invite is recorded")
+            {
+                INFO("response: " << response);
+                REQUIRE(response.find(R"("accepted":false)") != std::string::npos);
+                REQUIRE(response.find("signatures") == std::string::npos);
+                REQUIRE_FALSE(event_stored(runtime, forged));
                 REQUIRE(membership_of(runtime, remote_room_id, invitee).empty());
             }
         }

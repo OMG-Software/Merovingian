@@ -6,6 +6,9 @@
 // ingest's commit is held open by an outside SQLite connection holding the write lock, with database.pool_size = 1 so
 // the order of the two commits is the order they reach the pool. The assertion is on rows, never on time: the wait
 // for the local request to reach its lock only lets the test show the race before the fix.
+//
+// A message writes no such row, so its commit, which holds all of its bookkeeping (ADR-0952), lets go of runtime.mutex,
+// and what a local send changed meanwhile is resolved with it.
 
 #include "../support/InMemoryDatabaseConfig.hpp"
 #include "../support/JsonTestSupport.hpp"
@@ -93,7 +96,7 @@ using merovingian::tests::string_member;
 
 // A room v12 PDU as ingest_pdu_event receives it once its signature has been checked.
 [[nodiscard]] auto make_envelope(std::string const& room_id, std::string const& event_id, std::string const& type,
-                                 std::string const& state_key, std::string const& sender,
+                                 std::optional<std::string> const& state_key, std::string const& sender,
                                  merovingian::canonicaljson::Object content, std::vector<std::string> const& prev,
                                  std::vector<std::string> const& auth, std::uint64_t depth, std::int64_t ts)
     -> merovingian::federation::InboundPduEnvelope
@@ -107,7 +110,10 @@ using merovingian::tests::string_member;
     object.push_back(json::make_member("prev_events", json::Value{id_array(prev)}));
     object.push_back(json::make_member("room_id", json::Value{room_id}));
     object.push_back(json::make_member("sender", json::Value{sender}));
-    object.push_back(json::make_member("state_key", json::Value{state_key}));
+    if (state_key.has_value())
+    {
+        object.push_back(json::make_member("state_key", json::Value{*state_key}));
+    }
     object.push_back(json::make_member("type", json::Value{type}));
     auto const hash = merovingian::events::make_content_hash(json::Value{object});
     REQUIRE(hash.error.empty());
@@ -295,6 +301,142 @@ SCENARIO("A local state write cannot land inside a federated state event's commi
                 REQUIRE(memory_row == database_row);
                 REQUIRE(restarted.started);
                 REQUIRE(restarted_row == memory_row);
+            }
+        }
+        std::filesystem::remove(path);
+    }
+}
+
+SCENARIO("A message that is being committed does not hold the runtime mutex and keeps what a local send changed",
+         "[integration][pdu_ingestion][commit_window]")
+{
+    GIVEN("a room with a remote member, and an outside writer holding the database's write lock")
+    {
+        auto const path = (std::filesystem::temp_directory_path() /
+                           ("merovingian-message-window-" +
+                            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + ".sqlite3"))
+                              .string();
+        auto started = std::optional<merovingian::homeserver::ClientServerStartResult>{};
+        started.emplace(merovingian::homeserver::start_client_server(commit_window_config(path)));
+        REQUIRE(started->started);
+        auto& runtime = started->runtime;
+        auto& homeserver = runtime.homeserver;
+        merovingian::homeserver::wire_federation_callbacks(homeserver);
+        auto& store = homeserver.database.persistent_store;
+
+        REQUIRE(merovingian::homeserver::handle_client_server_request(
+                    runtime, {"POST",
+                              "/_matrix/client/v3/register",
+                              {},
+                              merovingian::tests::registration_json("owner", "CorrectHorse7!")})
+                    .response.status == 200U);
+        auto const login = merovingian::homeserver::handle_client_server_request(
+            runtime,
+            {"POST",
+             "/_matrix/client/v3/login",
+             {},
+             R"({"type":"m.login.password","identifier":{"type":"m.id.user","user":"@owner:example.org"},"password":"CorrectHorse7!","device_id":"OWNER"})"});
+        REQUIRE(login.response.status == 200U);
+        auto const token = *string_member(parse_object(login.response.body), "access_token");
+        auto const create = merovingian::homeserver::handle_client_server_request(
+            runtime,
+            {"POST", "/_matrix/client/v3/createRoom", token,
+             R"({"preset":"public_chat","room_version":"12","topic":"original","power_level_content_override":{"users":{"@alice:remote.example.org":100}}})"});
+        REQUIRE(create.response.status == 200U);
+        auto const room_id = *string_member(parse_object(create.response.body), "room_id");
+
+        auto const alice = std::string{"@alice:remote.example.org"};
+        auto const found_power_levels =
+            merovingian::database::find_current_state_event_id(store, room_id, "m.room.power_levels", "");
+        auto const found_join_rules =
+            merovingian::database::find_current_state_event_id(store, room_id, "m.room.join_rules", "");
+        REQUIRE(found_power_levels.has_value());
+        REQUIRE(found_join_rules.has_value());
+        auto const power_levels = found_power_levels.value_or(std::string{});
+        auto const join_rules = found_join_rules.value_or(std::string{});
+        auto tips = merovingian::database::find_forward_extremities(store, room_id);
+        auto join_content = merovingian::canonicaljson::Object{};
+        join_content.push_back(merovingian::canonicaljson::make_member(
+            "membership", merovingian::canonicaljson::Value{std::string{"join"}}));
+        auto const join_id = std::string{"$commit-window-alice-join"};
+        auto const joined = merovingian::homeserver::ingest_pdu_event(
+            homeserver, make_envelope(room_id, join_id, "m.room.member", alice, alice, std::move(join_content), tips,
+                                      {power_levels, join_rules}, max_depth(store, tips) + 1U, now_ms()));
+        REQUIRE(joined.status == merovingian::federation::PduIngestionStatus::accepted);
+
+        tips = merovingian::database::find_forward_extremities(store, room_id);
+        auto body = merovingian::canonicaljson::Object{};
+        body.push_back(
+            merovingian::canonicaljson::make_member("body", merovingian::canonicaljson::Value{std::string{"hello"}}));
+        body.push_back(merovingian::canonicaljson::make_member(
+            "msgtype", merovingian::canonicaljson::Value{std::string{"m.text"}}));
+        auto const message =
+            make_envelope(room_id, "$commit-window-message", "m.room.message", std::nullopt, alice, std::move(body),
+                          tips, {power_levels, join_id}, max_depth(store, tips) + 1U, now_ms());
+
+        auto const original_topic = memory_topic_row(store, room_id);
+        sqlite3* raw_blocker = nullptr;
+        REQUIRE(sqlite3_open(path.c_str(), &raw_blocker) == SQLITE_OK);
+        auto blocker = std::unique_ptr<sqlite3, merovingian::tests::SqliteCloser>{raw_blocker};
+        REQUIRE(sqlite3_exec(raw_blocker, "BEGIN IMMEDIATE", nullptr, nullptr, nullptr) == SQLITE_OK);
+
+        WHEN("the message is committing and a local client sets the topic")
+        {
+            auto ingest_status = std::atomic<int>{-1};
+            auto local_status = std::atomic<int>{-1};
+            auto ingest = std::thread{[&] {
+                ingest_status.store(
+                    static_cast<int>(merovingian::homeserver::ingest_pdu_event(homeserver, message).status));
+            }};
+            // The commit cannot end while the outside writer has the lock, so the mutex is had before it does or not
+            // at all.
+            auto mutex_was_free = false;
+            while (!mutex_was_free && ingest_status.load() == -1)
+            {
+                if (store.sqlite_write_pool->pool.in_use() != 0U && homeserver.mutex.try_lock())
+                {
+                    mutex_was_free = store.sqlite_write_pool->pool.in_use() != 0U && ingest_status.load() == -1;
+                    homeserver.mutex.unlock();
+                }
+                std::this_thread::yield();
+            }
+            auto local = std::thread{[&] {
+                local_status.store(
+                    static_cast<int>(merovingian::homeserver::handle_client_server_request(
+                                         runtime, {"PUT", "/_matrix/client/v3/rooms/" + room_id + "/state/m.room.topic",
+                                                   token, R"({"topic":"local"})"})
+                                         .response.status));
+            }};
+            // Lets the local request reach the point it waits at; the outcome is asserted on rows below, not on time.
+            std::this_thread::sleep_for(std::chrono::milliseconds{300});
+            auto const released = sqlite3_exec(raw_blocker, "ROLLBACK", nullptr, nullptr, nullptr);
+            blocker.reset();
+            ingest.join();
+            local.join();
+            auto const topic = memory_topic_row(store, room_id);
+            auto const database_row = database_topic_row(path, room_id);
+            auto tips_after = merovingian::database::find_forward_extremities(store, room_id);
+            std::ranges::sort(tips_after);
+            started.reset();
+            auto restarted = merovingian::homeserver::start_client_server(commit_window_config(path));
+            REQUIRE(restarted.started);
+            auto const& restarted_store = restarted.runtime.homeserver.database.persistent_store;
+            auto restarted_tips = merovingian::database::find_forward_extremities(restarted_store, room_id);
+            std::ranges::sort(restarted_tips);
+
+            THEN("the mutex was free, both are extremities, and the local topic is current here and on disk")
+            {
+                CHECK(mutex_was_free);
+                REQUIRE(released == SQLITE_OK);
+                CHECK(ingest_status.load() == static_cast<int>(merovingian::federation::PduIngestionStatus::accepted));
+                CHECK(local_status.load() == 200);
+                auto expected = std::vector<std::string>{message.event_id, topic};
+                std::ranges::sort(expected);
+                CHECK(tips_after == expected);
+                CHECK(restarted_tips == expected);
+                CHECK(topic != original_topic);
+                CHECK(database_row == topic);
+                CHECK(memory_topic_row(restarted_store, room_id) == topic);
             }
         }
         std::filesystem::remove(path);

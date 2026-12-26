@@ -1,6 +1,6 @@
 # An event this server places commits with its bookkeeping in one transaction
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0952](0952-a-received-event-and-everything-it-changes-is-one-transaction.md)
 * Deciders: James Chapman
 * Date: 2026-10-25
 

@@ -4,6 +4,7 @@
 
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/federation/InboundPduEnvelope.hpp"
+#include "merovingian/homeserver/PduRetention.hpp"
 #include "merovingian/homeserver/PeriodicJob.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
 
@@ -46,10 +47,13 @@ inline constexpr auto deferred_pdu_idle_delay = std::chrono::minutes{5};
 // two cases only (ADR-0896): the server of the PDU's own sender sends it, which
 // also gives the PDU all its attempts again, or the server asked has failed to
 // answer and the new one is known to. At a bound of database::max_deferred_pdus_*
-// it replaces PDUs of servers that hold more (deferred_pdus_to_replace). Returns
-// false, retaining nothing, when the envelope has no origin to fetch its history
-// from, or no other server's PDU may give way to it. The caller holds
-// HomeserverRuntime::mutex.
+// it replaces PDUs of servers that hold more (deferred_pdus_to_replace). It is
+// refused when the envelope has no origin to fetch its history from, or no other
+// server's PDU may give way to it. The caller holds HomeserverRuntime::mutex.
+[[nodiscard]] auto retain_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
+                              std::string const& stored_json) -> PduRetention;
+
+// retain_pdu, for a caller to whom it is the same why nothing was retained.
 [[nodiscard]] auto defer_unresolved_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
                                         std::string const& stored_json) -> bool;
 

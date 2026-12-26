@@ -5,14 +5,14 @@
 
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
-#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
+#include "merovingian/canonicaljson/Value.hpp"
 #include "merovingian/crypto/Random.hpp"
+#include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransaction.hpp"
 #include "merovingian/federation/OutboundTransactionResult.hpp"
-#include "merovingian/federation/InboundRequest.hpp"
 #include "merovingian/observability/LogEventSeverity.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 #include "merovingian/observability/StructuredLogField.hpp"
@@ -20,7 +20,9 @@
 #include <array>
 #include <chrono>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -159,10 +161,17 @@ auto build_pdu_transaction_body(std::string_view origin, std::string_view pdu_js
 auto build_edu_transaction_body(std::string_view origin, std::string_view edu_type, std::string_view edu_content_json)
     -> std::optional<std::string>
 {
-    if (origin.empty())
+    auto const edu = build_edu_json(edu_type, edu_content_json);
+    if (!edu.has_value())
     {
         return std::nullopt;
     }
+    auto const only = std::string_view{*edu};
+    return build_edus_transaction_body(origin, {&only, 1U});
+}
+
+auto build_edu_json(std::string_view edu_type, std::string_view edu_content_json) -> std::optional<std::string>
+{
     auto edu_value = canonicaljson::parse_lossless(edu_content_json);
     if (edu_value.error != canonicaljson::ParseError::none)
     {
@@ -176,25 +185,39 @@ auto build_edu_transaction_body(std::string_view origin, std::string_view edu_ty
     auto edu_obj = canonicaljson::Object{};
     edu_obj.push_back(canonicaljson::make_member("edu_type", canonicaljson::Value{std::string{edu_type}}));
     edu_obj.push_back(canonicaljson::make_member("content", std::move(edu_value.value)));
-
-    auto edus_array = canonicaljson::Array{};
-    edus_array.push_back(canonicaljson::Value{std::move(edu_obj)});
-
-    auto tx_root = canonicaljson::Object{};
-    auto const now_ms = static_cast<std::int64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    tx_root.push_back(canonicaljson::make_member("origin", canonicaljson::Value{std::string{origin}}));
-    tx_root.push_back(canonicaljson::make_member("origin_server_ts", canonicaljson::Value{now_ms}));
-    tx_root.push_back(canonicaljson::make_member("pdus", canonicaljson::Value{canonicaljson::Array{}}));
-    tx_root.push_back(canonicaljson::make_member("edus", canonicaljson::Value{std::move(edus_array)}));
-
-    auto const tx_body = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(tx_root)});
-    if (tx_body.error != canonicaljson::CanonicalJsonError::none)
+    auto edu = canonicaljson::serialize_canonical(canonicaljson::Value{std::move(edu_obj)});
+    if (edu.error != canonicaljson::CanonicalJsonError::none)
     {
         return std::nullopt;
     }
-    return tx_body.output;
+    return std::move(edu.output);
+}
+
+auto build_edus_transaction_body(std::string_view origin, std::span<std::string_view const> edus)
+    -> std::optional<std::string>
+{
+    if (origin.empty() || edus.empty())
+    {
+        return std::nullopt;
+    }
+    auto const origin_json = canonicaljson::serialize_canonical(canonicaljson::Value{std::string{origin}});
+    if (origin_json.error != canonicaljson::CanonicalJsonError::none)
+    {
+        return std::nullopt;
+    }
+    auto const now_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    // Canonical JSON: the keys are in order, and each EDU is canonical already.
+    auto body = std::string{R"({"edus":[)"};
+    for (auto const edu : edus)
+    {
+        body += body.back() == '[' ? "" : ",";
+        body += edu;
+    }
+    body += R"(],"origin":)" + origin_json.output + R"(,"origin_server_ts":)" + std::to_string(now_ms);
+    body += R"(,"pdus":[]})";
+    return body;
 }
 
 auto build_receipt_edu_content(std::string_view room_id, std::string_view receipt_type, std::string_view user_id,

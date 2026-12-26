@@ -9,6 +9,7 @@
 #include "merovingian/database/DeferredPduAwaits.hpp"
 #include "merovingian/database/DeferredPduUpsert.hpp"
 #include "merovingian/database/DelayedEventTable.hpp"
+#include "merovingian/database/EndedInvites.hpp"
 #include "merovingian/database/EventStateGroupTable.hpp"
 #include "merovingian/database/EventTable.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -84,8 +85,10 @@
 #include "merovingian/database/PreparedStateGroup.hpp"
 #include "merovingian/database/PreparedStateUpdate.hpp"
 #include "merovingian/database/PreparedStatement.hpp"
+#include "merovingian/database/ReceiptOrderIndex.hpp"
 #include "merovingian/database/RedactionState.hpp"
 #include "merovingian/database/RegistrationTokenTable.hpp"
+#include "merovingian/database/RemoteInviteLedger.hpp"
 #include "merovingian/database/ResolvedStateMemo.hpp"
 #include "merovingian/database/RoomAliasTable.hpp"
 #include "merovingian/database/RoomReloadSnapshot.hpp"
@@ -111,7 +114,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <set>
 #include <span>
 #include <string>
 #include <string_view>
@@ -349,7 +351,8 @@ struct PersistentStore final
     ExaminedRows invite_rows_examined{};
     // What the store will hold of what other servers choose (ADR-0619), enforced by every writer of `invites` before
     // the write. An invite from a user of the invitee's own server is never counted and never refused. Zero disables
-    // a bound. One origin may hold at most `remote_invite_origin_share_divisor`th of one user's count and bytes.
+    // a bound. The servers of one registered domain may hold at most a `remote_invite_origin_share_divisor`th of one
+    // user's count and bytes between them (ADR-0965).
     // `local_server_name` says who is local; while it is empty (a store with no runtime) no invite is charged.
     std::string local_server_name{};
     std::uint32_t max_remote_invites_per_user{1024U};
@@ -364,11 +367,12 @@ struct PersistentStore final
     // take together, whatever the number of local users (C04, ADR-0707). Zero disables a bound.
     std::uint64_t max_remote_invite_bytes_per_origin{67108864U};
     std::uint64_t max_remote_invite_bytes_total{268435456U};
-    // The bytes the remote invite records hold, per sending server and in all, kept by the writers of `invites`
-    // beside the three indexes and rebuilt by `rebuild_invite_indexes`. Trusted only while `invite_bytes_rows`
-    // equals `invites.size()`; a check that finds it out of step adds the rows up instead.
-    std::unordered_map<std::string, std::uint64_t> invite_origin_bytes{};
-    std::uint64_t remote_invite_bytes_total{0U};
+    // The same for all servers of one registered domain (ADR-0965): names under a domain cost nothing.
+    std::uint64_t max_remote_invite_bytes_per_domain{67108864U};
+    // The bytes the remote invite records hold, per sending server, per domain and in all, kept by the writers of
+    // `invites` beside the three indexes and rebuilt by `rebuild_invite_indexes`. Trusted only while
+    // `invite_bytes_rows` equals `invites.size()`; a check that finds it out of step adds the rows up instead.
+    RemoteInviteLedger remote_invite_ledger{};
     std::size_t invite_bytes_rows{0U};
     // Positions in `memberships` of each room's rows (ADR-0437), so a reader of one room's members does not scan
     // every room's. Maintained by every writer in PersistentStore.cpp and rebuilt after hydration and
@@ -518,13 +522,10 @@ struct PersistentStore final
     RowGroupIndex receipt_room_index{};
     RowGroupIndex receipt_user_room_index{};
     ExaminedRows receipt_rows_examined{};
-    // The remote users' rows ordered by stream position, as (stream_id, the row's (room, user) group), so the oldest
-    // remote row is the first entry (ADR-0652). "Remote" is a user on a server other than `local_server_name`.
-    // Trusted only while `receipt_remote_indexed_rows == receipts.size()` and it was built for the current
-    // `local_server_name`; a writer rebuilds it when it is not.
-    std::set<std::pair<std::uint64_t, std::string>> receipt_remote_by_stream{};
-    std::size_t receipt_remote_indexed_rows{0U};
-    std::string receipt_remote_indexed_server{};
+    // Position of each receipt by (room, type, user, thread), and the rows a limit evicts, oldest first (ADR-0959).
+    // Same trust rule; a writer rebuilds one that is not in step.
+    RowKeyIndex receipt_key_index{};
+    ReceiptOrderIndex receipt_order_index{};
     // An erase moves the last row into the gap, so the vector has no meaningful order (ADR-0618).
     std::vector<PersistentToDeviceMessage> to_device_messages{};
     // Positions in `to_device_messages` of each (user, device) queue and of each user's rows (ADR-0618), trusted as
@@ -1030,7 +1031,24 @@ auto apply_prepared_outlier_batch(PersistentStore& store, PreparedOutlierBatch c
 // by a handler that wants to refuse before it does any work. Replacing the row of a held (room, user) is judged on
 // its net bytes only. Costs the invitee's own charged rows, which the bound itself limits.
 [[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool;
-// Brings the `invites` indexes in step. Hydration and `apply_room_snapshot` call it; the writers keep them so.
+
+// The most stored invites that are ended to make room for one (ADR-0965). An invite of the largest size needs fewer.
+constexpr auto max_invites_ended_for_one = std::size_t{1024U};
+
+// Which stored invites of other servers must end so that `invite` fits (ADR-0965): none if it fits as it is, nullopt if
+// it is refused. Its own limits, those of its user and its server, are never made room for. Past the bytes that a
+// domain or all servers share, the largest holder gives its oldest, while it holds more than the newcomer will.
+// Changes nothing but the indexes, which it brings into step.
+[[nodiscard]] auto plan_remote_invite(PersistentStore& store, PersistentInvite const& invite)
+    -> std::optional<std::vector<InviteKey>>;
+
+// The stored invites that other servers sent to the local user `user_id`.
+[[nodiscard]] auto remote_invites_of_user(PersistentStore& store, std::string_view user_id) -> std::vector<InviteKey>;
+
+// Ends the invites in one transaction.
+[[nodiscard]] auto end_invites(PersistentStore& store, EndedInvites const& ended) -> bool;
+// Puts `invites` in the order they were stored and brings their indexes in step. Hydration and `apply_room_snapshot`
+// call it; the writers keep them so.
 auto rebuild_invite_indexes(PersistentStore& store) -> void;
 [[nodiscard]] auto store_room_with_membership(PersistentStore& store, PersistentRoom room,
                                               PersistentMembership membership) -> bool;
@@ -1056,16 +1074,19 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 // With `membership`, also writes that membership row and invite change in the same
 // transaction (DB-4). The projection must name the state event's own user: `state`
 // must be the m.room.member entry whose state_key is `membership->user_id`, or
-// nothing is stored.
+// nothing is stored. The invites in `making_room` end in the same transaction, so none ends for an invite that is not
+// stored (ADR-0965).
 [[nodiscard]] auto store_event_with_state(PersistentStore& store, PersistentEvent event,
                                           std::optional<PersistentStateEvent> state,
-                                          std::optional<MembershipProjection> membership = std::nullopt) -> bool;
+                                          std::optional<MembershipProjection> membership = std::nullopt,
+                                          EndedInvites making_room = {}) -> bool;
 // DB-4: writes a membership row and its invite change in one transaction, for a
 // membership change this server records without storing an event of its own (a
 // federated leave, an invite received over /invite for a room whose state it
-// holds). The in-memory mirror changes only after the commit.
+// holds). The in-memory mirror changes only after the commit. `making_room` as for store_event_with_state.
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection) -> bool;
+                                               MembershipProjection const& projection,
+                                               EndedInvites const& making_room = {}) -> bool;
 // Removes `keys` (event type, state key) from `room_id`'s current state and writes `memberships`, in one transaction,
 // then mirrors both, keeping the state indexes in step (ADR-0615). Costs the rows of the rooms that lose or move a row.
 // Each key removed is recorded in the state change log as made by the event at `causing_stream_ordering` (ADR-0827).
@@ -1073,6 +1094,17 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
                                              std::vector<std::pair<std::string, std::string>> const& keys,
                                              std::vector<MembershipProjection> const& memberships,
                                              std::uint64_t causing_stream_ordering = 0U) -> bool;
+// remove_current_state_rows' statements, uncommitted (ADR-0952); nullopt for an empty `room_id` or an invalid
+// membership.
+[[nodiscard]] auto prepare_current_state_removal(std::string_view room_id,
+                                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                                 std::vector<MembershipProjection> const& memberships)
+    -> std::optional<std::vector<PreparedStatement>>;
+// Mirrors a committed prepare_current_state_removal in memory.
+auto apply_current_state_removal(PersistentStore& store, std::string_view room_id,
+                                 std::vector<std::pair<std::string, std::string>> const& keys,
+                                 std::vector<MembershipProjection> const& memberships,
+                                 std::uint64_t causing_stream_ordering = 0U) -> void;
 // DB-4: makes each `membership` row agree with its room's current m.room.member
 // state event, which is the user's membership (Matrix v1.19 "m.room.member").
 // A row is rewritten to the event's membership when the row is missing, when it
@@ -1121,6 +1153,13 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
                                        std::optional<std::string> const& parent_state_group_id,
                                        std::vector<PersistentStateGroupStateEntry> const& full_state)
     -> std::optional<PreparedStateGroup>;
+// The same on a parent that is itself only prepared: `parent` is its row and `parent_state` its full state. The two
+// are committed in one transaction, the parent first (ADR-0952).
+[[nodiscard]] auto prepare_state_group(PersistentStateGroup const& parent,
+                                       std::vector<PersistentStateGroupStateEntry> const& parent_state,
+                                       std::string_view new_state_group_id,
+                                       std::vector<PersistentStateGroupStateEntry> const& full_state)
+    -> PreparedStateGroup;
 // Mirrors a committed prepare_state_group into the in-memory store.
 auto apply_state_group(PersistentStore& store, PreparedStateGroup const& prepared) -> void;
 
@@ -1190,6 +1229,11 @@ auto apply_forward_extremities_update(PersistentStore& store, std::string_view r
 // row. Returns false for an unrecognised status string, an unknown
 // event_id, or a backend write failure.
 [[nodiscard]] auto set_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> bool;
+// set_event_status' statement, uncommitted (ADR-0952); nullopt for an unrecognised status or an unknown event.
+[[nodiscard]] auto prepare_event_status(PersistentStore const& store, std::string_view event_id,
+                                        std::string_view status) -> std::optional<PreparedStatement>;
+// Mirrors a committed prepare_event_status in memory.
+auto apply_event_status(PersistentStore& store, std::string_view event_id, std::string_view status) -> void;
 // Returns event_id's current status, or nullopt if the event is not known
 // to this store.
 [[nodiscard]] auto find_event_status(PersistentStore const& store, std::string_view event_id)
@@ -1289,8 +1333,8 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
 
 [[nodiscard]] auto prepare_store_event_with_state(PersistentStore& store, PersistentEvent event,
                                                   std::optional<PersistentStateEvent> state,
-                                                  std::optional<MembershipProjection> membership = std::nullopt)
-    -> std::optional<PreparedStateUpdate>;
+                                                  std::optional<MembershipProjection> membership = std::nullopt,
+                                                  EndedInvites making_room = {}) -> std::optional<PreparedStateUpdate>;
 auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate const& update) -> void;
 // Startup repair: finds events in store.events that are state events (JSON has a
 // "state_key" field) but have no corresponding entry in store.state, and creates
@@ -1298,6 +1342,8 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 // Required when upgrading from versions that used !state_key.empty() to detect
 // state events — that check silently dropped events with state_key="" such as
 // m.room.create, m.room.join_rules, and m.room.power_levels.
+// Leaves out an event with a recorded state group: state resolution took its key out (ADR-0615). It runs at every
+// start and costs one lookup for each state event and one commit (ADR-0957).
 [[nodiscard]] auto repair_missing_state_entries(PersistentStore& store) -> std::size_t;
 [[nodiscard]] auto store_room_alias(PersistentStore& store, PersistentRoomAlias alias) -> bool;
 [[nodiscard]] auto find_room_alias(PersistentStore const& store, std::string_view room_alias)
@@ -1400,6 +1446,9 @@ auto for_each_key_backup_session(PersistentStore const& store, std::string_view 
 // fails, none is. A row with an empty target key or an empty payload is refused and the rest are still written; the
 // result is false when any row was refused. An empty list succeeds and writes nothing. Run-3 C14 (ADR-0672).
 [[nodiscard]] auto store_key_signatures(PersistentStore& store, std::vector<PersistentKeySignature> signatures) -> bool;
+// Whether each of `signatures` is stored exactly so. True for none.
+[[nodiscard]] auto holds_key_signatures(PersistentStore const& store,
+                                        std::span<PersistentKeySignature const> signatures) -> bool;
 // Calls `visit` with the (target user, target key) of each signature `signer_user_id` holds; stops when it returns
 // false. Reads the signer's rows only, counted in `key_rows_examined`.
 auto for_each_signer_key_signature(PersistentStore const& store, std::string_view signer_user_id,
@@ -1598,6 +1647,8 @@ auto for_each_user_account_data(PersistentStore const& store, std::string_view u
                                   std::size_t max_rows = 0U) -> bool;
 // Whether a row with `key`'s (room, type, user, thread) identity is stored, through the receipt index.
 [[nodiscard]] auto has_receipt(PersistentStore const& store, PersistentReceipt const& key) -> bool;
+// That row, or nullptr. Valid until the next receipt write.
+[[nodiscard]] auto find_receipt(PersistentStore const& store, PersistentReceipt const& key) -> PersistentReceipt const*;
 // The receipt rows of one room, or of one user in one room, read through the receipt indexes (ADR-0737), in no
 // particular order. The pointers are valid until the next receipt write.
 [[nodiscard]] auto receipts_in_room(PersistentStore const& store, std::string_view room_id)
@@ -1671,6 +1722,9 @@ auto for_each_user_filter(PersistentStore const& store, std::string_view user_id
 // The same row for a change in place, or nullptr. A change must keep `user_id`: the index is keyed on it.
 [[nodiscard]] auto find_mutable_presence_state(PersistentStore& store, std::string_view user_id) -> PersistentPresence*;
 [[nodiscard]] auto upsert_presence(PersistentStore& store, PersistentPresence state) -> bool;
+// The same for many rows, in one transaction with their stream positions, so a caller with many rows waits for the disk
+// once (ADR-0958). All rows are stored or none. A later row of the same user replaces an earlier one.
+[[nodiscard]] auto upsert_presence_states(PersistentStore& store, std::vector<PersistentPresence> states) -> bool;
 // Store a sync filter uploaded by a client. On conflict the JSON is replaced.
 [[nodiscard]] auto store_filter(PersistentStore& store, PersistentFilter filter) -> bool;
 // Return the filter for (user_id, filter_id), or nullopt when not found.
@@ -1915,6 +1969,9 @@ inline constexpr auto sync_stream_write_reserve = std::uint64_t{1U} << 20U;
 [[nodiscard]] auto sync_stream_has_write_reserve(PersistentStore const& store) -> bool;
 
 [[nodiscard]] auto allocate_sync_stream_id(PersistentStore& store) -> std::uint64_t;
+// `count` positions for things that no row holds, ascending, with one commit for all of them (ADR-0962). Fewer when the
+// counter reaches its ceiling (ADR-0315).
+[[nodiscard]] auto allocate_sync_stream_ids(PersistentStore& store, std::size_t count) -> std::vector<std::uint64_t>;
 // Persists `watermark` (the highest allocated timeline stream_ordering) to
 // the `event_stream_watermark` singleton and mirrors it into
 // `store.event_stream_watermark`. Every stream_ordering allocation must

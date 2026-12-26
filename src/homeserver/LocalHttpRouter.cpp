@@ -15,6 +15,7 @@
 #include "merovingian/crypto/Ed25519Keypair.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/MembershipProjection.hpp"
+#include "merovingian/database/PersistentDeferredPdu.hpp"
 #include "merovingian/database/PersistentDeviceKey.hpp"
 #include "merovingian/database/PersistentDeviceListChange.hpp"
 #include "merovingian/database/PersistentInvite.hpp"
@@ -57,6 +58,7 @@
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
 #include "merovingian/federation/PduIngestionResult.hpp"
 #include "merovingian/federation/PduIngestionStatus.hpp"
+#include "merovingian/federation/RecoveryKeyQueue.hpp"
 #include "merovingian/federation/RemoteDeviceListOutcome.hpp"
 #include "merovingian/federation/RemoteKeyCache.hpp"
 #include "merovingian/federation/Security.hpp"
@@ -71,7 +73,6 @@
 #include "merovingian/homeserver/AuthService.hpp"
 #include "merovingian/homeserver/ClientServerClock.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
-#include "merovingian/homeserver/CurrentStateRecomputeStatus.hpp"
 #include "merovingian/homeserver/DeferredPduRetry.hpp"
 #include "merovingian/homeserver/FederationRequestRouting.hpp"
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
@@ -88,9 +89,13 @@
 #include "merovingian/homeserver/OperatorAdmin.hpp"
 #include "merovingian/homeserver/PduRecoveryPermit.hpp"
 #include "merovingian/homeserver/PduRecoveryScope.hpp"
+#include "merovingian/homeserver/PduRetention.hpp"
 #include "merovingian/homeserver/PresenceService.hpp"
 #include "merovingian/homeserver/PublicRooms.hpp"
 #include "merovingian/homeserver/PublishedStreamOrdering.hpp"
+#include "merovingian/homeserver/ReceivedEvent.hpp"
+#include "merovingian/homeserver/ReceivedEventOutcome.hpp"
+#include "merovingian/homeserver/RemoteInviteEnding.hpp"
 #include "merovingian/homeserver/RemoteMediaRequestContext.hpp"
 #include "merovingian/homeserver/RequestLockScope.hpp"
 #include "merovingian/homeserver/RestrictedJoin.hpp"
@@ -106,7 +111,10 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StickyEventPush.hpp"
 #include "merovingian/homeserver/StickyEventRecording.hpp"
+#include "merovingian/homeserver/StoredReceivedEvent.hpp"
 #include "merovingian/homeserver/StoredRoomVersion.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
+#include "merovingian/homeserver/UnfinishedEvents.hpp"
 #include "merovingian/http/ClientAddress.hpp"
 #include "merovingian/media/LocalMediaDownloadResult.hpp"
 #include "merovingian/media/LocalMediaRepository.hpp"
@@ -128,6 +136,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <mutex>
@@ -158,6 +167,12 @@ namespace merovingian::homeserver
 
 namespace
 {
+
+    // A function of its own: in the lambdas that store an event, the log line would name their call operator.
+    auto log_event_not_stored(std::string const& message) -> void
+    {
+        LOG_WARNING(message);
+    }
 
     auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
@@ -727,15 +742,62 @@ namespace
         return content == nullptr ? nullptr : string_member(*content, "membership");
     }
 
+    // What this server already did with the event of an inbound invite (ADR-0964).
+    enum class RepeatedInvite : std::uint8_t
+    {
+        new_event,   // the event is not stored
+        known_event, // stored, as a room's history brings it, but the invited user was never told
+        handled,     // stored, and the user was invited by it or has a later membership
+        other_event, // another event has this ID; no caller lets that through, since the ID is the event's hash
+    };
+
+    [[nodiscard]] auto classify_repeated_invite(database::PersistentStore const& store,
+                                                federation::InviteRequest const& invite, std::string_view sender,
+                                                std::string_view target_user,
+                                                database::PersistentMembership const* held_membership) -> RepeatedInvite
+    {
+        auto const stored = store.events.find(invite.event_id);
+        if (stored == store.events.end())
+        {
+            return RepeatedInvite::new_event;
+        }
+        auto const parsed = canonicaljson::parse_lossless(stored->json);
+        auto const* const event = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+        auto const* const type = event == nullptr ? nullptr : string_member(*event, "type");
+        auto const* const state_key = event == nullptr ? nullptr : string_member(*event, "state_key");
+        auto const* const membership = event == nullptr ? nullptr : content_membership(*event);
+        if (stored->room_id != invite.room_id || stored->sender_user_id != sender || type == nullptr ||
+            *type != "m.room.member" || state_key == nullptr || *state_key != target_user || membership == nullptr ||
+            *membership != "invite")
+        {
+            return RepeatedInvite::other_event;
+        }
+        if (held_membership != nullptr)
+        {
+            auto const pending = held_membership->membership == "invite";
+            return pending && database::find_invite_row(store, invite.room_id, target_user) == nullptr
+                       ? RepeatedInvite::known_event
+                       : RepeatedInvite::handled;
+        }
+        // A user who rejected the invite and forgot the room has no membership row, but the state still names the
+        // leave.
+        auto const current = database::find_current_state_event_id(store, invite.room_id, "m.room.member", target_user);
+        return current.has_value() && *current != invite.event_id ? RepeatedInvite::handled
+                                                                  : RepeatedInvite::known_event;
+    }
+
     [[nodiscard]] auto server_name_from_user_id(std::string_view user_id) -> std::string_view
     {
         return auth::user_id_server_name(user_id);
     }
 
-    [[nodiscard]] auto local_user_exists(LocalDatabase const& database, std::string_view user_id) noexcept -> bool
+    // Whether other servers may invite the user: a deactivated account can neither accept an invite nor reject one, so
+    // an invite to it would only take room (ADR-0965).
+    [[nodiscard]] auto local_user_can_be_invited(LocalDatabase const& database, std::string_view user_id) noexcept
+        -> bool
     {
         return std::ranges::any_of(database.users, [&](LocalUser const& user) {
-            return user.user_id == user_id;
+            return user.user_id == user_id && !user.deactivated;
         });
     }
 
@@ -877,6 +939,41 @@ namespace
                 broadcast_local_device_lists_to_remote_joiner(runtime, room_id, change.user_id, server_already_in_room);
             }
         }
+    }
+
+    // Records what is missing of a stored event whose bookkeeping an earlier version left unfinished, such as a ban
+    // that would be undone, when its server sends it again (ADR-0953). True when nothing is missing now.
+    // `runtime.mutex` must be held.
+    [[nodiscard]] auto finish_stored_event(HomeserverRuntime& runtime, std::string const& event_id) -> bool
+    {
+        auto& store = runtime.database.persistent_store;
+        auto const limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
+        if (!event_is_unfinished(store, event_id, limits))
+        {
+            return true;
+        }
+        auto const room_id = store.events.find(event_id)->room_id;
+        auto const* policy = stored_room_version_policy(store, room_id);
+        if (policy == nullptr)
+        {
+            return false;
+        }
+        auto const finished =
+            finish_event(store, event_id, *policy, limits, allocate_stream_ordering(runtime.database));
+        if (!finished)
+        {
+            LOG_WARNING("The missing state of a stored event could not be recorded; event_id=" + event_id +
+                        " room_id=" + room_id);
+            return false;
+        }
+        apply_recomputed_memberships(runtime, room_id, finished.membership_changes);
+        auto const sync_stream_id = database::allocate_sync_stream_id(store);
+        if (runtime.sync_notifier != nullptr)
+        {
+            runtime.sync_notifier->publish(visible_stream_position(runtime.database), sync_stream_id);
+        }
+        notify_room_changed(runtime, room_id);
+        return true;
     }
 
     // The room's version, from its m.room.create through the one accessor
@@ -1587,6 +1684,8 @@ namespace
         bool truncated{false};
         // The content was not read: other documents hold the memory (ADR-0910). Nothing was stored.
         bool memory_unavailable{false};
+        // The origin has used up its deliveries for this time (ADR-0961). Nothing was stored or remembered.
+        bool rate_limited{false};
     };
 
     [[nodiscard]] auto is_active_local_user(HomeserverRuntime const& runtime, std::string_view user_id) -> bool
@@ -1732,6 +1831,14 @@ namespace
             result.replay = true;
             return result;
         }
+        // The EDU limits of the origin count messages, and one to "*" is up to 1000 deliveries. After the replay check,
+        // so a transaction that is tried again passes the EDUs taken in already, and before any device is looked up.
+        auto const asked_at = ToDeviceDeliveryBudget::Clock::now();
+        if (runtime.to_device_deliveries.wait_for(origin, asked_at) != std::chrono::milliseconds::zero())
+        {
+            result.rate_limited = true;
+            return result;
+        }
 
         // Build every message first. Nothing is stored (and so nothing can be
         // left half stored) until the whole EDU has been validated and capped.
@@ -1823,6 +1930,8 @@ namespace
         if (database::enqueue_to_device_messages(runtime.database.persistent_store, std::move(pending)))
         {
             result.stored = result.targeted;
+            // Only what was stored: the origin sends again what was not, and must not wait for that (ADR-0961).
+            runtime.to_device_deliveries.charge(origin, result.targeted, asked_at);
             runtime.inbound_to_device_window.record(origin, *sender, *message_id, now);
         }
         return result;
@@ -2280,19 +2389,11 @@ namespace
                 }
                 return {federation::EduDispositionStatus::accepted, {}};
             }
-            case federation::EduType::presence: {
-                // The sink runs without runtime.mutex. Binding each entry to the sending origin,
-                // the bounds, the interest check and the row writes (under the mutex) are all in
-                // accept_inbound_presence; this case only wakes long-polling syncs.
-                auto const result = accept_inbound_presence(*rt, envelope.origin, envelope.content_json);
-                if (presence_enabled(*rt) && rt->sync_notifier != nullptr)
-                {
-                    auto const guard = RuntimeLock{rt->mutex};
-                    rt->sync_notifier->publish(visible_stream_position(rt->database),
-                                               rt->database.persistent_store.next_sync_stream_id);
-                }
-                return result;
-            }
+            case federation::EduType::presence:
+                // The sink runs without runtime.mutex. Binding each entry to the sending origin, the bounds, the
+                // interest check, the row writes and the wake-up of waiting syncs (both under the mutex) are all in
+                // accept_inbound_presence.
+                return accept_inbound_presence(*rt, envelope.origin, envelope.content_json);
             case federation::EduType::direct_to_device: {
                 auto const enqueue_result =
                     enqueue_direct_to_device_messages(*rt, envelope.origin, envelope.content_json);
@@ -2301,6 +2402,12 @@ namespace
                     // Not accepted: these can be room keys, and the sender tries again (ADR-0910).
                     return {federation::EduDispositionStatus::memory_unavailable,
                             "no memory to read the direct_to_device content now"};
+                }
+                if (enqueue_result.rate_limited)
+                {
+                    // Not accepted either, for the same reason (ADR-0961).
+                    return {federation::EduDispositionStatus::rate_limited,
+                            "too many to-device deliveries from this server"};
                 }
                 if (enqueue_result.dropped_oversized > 0U)
                 {
@@ -2662,6 +2769,11 @@ namespace
                 {
                     return {
                         false, 403U, "event auth denied: the event was rejected when it was first received", {}, {}};
+                }
+                // An event an earlier version stored without its bookkeeping is finished first (ADR-0953).
+                if (!finish_stored_event(*rt, envelope.event_id))
+                {
+                    return {false, 503U, "the event's state could not be stored; retry", {}, {}};
                 }
                 auto const current_membership_id =
                     database::find_current_state_event_id(store, room_id, "m.room.member", envelope.sender);
@@ -3038,7 +3150,6 @@ namespace
                                                        envelope.event_id};
             }
             auto const accepted_event_id = event.event_id;
-            auto const accepted_prev_event_ids = event.prev_event_ids;
             // A rejected or soft-failed membership never reaches here, so it never flips the live
             // membership view: that is precisely what stops a join that
             // references pre-ban history from re-admitting a banned user.
@@ -3055,51 +3166,31 @@ namespace
                 projection = database::MembershipProjection{*envelope.state_key, membership, event_stream_ordering,
                                                             std::nullopt};
             }
-            if (!database::store_event_with_state(store, std::move(event), state, std::move(projection)))
+            // ADR-0952: the event and all of its bookkeeping are one transaction, as in ingest_pdu_event. When it
+            // fails nothing is stored, and the server that asked is told so and may ask again. runtime.mutex is held
+            // throughout: this callback takes no room stripe.
+            auto received = ReceivedEvent{};
+            received.event = std::move(event);
+            received.state = std::move(state);
+            received.membership = std::move(projection);
+            received.state_after =
+                compute_state_after(state_before.state, accepted_event_id, envelope.event_type, envelope.state_key);
+            received.state_before = std::move(state_before);
+            received.becomes_extremity = true;
+            received.recomputes_current_state = true;
+            auto stored = store_received_event(
+                store, *room_policy, std::move(received),
+                state_resolution_limits(rt->config.security().federation.state_resolution), event_stream_ordering,
+                [&store](std::vector<database::PreparedStatement> const& statements, bool) {
+                    return database::commit_persistent_transaction(store, statements);
+                });
+            if (!stored)
             {
+                log_event_not_stored("Membership PDU could not be stored; event_id=" + accepted_event_id +
+                                     " room_id=" + std::string{room_id});
                 return {false, 500U, "event persistence failed", {}, {}};
             }
-            // ADR-0064 phase B1: record this event's after-state group and
-            // forward-extremity update, then recompute current_state — same
-            // sequence ingest_pdu_event runs, and the same non-fatal
-            // treatment: the raw event is already durably stored, so a
-            // bookkeeping failure here is logged, not turned into a
-            // rejection (which would only cause pointless retries).
-            auto recomputed_memberships = std::vector<database::MembershipProjection>{};
-            {
-                auto const event_type = state.has_value() ? state->event_type : std::string{};
-                auto const state_key =
-                    state.has_value() ? std::optional<std::string>{state->state_key} : std::optional<std::string>{};
-                auto const state_after =
-                    compute_state_after(state_before.state, accepted_event_id, event_type, state_key);
-                auto const state_group = record_event_state(store, room_id, accepted_event_id, accepted_prev_event_ids,
-                                                            state_before, state_after, true);
-                if (!state_group.has_value())
-                {
-                    LOG_WARNING("State-group bookkeeping failed after membership PDU was accepted; event_id=" +
-                                accepted_event_id + " room_id=" + std::string{room_id});
-                }
-                else if (auto recomputed = recompute_current_state(
-                             store, room_id, *room_policy,
-                             state_resolution_limits(rt->config.security().federation.state_resolution),
-                             event_stream_ordering);
-                         recomputed.status == CurrentStateRecomputeStatus::write_failed)
-                {
-                    LOG_WARNING("Current-state recomputation failed after membership PDU was accepted; event_id=" +
-                                accepted_event_id + " room_id=" + std::string{room_id});
-                }
-                else if (recomputed.status == CurrentStateRecomputeStatus::refused)
-                {
-                    // F-49: recompute_current_state logged the reason; current state is not the
-                    // resolution of the room's forward extremities until one can be resolved.
-                    LOG_WARNING("Current state left unresolved after membership PDU was accepted; event_id=" +
-                                accepted_event_id + " room_id=" + std::string{room_id});
-                }
-                else
-                {
-                    recomputed_memberships = std::move(recomputed.membership_changes);
-                }
-            }
+            auto const recomputed_memberships = std::move(stored.membership_changes);
             auto const membership_changed = !membership.empty() || !recomputed_memberships.empty();
             if (!membership.empty())
             {
@@ -3270,7 +3361,7 @@ namespace
                 return {false, 400U, "invite event must be an m.room.member invite", {}};
             }
             if (server_name_from_user_id(*target_user) != rt->config.server().server_name ||
-                !local_user_exists(rt->database, *target_user))
+                !local_user_can_be_invited(rt->database, *target_user))
             {
                 return {false, 404U, "invited local user not found", {}};
             }
@@ -3322,9 +3413,29 @@ namespace
                 return {false, 403U, matrix_error("M_FORBIDDEN", "the invited user is banned from the room"), {}};
             }
             auto const already_joined = held_membership != nullptr && held_membership->membership == "join";
+            // ADR-0964: the same request again, because its first answer was lost or came too late, is answered as the
+            // first one was. Nothing is written, so no limit applies, and an invite the user has rejected stays
+            // rejected.
+            auto const receipt = already_joined ? RepeatedInvite::new_event
+                                                : classify_repeated_invite(rt->database.persistent_store, invite,
+                                                                           *sender, *target_user, held_membership);
+            if (receipt == RepeatedInvite::other_event)
+            {
+                return {false, 400U, "the invite's event ID belongs to another event", {}};
+            }
+            if (receipt == RepeatedInvite::handled)
+            {
+                // The same ID is the same event: both callers refuse an ID that is not the hash of the event they pass
+                // on. So this signs what was signed the first time.
+                auto signed_again = sign_invite_event(*rt, parsed.value, signing_room_version);
+                return signed_again.has_value()
+                           ? federation::InviteAcceptResult{true, 200U, {}, std::move(*signed_again)}
+                           : federation::InviteAcceptResult{false, 500U, "invite signing failed", {}};
+            }
             // ADR-0619: past the user's stored invite limits nothing is signed. Spec (PUT /v2/invite, 403 M_FORBIDDEN):
             // "The sender is not allowed to send invites to the target user/homeserver". The check is repeated on the
-            // signed record below, which is the one the writer would store.
+            // signed record below, which is the one the writer would store. When only the bytes that all servers share
+            // are used up, the largest holder's oldest invites make room (ADR-0965).
             auto const invite_limit_refusal = federation::InviteAcceptResult{
                 false,
                 403U,
@@ -3337,7 +3448,8 @@ namespace
                                                               invite.invite_event_json,
                                                               invite.invite_room_state_json,
                                                               0U};
-            if (!already_joined && database::invite_is_over_store_caps(rt->database.persistent_store, limit_candidate))
+            if (!already_joined &&
+                !database::plan_remote_invite(rt->database.persistent_store, limit_candidate).has_value())
             {
                 return invite_limit_refusal;
             }
@@ -3357,7 +3469,8 @@ namespace
                 return {true, 200U, {}, std::move(*signed_event)};
             }
             limit_candidate.signed_event_json = *signed_event;
-            if (database::invite_is_over_store_caps(rt->database.persistent_store, limit_candidate))
+            auto const making_room = database::plan_remote_invite(rt->database.persistent_store, limit_candidate);
+            if (!making_room.has_value())
             {
                 return invite_limit_refusal;
             }
@@ -3374,6 +3487,8 @@ namespace
                 LOG_WARNING("Invite refused: the sync stream counter is at its ceiling; event_id=" + invite.event_id);
                 return {false, 500U, "sync stream counter exhausted", {}};
             }
+            // They end in the transaction that stores this invite, so none ends for one that is not stored (ADR-0965).
+            auto const ended_invites = remote_invites_to_end(*rt, *making_room);
             auto const stream_ordering = allocate_stream_ordering(rt->database);
             // DB-4: the membership row and the invite metadata commit together,
             // and with the invite event itself when it is stored below.
@@ -3388,11 +3503,12 @@ namespace
             // path does the full PDU checks and is what places the event and updates room state, and
             // storing the event here would make that later copy a duplicate that is never placed
             // (ADR-0085, ADR-0285). The membership row and invite metadata are all this endpoint
-            // records; /sync shows the invite once the room's state has it (ADR-0301).
-            if (room_known_locally)
+            // records; /sync shows the invite once the room's state has it (ADR-0301). An event that is stored already,
+            // as history brings it, is not stored again either.
+            if (room_known_locally || receipt == RepeatedInvite::known_event)
             {
-                if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id,
-                                                           std::move(projection)))
+                if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id, projection,
+                                                           ended_invites))
                 {
                     return {false, 500U, "invite membership persistence failed", {}};
                 }
@@ -3419,10 +3535,14 @@ namespace
                     database::PersistentStateEvent{invite.room_id, "m.room.member", *target_user, invite.event_id}
                 };
                 if (!database::store_event_with_state(rt->database.persistent_store, std::move(invite_pdu),
-                                                      std::move(invite_state), std::move(projection)))
+                                                      std::move(invite_state), std::move(projection), ended_invites))
                 {
                     return {false, 500U, "invite event persistence failed", {}};
                 }
+            }
+            log_ended_invites(ended_invites);
+            if (!room_known_locally)
+            {
                 // R07: an appservice's virtual user is "the target of the event". No transaction will
                 // bring this event again (this server is not in the room), so this is the only place
                 // it can be queued; this server knows no member of the room, so only the target, the
@@ -3790,6 +3910,21 @@ namespace
 namespace
 {
 
+    // An event this server cannot verify, as far as a list of state needs to know it.
+    struct UnverifiableEvent final
+    {
+        // The server of its sender, whose signature does not verify here.
+        std::string server_name{};
+        std::string event_type{};
+        // nullopt when it is no state event.
+        std::optional<std::string> state_key{};
+    };
+
+    // The failed retries of a PDU after which a key that has not come yet is no longer waited for (ADR-0956). Until
+    // then the PDU has waited for 30 s, 30 s, 60 s and 120 s, and the longest lookup from the RecoveryKeyQueue takes
+    // 130 s.
+    constexpr auto max_attempts_awaiting_key = std::uint32_t{3U};
+
     // Configured per-PDU limits bound backfill call fan-out and snapshot size.
     // The separate per-PDU snapshot-call cap limits snapshot fan-out; all these
     // calls also consume BackfillBudget's shared total-call and wall-clock caps.
@@ -3805,6 +3940,26 @@ namespace
         // recorded: the per-reference fetch and a snapshot's own target are asked for separately, as before. Never
         // outlives the recovery; the next deferred retry asks again.
         std::unordered_set<std::string> unsupplied_events{};
+        // ADR-0956: the events of this recovery whose signature does not verify with any key this server can get, and
+        // those that name one of them in their auth_events. Asking again in the same recovery gives nothing else.
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as the other members.
+        std::unordered_map<std::string, UnverifiableEvent> unverifiable_events{};
+        // Whether an event is not called unverifiable yet while the keys of its server are still looked up.
+        // NOLINTNEXTLINE(misc-non-private-member-variables-in-classes): as the other members.
+        bool awaits_late_keys{true};
+
+        [[nodiscard]] auto is_unverifiable(std::string const& event_id) const -> bool
+        {
+            return unverifiable_events.contains(event_id);
+        }
+
+        // Whether a list of state from `origin` can be used without the event: it is unverifiable, and it is no event
+        // of `origin` itself, which would then list what it forged.
+        [[nodiscard]] auto may_leave_out(std::string const& event_id, std::string_view origin) const -> bool
+        {
+            auto const found = unverifiable_events.find(event_id);
+            return found != unverifiable_events.end() && found->second.server_name != origin;
+        }
 
         [[nodiscard]] auto origin_did_not_supply(std::string_view event_id) const -> bool
         {
@@ -3848,6 +4003,9 @@ namespace
     {
         bool stored_any{};
         bool locally_denied{};
+        // The state before the received PDU as its server listed it, asked for when a prev_event of the PDU is one this
+        // server cannot verify, so that the state after it can never be known here (ADR-0956).
+        std::optional<std::vector<database::PersistentStateGroupStateEntry>> listed_state_before{};
     };
 
     // A PDU that was fetched during one recovery and could not be placed yet
@@ -4372,17 +4530,26 @@ namespace
         return user_id.substr(colon + 1U);
     }
 
+    // Whether a failed signature check says nothing about the event: a key lookup was refused here (503) or there was
+    // no time left for it (504).
+    [[nodiscard]] auto key_status_is_unknown(federation::FederationDecision const& decision) noexcept -> bool
+    {
+        return decision.status == 503U || decision.status == 504U;
+    }
+
     // Verifies and stores a single backfilled event as an outlier. The event's
     // prev_events MUST already have recorded state groups unless the state the
     // origin listed for it is supplied in `listed_state_before`; otherwise it is
     // dropped. The list is used only where the state cannot be computed here.
     // Returns true when the event was stored (or was already present), false when
     // it failed verification.
+    // NOLINTBEGIN(bugprone-easily-swappable-parameters): a room ID, a server name and a document.
     [[nodiscard]] auto verify_and_store_backfilled_event(
-        HomeserverRuntime& runtime, std::string_view room_id, [[maybe_unused]] std::string_view origin,
-        std::string_view event_json, rooms::RoomVersionPolicy const& policy, BackfillBudget& budget,
+        HomeserverRuntime& runtime, std::string_view room_id, std::string_view origin, std::string_view event_json,
+        rooms::RoomVersionPolicy const& policy, BackfillBudget& budget,
         std::optional<std::vector<database::PersistentStateGroupStateEntry>> const& listed_state_before = std::nullopt,
         bool allow_auth_events_only = false) -> bool
+    // NOLINTEND(bugprone-easily-swappable-parameters)
     {
         if (budget.key_resolution_locally_denied || event_json.empty() || event_json.front() != '{')
         {
@@ -4397,11 +4564,31 @@ namespace
             return false;
         }
 
+        if (budget.is_unverifiable(pdu.event_id))
+        {
+            return false;
+        }
+
         auto const parsed = canonicaljson::parse_lossless(event_json);
         if (parsed.error != canonicaljson::ParseError::none)
         {
             return false;
         }
+        // Not while the keys of `server_name`, which should verify it, are looked up outside the recovery: a slow
+        // server's event is not lost for that. A PDU waits so only for a time (max_attempts_awaiting_key), or a server
+        // that is always slow for one key would still hold up the room.
+        auto const cannot_be_verified = [&](std::string_view server_name) {
+            if (budget.awaits_late_keys && federation::RecoveryKeyQueue::process().holds(server_name))
+            {
+                return;
+            }
+            auto const* object = std::get_if<canonicaljson::Object>(&parsed.value.storage());
+            auto const* state_key = object == nullptr ? nullptr : string_member(*object, "state_key");
+            budget.unverifiable_events.insert_or_assign(
+                pdu.event_id,
+                UnverifiableEvent{std::string{sender_domain_from_user_id(pdu.sender)}, pdu.event_type,
+                                  state_key == nullptr ? std::nullopt : std::optional<std::string>{*state_key}});
+        };
 
         // ADR-0069 option A: an event this server already stores need not be
         // verified again. This lets locally-created genesis events returned in
@@ -4487,8 +4674,7 @@ namespace
         {
             return false;
         }
-        // No main-validated client address accompanies recovery frames. Share
-        // unknown-source admission; never let peer/worker origin choose a bucket.
+        // The lookups count for the server that was asked for the event (ADR-0949, ADR-0966).
         // R05 (ADR-0183): every key ID the event lists for its sender's server
         // is a candidate (at most max_signature_keys_per_server), each an
         // admitted lookup, none started after the backfill deadline. The
@@ -4496,13 +4682,17 @@ namespace
         // denied and none verified), not whichever lookup ran last.
         auto const signature_decision = federation::authorize_federation_pdu_sender(
             pdu, std::nullopt,
-            [&runtime](std::string_view server_name, std::string_view key_id) {
-                return federation::resolve_verification_key(runtime.federation, {}, server_name, key_id);
+            [&runtime, origin](std::string_view server_name, std::string_view key_id) {
+                return federation::resolve_verification_key_caused_by(runtime.federation, origin, server_name, key_id);
             },
             budget.deadline);
         if (!signature_decision.accepted)
         {
             budget.key_resolution_locally_denied = signature_decision.status == 503U;
+            if (!key_status_is_unknown(signature_decision))
+            {
+                cannot_be_verified(sender_domain);
+            }
             return false;
         }
         // EVT-1: a fetched event reaches the structural auth rules below, which
@@ -4516,13 +4706,20 @@ namespace
         // happened to run last.
         auto const authorising = federation::verify_join_authorising_server_signature(
             parsed.value, policy,
-            [&runtime](std::string_view server_name, std::string_view authorising_key_id) {
-                return federation::resolve_verification_key(runtime.federation, {}, server_name, authorising_key_id);
+            [&runtime, origin](std::string_view server_name, std::string_view authorising_key_id) {
+                return federation::resolve_verification_key_caused_by(runtime.federation, origin, server_name,
+                                                                      authorising_key_id);
             },
             budget.deadline);
         if (!authorising.accepted)
         {
             budget.key_resolution_locally_denied = authorising.status == 503U;
+            if (!key_status_is_unknown(authorising))
+            {
+                auto const signature = federation::join_authorising_signature_key(parsed.value);
+                cannot_be_verified(signature.has_value() ? std::string_view{signature->server_name}
+                                                         : std::string_view{sender_domain});
+            }
             return false;
         }
 
@@ -4582,6 +4779,12 @@ namespace
             envelope.state_key, third_party_invite_token, envelope.auth_event_ids);
         if (selection_check == AuthEventsSelectionCheck::unresolvable)
         {
+            if (std::ranges::any_of(envelope.auth_event_ids, [&budget](std::string const& id) {
+                    return budget.is_unverifiable(id);
+                }))
+            {
+                cannot_be_verified(std::string_view{});
+            }
             return false;
         }
         if (selection_check == AuthEventsSelectionCheck::disallowed)
@@ -4616,14 +4819,14 @@ namespace
 
         // The state before the event, computed from its prev_events wherever that is possible. `listed_state_before`
         // is one peer's word, so it is used only where a prev_event has no state here, and it is marked (ADR-0917).
+        // It adds to the states of the prev_events that have one, and never replaces them (ADR-0956).
+        auto const resolution_limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
         auto state_before =
-            compute_state_before(runtime.database.persistent_store, room_id, policy, envelope.prev_event_ids,
-                                 state_resolution_limits(runtime.config.security().federation.state_resolution));
-        if (!state_before.ok && listed_state_before.has_value())
-        {
-            state_before = StateBeforeResult{true, *listed_state_before};
-            state_before.asserted = true;
-        }
+            listed_state_before.has_value()
+                ? compute_state_before_with_list(runtime.database.persistent_store, room_id, policy,
+                                                 envelope.prev_event_ids, *listed_state_before, resolution_limits)
+                : compute_state_before(runtime.database.persistent_store, room_id, policy, envelope.prev_event_ids,
+                                       resolution_limits);
         // ADR-0069: historical state events pulled in by the /state_ids
         // fallback may have prev_events whose state groups are not recorded
         // locally. Only for events fetched through /event_auth may we then
@@ -4691,14 +4894,36 @@ namespace
             return compute_state_after(state_before.state, envelope.event_id, envelope.event_type, envelope.state_key);
         }();
 
-        auto const record_state_group = [&](std::vector<database::PersistentStateGroupStateEntry> const& after) {
-            auto const group = record_event_state(runtime.database.persistent_store, room_id, envelope.event_id,
-                                                  envelope.prev_event_ids, state_before, after, false);
-            if (!group.has_value())
+        // Stores the event, or the new status of one stored already, with its state group in one transaction
+        // (ADR-0952). A fetched event never becomes a forward extremity and never changes current state itself.
+        auto const store_fetched =
+            [&](database::PersistentEvent event,
+                std::optional<std::vector<database::PersistentStateGroupStateEntry>> after) -> bool {
+            auto const ordering = event.stream_ordering;
+            auto received = ReceivedEvent{};
+            received.event = std::move(event);
+            if (after.has_value())
             {
-                LOG_WARNING("State-group bookkeeping failed for backfilled outlier; event_id=" + envelope.event_id +
-                            " room_id=" + std::string{room_id});
+                received.state_before = state_before;
+                received.state_after = std::move(*after);
             }
+            auto const stored = store_received_event(
+                runtime.database.persistent_store, policy, std::move(received),
+                state_resolution_limits(runtime.config.security().federation.state_resolution), ordering,
+                [&](std::vector<database::PreparedStatement> const& statements, bool writes_shared_rows) {
+                    if (writes_shared_rows)
+                    {
+                        return database::commit_persistent_transaction(runtime.database.persistent_store, statements);
+                    }
+                    auto const released = RuntimeLockRelease{global_guard};
+                    return database::commit_persistent_transaction(runtime.database.persistent_store, statements);
+                });
+            if (!stored)
+            {
+                log_event_not_stored("A fetched event or its state could not be stored; event_id=" + envelope.event_id +
+                                     " room_id=" + std::string{room_id});
+            }
+            return static_cast<bool>(stored);
         };
 
         if (is_stored)
@@ -4717,11 +4942,9 @@ namespace
             // status, so an event naming it as a prev_event can be placed.
             if (existing->status == "rejected")
             {
-                if (state_before_known && !event_has_state_group(runtime.database.persistent_store, envelope.event_id))
-                {
-                    record_state_group(state_before.state);
-                }
-                return true;
+                return !state_before_known ||
+                       event_has_state_group(runtime.database.persistent_store, envelope.event_id) ||
+                       store_fetched(*existing, state_before.state);
             }
             if (!state_after.has_value() || event_has_state_group(runtime.database.persistent_store, envelope.event_id))
             {
@@ -4734,17 +4957,14 @@ namespace
                             envelope.event_id + " room_id=" + std::string{room_id} + " reason=" + outcome_reason);
                 return false;
             }
-            record_state_group(*state_after);
             // A state group makes an outlier visible to read paths, so the outcome of the check above is recorded
-            // now. Any other status was decided when the event was received.
-            if (soft_failed && existing->status == "outlier" &&
-                !database::set_event_status(runtime.database.persistent_store, envelope.event_id, "soft_failed"))
+            // with it. Any other status was decided when the event was received.
+            auto placed = *existing;
+            if (soft_failed && placed.status == "outlier")
             {
-                LOG_WARNING("Could not mark a fetched event soft failed; event_id=" + envelope.event_id +
-                            " room_id=" + std::string{room_id});
-                return false;
+                placed.status = "soft_failed";
             }
-            return true;
+            return store_fetched(std::move(placed), state_after);
         }
 
         [[maybe_unused]] auto const [stream_ordering, sync_stream_id] = [&]() {
@@ -4774,21 +4994,10 @@ namespace
                         " room_id=" + std::string{room_id} + " reason=" + outcome_reason);
         }
 
-        auto prepared = database::prepare_store_event_with_state(runtime.database.persistent_store, std::move(event),
-                                                                 std::optional<database::PersistentStateEvent>{});
-        if (!prepared.has_value())
+        if (!store_fetched(std::move(event), state_after))
         {
             return false;
         }
-        auto const committed = [&]() {
-            auto const released = RuntimeLockRelease{global_guard};
-            return database::commit_persistent_transaction(runtime.database.persistent_store, prepared->statements);
-        }();
-        if (!committed)
-        {
-            return false;
-        }
-        database::apply_store_event_with_state(runtime.database.persistent_store, *prepared);
         pending_ordering.reset();
         // The visible position may have moved past later events that were held
         // back behind this one; wake the syncs that wait for them.
@@ -4796,11 +5005,6 @@ namespace
         {
             runtime.sync_notifier->publish(visible_stream_position(runtime.database),
                                            runtime.database.persistent_store.next_sync_stream_id);
-        }
-
-        if (state_after.has_value())
-        {
-            record_state_group(*state_after);
         }
         return true;
     }
@@ -4884,24 +5088,29 @@ namespace
     // the named state and auth events; for historical state events whose
     // prev_events have no recorded state groups, fall back to /event_auth to
     // obtain their full auth chain and store them as auth-events-only outliers.
-    // Finally verify and store the missing event using the verified snapshot as
-    // its state-before. Returns true when the target event was stored.
-    [[nodiscard]] auto backfill_state_ids_snapshot(HomeserverRuntime& runtime, std::string_view room_id,
-                                                   std::string_view origin, std::string_view target_event_id,
-                                                   rooms::RoomVersionPolicy const& policy, std::size_t& outbound_calls,
-                                                   std::size_t& snapshot_calls, BackfillBudget& budget,
-                                                   HeldPdus const& held) -> bool
+    // Returns the state before the target event as the origin lists it, every
+    // event of it verified and stored; nullopt when it cannot be used.
+    //
+    // ADR-0956: a listed event that this server cannot verify, and that is not
+    // the origin's own, is left out. Its key gets the event held for it here, if
+    // any: without that a member could take the power levels out of the state by
+    // changing them with a key he withholds from this server.
+    [[nodiscard]] auto fetch_listed_state(HomeserverRuntime& runtime, std::string_view room_id, std::string_view origin,
+                                          std::string_view target_event_id, rooms::RoomVersionPolicy const& policy,
+                                          std::size_t& outbound_calls, std::size_t& snapshot_calls,
+                                          BackfillBudget& budget, HeldPdus const& held)
+        -> std::optional<std::vector<database::PersistentStateGroupStateEntry>>
     {
         auto const& limits = runtime.federation.config.backfill;
         if (outbound_calls >= limits.max_outbound_calls || !budget.can_begin_call())
         {
-            return false;
+            return std::nullopt;
         }
 
         auto const state_ids = fetch_state_ids(runtime, room_id, origin, target_event_id, outbound_calls, budget);
         if (!state_ids.has_value())
         {
-            return false;
+            return std::nullopt;
         }
         auto const& [pdu_ids, auth_chain_ids] = *state_ids;
 
@@ -4911,7 +5120,7 @@ namespace
                 "backfill_state_ids_snapshot: oversized /state_ids response rejected; room_id=" + std::string{room_id} +
                 " target_event_id=" + std::string{target_event_id} + " pdu_ids=" + std::to_string(pdu_ids.size()) +
                 " auth_chain_ids=" + std::to_string(auth_chain_ids.size()));
-            return false;
+            return std::nullopt;
         }
 
         auto needed_ids = std::vector<std::string>{};
@@ -4925,7 +5134,7 @@ namespace
             {
                 if (!budget.within_deadline() || budget.key_resolution_locally_denied)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 if (id != target_event_id && seen.insert(id).second)
                 {
@@ -4948,7 +5157,7 @@ namespace
             LOG_WARNING("backfill_state_ids_snapshot: snapshot too large to materialise; room_id=" +
                         std::string{room_id} + " target_event_id=" + std::string{target_event_id} +
                         " needed_events=" + std::to_string(needed_ids.size()));
-            return false;
+            return std::nullopt;
         }
 
         // Spec: server-server-api.md GET /state_ids names the events; GET /event/{eventId}
@@ -4982,7 +5191,7 @@ namespace
                           "room_id=" +
                           std::string{room_id} + " target_event_id=" + std::string{target_event_id} +
                           " event_id=" + id);
-                return false;
+                return std::nullopt;
             }
         }
 
@@ -4997,7 +5206,11 @@ namespace
         {
             if (!budget.within_deadline() || budget.key_resolution_locally_denied)
             {
-                return false;
+                return std::nullopt;
+            }
+            if (budget.may_leave_out(id, origin))
+            {
+                continue;
             }
             {
                 auto const stripe = std::hash<std::string>{}(std::string{room_id}) % room_mutex_stripe_count;
@@ -5023,7 +5236,7 @@ namespace
             {
                 if (snapshot_calls >= limits.max_snapshot_outbound_calls)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 auto supplied =
                     fetch_snapshot_event_by_id(runtime, room_id, origin, id, policy, snapshot_calls, budget);
@@ -5034,7 +5247,7 @@ namespace
                                 "room_id=" +
                                 std::string{room_id} + " target_event_id=" + std::string{target_event_id} +
                                 " event_id=" + id);
-                    return false;
+                    return std::nullopt;
                 }
                 json = std::move(*supplied);
             }
@@ -5055,12 +5268,20 @@ namespace
         {
             if (!budget.within_deadline() || budget.key_resolution_locally_denied)
             {
-                return false;
+                return std::nullopt;
             }
             auto const& id = entry.id;
             auto const& json = entry.json;
             if (verify_and_store_backfilled_event(runtime, room_id, origin, json, policy, budget))
             {
+                continue;
+            }
+
+            if (budget.may_leave_out(id, origin))
+            {
+                LOG_WARNING("backfill_state_ids_snapshot: a listed event cannot be verified here and is left out; "
+                            "room_id=" +
+                            std::string{room_id} + " event_id=" + id);
                 continue;
             }
 
@@ -5083,9 +5304,10 @@ namespace
                     "backfill_state_ids_snapshot: snapshot event failed verification despite known state-before; "
                     "room_id=" +
                     std::string{room_id} + " event_id=" + id);
-                return false;
+                return std::nullopt;
             }
-            if (verify_and_store_backfilled_event(runtime, room_id, origin, json, policy, budget, std::nullopt, true))
+            if (verify_and_store_backfilled_event(runtime, room_id, origin, json, policy, budget, std::nullopt, true) ||
+                budget.may_leave_out(id, origin))
             {
                 continue;
             }
@@ -5101,7 +5323,7 @@ namespace
             {
                 LOG_WARNING("backfill_state_ids_snapshot: /event_auth fallback failed; room_id=" +
                             std::string{room_id} + " event_id=" + id);
-                return false;
+                return std::nullopt;
             }
             // C30: the answer is limited in entry count as /state_ids is, and each entry must be a well-formed PDU
             // (no event_id member in a reference-hash room) before anything is looked up or verified.
@@ -5109,34 +5331,39 @@ namespace
             {
                 LOG_WARNING("backfill_state_ids_snapshot: /event_auth answer exceeds the auth chain limit; room_id=" +
                             std::string{room_id} + " event_id=" + id);
-                return false;
+                return std::nullopt;
             }
             for (auto const& auth_json : *auth_pdus)
             {
                 if (!budget.within_deadline() || budget.key_resolution_locally_denied)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 if (!returned_pdu_is_well_formed(auth_json, policy))
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: malformed /event_auth entry; room_id=" +
                                 std::string{room_id} + " snapshot_event_id=" + id);
-                    return false;
+                    return std::nullopt;
                 }
-                if (!verify_and_store_backfilled_event(runtime, room_id, origin, auth_json, policy, budget,
-                                                       std::nullopt, true))
+                auto const auth_event = federation::parse_inbound_pdu_envelope(auth_json, policy.id);
+                if (!auth_event.has_value() ||
+                    (!verify_and_store_backfilled_event(runtime, room_id, origin, auth_json, policy, budget,
+                                                        std::nullopt, true) &&
+                     !budget.may_leave_out(auth_event->event_id, origin)))
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: auth-chain PDU failed verification; room_id=" +
                                 std::string{room_id} + " snapshot_event_id=" + id);
-                    return false;
+                    return std::nullopt;
                 }
             }
-            if (!verify_and_store_backfilled_event(runtime, room_id, origin, json, policy, budget, std::nullopt, true))
+            if (!verify_and_store_backfilled_event(runtime, room_id, origin, json, policy, budget, std::nullopt,
+                                                   true) &&
+                !budget.may_leave_out(id, origin))
             {
                 LOG_WARNING("backfill_state_ids_snapshot: snapshot event failed verification after /event_auth "
                             "fallback; room_id=" +
                             std::string{room_id} + " event_id=" + id);
-                return false;
+                return std::nullopt;
             }
         }
 
@@ -5153,22 +5380,41 @@ namespace
             {
                 if (!budget.within_deadline() || budget.key_resolution_locally_denied)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 if (id == target_event_id)
                 {
                     continue;
                 }
+                if (budget.may_leave_out(id, origin) && !runtime.database.persistent_store.events.contains(id))
+                {
+                    auto const& left_out = budget.unverifiable_events.at(id);
+                    if (!left_out.state_key.has_value() ||
+                        !seen_keys.insert(left_out.event_type + '\0' + *left_out.state_key).second)
+                    {
+                        LOG_WARNING("backfill_state_ids_snapshot: an unverifiable event is no state event, or another "
+                                    "is listed for its key; room_id=" +
+                                    std::string{room_id} + " event_id=" + id);
+                        return std::nullopt;
+                    }
+                    if (auto held_here = database::find_current_state_event_id(
+                            runtime.database.persistent_store, room_id, left_out.event_type, *left_out.state_key);
+                        held_here.has_value())
+                    {
+                        snapshot_state.push_back({{}, left_out.event_type, *left_out.state_key, std::move(*held_here)});
+                    }
+                    continue;
+                }
                 auto const it = runtime.database.persistent_store.events.find(id);
                 if (it == runtime.database.persistent_store.events.end())
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 if (it->room_id != room_id)
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: snapshot event belongs to a different room; room_id=" +
                                 std::string{room_id} + " event_id=" + id + " event_room_id=" + it->room_id);
-                    return false;
+                    return std::nullopt;
                 }
                 // Spec: server-server-api.md "Rejection" — a rejected event must
                 // never be used as state. One rejected here only for the state
@@ -5179,17 +5425,17 @@ namespace
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: snapshot event was previously rejected; room_id=" +
                                 std::string{room_id} + " event_id=" + id);
-                    return false;
+                    return std::nullopt;
                 }
                 auto const parsed = canonicaljson::parse_lossless(it->json);
                 if (parsed.error != canonicaljson::ParseError::none)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 auto const* obj = std::get_if<canonicaljson::Object>(&parsed.value.storage());
                 if (obj == nullptr)
                 {
-                    return false;
+                    return std::nullopt;
                 }
                 auto const* type = string_member(*obj, "type");
                 auto const* state_key = string_member(*obj, "state_key");
@@ -5197,19 +5443,37 @@ namespace
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: snapshot event is not a state event; room_id=" +
                                 std::string{room_id} + " event_id=" + id);
-                    return false;
+                    return std::nullopt;
                 }
                 auto const key = *type + '\0' + *state_key;
                 if (!seen_keys.insert(key).second)
                 {
                     LOG_WARNING("backfill_state_ids_snapshot: duplicate (type, state_key) in snapshot; room_id=" +
                                 std::string{room_id} + " key=" + *type + " / " + *state_key);
-                    return false;
+                    return std::nullopt;
                 }
                 snapshot_state.push_back({{}, *type, *state_key, id});
             }
         }
 
+        return snapshot_state;
+    }
+
+    // Places the target event on the state its server lists before it (fetch_listed_state). Returns true when the
+    // target was stored.
+    [[nodiscard]] auto backfill_state_ids_snapshot(HomeserverRuntime& runtime, std::string_view room_id,
+                                                   std::string_view origin, std::string_view target_event_id,
+                                                   rooms::RoomVersionPolicy const& policy, std::size_t& outbound_calls,
+                                                   std::size_t& snapshot_calls, BackfillBudget& budget,
+                                                   HeldPdus const& held) -> bool
+    {
+        auto const snapshot_state = fetch_listed_state(runtime, room_id, origin, target_event_id, policy,
+                                                       outbound_calls, snapshot_calls, budget, held);
+        if (!snapshot_state.has_value())
+        {
+            return false;
+        }
+        auto const& limits = runtime.federation.config.backfill;
         if (snapshot_calls >= limits.max_snapshot_outbound_calls || !budget.can_begin_call())
         {
             return false;
@@ -5326,8 +5590,10 @@ namespace
     // the gap: the gap is what lies before it. Walk back through the held PDUs
     // (a PDU whose own prev_events are all placed is its own target) and return
     // the nearest prev_events nothing held can supply, at most `max_targets`.
-    // The caller holds the room stripe and runtime.mutex.
+    // A prev_event this server cannot verify is no target: the state at it places
+    // nothing (ADR-0956). The caller holds the room stripe and runtime.mutex.
     [[nodiscard]] auto state_snapshot_targets(database::PersistentStore const& store, HeldPdus const& held,
+                                              BackfillBudget const& budget,
                                               std::vector<std::string> const& missing_prev, std::size_t max_targets)
         -> std::vector<std::string>
     {
@@ -5355,12 +5621,68 @@ namespace
                     queue.push_back(prev);
                 }
             }
-            if (queue.size() == queued_before)
+            if (queue.size() == queued_before && !budget.is_unverifiable(id))
             {
                 targets.push_back(id);
             }
         }
         return targets;
+    }
+
+    // Whether one of `prev_event_ids` has no state here and never will, because this server cannot verify it. The
+    // caller holds runtime.mutex.
+    [[nodiscard]] auto builds_on_unverifiable(database::PersistentStore const& store, BackfillBudget const& budget,
+                                              std::vector<std::string> const& prev_event_ids) -> bool
+    {
+        return std::ranges::any_of(prev_event_ids, [&](std::string const& prev) {
+            return budget.is_unverifiable(prev) && !event_has_state_group(store, prev);
+        });
+    }
+
+    // Places the held PDUs that build on an event this server cannot verify, each on the state its server lists before
+    // it, and everything above it that can then be placed; the lowest first, so that the history above an unverifiable
+    // event is as complete as the others have it (ADR-0956). One call is left over for the state before the received
+    // PDU itself. Returns whether any was stored.
+    [[nodiscard]] auto place_above_unverifiable(HomeserverRuntime& runtime, std::string_view room_id,
+                                                std::string_view origin, rooms::RoomVersionPolicy const& policy,
+                                                std::size_t& outbound_calls, std::size_t& snapshot_calls,
+                                                BackfillBudget& budget, HeldPdus& held) -> bool
+    {
+        auto const& limits = runtime.federation.config.backfill;
+        auto stored_any = false;
+        auto tried = std::unordered_set<std::string>{};
+        while (outbound_calls + 1U < limits.max_outbound_calls && budget.can_begin_call())
+        {
+            auto lowest = held.end();
+            {
+                auto const guard = RuntimeLock{runtime.mutex};
+                for (auto pdu = held.begin(); pdu != held.end(); ++pdu)
+                {
+                    if (!budget.is_unverifiable(pdu->first) && !tried.contains(pdu->first) &&
+                        (lowest == held.end() || pdu->second.envelope.depth < lowest->second.envelope.depth) &&
+                        builds_on_unverifiable(runtime.database.persistent_store, budget,
+                                               pdu->second.envelope.prev_event_ids))
+                    {
+                        lowest = pdu;
+                    }
+                }
+            }
+            if (lowest == held.end())
+            {
+                break;
+            }
+            tried.insert(lowest->first);
+            auto const state = fetch_listed_state(runtime, room_id, origin, lowest->first, policy, outbound_calls,
+                                                  snapshot_calls, budget, held);
+            if (state.has_value() &&
+                verify_and_store_backfilled_event(runtime, room_id, origin, lowest->second.json, policy, budget, state))
+            {
+                stored_any = true;
+                held.erase(lowest);
+                std::ignore = place_held_pdus(runtime, room_id, origin, policy, budget, held);
+            }
+        }
+        return stored_any;
     }
 
     // ADR-0064 phase C: fetch missing prev_events / auth_events from the sending
@@ -5381,13 +5703,19 @@ namespace
         auto [missing_auth, missing_prev] = collect();
         if (missing_auth.empty() && missing_prev.empty())
         {
-            return {true, false};
+            return {true, false, std::nullopt};
         }
 
         auto outbound_calls = std::size_t{0U};
         auto snapshot_calls = std::size_t{0U};
         auto const& limits = runtime.federation.config.backfill;
         auto budget = BackfillBudget{0U, limits.max_total_outbound_calls, deadline};
+        budget.awaits_late_keys = std::invoke([&] {
+            auto const guard = RuntimeLock{runtime.mutex};
+            auto const& retained = runtime.database.persistent_store.deferred_pdus;
+            auto const row = std::ranges::find(retained, envelope.event_id, &database::PersistentDeferredPdu::event_id);
+            return row == retained.end() || row->attempts < max_attempts_awaiting_key;
+        });
         auto stored_any = false;
         auto returned_invalid_event = false;
         auto held = HeldPdus{};
@@ -5464,7 +5792,7 @@ namespace
         {
             LOG_WARNING("Backfill: /get_missing_events returned an invalid event for room_id=" + std::string{room_id} +
                         " event_id=" + envelope.event_id + "; not fetching the history another way");
-            return {stored_any, budget.key_resolution_locally_denied};
+            return {stored_any, budget.key_resolution_locally_denied, std::nullopt};
         }
 
         // Fetch what is still missing with GET /event/{eventId}. A PDU already
@@ -5521,7 +5849,7 @@ namespace
         auto const targets = [&]() {
             auto stripe_guard = std::unique_lock{runtime.room_stripe_mutexes[stripe]};
             auto global_guard = RuntimeLock{runtime.mutex};
-            return state_snapshot_targets(runtime.database.persistent_store, held, missing_prev,
+            return state_snapshot_targets(runtime.database.persistent_store, held, budget, missing_prev,
                                           static_cast<std::size_t>(limits.max_outbound_calls));
         }();
         for (auto const& id : targets)
@@ -5538,13 +5866,31 @@ namespace
             }
         }
 
+        // ADR-0956: an event that cannot be verified here must not stop the ones that can and that build on it.
+        if (place_above_unverifiable(runtime, room_id, envelope.origin, policy, outbound_calls, snapshot_calls, budget,
+                                     held))
+        {
+            stored_any = true;
+        }
+
         std::tie(missing_auth, missing_prev) = collect();
-        if (!missing_auth.empty() || !missing_prev.empty())
+        auto listed_state_before = std::optional<std::vector<database::PersistentStateGroupStateEntry>>{};
+        auto const builds_on_one = std::invoke([&] {
+            auto const guard = RuntimeLock{runtime.mutex};
+            return builds_on_unverifiable(runtime.database.persistent_store, budget, missing_prev);
+        });
+        if (builds_on_one)
+        {
+            listed_state_before = fetch_listed_state(runtime, room_id, envelope.origin, envelope.event_id, policy,
+                                                     outbound_calls, snapshot_calls, budget, held);
+            std::tie(missing_auth, missing_prev) = collect();
+        }
+        if (!missing_auth.empty() || (!missing_prev.empty() && !listed_state_before.has_value()))
         {
             LOG_WARNING("Backfill could not resolve all missing references for room_id=" + std::string{room_id} +
                         " event_id=" + envelope.event_id);
         }
-        return {stored_any, budget.key_resolution_locally_denied};
+        return {stored_any, budget.key_resolution_locally_denied, std::move(listed_state_before)};
     }
 
 } // namespace
@@ -5601,7 +5947,8 @@ namespace
         return !is_current_state;
     }
 
-    // The answer for a PDU whose event ID is already stored, or nullopt when it is to be judged (ADR-0285).
+    // The answer for a PDU whose event ID is already stored, or nullopt when it is not to be answered yet: it is to be
+    // judged, or its bookkeeping is unfinished (ADR-0285, ADR-0953).
     // Spec: server-server-api.md "PDU Processing Result" -- a PDU with no error "can be considered
     // successfully handled"; this server handled it when it first arrived, and a verdict it then gave (accepted,
     // soft_failed or rejected) is not given again on a re-send. That is a rule of this server and not a consequence
@@ -5620,7 +5967,9 @@ namespace
         case StoredCopy::none:
             return std::nullopt;
         case StoredCopy::in_room:
-            if (awaits_its_own_delivery(runtime, envelope.room_id, envelope.event_id, envelope.origin))
+            if (awaits_its_own_delivery(runtime, envelope.room_id, envelope.event_id, envelope.origin) ||
+                event_is_unfinished(runtime.database.persistent_store, envelope.event_id,
+                                    state_resolution_limits(runtime.config.security().federation.state_resolution)))
             {
                 return std::nullopt;
             }
@@ -5631,47 +5980,6 @@ namespace
                                                   "event ID is already used by an event in another room"};
         }
         return std::nullopt;
-    }
-
-    // Events read to see whether the room's history already builds on an event, at most. Only events deeper than it
-    // are read, so an ordinary late delivery reads the few that came after it.
-    constexpr auto max_later_events_read = std::size_t{1000U};
-
-    // Whether a forward extremity of the room descends from the event through states this server computed. The event is
-    // then no tip: what builds on it already holds its state. One whose state rests on a peer's list says nothing,
-    // since that list can leave the event out, so the walk does not go below it (ADR-0919). False as well when more
-    // events than the limit would have to be read: an extra tip is resolved with the others, while an event wrongly
-    // kept from being one would not take effect. `runtime.mutex` must be held.
-    [[nodiscard]] auto room_builds_on(database::PersistentStore const& store, std::string_view room_id,
-                                      std::string_view event_id, std::uint64_t depth) -> bool
-    {
-        auto queue = database::find_forward_extremities(store, room_id);
-        auto seen = std::unordered_set<std::string>{queue.begin(), queue.end()};
-        for (auto next = std::size_t{0U}; next < queue.size() && next < max_later_events_read; ++next)
-        {
-            if (queue[next] == event_id)
-            {
-                return true;
-            }
-            auto const event = store.events.find(queue[next]);
-            if (event == store.events.end() || event->depth <= depth)
-            {
-                continue;
-            }
-            auto const group = database::find_event_state_group(store, event->event_id);
-            if (!group.has_value() || state_group_is_asserted(store, *group))
-            {
-                continue;
-            }
-            for (auto const& prev : event->prev_event_ids)
-            {
-                if (seen.insert(prev).second)
-                {
-                    queue.push_back(prev);
-                }
-            }
-        }
-        return false;
     }
 
     // Gives a stored event the content of the copy its own server delivered, when all that is stored is the redacted
@@ -5971,6 +6279,31 @@ namespace
         return {federation::PduIngestionStatus::missing_prev_state, std::move(reason)};
     };
 
+    // ADR-0952: nothing of the event was stored, because the database did not commit it. This server's fault, so the
+    // PDU is retained and retried. Where not even that can be written the database takes nothing, and the sender is
+    // told to send the transaction again. Where the retained PDUs are at their limit (`refused`) the PDU is answered
+    // with an error, and its sender does not send it again: to ask for that would let one PDU that this database can
+    // never take hold up its server for ever.
+    auto const not_committed = [&]() -> federation::PduIngestionResult {
+        log_event_not_stored("The database did not commit a received event; event_id=" + envelope.event_id +
+                             " room_id=" + room_id);
+        switch (retain_pdu(runtime, envelope, stored_json))
+        {
+        case PduRetention::retained:
+            if (runtime.deferred_pdu_retry_wake)
+            {
+                runtime.deferred_pdu_retry_wake();
+            }
+            return {federation::PduIngestionStatus::deferred,
+                    "event persistence backend rejected transaction; retained for retry"};
+        case PduRetention::not_written:
+            return {federation::PduIngestionStatus::main_overloaded, "event persistence backend takes no writes"};
+        case PduRetention::refused:
+            break;
+        }
+        return {federation::PduIngestionStatus::internal_error, "event persistence backend rejected transaction"};
+    };
+
     // ADR-0583: a prev_event held in another room is a verdict, not a gap, so nothing is fetched or retained
     // for it. Checked before the fetch to save it, and again below with the locks back: the fetch releases
     // both, and it may have stored the event the PDU names.
@@ -5988,6 +6321,9 @@ namespace
     {
         return std::move(*refused);
     }
+
+    // The state before this PDU as its server listed it, where a prev_event can never have a state here (ADR-0956).
+    auto listed_state_before = std::optional<std::vector<database::PersistentStateGroupStateEntry>>{};
 
     // ADR-0064 phase C: if this PDU names prev_events or auth_events we do not
     // have, release both locks and fetch the gap from the sending server. A
@@ -6038,7 +6374,7 @@ namespace
             // ingestion lock order even when the backfill call throws.
             auto const global_released = RuntimeLockRelease{global_guard};
             auto const stripe_released = ScopedStripeReacquire{stripe_guard};
-            auto const backfill =
+            auto backfill =
                 backfill_missing_pdu_references(runtime, room_id, envelope, *room_policy, permit->deadline());
             // The recovery has ended: its place is free before this thread waits for the locks.
             permit.reset();
@@ -6046,6 +6382,7 @@ namespace
             {
                 return {federation::PduIngestionStatus::main_overloaded, "backfill key-resolution admission deferred"};
             }
+            listed_state_before = std::move(backfill.listed_state_before);
         }
     }
     if (auto refused = refused_foreign_prev(); refused.has_value())
@@ -6054,7 +6391,7 @@ namespace
     }
     {
         auto [missing_auth, missing_prev] = collect_missing_pdu_references(runtime.database.persistent_store, envelope);
-        if (!missing_auth.empty() || !missing_prev.empty())
+        if (!missing_auth.empty() || (!missing_prev.empty() && !listed_state_before.has_value()))
         {
             return defer_unresolved("missing PDU references remain after backfill");
         }
@@ -6070,6 +6407,15 @@ namespace
     if (auto const stored = answer_for_stored_pdu(runtime, envelope); stored.has_value())
     {
         return *stored;
+    }
+    if (event_is_unfinished(runtime.database.persistent_store, envelope.event_id,
+                            state_resolution_limits(runtime.config.security().federation.state_resolution)))
+    {
+        // ADR-0953: it was judged, and only what follows from that is missing.
+        return finish_stored_event(runtime, envelope.event_id)
+                   ? federation::PduIngestionResult{federation::PduIngestionStatus::already_stored,
+                                                    "event already stored"}
+                   : not_committed();
     }
     // Stored, and still to be judged: an outlier its own server delivers now (ADR-0919). A copy that fails its content
     // hash is not a delivery of it.
@@ -6172,9 +6518,17 @@ namespace
     // PduIngestionStatus::missing_prev_state). This applies regardless of
     // `outcome` above: a rejected event's after-state is still defined as
     // "the state before it", so that state must still be resolvable.
+    //
+    // A list is one server's word, so what rests on it is marked, and an event it denies is not rejected for that
+    // (ADR-0917, ADR-0918). It adds to the states of the prev_events that have one and never replaces them: this event
+    // takes the place of the extremities it cites, so what the list lacks of them would be lost (ADR-0956).
+    auto const resolution_limits = state_resolution_limits(runtime.config.security().federation.state_resolution);
     auto state_before =
-        compute_state_before(runtime.database.persistent_store, room_id, *room_policy, envelope.prev_event_ids,
-                             state_resolution_limits(runtime.config.security().federation.state_resolution));
+        listed_state_before.has_value()
+            ? compute_state_before_with_list(runtime.database.persistent_store, room_id, *room_policy,
+                                             envelope.prev_event_ids, *listed_state_before, resolution_limits)
+            : compute_state_before(runtime.database.persistent_store, room_id, *room_policy, envelope.prev_event_ids,
+                                   resolution_limits);
     if (!state_before.ok)
     {
         return defer_unresolved("no recorded state group for a prev_event; awaiting backfill");
@@ -6283,63 +6637,15 @@ namespace
         projection = database::MembershipProjection{*envelope.state_key, membership, stream_ordering, std::nullopt};
     }
 
-    // Stores the event with its current-state and membership rows. nullopt when it is stored; else the answer.
-    auto const store_new_event = [&]() -> std::optional<federation::PduIngestionResult> {
-        auto prepared = database::prepare_store_event_with_state(runtime.database.persistent_store, std::move(event),
-                                                                 state, std::move(projection));
-        if (!prepared.has_value())
-        {
-            return federation::PduIngestionResult{federation::PduIngestionStatus::internal_error,
-                                                  "event persistence pre-check failed"};
-        }
-
-        // Invariant (ADR-0696): what memory holds after this commit equals what the commit wrote, for every row it
-        // touched. A current_state or membership row is also written by local sends, which take runtime.mutex but no
-        // room stripe; with runtime.mutex released, one could prepare that row from the old memory, commit after this,
-        // and apply before it, leaving memory and the database apart. So a commit that writes such a row keeps
-        // runtime.mutex, as a local send's commit does. Any other commit writes only this event's own rows and releases
-        // only the global mutex, so independent rooms commit concurrently (each still holds its own stripe); the scope
-        // re-acquires on the way out, as does a throw from the backend.
-        auto const writes_shared_rows = prepared->state.has_value() || prepared->membership.has_value();
-        auto const committed = [&] {
-            if (writes_shared_rows)
-            {
-                return database::commit_persistent_transaction(runtime.database.persistent_store, prepared->statements);
-            }
-            auto const released = RuntimeLockRelease{global_guard};
-            return database::commit_persistent_transaction(runtime.database.persistent_store, prepared->statements);
-        }();
-        if (!committed)
-        {
-            return federation::PduIngestionResult{federation::PduIngestionStatus::internal_error,
-                                                  "event persistence backend rejected transaction"};
-        }
-
-        database::apply_store_event_with_state(runtime.database.persistent_store, *prepared);
-        return std::nullopt;
-    };
-    if (!is_stored_outlier)
+    if (is_stored_outlier && !complete_stored_copy(runtime.database.persistent_store, envelope.event_id, stored_json))
     {
-        if (auto failed = store_new_event(); failed.has_value())
-        {
-            return std::move(*failed);
-        }
+        return not_committed();
     }
-    else if (!complete_stored_copy(runtime.database.persistent_store, envelope.event_id, stored_json))
-    {
-        return {federation::PduIngestionStatus::internal_error, "event persistence backend rejected transaction"};
-    }
-    pending_ordering.reset();
 
-    // ADR-0064 phase B1/B2: record this event's after-state group and
-    // update forward extremities (only for an accepted event — a rejected
-    // or soft-failed one is stored and mapped to a state group but never
-    // becomes an extremity), then recompute current_state as the resolution
-    // over the (now possibly changed) extremity set. The raw event is
-    // already durably stored above; a failure here is logged but does not
-    // change `outcome` — the same trade-off the membership-persistence step
-    // below already makes; a later phase can repair state-group bookkeeping
-    // without re-fetching the event.
+    // ADR-0952: the event, or the verdict on a stored outlier, is one transaction with its after-state group, its
+    // place among the forward extremities (only for an accepted event — a rejected or soft-failed one is stored and
+    // mapped to a state group but never becomes an extremity) and what the resolution over them changes in current
+    // state. A stop or a failed commit leaves nothing of it, so an accepted event is never without its effect.
     //
     // Spec "Rejection": a rejected event's state is "calculated as normal,
     // except not updating with the rejected event" — so its after-state is
@@ -6347,51 +6653,46 @@ namespace
     // "Soft failure": a soft-failed event "participate[s] in state
     // resolution as normal", so its after-state is the normally-computed
     // compute_state_after result, same as an accepted event.
-    auto recomputed_memberships = std::vector<database::MembershipProjection>{};
+    auto received = ReceivedEvent{};
+    received.event = std::move(event);
+    received.state = std::move(state);
+    received.membership = std::move(projection);
+    received.state_after =
+        outcome == ReceiptOutcome::rejected || outcome == ReceiptOutcome::withheld
+            ? state_before.state
+            : compute_state_after(state_before.state, envelope.event_id, envelope.event_type, envelope.state_key);
+    received.state_before = std::move(state_before);
+    received.becomes_extremity = becomes_forward_extremity;
+    received.recomputes_current_state = true;
+    auto stored = store_received_event(
+        runtime.database.persistent_store, *room_policy, std::move(received),
+        state_resolution_limits(runtime.config.security().federation.state_resolution), stream_ordering,
+        [&](std::vector<database::PreparedStatement> const& statements, bool writes_shared_rows) {
+            // Invariant (ADR-0696): what memory holds after this commit equals what the commit wrote, for every row
+            // it touched. A shared row, such as one of current_state or a membership, is also written by local sends,
+            // which take runtime.mutex but no room stripe; with runtime.mutex released, one could prepare that row
+            // from the old memory, commit after this, and apply before it, leaving memory and the database apart. So
+            // a commit that writes such a row keeps runtime.mutex, as a local send's commit does. Any other commit
+            // writes only this event's own rows and releases only the global mutex, so independent rooms commit
+            // concurrently (each still holds its own stripe); the scope re-acquires on the way out, as does a throw
+            // from the backend.
+            if (writes_shared_rows)
+            {
+                return database::commit_persistent_transaction(runtime.database.persistent_store, statements);
+            }
+            auto const released = RuntimeLockRelease{global_guard};
+            return database::commit_persistent_transaction(runtime.database.persistent_store, statements);
+        });
+    if (stored.outcome == ReceivedEventOutcome::refused)
     {
-        auto const state_after =
-            outcome == ReceiptOutcome::rejected || outcome == ReceiptOutcome::withheld
-                ? state_before.state
-                : compute_state_after(state_before.state, envelope.event_id, envelope.event_type, envelope.state_key);
-        auto const state_group =
-            record_event_state(runtime.database.persistent_store, room_id, envelope.event_id, envelope.prev_event_ids,
-                               state_before, state_after, becomes_forward_extremity);
-        if (!state_group.has_value())
-        {
-            LOG_WARNING("State-group bookkeeping failed after PDU was processed; event_id=" + envelope.event_id +
-                        " room_id=" + room_id);
-        }
-        else if (auto recomputed = recompute_current_state(
-                     runtime.database.persistent_store, room_id, *room_policy,
-                     state_resolution_limits(runtime.config.security().federation.state_resolution), stream_ordering);
-                 recomputed.status == CurrentStateRecomputeStatus::write_failed)
-        {
-            LOG_WARNING("Current-state recomputation failed after PDU was processed; event_id=" + envelope.event_id +
-                        " room_id=" + room_id);
-        }
-        else if (recomputed.status == CurrentStateRecomputeStatus::refused)
-        {
-            // F-49: recompute_current_state logged the reason; current state is not the resolution of
-            // the room's forward extremities until one can be resolved.
-            LOG_WARNING("Current state left unresolved after PDU was processed; event_id=" + envelope.event_id +
-                        " room_id=" + room_id);
-        }
-        else
-        {
-            recomputed_memberships = std::move(recomputed.membership_changes);
-        }
+        return {federation::PduIngestionStatus::internal_error, "event persistence pre-check failed"};
     }
-
-    // The verdict on a stored outlier is written after what follows from it, each in a commit of its own. Were the
-    // process to stop in between, the event keeps the status `outlier`. One that is not the room's current state is
-    // completed by its server's next delivery. One that is stays an outlier (awaits_its_own_delivery): it is in effect
-    // and shown, but what reads only accepted events, such as the index by time, passes it by (ADR-0919).
-    if (is_stored_outlier && !database::set_event_status(runtime.database.persistent_store, envelope.event_id, status))
+    if (!stored)
     {
-        LOG_WARNING("Could not record the verdict on a stored event; event_id=" + envelope.event_id +
-                    " room_id=" + room_id);
-        return {federation::PduIngestionStatus::internal_error, "event persistence backend rejected transaction"};
+        return not_committed();
     }
+    pending_ordering.reset();
+    auto const recomputed_memberships = std::move(stored.membership_changes);
 
     auto result = federation::PduIngestionResult{};
     result.status = outcome == ReceiptOutcome::rejected   ? federation::PduIngestionStatus::rejected_auth
@@ -6453,7 +6754,9 @@ auto pdu_event_already_stored(HomeserverRuntime& runtime, std::string_view room_
 {
     auto const guard = RuntimeLock{runtime.mutex};
     return stored_copy_of(runtime.database.persistent_store, room_id, event_id) == StoredCopy::in_room &&
-           !awaits_its_own_delivery(runtime, room_id, event_id, origin);
+           !awaits_its_own_delivery(runtime, room_id, event_id, origin) &&
+           !event_is_unfinished(runtime.database.persistent_store, event_id,
+                                state_resolution_limits(runtime.config.security().federation.state_resolution));
 }
 
 auto ingest_pdu_event(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope)

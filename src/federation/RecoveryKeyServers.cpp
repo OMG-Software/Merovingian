@@ -3,7 +3,7 @@
 
 #include "merovingian/federation/RecoveryKeyServers.hpp"
 
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +43,7 @@ auto RecoveryKeyServers::process() -> RecoveryKeyServers&
 auto RecoveryKeyServers::domain_of(std::string_view server_name) -> std::string
 {
     // destination_domain writes a network as "<address>/<bits>", and no server name contains a slash.
-    auto domain = destination_domain(server_name);
+    auto domain = core::destination_domain(server_name);
     return domain.contains('/') ? std::string{"ip"} : domain;
 }
 

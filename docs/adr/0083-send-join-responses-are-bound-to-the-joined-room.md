@@ -1,6 +1,6 @@
 # send_join responses are bound to the joined room; own-domain events are always signature-checked
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0957](0957-the-repair-of-missing-state-rows-asks-the-index-and-skips-what-has-a-state-group.md)
 * Date: 2026-09-29
 
 Technical Story: finding FED-1 (critical) in

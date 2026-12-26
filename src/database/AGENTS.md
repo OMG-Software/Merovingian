@@ -8,6 +8,13 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
 |---|---|
 | `PersistentStore.cpp` | Abstract store interface — all other modules use this, never the backend directly |
 | `SqliteStore.cpp` | SQLite backend — used for development and single-node deployments |
+| `SqliteRoomReader.cpp` | Reads one room in short transactions, as one commit left it (rule 10, ADR-0967) |
+| `SqliteChangeFeed.cpp`, `SqliteChangeListener.cpp` | Which rows each commit of this process changed, by file change counter, for the room reads in progress (ADR-0967) |
+| `SqliteWriterWatch.cpp` | The update, commit and rollback hooks of a read-write connection, which feed `SqliteChangeFeed`; owned by the connection's deleter. A transaction that wrote no page is not published (ADR-0967) |
+| `SqliteReaderTurns.cpp` | Lets a reader that waits for the lock start before the next write transaction (ADR-0967) |
+| `SqliteLockWait.cpp` | `wait_for_shared_lock`: takes a reader's lock in turn with this process's commits. Opening a reader, listing the rooms and each slice use it, never SQLite's busy handler (ADR-0967) |
+| `SqliteRoomTable.cpp`, `SqliteChangedRow.hpp` | The tables of a room snapshot in read order, and a changed row's name |
+| `SqliteExecution.cpp`, `SqliteReadTransaction.cpp`, `SqliteStatementDeleter.cpp` | The statement helpers and the read transaction that the SQLite files share |
 | `PostgresqlStore.cpp` | PostgreSQL backend — used for production |
 | `Migration.cpp` | Runs numbered SQL migrations in order; idempotent on re-run |
 | `MigrationFiles.cpp` | Parses `migrations/*.sql` for `merovingian-db-migrate --migrations` and the tests; the server runs the C++ catalog |
@@ -92,8 +99,12 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
    at once, skipping the busy handler. Those helpers, and the open-time pragmas, retry that result for up to 2 s. Do
    not hold one read transaction across a whole-store load to avoid it: main's writers wait at most 5 s for it.
 
-10. **A read that combines several tables into one picture of a room runs in one read transaction** (ADR-0161):
-    `SqliteReadTransaction` on SQLite, `REPEATABLE READ READ ONLY` on PostgreSQL. `reload_room` does; separate
+10. **A read that combines several tables into one picture of a room gives them as one commit left them** (ADR-0161):
+    `REPEATABLE READ READ ONLY` on PostgreSQL, `SqliteRoomReader` on SQLite. There a commit waits for every reader, so no
+    read holds a transaction for a time that grows with what users store: the reader reads in slices and reads again what
+    `SqliteChangeFeed` says was changed (ADR-0967). A table of the snapshot is named in `SqliteRoomTable`, keeps its
+    rowid (never `WITHOUT ROWID`), and is never changed with `REPLACE` or by a `DELETE` without a `WHERE`, because SQLite
+    calls no update hook for these. `reload_room` relies on it; separate
     autocommit reads let a commit between them give the worker state naming an event its snapshot lacks. The snapshot
     carries the room's state groups, their entries and its events' group mappings too: federation reads fail closed on an
     event with no group, so a new table a worker-served read depends on must be added to the snapshot and `reload_room`.
@@ -122,8 +133,10 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
     `prepare_store_event_with_state` and `upsert_invite` ask `invite_is_over_store_caps` before building a statement; a new
     writer of `invites` does too. Change `invites` only through `append_invite_row`, `replace_invite_row` and
     `erase_invite_row`, and look a record up with `find_invite` or `find_invite_row`. Rows are charged by
-    `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`. The same three functions keep the byte ledger of remote invites
-    (`charge_invite_bytes`) that the per-origin and server-wide byte caps read (C04, ADR-0707).
+    `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`, which also puts the rows in stream order. The same three functions keep the byte ledger of remote invites
+    (`remote_invite_ledger`) that the byte caps per origin, per registered domain and for all read (C04, ADR-0707). Past
+    the shared ones the invite handler asks `plan_remote_invite` which invites end; never end one that holds no more than
+    the newcomer will (ADR-0965). They end in the transaction of the new invite (`EndedInvites`), never in one before it.
 
 14. **A server's signing-key rows are read through `server_signing_key_index`** (C27, ADR-0713). Ask for one server's
     rows with `snapshot_server_signing_keys_of`, never `snapshot_server_signing_keys`, which copies every cached remote
@@ -167,6 +180,14 @@ resolution passes through, 0 when none), and `apply_room_snapshot` calls `forget
 with the value the mirror held before (not the one a statement was prepared against), or a client is told a delta that is
 wrong. The log is started after hydration and repair, so start-up writes are not changes; the federation worker never starts
 it. It is not thread-safe: every caller holds `runtime.mutex`.
+
+## Repair at start-up (ADR-0957)
+
+A pass over what is stored asks an index for each row it looks at, never scans `state` or `events` for each, and
+commits its writes together: a remote user decides how many rows there are. `repair_missing_state_entries` puts back a
+row only for an accepted event without a state group; one that has a group was decided on by state resolution. It runs
+before the memberships are reconciled and the roster is built. When it put a row back, `finish_unfinished_events` runs
+once more: a room without the row of its create event has no version, so nothing in it could be finished before.
 
 ## Per-user and per-ID indexes (ADR-0440, ADR-0441)
 
@@ -462,12 +483,15 @@ stores, measures bytes, binds its values, and logs a count only.
 ## One request, one transaction (ADR-0652, ADR-0901)
 
 A handler collects the rows of its request and calls the batch function once: `store_uploaded_keys`, `claim_one_time_keys`,
-`enqueue_to_device_messages`, `record_device_list_changes`, `store_receipts`. Tests count commits with `committed_transaction_count`.
+`enqueue_to_device_messages`, `record_device_list_changes`, `store_receipts`, `upsert_presence_states`. Tests count commits with `committed_transaction_count`.
 
 A batch takes its stream positions from one `SyncPositions` and commits through it. That object writes the counter in the
 batch, and writes it alone when the batch is refused: a client may already hold a token at those positions, and a restart
 must not give them out again (ADR-0315). Never change `next_sync_stream_id` in another way, and add a new batch function to
 `tests/support/RefusedSyncBatch.hpp`. `allocate_sync_stream_id` is a commit of its own; do not call it for each row.
+
+A receipt batch reads only the rows that it names or evicts, through `receipt_key_index` and `receipt_order_index`; never
+loop over the receipts of a user, a room or the table in it (ADR-0959).
 
 ## The database's encoding (ADR-0900)
 

@@ -13,6 +13,7 @@
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 #include "merovingian/homeserver/PduRecoveryPermit.hpp"
 #include "merovingian/homeserver/PduRecoveryScope.hpp"
+#include "merovingian/homeserver/PduRetention.hpp"
 #include "merovingian/observability/AuditCategory.hpp"
 #include "merovingian/observability/SingleLog.hpp"
 
@@ -361,14 +362,14 @@ auto deferred_pdu_backoff(std::uint32_t attempts_so_far) noexcept -> std::chrono
     return std::min(delay, cap);
 }
 
-auto defer_unresolved_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
-                          std::string const& stored_json) -> bool
+auto retain_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
+                std::string const& stored_json) -> PduRetention
 {
     // Without the server that sent it there is nowhere to fetch the missing
     // history from, so a retry could only fail the same way.
     if (envelope.origin.empty())
     {
-        return false;
+        return PduRetention::refused;
     }
     auto& store = runtime.database.persistent_store;
     auto row = database::PersistentDeferredPdu{envelope.event_id, envelope.room_id, envelope.origin,
@@ -394,22 +395,28 @@ auto defer_unresolved_pdu(HomeserverRuntime& runtime, federation::InboundPduEnve
         LOG_WARNING("Retained federation PDUs are at their limit and none may give way to this one; not retaining "
                     "event_id=" +
                     envelope.event_id + " room_id=" + envelope.room_id + " origin=" + envelope.origin);
-        return false;
+        return PduRetention::refused;
     }
     switch (database::upsert_deferred_pdu(store, std::move(row)))
     {
     case database::DeferredPduUpsert::inserted:
     case database::DeferredPduUpsert::updated:
-        return true;
+        return PduRetention::retained;
     case database::DeferredPduUpsert::refused_full:
         LOG_WARNING("Retained federation PDU set is full; not retaining event_id=" + envelope.event_id +
                     " room_id=" + envelope.room_id);
-        return false;
+        return PduRetention::refused;
     case database::DeferredPduUpsert::persistence_failed:
         LOG_WARNING("Could not persist a retained federation PDU; event_id=" + envelope.event_id);
-        return false;
+        return PduRetention::not_written;
     }
-    return false;
+    return PduRetention::refused;
+}
+
+auto defer_unresolved_pdu(HomeserverRuntime& runtime, federation::InboundPduEnvelope const& envelope,
+                          std::string const& stored_json) -> bool
+{
+    return retain_pdu(runtime, envelope, stored_json) == PduRetention::retained;
 }
 
 auto wake_deferred_pdus_waiting_for(HomeserverRuntime& runtime, std::string_view room_id, std::string_view event_id)

@@ -1,6 +1,5 @@
 federation_sources = files(
   'CachedServerDiscovery.cpp',
-  'DestinationDomain.cpp',
   'DeviceDisplayNames.cpp',
   'DispatchEvictionPlan.cpp',
   'DispatchQueueEntry.cpp',
