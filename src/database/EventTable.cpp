@@ -196,11 +196,12 @@ auto EventTable::relation_of(std::string_view event_id) const -> RowRelation con
 auto EventTable::index_relation(std::size_t position, RowRelation relation) -> void
 {
     auto& list = relation_children_[relation.target][static_cast<std::size_t>(relation.kind)];
-    // A new event goes on the end. One that committed after a newer one goes after every row no newer than itself.
-    auto const ordering = rows_[position].stream_ordering;
-    auto const after = std::ranges::upper_bound(list, ordering, {}, [this](std::size_t held) {
-        return rows_[held].stream_ordering;
-    });
+    // A new event goes on the end, and one that committed after a newer one in between. Rows with an equal stream
+    // ordering are in the order they were added, also when modify() lists an older row again.
+    auto const place_of = [this](std::size_t held) {
+        return std::pair{rows_[held].stream_ordering, held};
+    };
+    auto const after = std::ranges::upper_bound(list, place_of(position), {}, place_of);
     list.insert(after, position);
     relation_of_row_.insert_or_assign(position, std::move(relation));
 }

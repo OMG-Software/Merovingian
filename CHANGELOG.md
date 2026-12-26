@@ -323,8 +323,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   most 512 KiB for each timeline; before, large events made one request hold up all others for seconds (ADR-0977).
 * A push notification that finds its gateway busy waits instead of being lost, and the senders take turns: before, one
   user's messages to a large room made others lose most of their notifications (ADR-0978).
-* `/relations` and `/threads` no longer parse the events of a room to find a page, and a page ends after 2 MiB of
-  events. Its `next_batch` goes on from there, and a popular event costs `/relations` no more (ADR-0990).
+* `/relations` and `/threads` find a page in an index and end it after 2 MiB of events, with a `next_batch`. With the
+  checks of what the user may see, choosing it parses at most 6 MiB and 4 MiB of events (ADR-0990).
 * A pusher holds at most 4 KiB of `data` beside `url` and `format`, and 2 KiB in each other text; more is refused with
   400. One stored with more still gets its notifications, without that data (ADR-0978).
 * Room summaries and space hierarchies use what the server already read of a room, and the values that such a request

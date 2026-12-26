@@ -45,9 +45,17 @@ Chosen option: 1.
   `recursion_depth` is 1.
 * `/threads` finds the threads without a parse. The visibility check of the children has 2 MiB, and the roots and latest
   replies that a page returns have 2 MiB.
+* These budgets are separate, so that one cannot use up another and leave a page empty. To choose a page and return its
+  events, `/threads` therefore parses at most 4 MiB of event JSON. `/relations` parses at most 6 MiB: 2 MiB for the
+  page, 2 MiB to find `prev_batch` when the request has a `from`, and 2 MiB for the visibility checks of `recurse`. The
+  bundled aggregations of the returned events are outside these budgets, as in ADR-0977: they have limits of number only
+  (ADR-0430).
 * `next_batch` names the first event or thread that was not dealt with. The first one of a page is always dealt with, so
   paging reaches the end, and nothing is lost or given twice. That does not break the budget: an event has at most
   65,536 bytes, and one that a whole budget could not pay for would be passed over, not returned.
+* Rows with an equal stream ordering come in the order they were added, as in the rest of the table, whatever their
+  kinds. A token is a stream ordering and cannot name a place between two such rows: paging relies on the server giving
+  each event an ordering of its own (`allocate_stream_ordering`).
 
 ### Positive Consequences
 

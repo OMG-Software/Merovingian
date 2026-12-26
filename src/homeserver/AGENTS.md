@@ -1052,7 +1052,7 @@ client, sender or remote server controls, and per-user rows that requests scan m
 - `GET /relations?recurse=true` walks at most 3 levels and offers at most 2048 events beyond the first level; it
   continues only through events that pass the filters and `HistoryVisibility` (ADR-0475). Keep both bounds.
   `sync::read_relations_page` chooses every `/relations` page from the relation index, from its start on, and ends it
-  after `max_messages_events_examined` rows or 2 MiB (ADR-0990).
+  after `max_messages_events_examined` rows or 2 MiB; `prev_batch` and `recurse` have 2 MiB each besides (ADR-0990).
 - `POST /upgrade` sends the tombstone, then moves the old room's aliases (`reassign_room_alias`) and tries to raise its
   `events_default` and `invite`, as the upgrader; the last step is best effort (ADR-0476).
   If the tombstone is refused (a power change raced `create_room`), the upgrader leaves the replacement room so it is
@@ -1164,7 +1164,8 @@ client, sender or remote server controls, and per-user rows that requests scan m
   `tests/integration/test_create_room_state_reads_flow.cpp` proves it with `state_rows_examined`.
 - `GET /rooms/{roomId}/threads` aggregates by root ID in a hash map over `EventTable::walk_room_newest_first`, at
   most `max_thread_events_examined` events (ADR-0345); never walk `store.events` for one room. It asks
-  `EventTable::relation_of` for a row's thread and never parses it for that; a page ends after 2 MiB (ADR-0990).
+  `EventTable::relation_of` for a row's thread and never parses it for that; the visibility check of the children has
+  2 MiB and the page has 2 MiB (ADR-0990).
 - `GET /rooms/{roomId}/members` collects the state-backed members in a set (F-10). With `at` it judges the one event
   the position resolves to (`sync::state_anchor_event`) with `HistoryVisibility::can_see` and answers 403 when it is
   not visible (ADR-0414); it never judges the members one by one.

@@ -4,6 +4,7 @@
 #include "merovingian/database/RelationCursor.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace merovingian::database
 {
@@ -32,26 +33,28 @@ RelationCursor::RelationCursor(std::span<PersistentEvent const> rows, Lists list
 auto RelationCursor::next() noexcept -> PersistentEvent const*
 {
     std::span<std::size_t const>* nearest = nullptr;
-    PersistentEvent const* row = nullptr;
+    // Its stream ordering, then its position: rows with an equal ordering come in the order they were added.
+    auto nearest_place = std::pair{std::uint64_t{0U}, std::size_t{0U}};
     for (auto& list : m_left)
     {
         if (list.empty())
         {
             continue;
         }
-        auto const& candidate = m_rows[m_oldest_first ? list.front() : list.back()];
-        if (row == nullptr || (m_oldest_first ? candidate.stream_ordering < row->stream_ordering
-                                              : candidate.stream_ordering > row->stream_ordering))
+        auto const position = m_oldest_first ? list.front() : list.back();
+        auto const place = std::pair{m_rows[position].stream_ordering, position};
+        if (nearest == nullptr || (m_oldest_first ? place < nearest_place : place > nearest_place))
         {
             nearest = &list;
-            row = &candidate;
+            nearest_place = place;
         }
     }
-    if (nearest != nullptr)
+    if (nearest == nullptr)
     {
-        *nearest = m_oldest_first ? nearest->subspan(1U) : nearest->first(nearest->size() - 1U);
+        return nullptr;
     }
-    return row;
+    *nearest = m_oldest_first ? nearest->subspan(1U) : nearest->first(nearest->size() - 1U);
+    return &m_rows[nearest_place.second];
 }
 
 } // namespace merovingian::database

@@ -257,6 +257,41 @@ SCENARIO("the pages of an event's relations neither lose nor repeat one", "[sync
     }
 }
 
+SCENARIO("a direct and an indirect relation with one stream ordering are listed in the order they were stored",
+         "[sync][relations][adr-0990]")
+{
+    GIVEN("two replies, and then a reply to the first that has the stream ordering of the second")
+    {
+        auto store = PersistentStore{};
+        store.events.push_back(related("$root", 1U, "", ""));
+        store.events.push_back(related("$first", 10U, "$root", "m.reference"));
+        store.events.push_back(related("$second", 20U, "$root", "m.reference"));
+        store.events.push_back(related("$below", 20U, "$first", "m.thread"));
+        merovingian::tests::record_joined_state_for_room(store, room, alice);
+        auto visibility = HistoryVisibility{store, alice};
+        auto query = RelationsQuery{};
+        query.room_id = room;
+        query.event_id = "$root";
+        query.limit = 10U;
+        query.rows = plenty;
+        query.recurse = true;
+
+        WHEN("they are listed in both directions")
+        {
+            query.forward = true;
+            auto const oldest_first = ids_of(read_relations_page(store, visibility, query));
+            query.forward = false;
+            auto const newest_first = ids_of(read_relations_page(store, visibility, query));
+
+            THEN("one is the reverse of the other")
+            {
+                REQUIRE(oldest_first == std::vector<std::string>{"$first", "$second", "$below"});
+                REQUIRE(newest_first == std::vector<std::string>{"$below", "$second", "$first"});
+            }
+        }
+    }
+}
+
 // The page was once cut from a list of every relation of the event, made anew for each page.
 SCENARIO("a page of relations costs what it looks at, not what relates to the event",
          "[sync][relations][security][adr-0990]")

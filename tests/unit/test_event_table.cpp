@@ -1055,7 +1055,6 @@ SCENARIO("An event table lists the children of an event without scanning its row
     }
 }
 
-// A tag is absent when libsodium fails. A filter must then take no event, and not every one (ADR-0990).
 SCENARIO("The relations of an event are kept in stream order and read from a position on",
          "[database][event-table][relations][adr-0990]")
 {
@@ -1116,6 +1115,58 @@ SCENARIO("The relations of an event are kept in stream order and read from a pos
     }
 }
 
+// The server gives each event a stream ordering of its own, but the table does not depend on it: rows with an equal one
+// keep the order in which they were added, whatever kinds they have (ADR-0990).
+SCENARIO("Relations with an equal stream ordering are read in the order they were added",
+         "[database][event-table][relations][adr-0990]")
+{
+    GIVEN("a reply, an edit and a second reply with one stream ordering, added in that order")
+    {
+        auto table = EventTable{};
+        REQUIRE(table.insert(make_related_event("$first", 10U, "$parent", "m.thread")));
+        REQUIRE(table.insert(make_related_event("$second", 10U, "$parent", "m.replace")));
+        REQUIRE(table.insert(make_related_event("$third", 10U, "$parent", "m.thread")));
+
+        using Ids = std::vector<std::string>;
+        auto const read = [&table](bool oldest_first, std::optional<std::uint64_t> from) {
+            auto ids = Ids{};
+            auto rows = table.relation_children("$parent", std::nullopt, oldest_first, from);
+            while (auto const* const row = rows.next())
+            {
+                ids.push_back(row->event_id);
+            }
+            return ids;
+        };
+
+        THEN("the kinds are merged in that order, and newest first in the reverse of it")
+        {
+            REQUIRE(read(true, std::nullopt) == Ids{"$first", "$second", "$third"});
+            REQUIRE(read(false, std::nullopt) == Ids{"$third", "$second", "$first"});
+            REQUIRE(read(true, 10U) == Ids{"$first", "$second", "$third"});
+            REQUIRE(read(false, 10U) == Ids{"$third", "$second", "$first"});
+        }
+
+        WHEN("the first one loses its relation and gets it back")
+        {
+            auto const json = table.find("$first")->json;
+            table.modify(table.find("$first"), [](PersistentEvent& row) {
+                row.json = R"({"type":"m.room.message","content":{}})";
+            });
+            REQUIRE(read(true, std::nullopt) == Ids{"$second", "$third"});
+            table.modify(table.find("$first"), [&json](PersistentEvent& row) {
+                row.json = json;
+            });
+
+            THEN("it is back in its place")
+            {
+                REQUIRE(read(true, std::nullopt) == Ids{"$first", "$second", "$third"});
+                REQUIRE(read(false, std::nullopt) == Ids{"$third", "$second", "$first"});
+            }
+        }
+    }
+}
+
+// A tag is absent when libsodium fails. A filter must then take no event, and not every one (ADR-0990).
 SCENARIO("A relation tag that could not be made matches no filter", "[database][event-table][relations][security]")
 {
     using merovingian::database::relation_tag_matches;

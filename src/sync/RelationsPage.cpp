@@ -29,9 +29,12 @@ namespace
     using database::PersistentEvent;
     using EventList = std::vector<PersistentEvent const*>;
 
-    [[nodiscard]] auto ordering_of(PersistentEvent const* event) noexcept -> std::uint64_t
+    // The place of an event in stream order. The events are rows of one table, so the address puts those with an equal
+    // stream ordering in the order they were added, as the table does.
+    [[nodiscard]] auto place_of(PersistentEvent const* event) noexcept
+        -> std::pair<std::uint64_t, PersistentEvent const*>
     {
-        return event->stream_ordering;
+        return {event->stream_ordering, event};
     }
 
     // The tags of what a request filters by, made once for all the events it looks at.
@@ -191,8 +194,7 @@ namespace
                 return m_next_direct == nullptr ? nullptr : std::exchange(m_next_direct, m_direct.next());
             }
             auto const* const indirect = m_oldest_first ? m_indirect.front() : m_indirect.back();
-            if (m_next_direct != nullptr &&
-                (m_next_direct->stream_ordering < indirect->stream_ordering) == m_oldest_first)
+            if (m_next_direct != nullptr && (place_of(m_next_direct) < place_of(indirect)) == m_oldest_first)
             {
                 return std::exchange(m_next_direct, m_direct.next());
             }
@@ -245,7 +247,7 @@ auto read_relations_page(database::PersistentStore const& store, HistoryVisibili
     auto const wanted = WantedTags{query.rel_type.transform(database::relation_text_tag),
                                    query.event_type.transform(database::relation_text_tag)};
     auto indirect = indirect_events(store, visibility, query, wanted);
-    std::ranges::sort(indirect.events, {}, ordering_of);
+    std::ranges::sort(indirect.events, {}, place_of);
     auto page = RelationsPage{};
     page.depth = indirect.depth;
     page.previous = previous_before(store, visibility, query, wanted, indirect.events);
