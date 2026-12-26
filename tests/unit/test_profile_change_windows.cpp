@@ -56,6 +56,19 @@ SCENARIO("a user's profile changes past the second in a window wait for its end"
                 REQUIRE(windows.note_change(alice, end));
                 REQUIRE(windows.take_due(end) == std::vector{alice});
             }
+
+            AND_THEN("one that waits in the next window, before the job ran, is sent with the first and not again")
+            {
+                REQUIRE(windows.note_change(alice, end));
+                REQUIRE(windows.note_change(alice, end + 1));
+                REQUIRE_FALSE(windows.note_change(alice, end + 2));
+                REQUIRE(windows.take_due(end + 3) == std::vector{alice});
+                REQUIRE_FALSE(windows.next_due_ms().has_value());
+
+                // The job has run, so a change after it waits again.
+                REQUIRE_FALSE(windows.note_change(alice, end + 4));
+                REQUIRE(windows.next_due_ms() == std::optional{end + ProfileChangeWindows::window_ms});
+            }
         }
 
         WHEN("the window has ended")

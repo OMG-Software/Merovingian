@@ -27,8 +27,8 @@ namespace merovingian::homeserver
 // searched without parsing an event.
 //
 // Nothing has to clear it. A room's texts are used while `database::room_state_revision` is the one they were checked
-// at. When it moved, each text whose state event is still the same one, with JSON of the same size, stays, so a join
-// in a room costs its entry no parse.
+// at. When it moved, each text whose state event is still the same one, with the same JSON by its digest, stays, so a
+// join in a room costs its entry no parse.
 //
 // Its own mutex guards it, because the readers of a federation worker share the lock of the worker's store. Nobody may
 // change the store during a call: in main that is what HomeserverRuntime::mutex is held for. The mutex is a leaf.

@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -14,7 +16,7 @@ struct PublicRoomAllowList final
 {
     // As in PublicRoomText.
     std::string event_id{};
-    std::size_t event_bytes{0U};
+    std::array<std::uint64_t, 2U> event_digest{};
     // In the order of the list, with its repeats.
     std::vector<std::string> room_ids{};
     // How many of them the first `max_restricted_join_conditions` entries name: a join is judged by those (ADR-0185).

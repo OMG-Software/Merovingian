@@ -13168,8 +13168,8 @@ namespace
         auto const consider = [&](database::PersistentEvent const& event) {
             if (chunk.size() >= limit)
             {
-                // Rows no client is ever sent are not worth another page.
-                return event.status == "rejected" || event.status == "soft_failed";
+                // Rows no client is ever sent are not worth another page, as long as the budget pays for them.
+                return (event.status == "rejected" || event.status == "soft_failed") && walk.examine(event).has_value();
             }
             auto const show = walk.examine(event);
             if (!show.has_value())

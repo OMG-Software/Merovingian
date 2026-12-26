@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <string>
 
 namespace merovingian::homeserver
@@ -12,10 +14,10 @@ namespace merovingian::homeserver
 // event, so that no room takes much of the cache.
 struct PublicRoomText final
 {
-    // The event the text was read from, and the size of its JSON then. A redaction keeps the ID and makes the JSON
-    // smaller. Empty when the room has no such state.
+    // The event the text was read from, and a digest of its JSON then: a redaction, or the whole copy of an event held
+    // redacted, changes the JSON under the same ID. Empty when the room has no such state.
     std::string event_id{};
-    std::size_t event_bytes{0U};
+    std::array<std::uint64_t, 2U> event_digest{};
     // False when the content has no such string.
     bool present{false};
     std::string text{};

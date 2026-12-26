@@ -35,9 +35,10 @@ worker that answer a hierarchy read the worker's store at the same time.
 
 * **What makes a text invalid.** `database::room_state_revision` (ADR-0624, ADR-0697) moves with every change of a
   current state row, with an event that becomes rejected, and with `replace_event_json`, which a redaction uses. When it
-  moved, each text is compared with the current event: the same event ID and the same size of its JSON keep the text. The
-  JSON of a stored event changes only when it is redacted, which makes it shorter, or signed by another server, which
-  makes it longer. A join in a busy room therefore costs no parse.
+  moved, each text is compared with the current event: the same event ID and the same BLAKE2b digest of its JSON keep
+  the text. The size of the JSON is not enough: an event held redacted can be replaced by its whole copy, with
+  signatures that a sender chose. A join in a busy room therefore costs no parse, only
+  the digests of at most nine events, once.
 * **What is kept.** A text of at most 256 bytes. Of a longer one only its place in the event, and it is copied from there
   for each answer. No text is cut, so a room looks and is found as before.
 * **Bounds.** 65,536 rooms and 64 MiB. The rooms unused for the longest time go first.

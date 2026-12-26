@@ -173,6 +173,43 @@ SCENARIO("A room directory that did not change is listed and searched without pa
     }
 }
 
+SCENARIO("A state event whose JSON is replaced by one of the same size is read again",
+         "[public_rooms][security][adr-0981]")
+{
+    GIVEN("a published room whose name and join rule are kept")
+    {
+        auto database = directory_of(1U);
+        auto& store = database.persistent_store;
+        auto const room_id = room_id_of(0U);
+        auto summaries = PublicRoomSummaryCache{};
+        REQUIRE(summaries.read(store, room_id, PublicRoomField::name) == std::optional<std::string>{"Name 0"});
+        REQUIRE(summaries.read(store, room_id, PublicRoomField::join_rule) == std::optional<std::string>{"public"});
+        REQUIRE(summaries.read_allow_list(store, room_id).room_ids.empty());
+        auto const parsed = summaries.parsed_events();
+
+        WHEN("the JSON of both events changes and keeps its length")
+        {
+            auto const swap = [&store, &room_id](std::string const& type, std::string const& from,
+                                                 std::string const& to) {
+                auto json = store.events.find(event_id_of(type, room_id))->json;
+                json.replace(json.find(from), from.size(), to);
+                REQUIRE(from.size() == to.size());
+                REQUIRE(merovingian::database::replace_event_json(store, event_id_of(type, room_id), json));
+            };
+            swap("m.room.name", "Name 0", "Nom 00");
+            swap("m.room.join_rules", "public", "invite");
+
+            THEN("the new values are read, and only those two events are parsed again")
+            {
+                REQUIRE(summaries.read(store, room_id, PublicRoomField::name) == std::optional<std::string>{"Nom 00"});
+                REQUIRE(summaries.read(store, room_id, PublicRoomField::join_rule) ==
+                        std::optional<std::string>{"invite"});
+                REQUIRE(summaries.parsed_events() == parsed + 2U);
+            }
+        }
+    }
+}
+
 SCENARIO("A text too long to keep is listed in full, and read without parsing its event",
          "[public_rooms][security][adr-0981]")
 {

@@ -307,6 +307,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   paced, and one client causes at most three (ADR-0973).
 * A locked account is sent no reset mail and gets no new password by email. A reset mail that never left the server no
   longer counts towards the day's ten (ADR-0973).
+* A password-reset code is refused once its 15 minutes are over; before, it was still good at that very moment.
 * A locked user is refused by the join itself too, as a suspended one is.
 * An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of
   the cached copy and however the server name is written (ADR-0974).

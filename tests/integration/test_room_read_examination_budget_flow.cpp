@@ -167,3 +167,57 @@ SCENARIO("/initialSync stops at its examination budget when the newest rows are 
         }
     }
 }
+
+SCENARIO("/messages stops at its examination budget when hidden rows follow a full page", "[room][messages][adr-0977]")
+{
+    GIVEN("a room with 3 visible messages and then 150 rejected events")
+    {
+        auto started = hs::start_client_server(merovingian::tests::caps_config(100U, 100U, 100U));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto const token = merovingian::tests::register_and_login_alice(runtime);
+        auto const room = make_room(runtime, token, 153U);
+        reject(runtime, std::vector<std::string>(room.events.begin() + 3, room.events.end()));
+        // {"types":["m.room.message"]}
+        auto const request = "/_matrix/client/v3/rooms/" + room.id +
+                             "/messages?dir=f&limit=3&filter=%7B%22types%22%3A%5B%22m.room.message%22%5D%7D";
+        auto const page_at = [&runtime, &token, &request](std::string const& from) {
+            auto const target = from.empty() ? request : request + "&from=" + from;
+            auto const response = hs::handle_client_server_request(runtime, {"GET", target, token, {}}).response;
+            REQUIRE(response.status == 200U);
+            return parse_object(response.body);
+        };
+
+        WHEN("the examination budget is 50 rows")
+        {
+            runtime.limits.max_messages_events_examined = 50U;
+            auto page = page_at({});
+
+            THEN("the page is full and names where its walk ended, and the pages after it reach the end of the room")
+            {
+                REQUIRE(count_of(page, "chunk") == 3U);
+                auto pages = std::size_t{1U};
+                for (auto const* end = string_member(page, "end"); end != nullptr; end = string_member(page, "end"))
+                {
+                    auto const from = std::string{*end};
+                    REQUIRE(++pages <= 5U);
+                    page = page_at(from);
+                    REQUIRE(count_of(page, "chunk") == 0U);
+                }
+                REQUIRE(pages >= 3U);
+            }
+        }
+
+        WHEN("the budget covers the hidden rows")
+        {
+            runtime.limits.max_messages_events_examined = 1000U;
+            auto const page = page_at({});
+
+            THEN("the page is full, and there is no page after it")
+            {
+                REQUIRE(count_of(page, "chunk") == 3U);
+                REQUIRE(string_member(page, "end") == nullptr);
+            }
+        }
+    }
+}

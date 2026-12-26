@@ -36,7 +36,8 @@ Chosen option: 1.
   client that sets up a profile sets the name and then the avatar. Any other is stored, which is one commit, and the
   answer is 200.
 * When the window ends, the `profile-propagation` job sends the profile as it is then to all rooms, once, and the
-  `m.presence` update that the request left out. The names in between have no event.
+  `m.presence` update that the request left out. The names in between have no event. A user waits once: a change that
+  has to wait while an earlier one still does is sent with it.
 * `profile_propagation_sends_per_request` is 4 instead of 16, so a request makes about twenty commits at most.
 * The job leaves the lock free for at least four times as long as it held it (`profile_propagation_pause`), and not
   less than 5 ms. A pause of 5 ms alone left the lock taken for most of the time on a disk that commits slowly.

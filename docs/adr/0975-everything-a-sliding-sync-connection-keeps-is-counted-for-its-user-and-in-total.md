@@ -51,4 +51,5 @@ Chosen option: 3.
 * Eight accounts at their limit reach the total. From then on they drop each other's connections, and an honest user who
   keeps more than they do is hit first.
 * Each response measures the state, which costs about as much as the copy that is made of it anyway.
-* The sizes are estimates of what the containers allocate.
+* The sizes are estimates of what the containers allocate. The buckets of a hash container are counted by their number,
+  because they stay when its entries go.

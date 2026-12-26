@@ -10,7 +10,8 @@
 namespace merovingian::sync
 {
 
-// What a tree or hash node costs beside its value: links, the cached hash, its bucket and the allocation header.
+// What a tree or hash node costs beside its value: links, the cached hash and the allocation header. The buckets of a
+// hash container are counted apart, because they stay when its entries go.
 inline constexpr auto retained_node_bytes = std::uint64_t{48U};
 
 // A string in a container, with its allocation when it does not fit in the object.

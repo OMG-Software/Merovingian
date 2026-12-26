@@ -14,9 +14,16 @@ namespace merovingian::sync
 namespace
 {
 
+    // The array of buckets, which grows with the entries and does not shrink with them.
+    template <typename Container>
+    [[nodiscard]] auto bucket_bytes(Container const& entries) noexcept -> std::uint64_t
+    {
+        return entries.bucket_count() * sizeof(void*);
+    }
+
     [[nodiscard]] auto bytes_of(std::unordered_map<std::string, std::uint64_t> const& entries) noexcept -> std::uint64_t
     {
-        auto total = std::uint64_t{0U};
+        auto total = bucket_bytes(entries);
         for (auto const& [key, value] : entries)
         {
             total += retained_node_bytes + retained_string_bytes(key) + sizeof(value);
@@ -26,7 +33,7 @@ namespace
 
     [[nodiscard]] auto bytes_of(std::unordered_set<std::string> const& entries) noexcept -> std::uint64_t
     {
-        auto total = std::uint64_t{0U};
+        auto total = bucket_bytes(entries);
         for (auto const& entry : entries)
         {
             total += retained_node_bytes + retained_string_bytes(entry);
@@ -37,7 +44,7 @@ namespace
     [[nodiscard]] auto bytes_of(
         std::unordered_map<std::string, std::unordered_set<std::string>> const& entries) noexcept -> std::uint64_t
     {
-        auto total = std::uint64_t{0U};
+        auto total = bucket_bytes(entries);
         for (auto const& [key, values] : entries)
         {
             total += retained_node_bytes + retained_string_bytes(key) + sizeof(std::unordered_set<std::string>) +

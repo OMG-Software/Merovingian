@@ -34,7 +34,8 @@ Chosen option: 1, in `canonical_media_server_name`:
 * The name is in lower case. The port is a number, so leading zeros go, and 8448 goes as before.
 * One dot at the end of the host goes: it is the root of the DNS and names the same host.
 * A host that the resolver reads as an IPv4 address (`inet_aton`: fewer than four parts, octal, hexadecimal) becomes the
-  usual four numbers. The address is the one that is contacted, also where a person reads `010` as ten.
+  usual four numbers. `010` is octal, so it is eight, although a person may read ten: the address is the
+  one that is contacted.
 * An IPv6 literal becomes the text that `inet_ntop` writes, and one that only wraps an IPv4 address becomes that.
 
 A name that the grammar does not allow is kept as it is. `server_name_is_valid` refuses to contact it, so nothing is

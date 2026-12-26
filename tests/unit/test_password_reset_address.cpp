@@ -146,11 +146,12 @@ SCENARIO("A mailed reset code is good for its lifetime, once, and against a capp
         WHEN("the older code has reached its lifetime and gone past it")
         {
             auto at_the_end = address;
-            THEN("it is good to the last millisecond and is then wiped")
+            THEN("it is good until its lifetime is over and is then wiped")
             {
-                REQUIRE(at_the_end.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms).has_value());
+                REQUIRE(
+                    at_the_end.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms - 1U).has_value());
                 REQUIRE_FALSE(
-                    address.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms + 1U).has_value());
+                    address.accept("AAAAAAAA", "owner", start_ms + hs::password_reset_code_ttl_ms).has_value());
                 REQUIRE(address.mails.front().code.empty());
                 REQUIRE(address.mails.size() == 2U);
             }

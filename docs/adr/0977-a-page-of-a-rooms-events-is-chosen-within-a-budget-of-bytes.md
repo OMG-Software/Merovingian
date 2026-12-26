@@ -32,7 +32,8 @@ Chosen option: 1.
 * `RoomPageWalk` fills a page of `/messages`, `/context` or `/initialSync`. It ends after the rows of
   `max_messages_events_examined` or after 2 MiB (`room_page_event_bytes`). That is what a page of notifications has
   (ADR-0923), about 40 ms. The two sides of `/context` are two walks. The events a walk returns are charged again,
-  because the answer parses them. The token then names the last row dealt with.
+  to the same 2 MiB, because the answer parses them: that is the limit for choosing and returning together. The token
+  then names the last row dealt with. Rejected rows after a full page are stepped over within the same limit of rows.
 * The first row of a walk is always dealt with. One that a whole budget cannot pay for is passed over and not shown,
   as in a search. So every page gets further, and paging reaches the oldest event.
 * The timelines of one `/sync`, and of one sliding sync request, share one budget by the rule of ADR-0904: 512 KiB for

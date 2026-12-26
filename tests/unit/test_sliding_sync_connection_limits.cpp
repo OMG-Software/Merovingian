@@ -183,6 +183,29 @@ SCENARIO("Every part of a sliding sync connection counts, in both of its copies"
     }
 }
 
+SCENARIO("What a sliding sync connection allocated for rooms that are gone still counts",
+         "[sync][sliding-sync][retained-size][security][unit]")
+{
+    GIVEN("a connection that was sent 10,000 rooms, all of which have gone since")
+    {
+        auto state = sync::SlidingSyncConnectionState{};
+        auto const empty = sync::sliding_sync_state_bytes(state);
+        for (auto room = 0; room < 10'000; ++room)
+        {
+            state.rooms_seen["!room" + std::to_string(room) + ":example.org"] = 1U;
+        }
+        std::erase_if(state.rooms_seen, [](auto const&) {
+            return true;
+        });
+
+        THEN("the buckets that the container keeps are counted")
+        {
+            REQUIRE(state.rooms_seen.bucket_count() >= 10'000U);
+            REQUIRE(sync::sliding_sync_state_bytes(state) >= empty + 10'000U * sizeof(void*) - sizeof(void*));
+        }
+    }
+}
+
 SCENARIO("The user of a connection is read from its key", "[sync][sliding-sync][retained-size][unit]")
 {
     GIVEN("keys whose user, device and conn_id hold digits, colons and slashes")

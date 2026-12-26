@@ -25,6 +25,6 @@ enum class PublicRoomField : std::uint8_t
     encryption,
 };
 
-inline constexpr auto public_room_field_count = std::size_t{10U};
+inline constexpr auto public_room_field_count = static_cast<std::size_t>(PublicRoomField::encryption) + 1U;
 
 } // namespace merovingian::homeserver

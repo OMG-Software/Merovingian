@@ -21,7 +21,10 @@ auto ProfileChangeWindows::note_change(std::string_view user, std::int64_t now_m
         ++window.changes;
         return true;
     }
-    m_waiting.emplace(window.ends_at_ms, found->first);
+    if (m_waiting_users.insert(found->first).second)
+    {
+        m_waiting.emplace(window.ends_at_ms, found->first);
+    }
     return false;
 }
 
@@ -31,6 +34,7 @@ auto ProfileChangeWindows::take_due(std::int64_t now_ms) -> std::vector<std::str
     auto due = std::vector<std::string>{};
     while (!m_waiting.empty() && m_waiting.begin()->first <= now_ms)
     {
+        m_waiting_users.erase(m_waiting.begin()->second);
         due.push_back(m_waiting.begin()->second);
         m_waiting.erase(m_waiting.begin());
     }

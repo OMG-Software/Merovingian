@@ -40,7 +40,7 @@ auto PasswordResetAddress::forget_expired(std::uint64_t now_ms) -> void
 {
     for (auto& mail : mails)
     {
-        if (!mail.code.empty() && elapsed_ms(mail.sent_at_ms, now_ms) > password_reset_code_ttl_ms)
+        if (!mail.code.empty() && elapsed_ms(mail.sent_at_ms, now_ms) >= password_reset_code_ttl_ms)
         {
             wipe_code(mail);
             mail.wrong_guesses_by_client.clear();

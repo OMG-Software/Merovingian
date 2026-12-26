@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <optional>
 #include <set>
@@ -55,8 +56,10 @@ private:
     std::map<std::string, Window, std::less<>> m_windows{};
     // The same windows, by their end.
     Ends m_open{};
-    // The users with a change that waits, by the end of the window it was made in.
+    // The users with a change that waits, each once, by the end of the window that the first such change was made in.
+    // take_due() leads to the profile as it is then, so a later change needs no entry of its own.
     Ends m_waiting{};
+    std::set<std::string, std::less<>> m_waiting_users{};
 };
 
 } // namespace merovingian::homeserver
