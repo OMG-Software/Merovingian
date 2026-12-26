@@ -379,8 +379,8 @@ value. Test fixtures that do not exercise persistence select it through
   and is updated by `database::allocate_sync_stream_id()` before the ID is
   used for ephemeral events such as typing notifications and read receipts. This
   prevents the monotonic sync stream counter from rolling back across restarts.
-  Receipts, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
-  ADR-0898, ADR-0901), and a refused batch still records the positions it took.
+  Receipts, presence, to-device messages and device-list changes write it in the transaction of their rows (ADR-0652,
+  ADR-0898, ADR-0901, ADR-0958), and a refused batch still records the positions it took.
 - `database::restore_sync_stream_id()` writes the highest `sync_stream_id` found
   in durable rows (account data, to-device messages, device-list changes,
   presence, read receipts) into the watermark on startup, so a restart starts from the
@@ -703,7 +703,9 @@ value. Test fixtures that do not exercise persistence select it through
   answers from the same position lookup, and the change keeps the row's `user_id`, the key of `presence_user_index`.
   `store_receipts` commits an inbound `m.receipt`
   EDU's accepted rows in one transaction and, past `max_inbound_receipt_entries`, deletes the oldest
-  remote rows in it, taken from the ordered `receipt_remote_by_stream` index (ADR-0652).
+  remote rows in it (ADR-0652). It finds the rows that it replaces in `receipt_key_index` and those that it evicts in
+  `receipt_order_index` (`ReceiptOrderIndex`), and reads and moves no other row (ADR-0959).
+  `upsert_presence_states` stores the presence rows of one EDU or idle pass in one transaction (ADR-0958).
 - The v1 schema's media tables carry the upload names and pending uploads.
   - `media.upload_name` (`TEXT NOT NULL DEFAULT ''`, ADR-0211) is the upload's `filename`
     (or the remote server's `Content-Disposition` filename), served back in
@@ -932,7 +934,18 @@ value. Test fixtures that do not exercise persistence select it through
     `update_forward_extremities`, `store_state`) are prepare, commit, apply. A
     refusal at any part writes nothing. Before, each part committed on its own,
     so a 500 could leave the event stored and the room's tip moved, or a user
-    joined with no state group. Inbound PDUs keep their separate commits.
+    joined with no state group.
+  - A received event is one transaction with its bookkeeping as well (ADR-0952):
+    `homeserver::store_received_event`, used by `ingest_pdu_event`, the
+    membership acceptor and the backfill. It writes the event, or the new
+    status of a stored one, its state groups, the forward extremities and every
+    `current_state` and membership row the resolution changes, however many
+    keys that is. When the commit fails nothing is stored: `/send` retains the
+    PDU for another try and `send_*` answers 500.
+  - `homeserver::finish_unfinished_events` runs at start-up, before the
+    membership reconciliation, and completes accepted events that an earlier
+    version stored without all of that (ADR-0953); a re-delivery of such an
+    event completes it too.
   - The federated-join flow (`join_room`/`perform_federated_join`,
     `RoomService.cpp`) seeds the room's state from the
     `send_join` response's state (stored as `status = "outlier"` events by
@@ -947,7 +960,13 @@ value. Test fixtures that do not exercise persistence select it through
     (ADR-0083) only entries whose room is the joined room are stored, and
     `auth_chain` events are stored as outliers with no `current_state` row;
     `repair_missing_state_entries` (start-up) likewise only promotes
-    `accepted` events, never an outlier or a rejected one.
+    `accepted` events, never an outlier or a rejected one, and none that has a
+    state group: resolution already decided about that one (ADR-0957). It asks
+    the state index once for each state event and commits its rows together;
+    no pass at start-up may scan the state rows for each event. When it put a
+    row back, the main process (the full load profile) goes through unfinished
+    events once more, since a room without its create event's row has no
+    version to finish them under. A federation worker finishes none.
   - A source-tree guard test (`tests/unit/test_store_event_choke_point.cpp`)
     fails the build if `database::store_event_with_state(` appears anywhere
     in `src/` outside a reviewed, counted allowlist, and since 0.12.48 the
@@ -1165,7 +1184,7 @@ value. Test fixtures that do not exercise persistence select it through
   (C27, ADR-0713).
 - `invites` is indexed by (room, user), by what a record is charged to and by origin (`invite_key_index`,
   `invite_quota_index`, `invite_origin_index`, ADR-0619). `invite_is_over_store_caps` is asked by every writer before it
-  builds a statement. The runtime rebuilds the indexes once it has set `local_server_name`, which hydration runs before. The same writers keep a byte ledger of the remote invites, per sending server and in all (`invite_origin_bytes`, `remote_invite_bytes_total`; limits `max_remote_invite_bytes_per_origin` 64 MiB and `max_remote_invite_bytes_total` 256 MiB, ADR-0707), rebuilt by `rebuild_invite_indexes` and trusted only while `invite_bytes_rows` equals the row count.
+  builds a statement. The runtime rebuilds the indexes once it has set `local_server_name`, which hydration runs before. The same writers keep a byte ledger of the remote invites, per sending server, per registered domain and in all (`remote_invite_ledger`; limits `max_remote_invite_bytes_per_origin` and `max_remote_invite_bytes_per_domain` 64 MiB, `max_remote_invite_bytes_total` 256 MiB, ADR-0707, ADR-0965), rebuilt by `rebuild_invite_indexes` and trusted only while `invite_bytes_rows` equals the row count. `plan_remote_invite` chooses which invites end so that another fits, and `end_invites` ends them in one transaction (ADR-0965).
 - An inbound `m.direct_to_device` EDU writes all of its `to_device_messages` rows in ONE backend
   transaction (`database::enqueue_to_device_messages`, ADR-0166), through the same prepare/apply
   steps and evictions as the single-message and `/sendToDevice` writers. A failed commit stores
@@ -1487,11 +1506,14 @@ read-write connection rolls it back (ADR-0159). A failed room snapshot logs `roo
 with its stage and extended SQLite code, and a connection whose open-time pragmas fail logs
 `connection.rejected` with the code.
 
-A room reload (`reload_room`) reads the room's twelve tables (the forward extremities since 1.0.1) in one read transaction, so its rows
-come from one committed state: `BEGIN DEFERRED` on SQLite, whose first read takes SHARED until the
-end (main's commits wait for it), and `REPEATABLE READ READ ONLY` on PostgreSQL. The worker's
-whole-store startup load stays one statement per table, so it never holds SQLite's SHARED lock for
-the whole load (ADR-0161).
+A room reload (`reload_room`) gives the room's thirteen tables as one commit left them (ADR-0161). PostgreSQL reads them in
+one `REPEATABLE READ READ ONLY` transaction, which blocks no writer. On SQLite a commit waits for every reader, so
+`SqliteRoomReader` reads in slices of at most 256 rows or about 1 MiB, each a transaction of its own ([ADR-0967](adr/0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)). A room that fits in
+the first slice is read in that one. For a larger one, `SqliteChangeFeed` names the rows that main's commits changed
+between the slices, and they are read again, in slices of up to 1,024 rows or about 4 MiB, until one finds none left. A commit of another process is noticed by the
+file change counter, and the read starts again, at most three times. Main's next write transaction lets a reader that waits
+for the lock go first, also while the reader is opened and before it lists the rooms. The worker's whole-store startup load stays one
+statement per table, so it never holds SQLite's SHARED lock for the whole load.
 
 ### Event table indexes (0.12.39)
 

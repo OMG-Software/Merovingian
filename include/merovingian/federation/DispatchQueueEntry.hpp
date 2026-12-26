@@ -27,6 +27,10 @@ struct DispatchQueueEntry final
     std::optional<std::uint64_t> admitted_at{};
     // Whether it is a `PUT /send/{txnId}`. Everything else in the queue is an invite.
     bool send{false};
+    // Whether it is a `/send` of typing, receipts, presence or device lists only. A later one makes good for one that
+    // is lost, which is not so for an event or a to-device message, so these leave a part of the queue to those
+    // (ADR-0963).
+    bool replaceable{false};
     // What it takes of the queue: one for each started `dispatch_slot_body_bytes` of its body.
     std::size_t slots{1U};
     // Of an invite, the membership it asks for, if its body names one. Of a `/send`, those that it ends.

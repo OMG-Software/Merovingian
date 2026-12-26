@@ -1,6 +1,6 @@
 # Stored invites are limited per local user and per origin
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0965](0965-the-domain-that-holds-the-most-invites-makes-room-for-one-that-holds-little.md)
 * Deciders: James Chapman
 * Date: 2026-11-11
 

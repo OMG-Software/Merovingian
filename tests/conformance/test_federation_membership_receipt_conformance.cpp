@@ -318,6 +318,23 @@ SCENARIO("The invite endpoints pass a hash-mismatched invite on for redaction an
                 REQUIRE(seen->empty());
             }
         }
+
+        // Spec, room versions 3 and later, "Event IDs": "The event ID is the reference hash of the event". The handler
+        // finds a repeated invite by its ID and signs it again (ADR-0964), so an ID must stand for one event.
+        WHEN("an invite is submitted under an event ID that is not the hash of its event")
+        {
+            auto const other = std::string{v2 ? "/_matrix/federation/v2/invite/" : "/_matrix/federation/v1/invite/"} +
+                               room_id + "/$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+            auto const response = merovingian::federation::handle_inbound_federation_request(
+                runtime, signed_put_request(origin, key_id, token, other, body_for(event.json)));
+
+            THEN("it is refused and never reaches the handler")
+            {
+                // Spec MUST: the event ID is the reference hash, so another ID does not name this event.
+                REQUIRE(response.status == 400U);
+                REQUIRE(seen->empty());
+            }
+        }
     }
 }
 

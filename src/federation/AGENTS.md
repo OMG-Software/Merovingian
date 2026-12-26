@@ -104,7 +104,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/send_join` state verification waits for a slot instead (`resolve_join_state_key`,
    ADR-0155), because refusing there drops member events. A lookup during a recovery of missing PDU
    history is bounded by `RecoveryKeyScope` (3 s, and `RecoveryKeyServers` remembers who did not
-   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0949).
+   answer); a resolver must observe `RecoveryKeyScope::lookup_deadline()` (ADR-0949). In main, name the server that
+   caused a lookup (`resolve_verification_key_caused_by`), so that it counts for that server's domain; a lookup without a
+   source or a cause counts against everyone (ADR-0966).
 
 4. **Run authorization rules** (`events/Authorization.hpp`) before persisting any inbound PDU.
 
@@ -163,7 +165,10 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    `/state`, `/state_ids` and `/event_auth` are deliberately NOT filtered: state events are part of the
    room's authorisation, and a joining or catching-up server needs the whole of them to compute state and
    authorise events. Do not add a filter there without an ADR. A new read that returns room events goes
-   through the filter.
+   through the filter. What is not filtered must be state: `append_auth_chain` writes the auth chains of `/event_auth`
+   and `/state` and leaves out, and does not follow, a rejected event or one without a `state_key`; `/event_auth` for a
+   rejected event is a 404. The chain of a `send_join` answer comes from `SendJoinAnswer.cpp`, which does not check this:
+   start it only from the current state and the accepted join (ADR-0960).
 
 8. **An inbound EDU's identity claims are the sending server's, so bind them to it.** A
    `m.direct_to_device` `sender` must be a user of the sending origin, and only local, active
@@ -231,6 +236,9 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
    of slots between them, refused at enqueue and never shed, and `next_ready_locked` offers their oldest row only
    when nothing else is ready (ADR-0720). `next_ready_locked` alone decides which class goes next (`DispatchTurn`,
    ADR-0946).
+   A `replaceable` entry (a `/send` of typing, receipts, presence or device lists only) may take three quarters of the
+   queue, of its destination's share and of the unproven share; the rest is for events (ADR-0963). The try that a
+   destination past its backoff is due may be replaceable too.
    A failing destination's transaction past `max_failing_transaction_age_ms` is deleted by `sweep_aged_locked`. An event's destinations go through `enqueue_batch` (ADR-0441): one durable commit, all or none on a failed commit. Never discard `enqueue`'s result: log a refusal. Give
    every destination its own transaction ID: it is the durable `federation_transactions` key.
    A failure's backoff runs from the end of the attempt (`finished_at`, `perform_outbound_transaction`'s
@@ -392,13 +400,13 @@ Federation is the highest-risk surface: **all input comes from untrusted remote 
 | `InboundRequest.cpp` | Parses and authenticates inbound federation HTTP requests |
 | `InboundIngestion.cpp` | Validates, verifies, and ingests inbound PDUs |
 | `OutboundTransactionSupport.cpp` | Batches local events and delivers them to remote servers |
-| `DestinationDomain.cpp` | `destination_domain`, the registered domain, or the network of an IP address, a server name is counted under (ADR-0946) |
 | `DispatchQueueEntry.cpp` | `make_dispatch_queue_entry`, the only place where the worker reads a transaction's body; call it without the worker's mutex, and pass the entry before it in a batch (ADR-0945) |
 | `DispatchEvictionPlan.cpp` | Chooses which transactions give up their places (ADR-0948) |
 | `RecoveryKeyScope.cpp` | Bounds the key lookups of the recovery that runs on this thread, and adds up what it waited for servers of other domains (ADR-0949) |
 | `RecoveryKeyServers.cpp` | Which key servers recoveries leave alone for a while; in memory, bounded (ADR-0949) |
 | `RecoveryKeyQueue.cpp` | The names that recoveries may not wait for, each looked up once outside them; fair turns, bounded (ADR-0949) |
 | `TimeLimitedDiscoveryNetwork.cpp` | A discovery that starts no step after a deadline; it says whether every step had its time, and how long `.well-known` was waited for in vain (ADR-0928) |
+| `KeyLookupCause.hpp` | Whose share a key lookup uses: a source address, a recovery, or the server that caused it (ADR-0966) |
 | `KeyResolutionAskers.hpp` | Whether more than one delivering domain asked for a key lookup in a window; bounded (ADR-0949) |
 | `ServerDiscovery.cpp` | Resolves `server_name` → host:port per SS API §Resolving Server Names |
 | `RemoteKeyCache.cpp` | Caches remote server signing keys with validity TTL |
@@ -475,6 +483,7 @@ through `lookup_srv`.
 
 A parse can fail for want of memory (`ParseError::memory_unavailable`). That is never the peer's fault: answer 503,
 record nothing, charge nobody. An EDU sink returns `EduDispositionStatus::memory_unavailable` for it, and
+`rate_limited` for an origin that has used up its to-device deliveries (429, ADR-0961), and
 `build_outbound_request` returns a request without a URL when it cannot sign, which every client refuses.
 
 ## The federation state mutex is not recursive (ADR-0518)

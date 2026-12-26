@@ -1,6 +1,6 @@
 # A room reload reads one snapshot; the worker's whole-store load does not
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0967](0967-a-room-is-read-from-sqlite-in-short-transactions-and-what-changed-is-read-again.md)
 * Date: 2026-10-17
 
 Technical Story: found while fixing the OpenBSD CI failures (ADR-0159, ADR-0160). The federation

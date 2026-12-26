@@ -2173,6 +2173,19 @@ until the refresh).
   any check are dropped; if the cap is reached or references remain missing,
   the original PDU still returns `missing_prev_state` and is not applied, so
   unverified data never authorises a PDU.
+- **An event that only this server cannot verify (ADR-0956):** a member's server could withhold the key of one event
+  from this server alone, and every later event of the room, a ban included, then failed for want of the state after it.
+  The state is now asked at the verifiable events above it, and a list of state is used without an event that does not
+  verify here, whose key keeps the value held here. The list stands in for the unverifiable parents of an event only: it
+  is resolved with the states after the parents known here, and what it leaves out keeps the known value. Otherwise a
+  member of power 0 could forge an event in another server's name, send a message on it and on a ban, list the state
+  from before the ban, and so undo the ban or a demotion, since the message takes the place of the ban among the room's
+  extremities. Test: `[rollback]` in `tests/integration/test_peer_asserted_state_flow.cpp`. **Residual risk:** a server
+  that answers slowly for the key can delay each later event by about four minutes; what that event changed is not
+  changed here; a later event that names it in its `auth_events` is still not accepted; an extremity that the new event
+  does not cite stays beside it until an event cites both, and the most a server can add of those is its share of the
+  room's extremities (ADR-0602); where list and known state differ on a key, state resolution chooses, so a list can do
+  what an ordinary event on old history can (CASA gap G10).
 - **`/state_ids` fallback (ADR-0069, ADR-0070):** when those fetches cannot
   close the gap, the origin is asked for the state at the missing event. Every
   named event is verified before use, and the snapshot is refused if it names
@@ -2196,15 +2209,19 @@ until the refresh).
   **Residual risk:** the list still takes part in the resolution of the current state, so what it leaves out (members,
   encryption, history visibility, server ACL) can be lost from it, and the members concerned are then soft failed until
   their membership is current again. A former moderator can keep a ban from taking effect with a forged list (CASA gap
-  G12). States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
+  G12). In room version 12 a backdated event of theirs, listed beside the true current state, can also become current
+  itself: it can lift a ban, ban a member or replace the server ACL, but not change the power levels. In versions 10 and
+  11 it does not take effect. States taken from lists by earlier releases, and the state of a `send_join` answer, are not marked.
 - **A demotion can undo an earlier kick or ban (CASA gap G10):** state resolution applies events in reverse topological
   power ordering. The demotion or removal of a moderator, sent with more power, can be applied before a kick or ban that
   the moderator made, which then fails authorisation. A remote server with a joined user of power 0 can cause this; it
   needs no forged list. In a public room (versions 10 to 12), and in an invite-only room of version 12, the removed user
   then counts as joined again and can read new messages and send, also after a restart. In invite-only rooms of versions
-  10 and 11 the user gets no access. A kick or ban by a sender who keeps the power holds. **Residual risk (open):** a
-  new kick or ban by an administrator repairs it. Closing the gap departs from the specified state resolution or needs
-  another check, and is not decided.
+  10 and 11 the user gets no access. A server ACL or other setting that such a moderator made goes back to the older
+  value in the same way, and so does a join rule that a sender with more power put in the place of a moderator's, since
+  the event of the lesser sender is applied last. A kick or ban by a sender who keeps the power holds. **Residual risk
+  (open):** a new kick or ban by an administrator repairs it. Closing the gap departs from the specified state
+  resolution or needs another check, and is not decided.
 - **A join keeps the room's protection or is refused (ADR-0942):** an event of a `send_join` answer is dropped when its
   signature cannot be checked, for example because its sender's server is down, and with it what rests on that event. When
   the room's encryption, its server ACL or its history visibility is among these, the join is refused with 502 and nothing
@@ -2256,6 +2273,14 @@ until the refresh).
   stored; gaps that need no new key are still filled. One hostile domain that is alone can have the first try of an
   honest server refused, as before this limit. In a measurement all such events were placed in the end, the slowest
   after 506 s.
+- **Key lookups that a relayed or fetched event causes (ADR-0966):** they count for the registered domain of the server
+  that main verified as the request's origin, not for one shared source. One domain has at most
+  `key_resolution_per_ip_rate`, all together eight times that and half of the slots, and each gets a quarter of what is
+  left. A refused key is looked up later, in the turn of its domain. Recoveries have a separate total. A relayed event
+  whose frame names no live request that main verified for its origin is refused before any lookup, so a compromised
+  worker cannot choose the server whose policy rule and room ACL are applied (ADR-0991). **Residual risk:**
+  about two dozen registered domains can use up the total; lookups of others then wait for their turn. Servers named by
+  an address share one part.
 
 ### Worker EDU origin substitution (audit FED-12; review/combined pending)
 
@@ -2805,6 +2830,12 @@ Security audit run-1 (2026-10-20) found six LOW issues, all fixed in 0.12.34.
   server never contacted before, or whose last attempt failed, can be refused or wait. An owner of many registered
   domains can still delay others, by tens of minutes with some hundreds of domains, as can one who fills the domain or
   network of another server with names (ADR-0946). A to-device message that was accepted and then removed is lost.
+- **One user filling the shared outbound queue.** Typing, receipts, presence and device changes were one transaction for
+  each server, device and request, also when they changed nothing, so other users' events found no place and were lost.
+  **Mitigation:** the EDUs of a request or of a job's pass share one transaction for each server, what changes nothing
+  is not sent, and repeated typing is sent every 10 seconds (ADR-0962). Such transactions may take three quarters of the
+  queue and of each share of it; the rest is for events and to-device messages (ADR-0963). **Residual risk:** real
+  changes still take a place each, bounded by the request limits, and to-device messages can still fill the queue.
 - **Push delivery slots held by gateways the pushers' owners chose.** Gateways answering just inside the prompt
   threshold held the reserved quarter of the delivery budget. **Mitigation:** only an answer within an eighth of the
   timeout proves a host, a slower one revokes the proof, and the reserve limits a host to a quarter of its usual share
@@ -2903,6 +2934,12 @@ nothing, all from trusting the worker's view or the hook's transport.
   accepted PDU, now merged per room (ADR-0623). Every `send_join`, resent or refused for size, walked the room's state and
   auth chain under `runtime.mutex`, now cached per room and state (ADR-0624). Residual risk: an accepted join still
   builds once, and a delivered answer is still copied under the lock, up to `join_response_max_size`.
+- **A large room stopped every write on SQLite while main read it for a worker (GHSA-v27q-94w8-86hv, ADR-0967).** The read
+  held one transaction for the whole room, and in rollback-journal mode a commit waits for it. Mitigated: the read lets
+  the lock go after at most 256 rows or about 1 MiB, and reads again what was committed meanwhile, in slices of up to
+  1,024 rows or about 4 MiB, so a worker still gets the room as one commit left it. The worker lets a room rest for three times as long as its reload took. Residual risk:
+  while another process keeps writing to the database file, a large room is not reloaded and main serves it. A large
+  room still costs time and memory for each reload.
 - **A client's federated join, knock or leave held a request thread with no limit (release-gate audit).** Each now holds a
   client-outbound slot (ADR-0622).
 - **Unlocked reads of the worker's store against `reload_room` (F-27, ADR-0360).** A data race on vectors and hash maps,
@@ -2931,7 +2968,8 @@ nothing, all from trusting the worker's view or the hook's transport.
   user of the sending origin who shares a joined room with a user of this server, so a hostile
   server cannot make this one keep rows (in memory and in `presence_state`) for invented users.
   Its first 100 entries are looked at, `presence` must be in the enumeration and `status_msg` at
-  most 1024 bytes. **Residual risk:** an origin can still set the presence of its own users who
+  most 1024 bytes. The EDU is one commit however many entries it has, and none when it repeats what is stored
+  (ADR-0958). **Residual risk:** an origin can still set the presence of its own users who
   do share a room with ours, and nothing expires a remote user's presence if their server stops
   reporting it.
 - **Presence off.** `presence.enabled=false` stores and sends nothing, so an operator who does not
@@ -3154,6 +3192,10 @@ nothing, all from trusting the worker's view or the hook's transport.
   recorded is it resolved, with leave from the same budget for the trees, else 503. **Residual risk:** a request still
   costs the size of the room's state in CPU time; there is no per-origin concurrency share on `local_pool` reads. Tests:
   `[state-at-event]`.
+- **Hidden messages through an auth chain.** Auth chains are served without the visibility filter, and `/event_auth`
+  followed the `auth_events` of a rejected event, which its sender chooses. So a server that may read the room now got
+  the messages that it named there, in full. **Mitigation:** a rejected event has no chain to serve, and a served chain
+  neither holds nor follows a rejected event or one without a `state_key` (ADR-0960). Tests: `[adr-0960]`.
 
 ### What a joining server takes from a resident's answer (0.12.70, F-45, F-44)
 
@@ -3197,6 +3239,10 @@ nothing, all from trusting the worker's view or the hook's transport.
 - **A refused invite held back a server's other traffic (ADR-0945).** A queued invite now has its own retry state, so
   a server's transactions wait for one attempt of it at most (up to about 40 s), and it is never sent after the event
   that withdraws it.
+- **A repeated invite was answered 500 for ever.** The sender took it for a passing fault and repeated it 32 times, and an
+  older sender held back all its traffic to this server meanwhile. **Mitigation:** an invite whose event is stored is
+  answered 200 and changes nothing, after the checks that can refuse the user and before the limits; an ID that belongs to
+  another event is a 400 (ADR-0964). Tests: `[adr-0964]`.
 
 ### An excluded server reached through another server, and one signature covering many event IDs (0.12.71, F-72, F-69, F-57, F-56, F-83)
 
@@ -3332,6 +3378,21 @@ Current state was only ever overwritten, so a key that one fork set and the reso
 stayed joined, a server ACL stayed applied. `recompute_current_state` now removes such keys and corrects the membership
 rows and the roster with them. Nothing is removed when the room has no tips or its resolution is refused.
 
+### A received event without its effect (1.1.3, ADR-0952, ADR-0953)
+
+A received event, its state group, its place among the forward extremities and the current state were separate
+commits. A stop or a failed commit in between left a stored ban that the next message on older history undid for good,
+since the same ban was then answered as already stored. They are one transaction now, a failed one is tried again, and
+an accepted event that an earlier version left without its bookkeeping is completed at start and when it is delivered
+again. **Residual risk:** one that has a state group and cites no current extremity cannot be told from one kept back
+on purpose, and is left as it is. An event whose commit fails while the retained PDUs are at their limit is lost.
+
+### Work that grows with the state of a room (1.1.3, ADR-0952, ADR-0957)
+
+One event of a member who forked a room made one synchronous commit for each state key the forks differ in, with every
+other room waiting; it is one commit now. The start-up repair compared each state event with each state row, so a
+remote member could make a restart outlast its time limit; it asks an index and commits once.
+
 ### 0.12.71 audit follow-up
 
 - **A remote `unsigned` shown as this server's own (F-70, ADR-0402).** Every path that stores a received PDU removes
@@ -3359,6 +3420,13 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
 - **A remote server could store unbounded invites for a local user.** **Mitigation:** limits per user and per origin,
   enforced by every writer before the write, answered 403 `M_FORBIDDEN`. Invites from local users are not counted, so a
   remote server cannot starve them.
+- **A few server names could use up the room for all invites of other servers.** At the total, whoever came next was
+  refused, for ever: invites do not expire, and a rejection needed the inviter's server. **Mitigation:** servers are
+  counted by registered domain, and past the total the domain that holds the most gives its oldest invites to one that
+  will hold less; the user is told of each in `/sync`. A rejection always ends the invite, the second one when the
+  server's template was refused, and a deactivated account cannot be invited (ADR-0965). **Residual risk:** an attacker
+  with dozens of registered domains can end the oldest invites of a domain that holds more than each of his; servers
+  under one domain share its part. Tests: `[adr-0965]`.
 - **A resident chose how much a knock stored and how many signatures it cost.** **Mitigation:** the answer is bounded in
   bytes and the list in count and entry size before any signature check.
 
@@ -3381,8 +3449,14 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   assumption that is now checked: UTF8 only (ADR-0900).
 - **Commits under the runtime lock.** A user or a peer chose how many database commits one request made.
   **Mitigation:** key uploads, key claims, key backup uploads and the EDUs of a request are batches, and one key backup
-  upload holds at most 5,000 sessions (ADR-0901, ADR-0921). A device-list change costs one row (ADR-0898).
+  upload holds at most 5,000 sessions (ADR-0901, ADR-0921). A device-list change costs one row (ADR-0898). An
+  `m.presence` EDU and a pass of the idle sweep are one commit (ADR-0958), and an `m.receipt` EDU reads only the
+  receipts that it names or evicts, not all that its users hold (ADR-0959).
   **Residual risk:** the number of device-list rows for each observer is not bounded.
+- **To-device deliveries not charged to their sender.** One message to `*` is up to 1000 rows and counted as one
+  request or EDU. **Mitigation:** a local user, or a remote server as a whole, may ask for about 12,000 deliveries to
+  local devices a minute; past that the request or transaction is answered 429 and can be repeated as it is (ADR-0961).
+  **Residual risk:** one user of a remote server can delay that server's transactions to this one.
 - **Search context and notification pages.** The walks around search results had no limit, and the senders of events
   chose the size of a page of notifications. **Mitigation:** one budget of rows and bytes for the contexts of a search,
   16 MiB for its scan and at most 16 inner-wildcard patterns in a filter (ADR-0922); a page of notifications ends at

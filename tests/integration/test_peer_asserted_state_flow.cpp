@@ -30,6 +30,7 @@
 #include "merovingian/events/EventSigner.hpp"
 #include "merovingian/federation/OutboundCall.hpp"
 #include "merovingian/federation/OutboundTransactionSupport.hpp"
+#include "merovingian/federation/RecoveryKeyScope.hpp"
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 #include "merovingian/homeserver/ClientServerStartResult.hpp"
 #include "merovingian/homeserver/DeferredPduRetry.hpp"
@@ -43,6 +44,7 @@
 #include "merovingian/homeserver/StateBookkeeping.hpp"
 #include "merovingian/homeserver/StopFlag.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/homeserver/WaitingKeyLookups.hpp"
 #include "merovingian/net/TcpAcceptor.hpp"
 #include "merovingian/rooms/RoomVersionPolicy.hpp"
 
@@ -672,7 +674,9 @@ public:
         {
             pdu.push_back(canonicaljson::make_member("state_key", text(*state_key)));
         }
-        auto json = signed_by(server_of(sender), pdu);
+        auto json = m_strange_key.has_value()
+                        ? signed_with(server_of(sender), pdu, m_strange_key->first, m_strange_key->second)
+                        : signed_by(server_of(sender), pdu);
         if (!cosigner.empty())
         {
             json = with_signature_of(json, signed_by(cosigner, std::move(pdu)));
@@ -776,9 +780,15 @@ public:
     // Whether the state after the event has the event itself.
     [[nodiscard]] auto is_in_its_own_state(RoomEvent const& event) -> bool
     {
+        return holds_after(event, event);
+    }
+
+    // Whether the state after `event`, from which later events are resolved, has `held`.
+    [[nodiscard]] auto holds_after(RoomEvent const& event, RoomEvent const& held) -> bool
+    {
         auto const group = tests::require_value(database::find_event_state_group(store(), event.id));
         auto const entries = tests::require_value(database::read_state_group_full_state(store(), group));
-        return std::ranges::contains(entries, event.id, &database::PersistentStateGroupStateEntry::event_id);
+        return std::ranges::contains(entries, held.id, &database::PersistentStateGroupStateEntry::event_id);
     }
 
     // Whether the administrator's client is shown the event by /sync, /messages, /event or /state.
@@ -934,6 +944,12 @@ public:
         return m_forced_time;
     }
 
+    // The ID and the seed of the key that signs the next events, in place of the one this server knows.
+    [[nodiscard]] auto strange_key() -> std::optional<std::pair<std::string, std::string>>&
+    {
+        return m_strange_key;
+    }
+
     // The auth chain the hostile server gives with a false list.
     [[nodiscard]] auto false_auth_chain() -> std::vector<std::string>&
     {
@@ -946,7 +962,49 @@ public:
         return m_withheld;
     }
 
+    // Whether a key this server lacks is not answered for in time, so that it is looked up outside the recovery.
+    [[nodiscard]] auto keys_are_slow() -> bool&
+    {
+        return m_keys_are_slow;
+    }
+
+    // Whether the key of strange_key() is served to who asks.
+    [[nodiscard]] auto served_key() -> std::optional<std::pair<std::string, std::string>>&
+    {
+        return m_served_key;
+    }
+
+    auto look_up_waiting_keys() -> void
+    {
+        std::ignore = homeserver::look_up_waiting_keys(runtime(), homeserver::StopFlag{});
+    }
+
+    // Retries the retained PDUs without waiting for their time.
+    auto retry() -> void
+    {
+        runtime().deferred_pdu_next_attempt.clear();
+        std::ignore = homeserver::retry_deferred_pdus(runtime(), homeserver::StopFlag{});
+    }
+
 private:
+    [[nodiscard]] auto answer_for_key(std::string_view server, std::string_view key_id)
+        -> std::optional<federation::FederationRemoteRuntime>
+    {
+        if (m_served_key.has_value() && m_served_key->first == key_id)
+        {
+            auto remote = federation::FederationRemoteRuntime{};
+            remote.server_name = server;
+            remote.signing_key = {std::string{server}, std::string{key_id}, 4'102'444'800'000U,
+                                  federation::test::keypair_from_seed(m_served_key->second).public_key};
+            return remote;
+        }
+        if (m_keys_are_slow)
+        {
+            federation::RecoveryKeyScope::note_well_known_ran_out();
+        }
+        return std::nullopt;
+    }
+
     // What the peers were asked since `started`, and what this server thinks of `origin` as a source of history.
     [[nodiscard]] auto recovery_report(std::string const& origin,
                                        std::chrono::steady_clock::time_point started) -> std::string
@@ -1014,6 +1072,11 @@ private:
             remote.trust.reputation_score = 100U;
             runtime().federation.remotes.push_back(std::move(remote));
         }
+        // The names of the peers are addresses that no network routes. A key this server lacks is not asked for there:
+        // the answer, or its time, would depend on the network the test runs in.
+        runtime().federation.remote_key_resolver = [this](std::string_view server, std::string_view key_id) {
+            return answer_for_key(server, key_id);
+        };
     }
 
     [[nodiscard]] auto federation(std::string const& origin, std::string const& method, std::string const& target,
@@ -1040,12 +1103,17 @@ private:
 
     [[nodiscard]] auto signed_by(std::string const& server, canonicaljson::Object pdu) const -> std::string
     {
+        return signed_with(server, std::move(pdu), peer_key_id, seed_of(server));
+    }
+
+    [[nodiscard]] auto signed_with(std::string const& server, canonicaljson::Object pdu, std::string const& key_id,
+                                   std::string const& seed) const -> std::string
+    {
         std::erase_if(pdu, [](auto const& member) {
             return member.key == "hashes" || member.key == "signatures" || member.key == "unsigned" ||
                    member.key == "event_id";
         });
-        return federation::test::make_signed_event_json(serialized(std::move(pdu)), server, peer_key_id,
-                                                        seed_of(server), m_version);
+        return federation::test::make_signed_event_json(serialized(std::move(pdu)), server, key_id, seed, m_version);
     }
 
     // `json` with the signature `other`, the same event signed by another server, has.
@@ -1155,8 +1223,11 @@ private:
     std::vector<std::string> m_tips{};
     std::optional<std::int64_t> m_forced_depth{};
     std::optional<std::int64_t> m_forced_time{};
+    std::optional<std::pair<std::string, std::string>> m_strange_key{};
     std::vector<std::string> m_false_auth_chain{};
     std::set<std::string> m_withheld{};
+    bool m_keys_are_slow{false};
+    std::optional<std::pair<std::string, std::string>> m_served_key{};
     std::string m_version;
     ScratchDirectory m_directory{};
     config::Config m_config;
@@ -2042,6 +2113,50 @@ SCENARIO("A ban takes effect although the banned user built on it with a list th
                 fixture.check_without_effect(later);
                 CHECK(fixture.send(honest(), next) == "accepted");
                 CHECK(fixture.is_current(ban));
+            }
+        }
+    }
+}
+
+SCENARIO("A ban takes effect from its own server although the banned user's server gave it here first",
+         "[pdu_ingestion][peer_state][outlier][security]")
+{
+    auto const version = every_version();
+    GIVEN("a ban fetched only because the banned user's next message names it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100}
+        }));
+        auto const before = fixture.state();
+        auto const old_tips = fixture.tips();
+        auto const ban = fixture.compose(carol(), "m.room.member", bob(), membership("ban"), old_tips);
+        auto const cites =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("first"), {ban.id}, before, true);
+        REQUIRE(fixture.send(hostile(), cites) == "rejected");
+        REQUIRE(fixture.status(ban.id) == "outlier");
+
+        WHEN("the administrator's server delivers it and the banned user speaks beside it")
+        {
+            auto const answered_unread_for = [&fixture, &ban](std::string const& origin) {
+                return homeserver::pdu_event_already_stored(fixture.runtime(), fixture.room(), ban.id, origin);
+            };
+            auto const skipped_from_hostile = answered_unread_for(hostile());
+            auto const skipped_from_its_own = answered_unread_for(honest());
+            auto const result = fixture.send(honest(), ban);
+            auto const spoken =
+                fixture.compose(bob(), "m.room.message", std::nullopt, message("later"), old_tips, before, true);
+            auto const later = fixture.send(hostile(), spoken);
+
+            THEN("it is judged and in force at once")
+            {
+                CHECK(skipped_from_hostile);
+                CHECK(!skipped_from_its_own);
+                CHECK(result == "accepted");
+                CHECK(fixture.is_current(ban));
+                CHECK(fixture.is_tip(ban));
+                CHECK(later == "soft_failed");
+                fixture.check_without_effect(spoken);
             }
         }
     }
@@ -3718,6 +3833,539 @@ SCENARIO("A user who left gets the state at the leave when the timeline begins a
                 REQUIRE(answer.status == 200U);
                 REQUIRE(synced_part(answer.body, fixture.room(), "timeline").event_ids.front() == first);
                 CHECK(state_of_client(answer.body, fixture.room()) == at_leave);
+            }
+        }
+    }
+}
+
+// ADR-0956. The spec has an event whose signature cannot be checked dropped (server-server-api.md "Checks performed on
+// receipt of a PDU"), and the other servers of the room, which can check it, build on it. The server that wrote it
+// decides which server may see its key.
+SCENARIO("An event whose signature cannot be checked does not stop the later events of honest servers",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    auto const what = GENERATE(std::string{"message"}, std::string{"change of the sender's own membership event"});
+    // A key this server is never given, or one it was given other bytes for.
+    auto const key = GENERATE(std::pair{std::string{"ed25519:withheld"}, std::string{"withheld-seed"}},
+                              std::pair{std::string{peer_key_id}, std::string{"other-bytes"}});
+    GIVEN("a " + what + " signed with " + key.first + " that the room builds on, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100}
+        }));
+        auto const poison = [&] {
+            fixture.strange_key() = key;
+            auto event =
+                what == "message"
+                    ? fixture.compose(bob(), "m.room.message", std::nullopt, message("unreadable"), fixture.tips())
+                    : fixture.compose(bob(), "m.room.member", bob(),
+                                      object({
+                                          {"membership",  text("join")},
+                                          {"displayname", text("Bob") }
+            }),
+                                      fixture.tips());
+            fixture.strange_key().reset();
+            return event;
+        };
+        auto const say = [&](std::string const& sender) {
+            return fixture.compose(sender, "m.room.message", std::nullopt, message("hello"), fixture.tips());
+        };
+        auto const unreadable = poison();
+
+        WHEN("honest servers go on in the room")
+        {
+            auto statuses = std::set<std::string>{};
+            for (auto count = 0; count < 4; ++count)
+            {
+                statuses.insert(fixture.send(honest(), say(count % 2 == 0 ? carol() : dave())));
+            }
+            auto const ban = fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips());
+            auto const banned = fixture.send(honest(), ban);
+
+            THEN("every event of theirs is accepted at once and the ban among them takes effect")
+            {
+                CHECK(statuses == std::set<std::string>{"accepted"});
+                CHECK(banned == "accepted");
+                CHECK(fixture.is_current(ban));
+                CHECK(fixture.is_tip(ban));
+                CHECK(fixture.status(unreadable.id) == "not stored");
+                CHECK(fixture.current("m.room.member", bob()) != unreadable.id);
+                CHECK_FALSE(fixture.current("m.room.member", bob()).empty());
+            }
+        }
+
+        WHEN("only a later event arrives, behind a second one that cannot be checked")
+        {
+            auto const missed = fixture.compose(carol(), "m.room.topic", "",
+                                                object({
+                                                    {"topic", text("missed")}
+            }),
+                                                fixture.tips());
+            std::ignore = say(dave());
+            std::ignore = poison();
+            std::ignore = say(dave());
+            auto const last = say(carol());
+            auto const status = fixture.send(honest(), last);
+
+            THEN("it is accepted, and the topic set before it is current")
+            {
+                CHECK(status == "accepted");
+                CHECK(fixture.is_current(missed));
+                CHECK(fixture.is_tip(last));
+            }
+        }
+    }
+}
+
+SCENARIO("An event whose key is still looked up is waited for, but not for ever",
+         "[pdu_ingestion][peer_state][unverifiable][deferred_pdu][security]")
+{
+    auto const version = every_version();
+    GIVEN("a topic signed with a key its server is slow to give, and a ban above it, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(), 100},
+                                                     {bob(),   50 }
+        }));
+        fixture.keys_are_slow() = true;
+        fixture.strange_key() = std::pair{std::string{"ed25519:late"}, std::string{"late-seed"}};
+        auto const late = fixture.compose(bob(), "m.room.topic", "",
+                                          object({
+                                              {"topic", text("late")}
+        }),
+                                          fixture.tips());
+        auto const key = std::exchange(fixture.strange_key(), std::nullopt);
+        auto const ban = fixture.compose(carol(), "m.room.member", dave(), membership("ban"), fixture.tips());
+        auto const at_first = fixture.send(honest(), ban);
+
+        WHEN("the lookup outside the recovery finds the key")
+        {
+            fixture.served_key() = key;
+            fixture.look_up_waiting_keys();
+            fixture.retry();
+
+            THEN("both are placed and nothing is lost")
+            {
+                CHECK(at_first == "not stored");
+                CHECK(fixture.is_current(late));
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+
+        WHEN("the lookup finds none")
+        {
+            fixture.keys_are_slow() = false;
+            fixture.look_up_waiting_keys();
+            fixture.retry();
+
+            THEN("the ban is accepted without it at the next try")
+            {
+                CHECK(fixture.status(late.id) == "not stored");
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+
+        WHEN("the lookup never comes to an end")
+        {
+            auto tries = 0;
+            while (fixture.status(ban.id) == "not stored" && tries < 8)
+            {
+                fixture.retry();
+                ++tries;
+            }
+
+            THEN("the ban is accepted without it at the fourth try")
+            {
+                CHECK(tries == 4);
+                CHECK(fixture.status(ban.id) == "accepted");
+                CHECK(fixture.is_current(ban));
+            }
+        }
+    }
+}
+
+SCENARIO("A list of state is refused when the server that gives it lists a forged event of its own",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    GIVEN("a hostile server that lists a member event of its own user with a wrong signature, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.strange_key() = std::pair{std::string{peer_key_id}, std::string{"other-bytes"}};
+        auto const forged = fixture.compose(bob(), "m.room.member", bob(),
+                                            object({
+                                                {"membership",  text("join")},
+                                                {"displayname", text("Fake")}
+        }),
+                                            fixture.tips(), std::nullopt, true);
+        fixture.strange_key().reset();
+        auto list = fixture.state();
+        list["m.room.member|" + bob()] = forged.id;
+
+        WHEN("it sends a message that can only be placed on that list")
+        {
+            auto const result = fixture.strike(list);
+
+            THEN("the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.status(forged.id) == "not stored");
+            }
+        }
+    }
+}
+
+// ADR-0956: a list is used without an event that cannot be checked here. The key of that event then keeps the value
+// held here, so the event must say which key that is, and only one event may say it.
+SCENARIO("A list of state is used without an event that cannot be checked only when its key is certain",
+         "[pdu_ingestion][peer_state][unverifiable][security]")
+{
+    auto const version = every_version();
+    GIVEN("events in the name of a user of another server that this server cannot check, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const forge = [&](std::string const& type, std::optional<std::string> const& state_key,
+                               canonicaljson::Object content) {
+            fixture.strange_key() = std::pair{std::string{"ed25519:invented"}, std::string{"invented-seed"}};
+            auto event =
+                fixture.compose(dave(), type, state_key, std::move(content), fixture.tips(), std::nullopt, true);
+            fixture.strange_key().reset();
+            return event;
+        };
+        auto const profile = [](std::string const& name) {
+            return object({
+                {"membership",  text("join")},
+                {"displayname", text(name)  }
+            });
+        };
+        auto const held = fixture.current("m.room.member", dave());
+        auto list = fixture.state();
+        auto const forged = forge("m.room.member", dave(), profile("First"));
+        list["m.room.member|" + dave()] = forged.id;
+
+        WHEN("the list names one state event of that kind")
+        {
+            auto const result = fixture.strike(list);
+
+            THEN("the message is placed, and the key keeps the value held here")
+            {
+                CHECK(result == "accepted");
+                CHECK(fixture.status(forged.id) == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+
+        WHEN("the list names two of them for one key")
+        {
+            list["another entry for the key"] = forge("m.room.member", dave(), profile("Second")).id;
+            auto const result = fixture.strike(list);
+
+            THEN("the list is refused and the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+
+        WHEN("the list names one that is no state event")
+        {
+            list["no state"] = forge("m.room.message", std::nullopt, message("forged")).id;
+            auto const result = fixture.strike(list);
+
+            THEN("the list is refused and the message is not placed")
+            {
+                CHECK(result == "not stored");
+                CHECK(fixture.current("m.room.member", dave()) == held);
+            }
+        }
+    }
+}
+
+namespace
+{
+
+// A change that an administrator of the honest server makes, and what its target would do if it were taken back.
+struct Revocation final
+{
+    // The state the change replaces.
+    StateMap old_state{};
+    std::vector<std::string> old_tips{};
+    RoomEvent change{};
+    std::string kind{};
+    // The room's current state with the change.
+    StateMap in_force{};
+};
+
+// `kind` is "ban", "demotion", "server ACL" or "join rules". The change is accepted, current and the one tip.
+[[nodiscard]] auto revoke(PeerStateFixture& fixture, std::string const& kind) -> Revocation
+{
+    fixture.set_state("m.room.server_acl", object({
+                                               {"allow", texts({"*"})}
+    }));
+    fixture.set_state("m.room.power_levels", fixture.levels({
+                                                 {carol(),   100},
+                                                 {mallory(), 50 }
+    }));
+    if (kind != "join rules")
+    {
+        fixture.join(mallory());
+    }
+    auto result = Revocation{fixture.state(), fixture.tips(), {}, kind, {}};
+    if (kind == "ban")
+    {
+        result.change = fixture.compose(carol(), "m.room.member", mallory(), membership("ban"), fixture.tips());
+    }
+    else if (kind == "demotion")
+    {
+        result.change = fixture.compose(carol(), "m.room.power_levels", "",
+                                        fixture.levels({
+                                            {carol(), 100}
+        }),
+                                        fixture.tips());
+    }
+    else if (kind == "server ACL")
+    {
+        result.change = fixture.compose(carol(), "m.room.server_acl", "",
+                                        object({
+                                            {"allow", texts({"*"})           },
+                                            {"deny",  texts({"evil.example"})}
+        }),
+                                        fixture.tips());
+    }
+    else
+    {
+        result.change = fixture.compose(carol(), "m.room.join_rules", "",
+                                        object({
+                                            {"join_rule", text("invite")}
+        }),
+                                        fixture.tips());
+    }
+    REQUIRE(fixture.send(honest(), result.change) == "accepted");
+    REQUIRE(fixture.is_current(result.change));
+    REQUIRE(fixture.is_tip(result.change));
+    result.in_force = fixture.current_state();
+    return result;
+}
+
+// A message in the name of a user of the honest server, signed with a key that server does not have.
+[[nodiscard]] auto forged_message(PeerStateFixture& fixture, Revocation const& revoked) -> RoomEvent
+{
+    fixture.strange_key() = std::pair{std::string{"ed25519:invented"}, std::string{"invented-seed"}};
+    auto event = fixture.compose(dave(), "m.room.message", std::nullopt, message("forged"), revoked.old_tips,
+                                 revoked.old_state, true);
+    fixture.strange_key().reset();
+    return event;
+}
+
+// An event of bob, who has no power, whose state the hostile server lists as it was before the change.
+[[nodiscard]] auto event_on_old_list(PeerStateFixture& fixture, Revocation const& revoked,
+                                     std::vector<std::string> const& prev, bool is_state_event = false) -> RoomEvent
+{
+    auto event = is_state_event ? fixture.compose(bob(), "m.room.member", bob(),
+                                                  object({
+                                                      {"membership",  text("join")  },
+                                                      {"displayname", text("Robert")}
+    }),
+                                                  prev, revoked.old_state, true)
+                                : fixture.compose(bob(), "m.room.message", std::nullopt, message("placed on a list"),
+                                                  prev, revoked.old_state, true);
+    fixture.lie_about(event, revoked.old_state);
+    return event;
+}
+
+// What the target of the change does next, on `prev` and with the auth events of the time before the change.
+[[nodiscard]] auto defiance(PeerStateFixture& fixture, Revocation const& revoked, std::vector<std::string> const& prev)
+    -> RoomEvent
+{
+    if (revoked.kind == "join rules")
+    {
+        return fixture.compose(mallory(), "m.room.member", mallory(), membership("join"), prev, revoked.old_state,
+                               true);
+    }
+    if (revoked.kind == "demotion")
+    {
+        return fixture.compose(mallory(), "m.room.topic", "",
+                               object({
+                                   {"topic", text("mine again")}
+        }),
+                               prev, revoked.old_state, true);
+    }
+    return fixture.compose(mallory(), "m.room.message", std::nullopt, message("I am back"), prev, revoked.old_state,
+                           true);
+}
+
+// The change is in force, in the state of the room and in the member list, and so is all else but bob's own membership.
+auto check_in_force(PeerStateFixture& fixture, Revocation const& revoked) -> void
+{
+    CHECK(fixture.is_current(revoked.change));
+    auto const now = fixture.current_state();
+    for (auto const& [key, event_id] : revoked.in_force)
+    {
+        INFO("current value of " << key);
+        CHECK((key == "m.room.member|" + bob() || (now.contains(key) && now.at(key) == event_id)));
+    }
+    auto const* row = database::find_membership_row(fixture.store(), fixture.room(), mallory());
+    CHECK((row == nullptr ? "none" : row->membership) == (revoked.kind == "ban"          ? "ban"
+                                                          : revoked.kind == "join rules" ? "none"
+                                                                                         : "join"));
+}
+
+} // namespace
+
+// ADR-0956: a list that one server gives adds to the state this server has for the known prev_events of an event. It
+// never takes the place of that state.
+SCENARIO("A list of state for an event beside an unverifiable one takes back nothing that its other parents hold",
+         "[pdu_ingestion][peer_state][unverifiable][rollback][security]")
+{
+    auto const version = every_version();
+    auto const kind =
+        GENERATE(std::string{"ban"}, std::string{"demotion"}, std::string{"server ACL"}, std::string{"join rules"});
+    auto const placed = GENERATE(std::string{"a message"}, std::string{"a message with an almost empty list"},
+                                 std::string{"a state event"}, std::string{"two events, each on such a list"},
+                                 std::string{"an event below the sent one, delivered later"},
+                                 std::string{"an event below the sent one, which cites the change too"});
+    GIVEN("a " + kind + " that is in force, and " + placed + " on it and on a forged event, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const revoked = revoke(fixture, kind);
+        auto const& change = revoked.change;
+        auto on_lists = std::vector<RoomEvent>{};
+        auto const forged = forged_message(fixture, revoked);
+        on_lists.push_back(event_on_old_list(fixture, revoked, {change.id, forged.id}, placed == "a state event"));
+        if (placed.ends_with("almost empty list"))
+        {
+            fixture.lie_about(on_lists.front(), thin(revoked.old_state));
+        }
+        else if (placed.starts_with("two events"))
+        {
+            REQUIRE(fixture.send(hostile(), on_lists.front()) == "accepted");
+            on_lists.push_back(
+                event_on_old_list(fixture, revoked, {on_lists.front().id, forged_message(fixture, revoked).id}));
+        }
+        else if (placed.starts_with("an event below"))
+        {
+            auto prev = std::vector<std::string>{on_lists.front().id};
+            if (placed.ends_with("too"))
+            {
+                prev.push_back(change.id);
+            }
+            on_lists.push_back(event_on_old_list(fixture, revoked, prev));
+        }
+        auto const sent = fixture.send(hostile(), on_lists.back());
+        if (placed.ends_with("delivered later"))
+        {
+            CHECK(fixture.send(hostile(), on_lists.front()) == "accepted");
+        }
+        fixture.stop_lying();
+        auto const restarts = GENERATE(false, true);
+
+        WHEN("the target of the change goes on" << (restarts ? " after a restart" : ""))
+        {
+            if (restarts)
+            {
+                fixture.restart();
+            }
+            check_in_force(fixture, revoked);
+            CHECK(fixture.is_tip(on_lists.back()));
+            for (auto const& event : on_lists)
+            {
+                INFO("placed on a list: " << event.id << " as " << fixture.status(event.id));
+                CHECK(fixture.rests_on_a_list(event.id));
+                CHECK(fixture.holds_after(event, change));
+            }
+            auto const next = defiance(fixture, revoked, {on_lists.back().id});
+            auto const verdict = fixture.send(hostile(), next);
+
+            THEN("the event is placed, and the change is still in force against its target")
+            {
+                CHECK(sent == "accepted");
+                check_in_force(fixture, revoked);
+                if (kind != "server ACL")
+                {
+                    CHECK(verdict != "accepted");
+                    fixture.check_without_effect(next);
+                }
+            }
+        }
+    }
+}
+
+SCENARIO("A list of state for an event that joins several known branches takes back nothing of any of them",
+         "[pdu_ingestion][peer_state][unverifiable][rollback][security]")
+{
+    auto const version = every_version();
+    GIVEN("a ban and a topic made apart from each other, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        auto const revoked = revoke(fixture, "ban");
+        auto const topic = fixture.compose(carol(), "m.room.topic", "",
+                                           object({
+                                               {"topic", text("apart")}
+        }),
+                                           revoked.old_tips);
+        REQUIRE(fixture.send(honest(), topic) == "accepted");
+        REQUIRE(fixture.is_current(topic));
+
+        WHEN("an event cites both and a forged event, and its server lists the state before all of them")
+        {
+            auto const forged = forged_message(fixture, revoked);
+            auto const merge = event_on_old_list(fixture, revoked, {forged.id, topic.id, revoked.change.id});
+            auto const sent = fixture.send(hostile(), merge);
+
+            THEN("it is placed and both changes stay in force")
+            {
+                CHECK(sent == "accepted");
+                CHECK(fixture.is_tip(merge));
+                CHECK(fixture.holds_after(merge, topic));
+                CHECK(fixture.holds_after(merge, revoked.change));
+                CHECK(fixture.is_current(topic));
+                check_in_force(fixture, revoked);
+            }
+        }
+    }
+}
+
+SCENARIO("What an honest list adds to the known parents of an event is taken over",
+         "[pdu_ingestion][peer_state][unverifiable]")
+{
+    auto const version = every_version();
+    GIVEN("a demotion that is known only from below an event that cannot be verified, version " + version)
+    {
+        auto fixture = PeerStateFixture{version};
+        fixture.join(mallory());
+        fixture.set_state("m.room.power_levels", fixture.levels({
+                                                     {carol(),   100},
+                                                     {mallory(), 50 }
+        }));
+        auto const fork = fixture.tips();
+        auto const known = fixture.compose(mallory(), "m.room.message", std::nullopt, message("known"), fork);
+        REQUIRE(fixture.send(hostile(), known) == "accepted");
+        auto const demotion = fixture.compose(carol(), "m.room.power_levels", "",
+                                              fixture.levels({
+                                                  {carol(), 100}
+        }),
+                                              fork);
+        fixture.strange_key() = std::pair{std::string{"ed25519:withheld"}, std::string{"withheld-seed"}};
+        auto const unreadable =
+            fixture.compose(bob(), "m.room.message", std::nullopt, message("unreadable"), {demotion.id});
+        fixture.strange_key().reset();
+
+        WHEN("an honest event cites the known event and the unverifiable one")
+        {
+            auto const merge =
+                fixture.compose(carol(), "m.room.message", std::nullopt, message("merge"), {known.id, unreadable.id});
+            auto const sent = fixture.send(honest(), merge);
+
+            THEN("it is accepted and the demotion is in force")
+            {
+                CHECK(sent == "accepted");
+                CHECK(fixture.is_current(demotion));
+                CHECK(fixture.holds_after(merge, demotion));
             }
         }
     }

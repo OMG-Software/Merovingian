@@ -1150,6 +1150,12 @@ denial returns the existing PDU `main_overloaded` status or an unaccepted 503
 membership/invite response, before mutation. Signature, event-time validity and
 signed-event identity checks still run. See
 [ADR-0134](adr/0134-share-key-admission-with-main-worker-relay-verification.md).
+Within that bucket a lookup counts for the registered domain of the server that caused it: the origin of the request
+main verified and the worker is serving, or the server that gave a fetched event. One domain has at most
+`key_resolution_per_ip_rate`, and all together eight times that; each gets a quarter of what is left. They hold at most
+half of the slots. A refused key is looked up later, in the turn of its domain, if the server that caused the lookup is
+known. Recoveries have a total of their own. See
+[ADR-0966](adr/0966-key-lookups-that-a-server-causes-are-counted-for-its-domain.md).
 These remain per-runtime controls, not aggregate limits for every process.
 Backfilled events, snapshot state and fetched auth-chain events now use that same
 admitted key-only helper and unknown-source bucket. Their existing backfill HTTP

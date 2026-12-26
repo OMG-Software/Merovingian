@@ -286,6 +286,10 @@ private:
     // and slow_slots() over destinations_, kept by change_record_locked. Guarded by mutex_.
     std::size_t limited_slots_{0U};
     std::size_t slow_slots_{0U};
+    // The slots of the `replaceable` transactions, all of them and those among limited_slots_: the sums of
+    // replaceable_slots and limited_replaceable_slots(), kept in the same place (ADR-0963). Guarded by mutex_.
+    std::size_t replaceable_slots_{0U};
+    std::size_t limited_replaceable_slots_{0U};
     // The domains whose destinations hold a slot, by destination_domain; the sums over destinations_, kept by
     // change_record_locked. Guarded by mutex_.
     std::unordered_map<std::string, DispatchDomainRecord> domains_{};

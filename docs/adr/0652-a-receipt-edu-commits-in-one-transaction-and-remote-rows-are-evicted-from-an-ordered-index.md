@@ -1,6 +1,6 @@
 # A receipt EDU commits in one transaction, and the oldest remote rows are evicted from an ordered index
 
-* Status: Accepted
+* Status: Accepted, amended by [ADR-0959](0959-a-receipt-batch-reads-only-the-rows-it-names-or-evicts.md)
 * Date: 2026-11-12
 
 Technical Story: run-3 audit finding C36 (the federation receipt sink did a table scan and a database commit per receipt under `runtime.mutex`).

@@ -137,6 +137,14 @@ auto upsert_remote(FederationRuntimeState& runtime, FederationRemoteRuntime remo
                                             std::string_view server_name, std::string_view key_id)
     -> VerificationKeyResolution;
 
+// The same for a lookup that `causing_server` made necessary: it relayed or was asked for the event. The server must be
+// one this process authenticated or chose itself, never one a worker names; empty when it is not known. Its registered
+// domain has a share of the lookups and of the slots of its own, and a lookup refused for want of room is queued with
+// the RecoveryKeyQueue, which gives the domains turns (ADR-0966). Inside a recovery the lookup counts for that.
+[[nodiscard]] auto resolve_verification_key_caused_by(FederationRuntimeState& runtime, std::string_view causing_server,
+                                                      std::string_view server_name, std::string_view key_id)
+    -> VerificationKeyResolution;
+
 // How many of the key IDs an event lists under one server's signatures are
 // checked, for the sender's server (audit R05, ADR-0183) and a restricted
 // join's authorising server (ADR-0171) alike. The signatures object is not

@@ -3,7 +3,7 @@
 
 #include "merovingian/homeserver/PduRecoveryLedger.hpp"
 
-#include "merovingian/federation/DestinationDomain.hpp"
+#include "merovingian/core/DestinationDomain.hpp"
 #include "merovingian/homeserver/DeferredPduShares.hpp"
 
 #include <arpa/inet.h>
@@ -49,13 +49,13 @@ namespace
     }
 
     // Whether an account, or the domain of a server name, stands for servers named by an IP address: an IPv4 address,
-    // or what federation::destination_domain calls a network ("<address>/<bits>") or an unreadable address ("ip").
+    // or what core::destination_domain calls a network ("<address>/<bits>") or an unreadable address ("ip").
     [[nodiscard]] auto is_address(std::string_view account) noexcept -> bool
     {
         return account.starts_with('[') || account.contains('/') || account == "ip" || is_ipv4_address(account);
     }
 
-    // What every address of an IPv4 network of federation::destination_domain ("203.0.113.0/24") starts with, its last
+    // What every address of an IPv4 network of core::destination_domain ("203.0.113.0/24") starts with, its last
     // dot included. Empty for any other domain.
     [[nodiscard]] auto ipv4_network_prefix(std::string_view domain) noexcept -> std::string_view
     {
@@ -89,7 +89,7 @@ auto PduRecoveryLedger::process() -> PduRecoveryLedger&
 
 auto PduRecoveryLedger::account_of(std::string_view server_name) -> std::string
 {
-    auto domain = federation::destination_domain(server_name);
+    auto domain = core::destination_domain(server_name);
     return is_address(domain) ? ipv4_address(server_name_host(server_name)).value_or(domain) : domain;
 }
 

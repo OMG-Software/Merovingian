@@ -1,6 +1,6 @@
 # An outlier is judged when its own server delivers it
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0952](0952-a-received-event-and-everything-it-changes-is-one-transaction.md)
 * Date: 2026-12-22
 
 ## Context and Problem Statement

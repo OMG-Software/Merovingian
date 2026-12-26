@@ -68,6 +68,11 @@ auto RecoveryKeyScope::made_for_recovery() noexcept -> bool
     return innermost_scope != nullptr && !innermost_scope->m_origin.empty();
 }
 
+auto RecoveryKeyScope::delivering_server() -> std::string
+{
+    return made_for_recovery() ? innermost_scope->m_origin : std::string{};
+}
+
 auto RecoveryKeyScope::delivering_domain() -> std::string
 {
     return made_for_recovery() ? RecoveryKeyServers::domain_of(innermost_scope->m_origin) : std::string{};

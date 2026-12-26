@@ -23,7 +23,7 @@ struct WorkerSnapshotSources final
 {
     // Every room ID, sorted, from one read; nullopt when the read failed.
     std::function<std::optional<std::vector<std::string>>()> list_rooms{};
-    // One room's rows from one read transaction, closed when it returns; nullopt when the read failed.
+    // One room's rows as one commit left them, with no transaction open when it returns; nullopt when the read failed.
     std::function<std::optional<database::RoomReloadSnapshot>(std::string_view room_id)> read_room{};
     // A server's public signing keys from memory, at most the given number of rows.
     std::function<std::vector<database::PersistentServerSigningKey>(std::string_view server_name, std::size_t max_rows)>

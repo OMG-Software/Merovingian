@@ -138,6 +138,36 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * JSON documents that take much memory share 896 MiB for each process. A federation request that finds no room gets 503
   and can be sent again; ordinary requests never need the budget (ADR-0910).
 * A federation request that this server cannot sign is no longer sent with an empty signature (ADR-0910).
+* A ban is stored together with its effect. When the server stopped, or a write failed, between the two, the ban was
+  undone for good; bans that an earlier version left so take effect at the next start (ADR-0952, ADR-0953).
+* Such a ban takes effect at that start also in a room whose create event had lost its state row (ADR-0957).
+* A received event is stored in one database commit, however many state keys it changes. One event could stall the
+  server with a commit for each key (ADR-0952).
+* An event that only this server cannot verify no longer keeps later events, such as a ban, from being accepted. The
+  state another server lists for them adds to what is known here and does not replace it (ADR-0956).
+* A start no longer takes time that grows with the square of the stored room state, which a remote user could make too
+  long, and no longer restores state that the room has dropped (ADR-0957).
+* A presence message from another server is one database commit instead of up to 200, and none when it repeats what is
+  known; setting idle accounts unavailable is one commit as well (ADR-0958).
+* A read-receipt message from another server costs as much as the receipts in it, no longer as much as all receipts
+  that its users hold (ADR-0959).
+* `/event_auth` for a rejected event is a 404, and its chains and those of `/state` hold state events only: a server got
+  hidden messages by naming them in a rejected event's `auth_events` (ADR-0960).
+* To-device deliveries are charged to their sender, a user or a whole server: past about 12,000 a minute the request or
+  transaction gets 429 and can be repeated (ADR-0961).
+* The typing, receipts, presence and device changes of a request take one place in the outbound queue for each server,
+  and none when they change nothing (ADR-0962).
+* Typing, receipts, presence and device lists leave a quarter of the outbound queue to events and to-device messages
+  (ADR-0963).
+* An invite that another server sends again is answered 200 and changes nothing, also after the user rejected it or it
+  ended to make room; it got 500 on every try, so the sender kept repeating it (ADR-0964).
+* When stored invites from other servers fill their total, the domain that holds the most makes room for one that holds
+  less; an ended invite is in `rooms.leave` of `/sync` (ADR-0965).
+* A user can always reject an invite from another server, also when that server is down or answers with errors
+  (ADR-0965).
+* Other servers can no longer invite a deactivated account, and its pending invites end with it (ADR-0965).
+* A pending invite of which only the room's state is left is still shown with its room name, withheld when the user
+  ignores the inviter, and rejected in the room itself (ADR-0965).
 * A room key from another server that arrives while the main process is busy is no longer lost behind a 200: the sending
   server gets 503 and sends it again (ADR-0910).
 * A key backup upload, `POST /keys/upload`, `/keys/claim`, a peer's `/user/keys/claim` and an EDU for a room's servers
@@ -291,6 +321,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   verified; before, the room was joined without the setting and apps sent plain text (ADR-0942).
 * The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
   and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
+* One server can no longer use up the signing-key lookups that the events of all other servers need: each registered
+  domain has a share, and a key refused to a known server is looked up later, in turns (ADR-0966).
+* The main process does nothing for an event a federation worker relays unless it is serving a request it verified for
+  the server the event is said to come from; the sender is told to try again (ADR-0991).
+* On SQLite, a small event into a very large room no longer stops everyone's requests while the room is read again for
+  the federation worker: no read holds the database for longer than a few hundred rows take (ADR-0967).
+* On SQLite with a slow disk, constant writes no longer keep a federation worker's room reads from starting (ADR-0967).
 
 ## Bug fixes
 
@@ -363,6 +400,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   replace a newer one (ADR-0850).
 * The scenarios that race a request against a password hash pause the hash until the other request is made, so a slow
   runner can no longer make them fail, or pass without testing the race (ADR-0851).
+* The scenario of a live federation worker whose channel fails answers the worker's room list request, so a slow runner
+  can no longer end the worker before the test has read its process ID.
 * The test-only local router runs inbound federation without `runtime.mutex`, as the server does, so its PDU sink no
   longer refuses every transaction's PDUs for a held lock (ADR-0848).
 * The directory, profile, device keys, user devices and one-time-key claim federation providers take `runtime.mutex`

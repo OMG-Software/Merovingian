@@ -19,8 +19,9 @@
 #include "merovingian/federation/ServerDiscoveryNetwork.hpp"
 #include "merovingian/homeserver/AccountPresenceTracker.hpp"
 #include "merovingian/homeserver/AccountSessionStore.hpp"
-#include "merovingian/homeserver/AdminStepUpTable.hpp"
 #include "merovingian/homeserver/ActiveServerSigningKeySecret.hpp"
+#include "merovingian/homeserver/AdminStepUpTable.hpp"
+#include "merovingian/homeserver/AnnouncedDeviceChanges.hpp"
 #include "merovingian/homeserver/AppserviceDeliveryBackoff.hpp"
 #include "merovingian/homeserver/AppserviceEphemeralQueue.hpp"
 #include "merovingian/homeserver/AppservicePendingEphemeral.hpp"
@@ -44,6 +45,7 @@
 #include "merovingian/homeserver/SendJoinPlanCache.hpp"
 #include "merovingian/homeserver/SessionTable.hpp"
 #include "merovingian/homeserver/TestOnlyForcedOutboundResolution.hpp"
+#include "merovingian/homeserver/ToDeviceDeliveryBudget.hpp"
 #include "merovingian/homeserver/TypingExpiry.hpp"
 #include "merovingian/homeserver/UserCodeAttemptThrottle.hpp"
 #include "merovingian/http/InFlightBudget.hpp"
@@ -160,6 +162,9 @@ constexpr auto max_inbound_direct_to_device_device_keys = std::size_t{4096U};
 constexpr auto default_typing_timeout = std::chrono::milliseconds{30'000};
 constexpr auto max_typing_timeout = std::chrono::milliseconds{120'000};
 constexpr auto federation_typing_timeout = std::chrono::milliseconds{60'000};
+// While a local user types, the other servers are told again at most this often, however often the client repeats it
+// (ADR-0962). Each server forgets a typing user by itself after 30 seconds or more, so this must stay well below that.
+constexpr auto typing_announcement_interval = std::chrono::milliseconds{10'000};
 
 // RAII scope guard that wires the active `LocalDatabase` into the
 // audit sink on construction and *clears* the install on destruction
@@ -412,6 +417,11 @@ struct HomeserverRuntime final
     // (origin, message_id). In memory only: a restart forgets it (see
     // federation/EduIdempotenceWindow.hpp). Guarded by `mutex` like the state above.
     federation::EduIdempotenceWindow inbound_to_device_window{};
+    // The to-device deliveries that local users and remote servers asked for in this minute (ADR-0961). Guarded by
+    // `mutex`.
+    ToDeviceDeliveryBudget to_device_deliveries{};
+    // The device changes of local users that were announced last (ADR-0962). Guarded by `mutex`.
+    AnnouncedDeviceChanges announced_device_changes{};
     // Device lists of remote users who share a joined room with a local user (G14, ADR-0560, ADR-0561).
     // Guarded by `mutex`.
     federation::RemoteDeviceListCache remote_device_lists{};
@@ -515,6 +525,11 @@ struct HomeserverRuntime final
     // Every /join, /knock and /leave for a pair here is refused with 429 until the
     // exchange ends. Guarded by `mutex`.
     std::set<std::pair<std::string, std::string>> membership_exchanges{};
+    // By (room_id, user_id), the event ID of a stored invite whose rejection asked the inviter's server and did not end
+    // the invite: its template was refused. The next rejection of that invite does not ask again and ends it here
+    // (ADR-0965), so that no server can keep its invite in place. A later invite, of another event, is asked about
+    // again. Lost at a restart, which costs one more try. Guarded by `mutex`.
+    std::map<std::pair<std::string, std::string>, std::string> failed_invite_rejections{};
     // R03 (ADR-0165): when each retained federation PDU (store.deferred_pdus,
     // by event_id) may next be retried. In memory only: a row with no entry is
     // due at once, which is what every retained PDU is after a restart.

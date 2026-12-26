@@ -1,6 +1,6 @@
 # Remote invites are bounded in bytes per sending server and in all, not only per local user
 
-* Status: accepted
+* Status: accepted, amended by [ADR-0965](0965-the-domain-that-holds-the-most-invites-makes-room-for-one-that-holds-little.md)
 * Date: 2026-11-12
 
 ## Context and Problem Statement
