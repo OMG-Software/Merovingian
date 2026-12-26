@@ -3839,7 +3839,8 @@ namespace
 } // namespace
 
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection, EndedInvites const& making_room) -> bool
+                                               MembershipProjection const& projection, EndedInvites const& making_room)
+    -> bool
 {
     auto statements = std::vector<PreparedStatement>{};
     if (!sync_stream_has_write_reserve(store) || room_id.empty() || !membership_projection_is_valid(projection) ||

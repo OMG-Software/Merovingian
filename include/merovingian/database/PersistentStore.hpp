@@ -1082,8 +1082,8 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 // federated leave, an invite received over /invite for a room whose state it
 // holds). The in-memory mirror changes only after the commit. `making_room` as for store_event_with_state.
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection, EndedInvites const& making_room = {})
-    -> bool;
+                                               MembershipProjection const& projection,
+                                               EndedInvites const& making_room = {}) -> bool;
 // Removes `keys` (event type, state key) from `room_id`'s current state and writes `memberships`, in one transaction,
 // then mirrors both, keeping the state indexes in step (ADR-0615). Costs the rows of the rooms that lose or move a row.
 // Each key removed is recorded in the state change log as made by the event at `causing_stream_ordering` (ADR-0827).

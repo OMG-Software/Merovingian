@@ -289,12 +289,15 @@ SCENARIO("A server that sends little can invite when others have used up the roo
     {
         auto fixture = Fixture{};
         auto& store = fixture.store();
+        // 0 is no limit for one user, so only the limits of a server, a domain and all servers decide here. Five
+        // domains may hold more than the total between them, so they use it up.
         store.max_remote_invites_per_user = 0U;
         store.max_remote_invite_bytes_per_user = 0U;
         store.max_remote_invite_bytes_per_origin = 65536U;
         store.max_remote_invite_bytes_per_domain = 65536U;
         store.max_remote_invite_bytes_total = 262144U;
         auto number = std::size_t{0U};
+        // Each domain invites until it is refused. Every invite is for a room of its own.
         for (auto holder = std::size_t{0U}; holder < 5U; ++holder)
         {
             while (fixture.send(invite_from("s.attacker" + std::to_string(holder) + ".net", number, 4096U)).accepted)
@@ -319,6 +322,7 @@ SCENARIO("A server that sends little can invite when others have used up the roo
                 CAPTURE(answer.reason);
                 REQUIRE(answer.accepted);
                 REQUIRE(fixture.membership("!r1000:honest.org") == "invite");
+                // The user's client is told of each invite that ended, and of none that did not.
                 REQUIRE(store.invites.size() <= held_before);
                 REQUIRE(next.response.status == 200U);
                 auto const invited = rooms_in(next.response.body, "invite");
@@ -340,6 +344,7 @@ SCENARIO("A server that sends little can invite when others have used up the roo
             {
                 held.push_back(invite.room_id);
             }
+            // The transaction fails at the new invite, after the statements that end the others.
             db::force_persist_failure_for_statement(store, "upsert_invite");
             auto const answer = fixture.send(invite_from("honest.org", 1000U, 4096U));
             auto const next = fixture.call("GET", "/_matrix/client/v3/sync?since=" + since);
@@ -397,6 +402,7 @@ SCENARIO("A server that sends little can invite when others have used up the roo
 
         WHEN("one of the holders sends one more")
         {
+            // Its domain holds as much as any, so nobody makes room for it.
             auto const answer = fixture.send(invite_from("s.attacker0.net", 1000U, 4096U));
 
             THEN("it is refused, and no invite ends for it")
