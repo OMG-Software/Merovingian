@@ -23,6 +23,10 @@ start in the time its supervisor allows. It also put back rows that state resolu
 * It runs after the events of ADR-0953 are finished, which gives them their state groups, and before the memberships are
   reconciled with the current state and the roster is built. A ban whose row is put back so takes its user out of the
   room at that start, and not only at the next one.
+* When it put a row back, the events of ADR-0953 are gone through once more. The room version comes from the row of the
+  create event, so in a room without that row no event can be finished before the repair. To repair first and finish
+  once would not do: the repair takes an accepted event without a state group for current state, and before the first
+  pass that can be one that the resolution would not choose.
 * **Rule.** No pass at start may search the state rows, or the event table, for each row or event it looks at. A new
   pass is linear in what is stored and commits its writes together.
 

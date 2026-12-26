@@ -28,9 +28,9 @@ namespace
     // are read, so an ordinary late delivery reads the few that came after it.
     constexpr auto max_later_events_read = std::size_t{1000U};
 
-    // Events worked on at one start, at most. A stop leaves no more of them than commits were under way, so this only
+    // Events worked on in one pass, at most. A stop leaves no more of them than commits were under way, so this only
     // bounds what a damaged store can cost; the next start goes on.
-    constexpr auto max_tried_at_start = std::size_t{1000U};
+    constexpr auto max_tried_in_pass = std::size_t{1000U};
 
     [[nodiscard]] auto cites_a_tip(database::PersistentStore const& store, database::PersistentEvent const& event)
         -> bool
@@ -204,7 +204,7 @@ auto finish_unfinished_events(database::PersistentStore& store, events::StateRes
     auto finished = std::size_t{0U};
     for (auto const& [stream_ordering, event_id] : candidates)
     {
-        if (tried == max_tried_at_start)
+        if (tried == max_tried_in_pass)
         {
             break;
         }

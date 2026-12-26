@@ -667,6 +667,42 @@ SCENARIO("A ban whose state row a start puts back takes its user out of the room
     }
 }
 
+SCENARIO("A ban without its bookkeeping is in force at the start that puts back the create event's state row",
+         "[integration][pdu_ingestion][received_bookkeeping][repair][security][adr-0957]")
+{
+    GIVEN("a room on SQLite whose create event has no state row, with a ban that was stored without its bookkeeping")
+    {
+        auto room = RemoteRoom{true};
+        auto const join = room.current("m.room.member", mallory);
+        auto const create = room.current("m.room.create");
+        auto const before_ban = room.tips();
+        REQUIRE(before_ban.size() == 1U);
+        REQUIRE(room.ingest(room.ban_of_mallory()).status == PduIngestionStatus::accepted);
+        room.stop();
+        // Without the create event the room has no version, so the ban cannot be finished before the repair.
+        room.change_on_disk("DELETE FROM event_state_groups WHERE event_id IN ('$ban', '" + create +
+                            "');DELETE FROM current_state WHERE event_type = 'm.room.create';"
+                            "DELETE FROM forward_extremities WHERE event_id = '$ban';"
+                            "INSERT INTO forward_extremities VALUES ('" +
+                            room.room() + "', '" + before_ban.front() + "');UPDATE current_state SET event_id = '" +
+                            join + "' WHERE event_type = 'm.room.member' AND state_key = '" + std::string{mallory} +
+                            "';UPDATE membership SET membership = 'join' WHERE user_id = '" + std::string{mallory} +
+                            "';");
+
+        WHEN("the server starts")
+        {
+            room.start();
+
+            THEN("the create event is current again and the ban is in force, not only after another start")
+            {
+                CHECK(room.current("m.room.create") == create);
+                CHECK(room.tips() == std::vector<std::string>{"$ban"});
+                check_banned(room);
+            }
+        }
+    }
+}
+
 SCENARIO("A start leaves alone what is no unfinished event",
          "[integration][pdu_ingestion][received_bookkeeping][repair]")
 {

@@ -28,7 +28,8 @@ delivery, and each start, would make it an extremity past the limit.
 
 * **At start**, in the full profile, before the memberships are reconciled with the current state. The events are found
   in one pass over the event table without a query for each, and finished in the order they were received. At most 1,000
-  are tried at one start.
+  are tried in one pass; a second pass follows when the repair of
+  [ADR-0957](0957-the-repair-of-missing-state-rows-asks-the-index-and-skips-what-has-a-state-group.md) put a row back.
 * **When the event is delivered again**, before it is answered. A write that fails is not answered as handled. The
   `send_*` endpoints answer 503 then.
 

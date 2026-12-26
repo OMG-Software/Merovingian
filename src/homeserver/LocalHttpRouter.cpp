@@ -748,7 +748,7 @@ namespace
         new_event,   // the event is not stored
         known_event, // stored, as a room's history brings it, but the invited user was never told
         handled,     // stored, and the user was invited by it or has a later membership
-        other_event, // another event has this ID (room versions 1 and 2, where the sender chooses it)
+        other_event, // another event has this ID; no caller lets that through, since the ID is the event's hash
     };
 
     [[nodiscard]] auto classify_repeated_invite(database::PersistentStore const& store,
@@ -3425,6 +3425,8 @@ namespace
             }
             if (receipt == RepeatedInvite::handled)
             {
+                // The same ID is the same event: both callers refuse an ID that is not the hash of the event they pass
+                // on. So this signs what was signed the first time.
                 auto signed_again = sign_invite_event(*rt, parsed.value, signing_room_version);
                 return signed_again.has_value()
                            ? federation::InviteAcceptResult{true, 200U, {}, std::move(*signed_again)}

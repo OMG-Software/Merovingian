@@ -791,14 +791,17 @@ namespace
 
         // ADR-0953: an event that an earlier release stored without all of its bookkeeping, such as a ban, is finished
         // before anything reads the memberships or the current state. Main only, as below.
-        if (profile == database::TableLoadProfile::full)
-        {
-            std::ignore = finish_unfinished_events(
-                database.persistent_store, state_resolution_limits(config.security().federation.state_resolution),
-                [&database] {
-                    return database.next_stream_ordering++;
-                });
-        }
+        auto const finish_events = [&config, &database, profile] {
+            if (profile == database::TableLoadProfile::full)
+            {
+                std::ignore = finish_unfinished_events(
+                    database.persistent_store, state_resolution_limits(config.security().federation.state_resolution),
+                    [&database] {
+                        return database.next_stream_ordering++;
+                    });
+            }
+        };
+        finish_events();
 
         // Repair state entries that older code failed to create for events with
         // state_key="" (m.room.create, m.room.join_rules, m.room.power_levels, …).
@@ -814,6 +817,9 @@ namespace
                                {"count", std::to_string(repaired), false}
             },
                            observability::LogEventSeverity::warning);
+            // An event of a room whose create event had no row could not be finished above: the room had no version. A
+            // ban among them must be in force at this start and not only at the next one (ADR-0957).
+            finish_events();
         }
 
         // DB-4: the `membership` rows are what the roster below is built from, so

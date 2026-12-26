@@ -20,8 +20,13 @@ refuse the user (server, `m.invite_permission_config`, room state, ban).
   gives the same bytes. Nothing is written. An invite the user rejected so stays rejected.
 * The event is stored as part of a room's history, but the user has neither a membership nor an invite: the invite is
   recorded without storing the event again.
-* Another event has that ID: 400. This needs room version 1 or 2, where the sender chooses the ID. The sender must not
-  try again.
+* Another event has that ID: 400. The sender must not try again. This cannot happen today, and is kept as a second line
+  of defence. Versions 1 and 2, where the sender chooses the ID, are not supported
+  ([ADR-0076](0076-room-versions-1-and-2-are-not-supported.md)). In every other version the ID is the hash of the event,
+  and both ways to the handler refuse one that is not (`handle_invite`, `handle_invite_ingest_request`).
+
+The event that is signed again is the one of the request. The hash covers all that a signature covers, and the content
+hash with it, so the same ID gives the same bytes. The stored copy need not be read for it.
 
 Rejected: answering 200 for every stored event. An invite that was known only from a room's history would be reported
 as delivered and never shown to the user.
@@ -41,4 +46,6 @@ Rejected: making the store accept the duplicate. The projection would then turn 
 
 * Refines [ADR-0285](0285-a-pdu-already-stored-is-answered-as-handled.md)
 * Tests: `[adr-0964]` in `tests/integration/test_repeated_invite_flow.cpp`; the sender's half is
-  `tests/unit/test_dispatch_invites.cpp`
+  `tests/unit/test_dispatch_invites.cpp`; that an ID stands for one event is in
+  `tests/conformance/test_federation_membership_receipt_conformance.cpp` (a direct request) and
+  `tests/integration/test_worker_relay_signature_flow.cpp` (a worker's)

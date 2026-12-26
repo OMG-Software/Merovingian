@@ -1117,7 +1117,7 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
         runtime.database.users.push_back({invitee, "", false, false, false});
         auto const remote_room_id = std::string{"!remote-room:remote.example.org"};
 
-        auto const invite_frame = [&](std::string_view key_seed) {
+        auto const invite_frame = [&](std::string_view key_seed, std::string const& claimed_event_id = {}) {
             auto content = canonicaljson::Object{};
             content.push_back(canonicaljson::make_member("membership", canonicaljson::Value{std::string{"invite"}}));
             auto const event_json =
@@ -1126,8 +1126,9 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
             auto obj = canonicaljson::Object{};
             obj.push_back(canonicaljson::make_member("type", canonicaljson::Value{std::string{"invite_ingest"}}));
             obj.push_back(canonicaljson::make_member("room_id", canonicaljson::Value{remote_room_id}));
-            obj.push_back(
-                canonicaljson::make_member("event_id", canonicaljson::Value{parse_envelope(event_json).event_id}));
+            obj.push_back(canonicaljson::make_member(
+                "event_id", canonicaljson::Value{claimed_event_id.empty() ? parse_envelope(event_json).event_id
+                                                                          : claimed_event_id}));
             obj.push_back(canonicaljson::make_member("room_version", canonicaljson::Value{std::string{room_version}}));
             obj.push_back(canonicaljson::make_member("invite_event_json", canonicaljson::Value{event_json}));
             obj.push_back(canonicaljson::make_member("origin", canonicaljson::Value{std::string{remote_server}}));
@@ -1158,6 +1159,24 @@ SCENARIO("main re-verifies the signature of an invite relayed by a federation wo
             {
                 INFO("response: " << response);
                 REQUIRE(response.find(R"("accepted":false)") != std::string::npos);
+                REQUIRE(membership_of(runtime, remote_room_id, invitee).empty());
+            }
+        }
+
+        // An invite that arrives again is found by its ID and signed again (ADR-0964), so an ID must stand for one
+        // event.
+        WHEN("the worker relays a genuinely signed invite under an ID that is not the hash of the event")
+        {
+            auto const forged = std::string{"$forged-event-id"};
+            auto const response =
+                homeserver::handle_invite_ingest_request(runtime, invite_frame(remote_key_seed, forged));
+
+            THEN("it is refused, nothing is signed and no invite is recorded")
+            {
+                INFO("response: " << response);
+                REQUIRE(response.find(R"("accepted":false)") != std::string::npos);
+                REQUIRE(response.find("signatures") == std::string::npos);
+                REQUIRE_FALSE(event_stored(runtime, forged));
                 REQUIRE(membership_of(runtime, remote_room_id, invitee).empty());
             }
         }

@@ -12337,7 +12337,8 @@ namespace
             return err(500U, "M_UNKNOWN", "The to-device message could not be stored");
         }
         // Only what was stored: a request that failed above is sent again, and must not find its budget used up by
-        // itself.
+        // itself. The caller has held runtime.mutex since the look-up of the transaction above, and nothing here lets
+        // it go, so no other request can have recorded it and this one did store the messages.
         rt.homeserver.to_device_deliveries.charge(sender, local_deliveries, deliveries_asked_at);
         // Wake parked /sync requests only after the commit, and only when a
         // message was queued (ADR-0105: a discarded delivery changes nothing).

@@ -140,6 +140,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * A federation request that this server cannot sign is no longer sent with an empty signature (ADR-0910).
 * A ban is stored together with its effect. When the server stopped, or a write failed, between the two, the ban was
   undone for good; bans that an earlier version left so take effect at the next start (ADR-0952, ADR-0953).
+* Such a ban takes effect at that start also in a room whose create event had lost its state row (ADR-0957).
 * A received event is stored in one database commit, however many state keys it changes. One event could stall the
   server with a commit for each key (ADR-0952).
 * An event that only this server cannot verify no longer keeps later events, such as a ban, from being accepted. The
