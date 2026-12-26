@@ -333,6 +333,37 @@ SCENARIO("A server that sends little can invite when others have used up the roo
             }
         }
 
+        WHEN("the invite of a server that holds nothing cannot be stored")
+        {
+            auto held = std::vector<std::string>{};
+            for (auto const& invite : store.invites)
+            {
+                held.push_back(invite.room_id);
+            }
+            db::force_persist_failure_for_statement(store, "upsert_invite");
+            auto const answer = fixture.send(invite_from("honest.org", 1000U, 4096U));
+            auto const next = fixture.call("GET", "/_matrix/client/v3/sync?since=" + since);
+
+            THEN("it is refused, and no other invite has ended for it")
+            {
+                REQUIRE_FALSE(answer.accepted);
+                REQUIRE(answer.status == 500U);
+                REQUIRE(fixture.membership("!r1000:honest.org").empty());
+                REQUIRE(store.invites.size() == held_before);
+                REQUIRE(std::ranges::all_of(held, [&fixture](std::string const& room_id) {
+                    return fixture.membership(room_id) == "invite";
+                }));
+                REQUIRE(next.response.status == 200U);
+                REQUIRE(rooms_in(next.response.body, "leave").empty());
+
+                AND_THEN("the same invite is accepted when it comes again")
+                {
+                    REQUIRE(fixture.send(invite_from("honest.org", 1000U, 4096U)).accepted);
+                    REQUIRE(fixture.membership("!r1000:honest.org") == "invite");
+                }
+            }
+        }
+
         WHEN("an invite that ended to make room arrives again")
         {
             auto held = std::vector<std::string>{};

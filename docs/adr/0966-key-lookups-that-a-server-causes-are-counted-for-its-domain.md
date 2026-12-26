@@ -37,9 +37,10 @@ Chosen option: the first.
 
 * **Who caused it.** `resolve_verification_key_caused_by` takes the server that caused the lookup. For a relayed frame
   that is `verified_relay_origin`: the origin of the request that main itself verified and that this worker channel is
-  serving, found by the frame's `parent_request_id`. The `origin` a frame claims is used only when it is that one. A
-  frame without such a request has no name, and all of these share one part. For a fetched event it is the server that
-  gave it.
+  serving, found by the frame's `parent_request_id`. The `origin` a frame claims is used only when it is that one, and a
+  frame without such a request is refused
+  ([ADR-0991](0991-main-does-nothing-for-a-relayed-event-without-a-live-verified-request-of-its-origin.md)). For a
+  fetched event it is the server that gave it.
 * **What it is counted under.** The registered domain (`RecoveryKeyServers::domain_of`); all IP addresses together are
   one.
 * **How much.** One domain has at most the budget of one source, as before. All such lookups together have eight times

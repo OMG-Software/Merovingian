@@ -136,7 +136,7 @@ Manages schema migrations and provides a dual-backend (SQLite / PostgreSQL) pers
     `local_server_name`, so whoever sets it calls `rebuild_invite_indexes`, which also puts the rows in stream order. The same three functions keep the byte ledger of remote invites
     (`remote_invite_ledger`) that the byte caps per origin, per registered domain and for all read (C04, ADR-0707). Past
     the shared ones the invite handler asks `plan_remote_invite` which invites end; never end one that holds no more than
-    the newcomer will (ADR-0965).
+    the newcomer will (ADR-0965). They end in the transaction of the new invite (`EndedInvites`), never in one before it.
 
 14. **A server's signing-key rows are read through `server_signing_key_index`** (C27, ADR-0713). Ask for one server's
     rows with `snapshot_server_signing_keys_of`, never `snapshot_server_signing_keys`, which copies every cached remote
@@ -185,7 +185,8 @@ it. It is not thread-safe: every caller holds `runtime.mutex`.
 
 A pass over what is stored asks an index for each row it looks at, never scans `state` or `events` for each, and
 commits its writes together: a remote user decides how many rows there are. `repair_missing_state_entries` puts back a
-row only for an accepted event without a state group; one that has a group was decided on by state resolution.
+row only for an accepted event without a state group; one that has a group was decided on by state resolution. It runs
+before the memberships are reconciled and the roster is built.
 
 ## Per-user and per-ID indexes (ADR-0440, ADR-0441)
 

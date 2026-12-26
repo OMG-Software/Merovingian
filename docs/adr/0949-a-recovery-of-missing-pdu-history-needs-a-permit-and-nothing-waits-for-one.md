@@ -43,7 +43,7 @@ and port. The *account* of the name limits what its names hold together: places,
   returned. A caller that stopped waiting for its `/send` does not free it, because the threads and the memory are
   still in use. The places are counted for the process, as the threads are.
 * **One for each account.** An account is the registered domain of the server name, whatever its names and ports and
-  whether a request or the retry job asks (`federation::destination_domain`). For a server named by an address it is
+  whether a request or the retry job asks (`core::destination_domain`). For a server named by an address it is
   the IPv4 address, however it is written, or the /48 of an IPv6 address. All addresses together have one place,
   because an IPv6 allocation can hold thousands of such networks.
 * **What a name has shown** (`PduRecoveryLedger`), measured by the permit itself when it is destroyed. A recovery that

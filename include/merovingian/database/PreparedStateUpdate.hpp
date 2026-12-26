@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
+#include "merovingian/database/EndedInvites.hpp"
 #include "merovingian/database/MembershipProjection.hpp"
 #include "merovingian/database/PersistentEvent.hpp"
 #include "merovingian/database/PersistentStateEvent.hpp"
@@ -25,6 +26,8 @@ struct PreparedStateUpdate final
     PersistentEvent event{};
     std::optional<PersistentStateEvent> state{};
     std::optional<MembershipProjection> membership{};
+    // The invites that make room for the one in `membership`.
+    EndedInvites ended_invites{};
     std::vector<PreparedStatement> statements{};
     bool state_already_existed{false};
     std::string previous_event_id{};

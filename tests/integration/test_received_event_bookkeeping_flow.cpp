@@ -641,6 +641,32 @@ SCENARIO("A ban stored without its state group is completed at the next start al
     }
 }
 
+SCENARIO("A ban whose state row a start puts back takes its user out of the room at that start",
+         "[integration][pdu_ingestion][received_bookkeeping][repair][security][adr-0957]")
+{
+    GIVEN("a room on SQLite with a ban that has no state row, and in which no event has a state group")
+    {
+        auto room = RemoteRoom{true};
+        REQUIRE(room.ingest(room.ban_of_mallory()).status == PduIngestionStatus::accepted);
+        room.stop();
+        // Without the state before it the ban cannot be finished, so only the repair of missing rows can put it back.
+        room.change_on_disk("DELETE FROM event_state_groups;"
+                            "DELETE FROM current_state WHERE event_type = 'm.room.member' AND state_key = '" +
+                            std::string{mallory} + "';UPDATE membership SET membership = 'join' WHERE user_id = '" +
+                            std::string{mallory} + "';");
+
+        WHEN("the server starts")
+        {
+            room.start();
+
+            THEN("the ban is in the state, the membership row and the roster at once, not only after another start")
+            {
+                check_banned(room);
+            }
+        }
+    }
+}
+
 SCENARIO("A start leaves alone what is no unfinished event",
          "[integration][pdu_ingestion][received_bookkeeping][repair]")
 {

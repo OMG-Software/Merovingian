@@ -37,12 +37,6 @@ auto end_remote_invites(HomeserverRuntime& runtime, std::vector<database::Invite
         return true;
     }
     auto& store = runtime.database.persistent_store;
-    auto ended = std::vector<database::InviteKey>{};
-    auto records_only = std::vector<database::InviteKey>{};
-    for (auto const& key : invites)
-    {
-        (room_holds_invite(runtime, key) ? records_only : ended).push_back(key);
-    }
     // Before anything commits: the allocator throws at its ceiling (ADR-0315).
     auto sync_stream_id = std::uint64_t{0U};
     try
@@ -53,21 +47,47 @@ auto end_remote_invites(HomeserverRuntime& runtime, std::vector<database::Invite
     {
         return false;
     }
-    if (!database::end_invites(store, ended, records_only, allocate_stream_ordering(runtime.database)))
+    auto const ended = remote_invites_to_end(runtime, invites);
+    if (!database::end_invites(store, ended))
     {
         return false;
     }
-    observability::log_diagnostic("rooms", "remote_invites.ended",
-                                  {
-                                      {"rooms_left",      std::to_string(ended.size()),        false},
-                                      {"records_removed", std::to_string(records_only.size()), false}
-    },
-                                  observability::LogEventSeverity::info);
+    log_ended_invites(ended);
     if (runtime.sync_notifier != nullptr)
     {
         runtime.sync_notifier->publish(visible_stream_position(runtime.database), sync_stream_id);
     }
     return true;
+}
+
+auto remote_invites_to_end(HomeserverRuntime& runtime, std::vector<database::InviteKey> const& invites)
+    -> database::EndedInvites
+{
+    auto ended = database::EndedInvites{};
+    if (invites.empty())
+    {
+        return ended;
+    }
+    for (auto const& key : invites)
+    {
+        (room_holds_invite(runtime, key) ? ended.records_only : ended.left).push_back(key);
+    }
+    ended.stream_ordering = allocate_stream_ordering(runtime.database);
+    return ended;
+}
+
+auto log_ended_invites(database::EndedInvites const& ended) -> void
+{
+    if (ended.left.empty() && ended.records_only.empty())
+    {
+        return;
+    }
+    observability::log_diagnostic("rooms", "remote_invites.ended",
+                                  {
+                                      {"rooms_left",      std::to_string(ended.left.size()),         false},
+                                      {"records_removed", std::to_string(ended.records_only.size()), false}
+    },
+                                  observability::LogEventSeverity::info);
 }
 
 } // namespace merovingian::homeserver

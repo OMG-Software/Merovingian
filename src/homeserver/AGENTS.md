@@ -625,6 +625,7 @@ on that record, each by the inviter's server, which the spec calls a resident se
   holds its event ID).
 - `end_remote_invites` (`RemoteInviteEnding.cpp`) ends invites without an event: to make room for another
   (`database::plan_remote_invite`) and with a deactivated account. The one place that does it (ADR-0965).
+  Room for a new invite is made in the transaction that stores it: pass `remote_invites_to_end` to the writer.
 - `join_room` with no `via` uses `invite_sender_server` as the candidate, with the room ID's domain behind it.
 - An invite this server sends to another server's user (`invite_user`, createRoom's `invite` list) is offered
   to that server first (`deliver_remote_invite`, ADR-0293) and stored and sent to the room's other servers only
@@ -796,7 +797,9 @@ anything is persisted (ADR-0071). It also verifies a restricted join's
 authorising-server signature (`federation::verify_join_authorising_server_signature`,
 ADR-0171), as backfill ingestion does. Do it before taking `runtime.mutex`: resolving
 a key may go to the network. That lookup counts for `verified_relay_origin`, the server whose request main verified and
-the worker is serving, never for the `origin` the frame claims (`resolve_verification_key_caused_by`, ADR-0966). A new
+the worker is serving, never for the `origin` the frame claims (`resolve_verification_key_caused_by`, ADR-0966). Without
+that server the frame is refused before anything else, with an answer the sender tries again after (ADR-0991): in
+production call only the overload of a handler that takes the channel. A new
 relay that carries a PDU follows the same pattern. `invite_ingest` also refuses a frame with a blank `origin` (so the invite handler's sender-equals-origin guard
 always runs) and judges the verified inviter's server against the room's ACL, as `pdu_ingest` and `membership_ingest` do (F-14).
 
@@ -993,7 +996,7 @@ client, sender or remote server controls, and per-user rows that requests scan m
   256 remote servers that share no room with the sender (ADR-0924). Send the EDUs of a request through one
   `OutboundEduBatch`; never call `DispatchWorker::enqueue` in a loop (ADR-0921). The batch puts all EDUs for one server
   into one transaction, so use one for a whole job pass too (ADR-0962). Its local deliveries are charged to the sender
-  in `HomeserverRuntime::to_device_deliveries`, as are those of a remote server in the EDU sink (ADR-0961).
+  in `HomeserverRuntime::to_device_deliveries`, as are those of a remote server in the EDU sink; charge after the commit, never before (ADR-0961).
 - A device change that is repeated is announced again unless it is both stored and in
   `HomeserverRuntime::announced_device_changes`; note it there only after the record and the broadcast succeeded
   (ADR-0319, ADR-0962).

@@ -2276,7 +2276,9 @@ until the refresh).
 - **Key lookups that a relayed or fetched event causes (ADR-0966):** they count for the registered domain of the server
   that main verified as the request's origin, not for one shared source. One domain has at most
   `key_resolution_per_ip_rate`, all together eight times that and half of the slots, and each gets a quarter of what is
-  left. A refused key is looked up later, in the turn of its domain. Recoveries have a separate total. **Residual risk:**
+  left. A refused key is looked up later, in the turn of its domain. Recoveries have a separate total. A relayed event
+  whose frame names no live request that main verified for its origin is refused before any lookup, so a compromised
+  worker cannot choose the server whose policy rule and room ACL are applied (ADR-0991). **Residual risk:**
   about two dozen registered domains can use up the total; lookups of others then wait for their turn. Servers named by
   an address share one part.
 

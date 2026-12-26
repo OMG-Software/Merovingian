@@ -60,7 +60,7 @@ namespace db = merovingian::database;
     {
         return std::nullopt;
     }
-    REQUIRE(db::end_invites(store, *plan, {}, 1000U));
+    REQUIRE(db::end_invites(store, {*plan, {}, 1000U}));
     auto const room = invite.room_id;
     auto const user = invite.user_id;
     auto const stored = db::store_membership_projection(store, room, {user, "invite", 1U, std::move(invite)});

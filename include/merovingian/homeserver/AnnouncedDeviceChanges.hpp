@@ -34,8 +34,9 @@ public:
     [[nodiscard]] auto entries() const noexcept -> std::size_t;
 
 private:
-    // User and subject, with a hash of the content. A collision only keeps back what the store holds already.
-    std::map<std::pair<std::string, std::string>, std::size_t> m_announced{};
+    // User and subject, with the BLAKE2b digest of the content: the user chooses the content, so two that share a
+    // weaker hash could be made, and the second would never be announced.
+    std::map<std::pair<std::string, std::string>, std::string> m_announced{};
 };
 
 } // namespace merovingian::homeserver

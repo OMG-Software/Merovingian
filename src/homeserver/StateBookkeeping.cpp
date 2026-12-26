@@ -560,6 +560,11 @@ auto compute_state_before_with_list(database::PersistentStore const& store, std:
         return {false, {}, std::move(*foreign)};
     }
 
+    // Also a list that is used alone: the state it gives is stored, and later resolved, like any other.
+    if (auto total = std::size_t{0U}; !add_state_group_budget(listed.size(), limits, total))
+    {
+        return {false, {}, "the listed state exceeds the state-resolution budget"};
+    }
     auto result = StateBeforeResult{true, listed};
     if (!known.empty())
     {

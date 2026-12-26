@@ -321,7 +321,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The static Linux build's vendored curl moves to 8.24.0, which fixes CVE-2026-124332, -124334, -124335, -125700
   and -125701, each scored 7.5; the OS packages use the system libcurl (CASA 6.1.1, ADR-0883).
 * One server can no longer use up the signing-key lookups that the events of all other servers need: each registered
-  domain has a share, and a refused key is looked up later, in turns (ADR-0966).
+  domain has a share, and a key refused to a known server is looked up later, in turns (ADR-0966).
+* The main process does nothing for an event a federation worker relays unless it is serving a request it verified for
+  the server the event is said to come from; the sender is told to try again (ADR-0991).
 * On SQLite, a small event into a very large room no longer stops everyone's requests while the room is read again for
   the federation worker: no read holds the database for longer than a few hundred rows take (ADR-0967).
 * On SQLite with a slow disk, constant writes no longer keep a federation worker's room reads from starting (ADR-0967).

@@ -43,6 +43,18 @@ struct HomeserverRuntime;
 [[nodiscard]] auto verified_relay_origin(ipc::IpcChannel const& receiving_channel, std::string_view request_json)
     -> std::string;
 
+// The three relays that carry an event, as WorkerPool calls them. Each asks verified_relay_origin() first and does
+// nothing for a frame without one: main judges the origin's policy rule and the room's ACL by the frame's `origin`, so
+// that must be the server whose request main verified (ADR-0991). The answer then is one that the sender tries again
+// after, because the request can also have run out of time while the worker served it.
+[[nodiscard]] auto handle_pdu_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                             ipc::IpcChannel const& receiving_channel)
+    -> federation::PduIngestionResult;
+[[nodiscard]] auto handle_membership_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                                    ipc::IpcChannel const& receiving_channel) -> std::string;
+[[nodiscard]] auto handle_invite_ingest_request(HomeserverRuntime& runtime, std::string_view request_json,
+                                                ipc::IpcChannel const& receiving_channel) -> std::string;
+
 // Handles a "pdu_ingest" IPC request (a worker relaying a PDU from an inbound
 // /send transaction so it is persisted through main's pdu_sink). Exposed as a
 // free function for the same test-seam reason handle_membership_ingest_request

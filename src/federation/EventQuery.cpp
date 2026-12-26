@@ -364,7 +364,7 @@ namespace
 
     // The ID of the room's m.room.create event when the room's version implies it from the room ID
     // (create_event_is_room_id, room version 12 and up) and this server holds it; nullopt for an
-    // earlier version, or a room whose create event is not held.
+    // earlier version, or a room whose create event is not held or was rejected (ADR-0960).
     //
     // From that version no event lists the create event in `auth_events` (rooms/v12.md: "The
     // `room_id` ... implies this instead"), so walking `auth_events` never reaches it, yet a peer needs
@@ -384,7 +384,7 @@ namespace
             return std::nullopt;
         }
         auto const* event = find_event(store, *create_id);
-        if (event == nullptr || event->room_id != room_id || event->json.empty())
+        if (event == nullptr || event->room_id != room_id || event->json.empty() || event_is_rejected(*event))
         {
             return std::nullopt;
         }

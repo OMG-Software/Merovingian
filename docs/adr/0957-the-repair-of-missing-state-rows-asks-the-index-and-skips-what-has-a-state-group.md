@@ -20,6 +20,9 @@ start in the time its supervisor allows. It also put back rows that state resolu
   ([ADR-0615](0615-current-state-drops-a-key-the-resolution-does-not-hold-and-keeps-a-row-from-outside-the-graph.md)).
   An accepted event without its bookkeeping is the business of
   [ADR-0953](0953-an-event-without-its-bookkeeping-is-finished-at-start-and-when-it-comes-again.md).
+* It runs after the events of ADR-0953 are finished, which gives them their state groups, and before the memberships are
+  reconciled with the current state and the roster is built. A ban whose row is put back so takes its user out of the
+  room at that start, and not only at the next one.
 * **Rule.** No pass at start may search the state rows, or the event table, for each row or event it looks at. A new
   pass is linear in what is stored and commits its writes together.
 
@@ -27,4 +30,5 @@ start in the time its supervisor allows. It also put back rows that state resolu
 
 * Amends [ADR-0083](0083-send-join-responses-are-bound-to-the-joined-room.md): of the accepted events only one without a
   state group is promoted
-* Tests: `tests/unit/test_state_repair.cpp`
+* Tests: `tests/unit/test_state_repair.cpp`; `[adr-0957]` in
+  `tests/integration/test_received_event_bookkeeping_flow.cpp`

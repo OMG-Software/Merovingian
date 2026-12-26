@@ -12,7 +12,8 @@ it as one, so a sender within every limit could ask for hundreds of thousands of
 ## Decision Outcome
 
 * `ToDeviceDeliveryBudget` counts the deliveries to local devices of each sender in a window of 60 seconds. A sender is
-  a local user, or a remote server as a whole. Both paths charge it: `PUT /sendToDevice` and the EDU sink.
+  a local user, or a remote server as a whole. Both paths charge it: `PUT /sendToDevice` and the EDU sink. Only what was
+  stored is charged, after its commit: a client repeats a request that failed, and must not be refused for that.
 * A sender that has used up 12,000 waits for the window to end. The request that passes the limit is served whole, so
   no single one within the other limits can become impossible.
 * A client gets `429 M_LIMIT_EXCEEDED` with `retry_after_ms` and `Retry-After`, before anything is queued or stored.

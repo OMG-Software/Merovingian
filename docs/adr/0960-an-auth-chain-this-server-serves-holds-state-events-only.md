@@ -12,6 +12,7 @@ and `/event_auth` for it answered with the messages in full.
 
 ## Decision Outcome
 
+* The create event that a room ID implies ([ADR-0286](0286-served-auth-chains-include-the-implied-create-event.md)) is left out too when it was rejected.
 * `/event_auth` for a rejected event is `404 M_NOT_FOUND`. What it names is only its sender's word.
 * A served chain neither holds nor follows a rejected event, or one without a `state_key`, whatever names it.
   `append_auth_chain` is the one writer of events into a served chain, for `/event_auth` and `/state`.

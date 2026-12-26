@@ -12252,20 +12252,20 @@ namespace
                            " remote servers whose users share no room with you");
         }
 
-        // ADR-0961: the request limits count messages, and one to "*" is a delivery for each device. Charged before
-        // anything is queued or stored, so a refused request can be sent again as it is.
+        // ADR-0961: the request limits count messages, and one to "*" is a delivery for each device. Refused before
+        // anything is queued or stored, so the request can be sent again as it is.
+        auto const deliveries_asked_at = ToDeviceDeliveryBudget::Clock::now();
+        auto const local_deliveries = local_messages.size();
+        if (local_deliveries != 0U)
         {
-            auto const now = ToDeviceDeliveryBudget::Clock::now();
-            auto& deliveries = rt.homeserver.to_device_deliveries;
-            auto const wait = deliveries.wait_for(sender, now);
-            if (!local_messages.empty() && wait != std::chrono::milliseconds::zero())
+            auto const wait = rt.homeserver.to_device_deliveries.wait_for(sender, deliveries_asked_at);
+            if (wait != std::chrono::milliseconds::zero())
             {
                 auto const retry_after = static_cast<std::uint32_t>(wait.count());
                 return {429U,
                         matrix_error("M_LIMIT_EXCEEDED", "too many to-device deliveries, retry shortly", retry_after),
                         {{"Retry-After", std::to_string((retry_after + 999U) / 1000U)}}};
             }
-            deliveries.charge(sender, local_messages.size(), now);
         }
 
         // R02: remote first, then local. The EDUs go out before anything local is
@@ -12329,7 +12329,6 @@ namespace
         // retry never finds the transaction recorded without its messages (or the
         // messages queued twice). room_id is "" and event_id is empty for
         // to-device entries. Nothing is recorded if the commit fails.
-        auto const queued_locally = !local_messages.empty();
         if (!database::enqueue_to_device_messages_with_client_txn(
                 rt.homeserver.database.persistent_store, std::move(local_messages),
                 {std::string{sender}, "", std::string{event_type}, std::string{txn_id}, "",
@@ -12337,9 +12336,12 @@ namespace
         {
             return err(500U, "M_UNKNOWN", "The to-device message could not be stored");
         }
+        // Only what was stored: a request that failed above is sent again, and must not find its budget used up by
+        // itself.
+        rt.homeserver.to_device_deliveries.charge(sender, local_deliveries, deliveries_asked_at);
         // Wake parked /sync requests only after the commit, and only when a
         // message was queued (ADR-0105: a discarded delivery changes nothing).
-        if (queued_locally)
+        if (local_deliveries != 0U)
         {
             std::ignore = ensure_sync_notifier(rt);
         }

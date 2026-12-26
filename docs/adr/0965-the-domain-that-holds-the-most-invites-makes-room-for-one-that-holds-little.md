@@ -41,6 +41,8 @@ Chosen option: the first, with the registered domain of
 * When the domain is full, only that domain gives, by the same rule between its servers.
 * If not enough may be given, nothing is, and the answer is 403 as before. The limits of the invited user and of the
   sending server never make room.
+* The invites that make room end in the transaction that stores the new one (`EndedInvites`), so none ends for an invite
+  that is not stored.
 * An invite that ends is a `leave` row, as one that is rejected without a leave event, so `/sync` reports the room under
   `rooms.leave`. If this server is in the room and the room's state says that the user is invited, by this invite or by
   another, only the stored copy goes: the user is still invited, and only an event could change that.
@@ -69,7 +71,6 @@ it can only do so to a domain that holds more than it does itself.
   theirs holds as much. The user sees the invite end. With 256 MiB and an honest domain of 5 MiB that takes 51 domains.
 * Servers under one domain (a host's customers, a dynamic DNS provider) share 64 MiB. A customer that holds as much as
   each of the attacker's names there is refused.
-* Making room and storing the invite are two commits. If the second fails, the room is made for nobody.
 * The inviter's server does not learn of a rejection that ended here only, and may show the user as invited. Nor does it
   learn that an invite made room for another: the same invite sent again is answered 200 and stays ended
   ([ADR-0964](0964-an-invite-that-arrives-again-is-answered-as-the-first-time.md)).

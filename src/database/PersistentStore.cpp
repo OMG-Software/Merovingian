@@ -3627,10 +3627,12 @@ namespace
                (!projection.invite.has_value() || membership_records_invite(projection.membership));
     }
 
-    // Would the invite record `projection` writes pass the store's limits (ADR-0619)? A projection may leave the
-    // record's room and user for the writer to fill in, so they are filled in here as the writer will.
-    [[nodiscard]] auto projection_is_over_store_caps(PersistentStore const& store, std::string_view room_id,
-                                                     MembershipProjection const& projection) -> bool
+    // Would the invite record `projection` writes pass the store's limits (ADR-0619) once the invites in `making_room`
+    // have ended? A projection may leave the record's room and user for the writer to fill in, so they are filled in
+    // here as the writer will.
+    [[nodiscard]] auto projection_is_over_store_caps(PersistentStore& store, std::string_view room_id,
+                                                     MembershipProjection const& projection,
+                                                     EndedInvites const& making_room) -> bool
     {
         if (!membership_records_invite(projection.membership) || !projection.invite.has_value())
         {
@@ -3639,7 +3641,14 @@ namespace
         auto candidate = *projection.invite;
         candidate.room_id = std::string{room_id};
         candidate.user_id = projection.user_id;
-        return invite_is_over_store_caps(store, candidate);
+        if (making_room.left.empty() && making_room.records_only.empty())
+        {
+            return invite_is_over_store_caps(store, candidate);
+        }
+        auto const needed = plan_remote_invite(store, candidate);
+        return !needed.has_value() || !std::ranges::all_of(*needed, [&making_room](InviteKey const& key) {
+            return std::ranges::contains(making_room.left, key) || std::ranges::contains(making_room.records_only, key);
+        });
     }
 
     // The statements that write `projection` for `room_id`. Upserts, so the
@@ -3753,6 +3762,43 @@ namespace
         });
     }
 
+    // The statements that end `ended`. False if one of them is not valid.
+    [[nodiscard]] auto append_ended_invites_statements(std::vector<PreparedStatement>& statements,
+                                                       EndedInvites const& ended) -> bool
+    {
+        for (auto const& [room_id, user_id] : ended.left)
+        {
+            if (!append_membership_projection_statements(statements, room_id,
+                                                         {user_id, "leave", ended.stream_ordering, std::nullopt}))
+            {
+                return false;
+            }
+        }
+        for (auto const& [room_id, user_id] : ended.records_only)
+        {
+            statements.push_back(record_statement("delete_invite",
+                                                  "DELETE FROM invites WHERE room_id = $1 AND user_id = $2",
+                                                  {public_value(room_id), public_value(user_id)}));
+        }
+        return true;
+    }
+
+    // Mirrors the committed statements of append_ended_invites_statements into the in-memory rows.
+    auto apply_ended_invites(PersistentStore& store, EndedInvites const& ended) -> void
+    {
+        for (auto const& [room_id, user_id] : ended.left)
+        {
+            apply_membership_projection(store, room_id, {user_id, "leave", ended.stream_ordering, std::nullopt});
+        }
+        for (auto const& [room_id, user_id] : ended.records_only)
+        {
+            if (auto const position = find_invite_position(store, room_id, user_id); position.has_value())
+            {
+                erase_invite_row(store, *position);
+            }
+        }
+    }
+
     // content.membership of an m.room.member event's JSON, or nullopt.
     [[nodiscard]] auto content_membership_of(std::string_view event_json) -> std::optional<std::string>
     {
@@ -3793,11 +3839,12 @@ namespace
 } // namespace
 
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection) -> bool
+                                               MembershipProjection projection, EndedInvites const& making_room) -> bool
 {
     auto statements = std::vector<PreparedStatement>{};
     if (!sync_stream_has_write_reserve(store) || room_id.empty() || !membership_projection_is_valid(projection) ||
-        projection_is_over_store_caps(store, room_id, projection) ||
+        projection_is_over_store_caps(store, room_id, projection, making_room) ||
+        !append_ended_invites_statements(statements, making_room) ||
         !append_membership_projection_statements(statements, room_id, projection) ||
         !commit_persistent_transaction(store, statements))
     {
@@ -3808,6 +3855,7 @@ namespace
         });
         return false;
     }
+    apply_ended_invites(store, making_room);
     apply_membership_projection(store, room_id, projection);
     return true;
 }
@@ -4461,43 +4509,19 @@ namespace
     return keys;
 }
 
-[[nodiscard]] auto end_invites(PersistentStore& store, std::vector<InviteKey> const& ended,
-                               std::vector<InviteKey> const& records_only, std::uint64_t stream_ordering) -> bool
+[[nodiscard]] auto end_invites(PersistentStore& store, EndedInvites const& ended) -> bool
 {
     auto statements = std::vector<PreparedStatement>{};
-    for (auto const& [room_id, user_id] : ended)
-    {
-        if (!append_membership_projection_statements(statements, room_id,
-                                                     {user_id, "leave", stream_ordering, std::nullopt}))
-        {
-            return false;
-        }
-    }
-    for (auto const& [room_id, user_id] : records_only)
-    {
-        statements.push_back(record_statement("delete_invite",
-                                              "DELETE FROM invites WHERE room_id = $1 AND user_id = $2",
-                                              {public_value(room_id), public_value(user_id)}));
-    }
-    if (!sync_stream_has_write_reserve(store) || !commit_persistent_transaction(store, statements))
+    if (!append_ended_invites_statements(statements, ended) || !sync_stream_has_write_reserve(store) ||
+        !commit_persistent_transaction(store, statements))
     {
         log_diagnostic("invite.end.rejected",
                        {
-                           {"count", std::to_string(ended.size() + records_only.size()), false}
+                           {"count", std::to_string(ended.left.size() + ended.records_only.size()), false}
         });
         return false;
     }
-    for (auto const& [room_id, user_id] : ended)
-    {
-        apply_membership_projection(store, room_id, {user_id, "leave", stream_ordering, std::nullopt});
-    }
-    for (auto const& [room_id, user_id] : records_only)
-    {
-        if (auto const position = find_invite_position(store, room_id, user_id); position.has_value())
-        {
-            erase_invite_row(store, *position);
-        }
-    }
+    apply_ended_invites(store, ended);
     return true;
 }
 
@@ -5213,8 +5237,8 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 
 [[nodiscard]] auto prepare_store_event_with_state(PersistentStore& store, PersistentEvent event,
                                                   std::optional<PersistentStateEvent> state,
-                                                  std::optional<MembershipProjection> membership)
-    -> std::optional<PreparedStateUpdate>
+                                                  std::optional<MembershipProjection> membership,
+                                                  EndedInvites making_room) -> std::optional<PreparedStateUpdate>
 {
     if (!sync_stream_has_write_reserve(store))
     {
@@ -5233,7 +5257,7 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
         });
         return std::nullopt;
     }
-    if (membership.has_value() && projection_is_over_store_caps(store, event.room_id, *membership))
+    if (membership.has_value() && projection_is_over_store_caps(store, event.room_id, *membership, making_room))
     {
         log_diagnostic("event_state.rejected", {
                                                    {"event_id", event.event_id,                          false},
@@ -5258,6 +5282,11 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
     update.event = std::move(event);
     keep_storable_event_relations(update.event);
     update.state = std::move(state);
+    if (!append_ended_invites_statements(update.statements, making_room))
+    {
+        return std::nullopt;
+    }
+    update.ended_invites = std::move(making_room);
     update.statements.push_back(record_statement("insert_event",
                                                  "INSERT INTO events (event_id, room_id, sender_user_id, json, depth, "
                                                  "stream_ordering, status) VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -5380,6 +5409,7 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
         // between prepare and apply; they read the old row under that revision, and this move makes their stamp stale.
         note_room_state_changed(store, update.state->room_id);
     }
+    apply_ended_invites(store, update.ended_invites);
     if (update.membership.has_value())
     {
         apply_membership_projection(store, update.event.room_id, *update.membership);
@@ -5390,9 +5420,11 @@ auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate co
 
 [[nodiscard]] auto store_event_with_state(PersistentStore& store, PersistentEvent event,
                                           std::optional<PersistentStateEvent> state,
-                                          std::optional<MembershipProjection> membership) -> bool
+                                          std::optional<MembershipProjection> membership, EndedInvites making_room)
+    -> bool
 {
-    auto prepared = prepare_store_event_with_state(store, std::move(event), std::move(state), std::move(membership));
+    auto prepared = prepare_store_event_with_state(store, std::move(event), std::move(state), std::move(membership),
+                                                   std::move(making_room));
     if (!prepared.has_value())
     {
         return false;

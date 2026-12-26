@@ -270,6 +270,31 @@ SCENARIO("An event placed again on another state gets a group of its own", "[pdu
     }
 }
 
+SCENARIO("A list that is used alone is held to the limit on the state of an event",
+         "[pdu_ingestion][state_groups][peer_state][security]")
+{
+    GIVEN("an event whose prev_events are all unknown here, and a list of two state events")
+    {
+        auto room = Room{};
+        auto const listed = room.state_after("$admin");
+        REQUIRE(listed.size() == 2U);
+        auto const before = [&](std::size_t most) {
+            auto limits = events::StateResolutionLimits{};
+            limits.max_events_per_state_group = most;
+            return homeserver::compute_state_before_with_list(room.store(), room_id(), room.policy(), {"$unknown"},
+                                                              listed, limits);
+        };
+
+        THEN("it is used within the limit and refused above it")
+        {
+            CHECK(before(2U).ok);
+            CHECK(before(2U).state.size() == 2U);
+            CHECK_FALSE(before(1U).ok);
+            CHECK(before(1U).state.empty());
+        }
+    }
+}
+
 SCENARIO("What a list may know that is newer is put on the state held here", "[pdu_ingestion][peer_state][security]")
 {
     GIVEN("power levels, memberships and join rules, all known here")

@@ -21,7 +21,9 @@ shared by all users, and an event that finds none is not sent.
   are stored and were announced.
 * **"Stored" is not "announced".** The announcement follows the commit, and when it fails the client repeats the
   request (ADR-0319). So `AnnouncedDeviceChanges` remembers what was announced, and only a change that is in both the
-  store and that record is skipped. It is in memory and bounded: what is forgotten is announced once more.
+  store and that record is skipped. It is in memory and bounded: what is forgotten is announced once more. It compares
+  BLAKE2b digests: the user chooses the content, and a change that shares a weaker hash with the last one would be told
+  to nobody.
 * An upload of no signatures at all tells no other server. Local users are still told of a device change, as before: it
   is one commit and takes no place in the queue.
 * `typing: true` that is repeated goes to the other servers every 10 seconds. They forget a typing user by themselves,

@@ -149,6 +149,23 @@ SCENARIO("the to-device deliveries that a sender asks for are limited, not only 
             }
         }
 
+        WHEN("a minute's worth of a client's messages cannot be stored, and it sends them again")
+        {
+            for (auto sent = std::size_t{0U}; sent < budget; sent += devices)
+            {
+                db::force_persist_failure_for_statement(store, "insert_client_txn_id");
+                REQUIRE(from_client(runtime, token, "f" + std::to_string(sent)).status == 500U);
+            }
+            REQUIRE(store.to_device_messages.empty());
+            auto const again = from_client(runtime, token, "f0");
+
+            THEN("they have used up nothing: what was not stored is not charged")
+            {
+                REQUIRE(again.status == 200U);
+                REQUIRE(store.to_device_messages.size() == devices);
+            }
+        }
+
         WHEN("a client uses up the deliveries of a minute, and then sends one message more")
         {
             for (auto sent = std::size_t{0U}; sent < budget; sent += devices)

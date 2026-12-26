@@ -8,6 +8,7 @@
 #include "merovingian/database/DeferredPduAwaits.hpp"
 #include "merovingian/database/DeferredPduUpsert.hpp"
 #include "merovingian/database/DelayedEventTable.hpp"
+#include "merovingian/database/EndedInvites.hpp"
 #include "merovingian/database/EventStateGroupTable.hpp"
 #include "merovingian/database/EventTable.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
@@ -1028,9 +1029,6 @@ auto apply_prepared_outlier_batch(PersistentStore& store, PreparedOutlierBatch c
 // its net bytes only. Costs the invitee's own charged rows, which the bound itself limits.
 [[nodiscard]] auto invite_is_over_store_caps(PersistentStore const& store, PersistentInvite const& invite) -> bool;
 
-// The room and the user of a stored invite.
-using InviteKey = std::pair<std::string, std::string>;
-
 // The most stored invites that are ended to make room for one (ADR-0965). An invite of the largest size needs fewer.
 constexpr auto max_invites_ended_for_one = std::size_t{1024U};
 
@@ -1044,10 +1042,8 @@ constexpr auto max_invites_ended_for_one = std::size_t{1024U};
 // The stored invites that other servers sent to the local user `user_id`.
 [[nodiscard]] auto remote_invites_of_user(PersistentStore& store, std::string_view user_id) -> std::vector<InviteKey>;
 
-// Ends the invites `ended`, whose users then have left (membership `leave` at `stream_ordering`, which /sync reports),
-// and removes only the record of those in `records_only`, whose room says that the user is invited. One transaction.
-[[nodiscard]] auto end_invites(PersistentStore& store, std::vector<InviteKey> const& ended,
-                               std::vector<InviteKey> const& records_only, std::uint64_t stream_ordering) -> bool;
+// Ends the invites in one transaction.
+[[nodiscard]] auto end_invites(PersistentStore& store, EndedInvites const& ended) -> bool;
 // Puts `invites` in the order they were stored and brings their indexes in step. Hydration and `apply_room_snapshot`
 // call it; the writers keep them so.
 auto rebuild_invite_indexes(PersistentStore& store) -> void;
@@ -1075,16 +1071,19 @@ auto apply_current_state(PersistentStore& store, PreparedCurrentState const& pre
 // With `membership`, also writes that membership row and invite change in the same
 // transaction (DB-4). The projection must name the state event's own user: `state`
 // must be the m.room.member entry whose state_key is `membership->user_id`, or
-// nothing is stored.
+// nothing is stored. The invites in `making_room` end in the same transaction, so none ends for an invite that is not
+// stored (ADR-0965).
 [[nodiscard]] auto store_event_with_state(PersistentStore& store, PersistentEvent event,
                                           std::optional<PersistentStateEvent> state,
-                                          std::optional<MembershipProjection> membership = std::nullopt) -> bool;
+                                          std::optional<MembershipProjection> membership = std::nullopt,
+                                          EndedInvites making_room = {}) -> bool;
 // DB-4: writes a membership row and its invite change in one transaction, for a
 // membership change this server records without storing an event of its own (a
 // federated leave, an invite received over /invite for a room whose state it
-// holds). The in-memory mirror changes only after the commit.
+// holds). The in-memory mirror changes only after the commit. `making_room` as for store_event_with_state.
 [[nodiscard]] auto store_membership_projection(PersistentStore& store, std::string_view room_id,
-                                               MembershipProjection projection) -> bool;
+                                               MembershipProjection projection, EndedInvites const& making_room = {})
+    -> bool;
 // Removes `keys` (event type, state key) from `room_id`'s current state and writes `memberships`, in one transaction,
 // then mirrors both, keeping the state indexes in step (ADR-0615). Costs the rows of the rooms that lose or move a row.
 // Each key removed is recorded in the state change log as made by the event at `causing_stream_ordering` (ADR-0827).
@@ -1330,8 +1329,8 @@ auto mark_redaction_applied(PersistentStore& store, std::string_view redaction_e
 
 [[nodiscard]] auto prepare_store_event_with_state(PersistentStore& store, PersistentEvent event,
                                                   std::optional<PersistentStateEvent> state,
-                                                  std::optional<MembershipProjection> membership = std::nullopt)
-    -> std::optional<PreparedStateUpdate>;
+                                                  std::optional<MembershipProjection> membership = std::nullopt,
+                                                  EndedInvites making_room = {}) -> std::optional<PreparedStateUpdate>;
 auto apply_store_event_with_state(PersistentStore& store, PreparedStateUpdate const& update) -> void;
 // Startup repair: finds events in store.events that are state events (JSON has a
 // "state_key" field) but have no corresponding entry in store.state, and creates

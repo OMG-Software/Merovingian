@@ -800,6 +800,22 @@ namespace
                 });
         }
 
+        // Repair state entries that older code failed to create for events with
+        // state_key="" (m.room.create, m.room.join_rules, m.room.power_levels, …).
+        // Without these entries build_pdu_auth_event_map cannot find the create event
+        // and auth step 2 rejects every inbound federated PDU for the affected rooms.
+        // After the events above are finished, which gives them a state group, and before the memberships are
+        // reconciled: a ban whose row is put back here must take its user out of the roster at this start (ADR-0957).
+        auto const repaired = database::repair_missing_state_entries(database.persistent_store);
+        if (repaired > 0U)
+        {
+            log_diagnostic("database.state.repaired",
+                           {
+                               {"count", std::to_string(repaired), false}
+            },
+                           observability::LogEventSeverity::warning);
+        }
+
         // DB-4: the `membership` rows are what the roster below is built from, so
         // first make them agree with each room's current m.room.member state. A
         // store written before membership rows shared the event's transaction may
@@ -870,20 +886,6 @@ namespace
                            {"sync_stream_id",    std::to_string(database.persistent_store.next_sync_stream_id), false}
         },
                        observability::LogEventSeverity::info);
-
-        // Repair state entries that older code failed to create for events with
-        // state_key="" (m.room.create, m.room.join_rules, m.room.power_levels, …).
-        // Without these entries build_pdu_auth_event_map cannot find the create event
-        // and auth step 2 rejects every inbound federated PDU for the affected rooms.
-        auto const repaired = database::repair_missing_state_entries(database.persistent_store);
-        if (repaired > 0U)
-        {
-            log_diagnostic("database.state.repaired",
-                           {
-                               {"count", std::to_string(repaired), false}
-            },
-                           observability::LogEventSeverity::warning);
-        }
     }
 
 } // namespace

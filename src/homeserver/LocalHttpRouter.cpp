@@ -3472,10 +3472,6 @@ namespace
             {
                 return invite_limit_refusal;
             }
-            if (!end_remote_invites(*rt, *making_room))
-            {
-                return {false, 500U, "no room could be made for the invite", {}};
-            }
             // Reserve the sync position before anything commits. At its ceiling the allocator throws
             // (ADR-0315): the invite is then refused whole, and the worker waiting on this answer is
             // told so rather than timing out over an invite that was stored anyway.
@@ -3489,6 +3485,8 @@ namespace
                 LOG_WARNING("Invite refused: the sync stream counter is at its ceiling; event_id=" + invite.event_id);
                 return {false, 500U, "sync stream counter exhausted", {}};
             }
+            // They end in the transaction that stores this invite, so none ends for one that is not stored (ADR-0965).
+            auto const ended_invites = remote_invites_to_end(*rt, *making_room);
             auto const stream_ordering = allocate_stream_ordering(rt->database);
             // DB-4: the membership row and the invite metadata commit together,
             // and with the invite event itself when it is stored below.
@@ -3508,7 +3506,7 @@ namespace
             if (room_known_locally || receipt == RepeatedInvite::known_event)
             {
                 if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id,
-                                                           std::move(projection)))
+                                                           std::move(projection), ended_invites))
                 {
                     return {false, 500U, "invite membership persistence failed", {}};
                 }
@@ -3535,11 +3533,12 @@ namespace
                     database::PersistentStateEvent{invite.room_id, "m.room.member", *target_user, invite.event_id}
                 };
                 if (!database::store_event_with_state(rt->database.persistent_store, std::move(invite_pdu),
-                                                      std::move(invite_state), std::move(projection)))
+                                                      std::move(invite_state), std::move(projection), ended_invites))
                 {
                     return {false, 500U, "invite event persistence failed", {}};
                 }
             }
+            log_ended_invites(ended_invites);
             if (!room_known_locally)
             {
                 // R07: an appservice's virtual user is "the target of the event". No transaction will

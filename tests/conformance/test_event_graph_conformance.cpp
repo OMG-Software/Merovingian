@@ -813,6 +813,27 @@ SCENARIO("event_auth includes the create event of a room whose ID implies it, on
         }
     }
 
+    GIVEN("a room version 12 room whose stored create event was rejected")
+    {
+        auto store = merovingian::database::PersistentStore{};
+        auto const fixture = make_versioned_room(store, "12");
+        store.events.modify(store.events.find(fixture.create_id), [](merovingian::database::PersistentEvent& event) {
+            event.status = "rejected";
+        });
+
+        WHEN("the auth chain of the message is requested")
+        {
+            auto const body = ok_body(
+                merovingian::federation::build_event_auth_response(store, fixture.room, "$message", requesting_server));
+
+            THEN("the rejected event is not served: no other rejected event is either (ADR-0960)")
+            {
+                REQUIRE(count_of(pdu_types_in(body, "auth_chain"), "m.room.create") == 0);
+                REQUIRE(count_of(pdu_types_in(body, "auth_chain"), "m.room.power_levels") == 1);
+            }
+        }
+    }
+
     GIVEN("a room version 11 room, whose events list the create event in auth_events")
     {
         auto store = merovingian::database::PersistentStore{};

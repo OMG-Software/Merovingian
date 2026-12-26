@@ -867,6 +867,82 @@ SCENARIO("main counts a relayed frame's key lookups for the server whose request
     }
 }
 
+SCENARIO("main does nothing for a relayed event whose frame names no request it verified for that origin",
+         "[integration][federation-worker][worker_relay_signature][security][adr-0991]")
+{
+    GIVEN("a main process with a room, and an event with a genuine signature that a worker relays")
+    {
+        auto const relay_path = GENERATE(MainRelayPath::pdu, MainRelayPath::membership, MainRelayPath::invite);
+        CAPTURE(relay_path);
+        auto const db_path = unique_sqlite_path("main-relay-origin");
+        std::filesystem::remove(db_path);
+        auto started = homeserver::start_runtime(config_with_sqlite(db_path));
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        auto raw_calls = std::atomic<std::size_t>{0U};
+        prepare_main_relay(runtime, raw_calls);
+        auto channels = tests::make_edu_relay_channels();
+        auto context = tests::EduRelayContext{*channels.main, *channels.worker};
+        auto const event = make_main_relay_event(runtime, relay_path, 1200);
+        auto const before = main_relay_state(runtime);
+        auto const relay = [&](std::string const& frame) {
+            if (relay_path == MainRelayPath::pdu)
+            {
+                auto const status = homeserver::handle_pdu_ingest_request(runtime, frame, *channels.main).status;
+                return std::string{status == PduIngestionStatus::accepted          ? R"({"status":"accepted"})"
+                                   : status == PduIngestionStatus::main_overloaded ? R"({"status":"main_overloaded"})"
+                                                                                   : R"({"status":"rejected"})"};
+            }
+            return relay_path == MainRelayPath::membership
+                       ? homeserver::handle_membership_ingest_request(runtime, frame, *channels.main)
+                       : homeserver::handle_invite_ingest_request(runtime, frame, *channels.main);
+        };
+
+        WHEN("the request the worker serves is of the event's own server")
+        {
+            REQUIRE(context.establish(remote_server));
+            auto const answer = relay(context.wrap(event.frame));
+
+            THEN("the event is accepted")
+            {
+                CAPTURE(answer);
+                CHECK(relay_accepted(relay_path, answer));
+                check_relay_mutation(runtime, relay_path, event);
+            }
+        }
+
+        WHEN("the request is of another server, or the frame names none")
+        {
+            REQUIRE(context.establish("evil.example"));
+            auto const other = relay(context.wrap(event.frame));
+            auto const none = relay(event.frame);
+
+            THEN("the sender is told to try again, no key is looked up and nothing is stored")
+            {
+                CHECK(relay_overloaded(relay_path, other));
+                CHECK(relay_overloaded(relay_path, none));
+                CHECK(raw_calls.load() == 0U);
+                CHECK(main_relay_state(runtime) == before);
+            }
+        }
+
+        WHEN("the request is over")
+        {
+            REQUIRE(context.establish(remote_server));
+            auto const frame = context.wrap(event.frame);
+            REQUIRE(context.finish());
+            auto const answer = relay(frame);
+
+            THEN("the event is refused in the same way")
+            {
+                CHECK(relay_overloaded(relay_path, answer));
+                CHECK(main_relay_state(runtime) == before);
+            }
+        }
+        std::filesystem::remove(db_path);
+    }
+}
+
 SCENARIO("main re-verifies the signature of a /send PDU relayed by a federation worker",
          "[integration][federation-worker][worker_relay_signature]")
 {
