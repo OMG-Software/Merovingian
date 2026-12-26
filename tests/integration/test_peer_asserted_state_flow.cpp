@@ -504,6 +504,7 @@ public:
         m_hostile_peer = std::make_unique<PeerEndpoint>(tls, [this](std::string const& request) {
             return answer(request, true);
         });
+        let_the_peers_be_known();
         start();
         auto const registered =
             client("POST", "/_matrix/client/v3/register", tests::registration_json("admin", "Corr3ct-horse-battery!"));
@@ -983,6 +984,22 @@ private:
         return std::chrono::duration_cast<std::chrono::milliseconds>(
                    std::chrono::system_clock::now().time_since_epoch())
             .count();
+    }
+
+    // Both peers have answered a recovery before, so each gets all of backfill.timeout for one. A server that has not
+    // gets 5 s (ADR-0949), and a recovery commits often: on a disk that stalls, the scenario would end in that limit.
+    static auto let_the_peers_be_known() -> void
+    {
+        using Ledger = homeserver::PduRecoveryLedger;
+        auto& ledger = Ledger::process();
+        for (auto const& server : {honest(), hostile()})
+        {
+            auto const now = Ledger::Clock::now();
+            auto const place = ledger.try_begin(server, Ledger::Work::inbound_request, 1U, Ledger::short_time, now);
+            REQUIRE(place.has_value());
+            ledger.finish(server, Ledger::Work::inbound_request, Ledger::Outcome::in_time, std::chrono::milliseconds{0},
+                          now);
+        }
     }
 
     auto start() -> void
