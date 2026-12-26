@@ -9,6 +9,7 @@
 #include "merovingian/events/Limits.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -242,6 +243,19 @@ auto EventTable::relation_child_count(std::string_view target_event_id, Relation
 {
     auto const target = relation_children_.find(target_event_id);
     return target == relation_children_.end() ? std::size_t{0U} : target->second[static_cast<std::size_t>(kind)].size();
+}
+
+auto EventTable::has_aggregated_children(std::string_view target_event_id) const -> bool
+{
+    auto const target = relation_children_.find(target_event_id);
+    if (target == relation_children_.end())
+    {
+        return false;
+    }
+    using enum RelationKind;
+    return std::ranges::any_of(std::array{replace, thread, reference}, [&lists = target->second](RelationKind kind) {
+        return !lists.at(static_cast<std::size_t>(kind)).empty();
+    });
 }
 
 auto EventTable::relation_children(std::string_view target_event_id, std::optional<RelationKind> kind,

@@ -101,7 +101,8 @@ auto BundledAggregations::relations_of(PersistentEvent const& event, canonicaljs
     {
         return {};
     }
-    if (store_.events.relation_child_count(event.event_id) == 0U)
+    // Reactions and relations of unknown types are listed too, for `/relations`, but are never aggregated.
+    if (!store_.events.has_aggregated_children(event.event_id))
     {
         return {};
     }

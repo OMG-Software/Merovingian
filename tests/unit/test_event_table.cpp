@@ -1115,6 +1115,43 @@ SCENARIO("The relations of an event are kept in stream order and read from a pos
     }
 }
 
+// Anybody can react to any event, so reactions alone must not make the server look for aggregations of it (ADR-0990).
+SCENARIO("Only relations of an aggregated kind count as aggregated children",
+         "[database][event-table][relations][security][adr-0990]")
+{
+    GIVEN("a message with a reaction and a relation of an unknown type")
+    {
+        auto table = EventTable{};
+        REQUIRE(table.insert(make_event("$parent", 1U)));
+        REQUIRE_FALSE(table.has_aggregated_children("$parent"));
+        REQUIRE(table.insert(make_related_event("$react", 2U, "$parent", "m.annotation")));
+        REQUIRE(table.insert(make_related_event("$odd", 3U, "$parent", "org.example.custom")));
+
+        THEN("both are listed, and neither is an aggregated child")
+        {
+            REQUIRE(table.relation_child_count("$parent") == 2U);
+            REQUIRE_FALSE(table.has_aggregated_children("$parent"));
+        }
+
+        for (auto const* const rel_type : {"m.replace", "m.thread", "m.reference"})
+        {
+            WHEN(std::string{"an event relates to it by "} + rel_type)
+            {
+                REQUIRE(table.insert(make_related_event("$child", 4U, "$parent", rel_type)));
+
+                THEN("the message has an aggregated child until that event loses its relation")
+                {
+                    REQUIRE(table.has_aggregated_children("$parent"));
+                    table.modify(table.find("$child"), [](PersistentEvent& row) {
+                        row.json = R"({"type":"m.room.message","content":{}})";
+                    });
+                    REQUIRE_FALSE(table.has_aggregated_children("$parent"));
+                }
+            }
+        }
+    }
+}
+
 // The server gives each event a stream ordering of its own, but the table does not depend on it: rows with an equal one
 // keep the order in which they were added, whatever kinds they have (ADR-0990).
 SCENARIO("Relations with an equal stream ordering are read in the order they were added",

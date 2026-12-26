@@ -275,6 +275,9 @@ public:
     [[nodiscard]] auto relation_child_count(std::string_view target_event_id) const -> std::size_t;
     // The same for one kind.
     [[nodiscard]] auto relation_child_count(std::string_view target_event_id, RelationKind kind) const -> std::size_t;
+    // Whether a row of a kind that the server aggregates is listed under `target_event_id`: any but `other`, which
+    // reactions are, and which anybody can add to any event.
+    [[nodiscard]] auto has_aggregated_children(std::string_view target_event_id) const -> bool;
     // Offers `visit` the rows of kind `kind` that relate to `target_event_id`
     // (`content."m.relates_to"."event_id"`), the newest in stream order first, at most `max_examined` of
     // them, so the cost is bounded by the cap however many rows the table holds, and each kind has a

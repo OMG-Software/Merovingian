@@ -3469,7 +3469,10 @@ rows and the roster with them. Nothing is removed when the room has no tips or i
   **Residual risk:** a filter that nothing passes still costs about 40 ms for each request, up to the request limit of
   the account; the bundled aggregations of the returned events are not limited by it. `/relations` and `/threads` find
   their events in an index, and a page of them ends at the same 2 MiB. Their visibility checks and `prev_batch` have
-  budgets of their own, so one request parses at most 6 MiB and 4 MiB to choose and return its events (ADR-0990).
+  budgets of their own, so to choose the events of a page and read them for the answer takes at most 6 MiB and 4 MiB.
+  That is not all that such a request parses: the bundled aggregations come on top. For each returned event they read up
+  to 64 edits, each of up to 64 KiB, the latest reply of its thread, and what the visibility checks need (ADR-0430,
+  ADR-0990).
 - **One remote document as gigabytes of memory.** The JSON parser limited bytes, depth and object members, but not the
   number of values. **Mitigation:** a document with more values than its size allows is refused (ADR-0908), and the
   documents that take more than 16 MiB of memory share 896 MiB in each process (ADR-0910); `PUT /send` is read before

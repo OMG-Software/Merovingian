@@ -27,7 +27,7 @@ Chosen option: 1.
 * `EventTable` derives a `RowRelation` from the JSON of a row when the row is added or changed: the target, the kind, and
   a tag of the `rel_type` and of the event type. It is kept as the index of ADR-0430 is, so no writer can forget it.
   Relations of any other type, `m.annotation` included, are listed under the kind `other`. The bundled aggregations never
-  read that kind.
+  read that kind, and an event with no other relations is not looked at for them (`has_aggregated_children`).
 * A tag is a BLAKE2b digest of 128 bits. Senders choose these texts, and one who finds two with the same tag could fill
   pages with events that were not asked for, and lead a recursive walk through them. A short `std::hash` allowed that.
   When libsodium fails there is no tag, and `relation_tag_matches` lets an absent tag match nothing, not even another
@@ -47,9 +47,9 @@ Chosen option: 1.
   replies that a page returns have 2 MiB.
 * These budgets are separate, so that one cannot use up another and leave a page empty. To choose a page and return its
   events, `/threads` therefore parses at most 4 MiB of event JSON. `/relations` parses at most 6 MiB: 2 MiB for the
-  page, 2 MiB to find `prev_batch` when the request has a `from`, and 2 MiB for the visibility checks of `recurse`. The
-  bundled aggregations of the returned events are outside these budgets, as in ADR-0977: they have limits of number only
-  (ADR-0430).
+  page, 2 MiB to find `prev_batch` when the request has a `from`, and 2 MiB for the visibility checks of `recurse`. That
+  is not a limit for the whole request. The bundled aggregations of the returned events are outside these budgets, as in
+  ADR-0977: they have limits of number only, such as 64 edits for each event (ADR-0430).
 * `next_batch` names the first event or thread that was not dealt with. The first one of a page is always dealt with, so
   paging reaches the end, and nothing is lost or given twice. That does not break the budget: an event has at most
   65,536 bytes, and one that a whole budget could not pay for would be passed over, not returned.
