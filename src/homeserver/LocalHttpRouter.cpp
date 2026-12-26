@@ -3505,8 +3505,8 @@ namespace
             // as history brings it, is not stored again either.
             if (room_known_locally || receipt == RepeatedInvite::known_event)
             {
-                if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id,
-                                                           std::move(projection), ended_invites))
+                if (!database::store_membership_projection(rt->database.persistent_store, invite.room_id, projection,
+                                                           ended_invites))
                 {
                     return {false, 500U, "invite membership persistence failed", {}};
                 }
