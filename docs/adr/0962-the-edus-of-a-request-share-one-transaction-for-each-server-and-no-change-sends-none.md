@@ -24,10 +24,16 @@ shared by all users, and an event that finds none is not sent.
   store and that record is skipped. It is in memory and bounded: what is forgotten is announced once more. It compares
   BLAKE2b digests: the user chooses the content, and a change that shares a weaker hash with the last one would be told
   to nobody.
+* **The record is of a change and the servers it was told to.** It counts only while the same servers share a room with
+  the user. A join tells a new server of the devices, but the queue may refuse that, and the client's next upload is
+  then the only thing that tells it.
 * An upload of no signatures at all tells no other server. Local users are still told of a device change, as before: it
   is one commit and takes no place in the queue.
 * `typing: true` that is repeated goes to the other servers every 10 seconds. They forget a typing user by themselves,
   after 30 seconds or more, so it may not be sent only once.
+
+Rejected: to record nothing for a user who shares a room with no other server. It leaves out the user who shares one
+with some servers when another one comes.
 
 Rejected: a queue that merges a new EDU into a waiting transaction. A transaction that was tried may not change, and
 the merge would have to read bodies under the worker's mutex.
@@ -39,7 +45,9 @@ the merge would have to read bodies under the worker's mutex.
 * The device lists that a join of a remote user sends go through the router, still one transaction for each device. They
   go to one server and are bounded by its share (ADR-0177).
 
+* A repeated upload is announced once more to all of a user's servers when one of them has come or gone since.
+
 ## Links
 
 * Extends [ADR-0921](0921-one-request-commits-a-fixed-number-of-times-and-one-key-backup-upload-holds-at-most-5000-sessions.md)
-* Tests: `tests/integration/test_outbound_edu_cost_flow.cpp`
+* Tests: `tests/integration/test_outbound_edu_cost_flow.cpp`, `tests/unit/test_announced_device_changes.cpp`

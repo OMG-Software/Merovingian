@@ -964,8 +964,9 @@ value. Test fixtures that do not exercise persistence select it through
     state group: resolution already decided about that one (ADR-0957). It asks
     the state index once for each state event and commits its rows together;
     no pass at start-up may scan the state rows for each event. When it put a
-    row back, unfinished events are gone through once more, since a room
-    without its create event's row has no version to finish them under.
+    row back, the main process (the full load profile) goes through unfinished
+    events once more, since a room without its create event's row has no
+    version to finish them under. A federation worker finishes none.
   - A source-tree guard test (`tests/unit/test_store_event_choke_point.cpp`)
     fails the build if `database::store_event_with_state(` appears anywhere
     in `src/` outside a reviewed, counted allowlist, and since 0.12.48 the

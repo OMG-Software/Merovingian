@@ -1923,8 +1923,6 @@ namespace
             }
         }
 
-        runtime.to_device_deliveries.charge(origin, result.targeted, asked_at);
-
         // One backend transaction for the whole EDU: all of it is stored or none
         // of it is. The ID is remembered only after the commit, so when the commit
         // fails the origin's resend is processed in full instead of being dropped
@@ -1932,6 +1930,8 @@ namespace
         if (database::enqueue_to_device_messages(runtime.database.persistent_store, std::move(pending)))
         {
             result.stored = result.targeted;
+            // Only what was stored: the origin sends again what was not, and must not wait for that (ADR-0961).
+            runtime.to_device_deliveries.charge(origin, result.targeted, asked_at);
             runtime.inbound_to_device_window.record(origin, *sender, *message_id, now);
         }
         return result;

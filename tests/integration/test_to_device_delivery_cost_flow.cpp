@@ -166,6 +166,23 @@ SCENARIO("the to-device deliveries that a sender asks for are limited, not only 
             }
         }
 
+        WHEN("a minute's worth of another server's messages cannot be stored, and it sends them again")
+        {
+            for (auto sent = std::size_t{0U}; sent < budget; sent += devices)
+            {
+                db::force_persist_failure_for_statement(store, "insert_to_device_message");
+                REQUIRE(from_server(runtime, "f" + std::to_string(sent)).status != EduDispositionStatus::accepted);
+            }
+            REQUIRE(store.to_device_messages.empty());
+            auto const again = from_server(runtime, "f0");
+
+            THEN("they have used up nothing either")
+            {
+                REQUIRE(again.status == EduDispositionStatus::accepted);
+                REQUIRE(store.to_device_messages.size() == devices);
+            }
+        }
+
         WHEN("a client uses up the deliveries of a minute, and then sends one message more")
         {
             for (auto sent = std::size_t{0U}; sent < budget; sent += devices)

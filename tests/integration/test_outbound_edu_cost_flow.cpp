@@ -22,6 +22,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <memory>
@@ -353,6 +354,42 @@ SCENARIO("a device change takes one place in the outbound queue for each server,
             {
                 REQUIRE(refused.queued <= 1U);
                 REQUIRE(again.queued == servers);
+            }
+        }
+
+        // The join tells a new server of her devices, but the queue may have no place for that.
+        WHEN(
+            "another server shares a room with her, was not told by the join, and she repeats what she uploaded before")
+        {
+            auto const renamed = std::string{R"({"display_name":"phone"})"};
+            auto const keys =
+                std::string{R"({"device_keys":{"user_id":"@alice:example.org","device_id":"DEVICE1","algorithms":)"
+                            R"(["m.olm.v1.curve25519-aes-sha2"],"keys":{"curve25519:DEVICE1":"curve25519-public",)"
+                            R"("ed25519:DEVICE1":"ed25519-public"},"signatures":{}}})"};
+            auto const cross_signing =
+                merovingian::tests::fresh_cross_signing_upload_body("@alice:example.org", true, false, false);
+            auto const upload_all = [&] {
+                return std::array{fixture.call("POST", "/_matrix/client/v3/keys/upload", keys),
+                                  fixture.call("POST", "/_matrix/client/v3/keys/device_signing/upload", cross_signing),
+                                  fixture.call("POST", signatures, signature), fixture.call("PUT", name, renamed)};
+            };
+            auto const before = upload_all();
+            std::ignore = fixture.runtime().homeserver.database.rooms.back().members.add("@eve:late.example.net");
+            auto const after = upload_all();
+            auto const again = upload_all();
+
+            THEN("each repeat tells the servers once, the new one too, and then no more")
+            {
+                for (auto index = std::size_t{0U}; index < before.size(); ++index)
+                {
+                    CAPTURE(index);
+                    REQUIRE(before.at(index).status == 200U);
+                    REQUIRE(before.at(index).queued == servers);
+                    REQUIRE(after.at(index).status == 200U);
+                    REQUIRE(after.at(index).queued == servers + 1U);
+                    REQUIRE(again.at(index).status == 200U);
+                    REQUIRE(again.at(index).queued == 0U);
+                }
             }
         }
 

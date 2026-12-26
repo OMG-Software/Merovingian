@@ -11259,8 +11259,12 @@ namespace
         }
         auto announcement = std::string{};
         auto announced_before = false;
+        auto servers = std::vector<std::string>{};
+        auto audience = std::string{};
         if (device_keys_object != nullptr)
         {
+            servers = remote_servers_for_user(rt.homeserver, user);
+            audience = AnnouncedDeviceChanges::audience_of(servers);
             auto normalized_device_keys = *device_keys_object;
             normalize_device_key_object_for_client(normalized_device_keys, user, device_id,
                                                    runtime_device_display_name(rt, user, device_id));
@@ -11273,9 +11277,9 @@ namespace
                            "device_keys may be at most " + std::to_string(max_uploaded_key_document_bytes) + " bytes");
             }
             auto const held = database::find_device_key(store, user, device_id);
-            announced_before =
-                held.has_value() && held->json == serialized.output &&
-                rt.homeserver.announced_device_changes.is_repeat(user, device_keys_subject(device_id), held->json);
+            announced_before = held.has_value() && held->json == serialized.output &&
+                               rt.homeserver.announced_device_changes.is_repeat(user, device_keys_subject(device_id),
+                                                                                held->json, audience);
             if (serialized.error != canonicaljson::CanonicalJsonError::none ||
                 !database::sync_stream_has_write_reserve(store) ||
                 (!announced_before &&
@@ -11303,14 +11307,15 @@ namespace
 
             // Notify remote servers so they can fetch the updated keys and
             // deliver room keys to this device (spec v1.19 SS4.1).
-            auto const sent = broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
+            auto const sent = broadcast_device_list_updates(rt, user, servers);
             if (!recorded)
             {
                 return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
             }
             if (sent)
             {
-                rt.homeserver.announced_device_changes.note(user, device_keys_subject(device_id), announcement);
+                rt.homeserver.announced_device_changes.note(user, device_keys_subject(device_id), announcement,
+                                                            audience);
             }
         }
         auto const counts = one_time_key_counts(rt, user, device_id);
@@ -16163,19 +16168,20 @@ namespace
         return "cross_signing/" + key.key_type;
     }
 
-    // Whether each of `keys` is stored so and was announced so (ADR-0962). True for none.
+    // Whether each of `keys` is stored so and was announced so to `audience` (ADR-0962). True for none.
     [[nodiscard]] auto cross_signing_keys_were_announced(HomeserverRuntime const& runtime, std::string_view user,
-                                                         std::vector<database::PersistentCrossSigningKey> const& keys)
-        -> bool
+                                                         std::vector<database::PersistentCrossSigningKey> const& keys,
+                                                         std::string_view audience) -> bool
     {
-        return std::ranges::all_of(keys, [&runtime, user](database::PersistentCrossSigningKey const& key) {
+        return std::ranges::all_of(keys, [&runtime, user, audience](database::PersistentCrossSigningKey const& key) {
             auto held = false;
             database::for_each_user_cross_signing_key(runtime.database.persistent_store, user,
                                                       [&held, &key](database::PersistentCrossSigningKey const& row) {
                                                           held = row.key_type == key.key_type && row.json == key.json;
                                                           return !held;
                                                       });
-            return held && runtime.announced_device_changes.is_repeat(user, cross_signing_subject(key), key.json);
+            return held &&
+                   runtime.announced_device_changes.is_repeat(user, cross_signing_subject(key), key.json, audience);
         });
     }
 
@@ -16802,7 +16808,10 @@ namespace
         }
         auto& store = rt.homeserver.database.persistent_store;
         auto const keys = read_cross_signing_upload(user, *cs_body);
-        auto const repeated = keys.has_value() && cross_signing_keys_were_announced(rt.homeserver, user, *keys);
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
+        auto const repeated =
+            keys.has_value() && cross_signing_keys_were_announced(rt.homeserver, user, *keys, audience);
         // One transaction: a failed write leaves the previous set of keys intact.
         if (!keys.has_value() || !database::sync_stream_has_write_reserve(store) ||
             (!repeated && !database::store_cross_signing_keys(store, *keys)))
@@ -16825,8 +16834,7 @@ namespace
             // only the private user-signing key changes nothing they can see.
             auto const public_change = object_member(*cs_body, "master_key") != nullptr ||
                                        object_member(*cs_body, "self_signing_key") != nullptr;
-            auto const sent = broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user),
-                                                            std::nullopt, public_change);
+            auto const sent = broadcast_device_list_updates(rt, user, servers, std::nullopt, public_change);
             if (!recorded)
             {
                 return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
@@ -16835,7 +16843,7 @@ namespace
             {
                 if (sent)
                 {
-                    rt.homeserver.announced_device_changes.note(user, cross_signing_subject(key), key.json);
+                    rt.homeserver.announced_device_changes.note(user, cross_signing_subject(key), key.json, audience);
                 }
             }
         }
@@ -17198,7 +17206,10 @@ namespace
         // The name that was announced last tells nobody anything (ADR-0962).
         auto& announced = rt.homeserver.announced_device_changes;
         auto const subject = "device_name/" + device->device_id;
-        if (device->display_name == body->display_name && announced.is_repeat(user, subject, body->display_name))
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
+        if (device->display_name == body->display_name &&
+            announced.is_repeat(user, subject, body->display_name, audience))
         {
             return resp(200U, "{}");
         }
@@ -17215,8 +17226,7 @@ namespace
         // Spec (SS API, "Device Management"): m.device_list_update EDUs go to every server that
         // shares a room with the user "whenever that user's device list changes ... or changes
         // in device information such as the device's human-readable name".
-        auto const sent = broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user),
-                                                        std::string_view{device->device_id});
+        auto const sent = broadcast_device_list_updates(rt, user, servers, std::string_view{device->device_id});
         append_local_audit(rt.homeserver.database, observability::AuditCategory::auth, "device.updated", user,
                            device->device_id, "display_name_updated");
         if (!recorded)
@@ -17225,7 +17235,7 @@ namespace
         }
         if (sent)
         {
-            announced.note(user, subject, body->display_name);
+            announced.note(user, subject, body->display_name, audience);
         }
         return resp(200U, "{}");
     }
@@ -17264,11 +17274,14 @@ namespace
         {
             return err(500U, "M_UNKNOWN", "key API persistence failed");
         }
+        auto const servers = remote_servers_for_user(rt.homeserver, user);
+        auto const audience = AnnouncedDeviceChanges::audience_of(servers);
         // Signatures that were announced already tell nobody anything (ADR-0962).
         if (upload.complete && !upload.rows.empty() && database::holds_key_signatures(store, upload.rows) &&
-            std::ranges::all_of(upload.rows, [&announced, user](database::PersistentKeySignature const& row) {
-                return announced.is_repeat(user, signature_subject(row), row.json);
-            }))
+            std::ranges::all_of(upload.rows,
+                                [&announced, &audience, user](database::PersistentKeySignature const& row) {
+                                    return announced.is_repeat(user, signature_subject(row), row.json, audience);
+                                }))
         {
             return resp(200U, key_api_success_body(route.endpoint));
         }
@@ -17282,8 +17295,7 @@ namespace
         auto const recorded = record_shared_room_device_changes(rt, user, NotifyOwnDevices::yes);
         // An upload of no signatures changes nothing that another server could fetch, so none is told (ADR-0962). Local
         // users are, as before: that is one commit, and takes no place in the outbound queue.
-        auto const sent = upload.rows.empty() ||
-                          broadcast_device_list_updates(rt, user, remote_servers_for_user(rt.homeserver, user));
+        auto const sent = upload.rows.empty() || broadcast_device_list_updates(rt, user, servers);
         if (!recorded)
         {
             return err(500U, "M_UNKNOWN", device_list_change_unrecorded);
@@ -17292,7 +17304,7 @@ namespace
         {
             for (auto const& row : upload.rows)
             {
-                announced.note(user, signature_subject(row), row.json);
+                announced.note(user, signature_subject(row), row.json, audience);
             }
         }
         return resp(200U, key_api_success_body(route.endpoint));

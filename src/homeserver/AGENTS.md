@@ -999,7 +999,7 @@ client, sender or remote server controls, and per-user rows that requests scan m
   in `HomeserverRuntime::to_device_deliveries`, as are those of a remote server in the EDU sink; charge after the commit, never before (ADR-0961).
 - A device change that is repeated is announced again unless it is both stored and in
   `HomeserverRuntime::announced_device_changes`; note it there only after the record and the broadcast succeeded
-  (ADR-0319, ADR-0962).
+  (ADR-0319, ADR-0962). Ask and note with the audience of the servers that the broadcast goes to, read once.
 - The invite handler asks `database::invite_is_over_store_caps` before it signs and again on the signed record, and answers
   403 `M_FORBIDDEN` past the limits (ADR-0619). `knock_room` asks it before the exchange. What a knock keeps of the
   resident's answer goes through `bounded_knock_room_state` before any signature check (ADR-0620); it keeps one entry
