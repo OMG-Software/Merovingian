@@ -588,6 +588,9 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
   when the SARIF filter can be skipped, or can fail, before the upload.
+* The test of the shipped library advisory check fails when any setting of the workflow, the job or the step could
+  skip the check, mask its failure or change the shell that runs it (CASA 6.1.1).
+* ADR-0951, on when the binary start-up hardening scenario may skip, is accepted; its text is unchanged.
 
 ## Release notes
 
