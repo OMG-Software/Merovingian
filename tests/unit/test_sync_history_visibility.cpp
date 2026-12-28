@@ -653,7 +653,7 @@ SCENARIO("room_state_entries is bounded by what the access entitles the user to"
 
         auto const contains = [](auto const& entries, std::string_view id) {
             return entries.has_value() &&
-                   std::ranges::contains(*entries, id, &PersistentStateGroupStateEntry::event_id);
+                   std::ranges::count(*entries, id, &PersistentStateGroupStateEntry::event_id) != 0;
         };
 
         WHEN("a departed user asks, with and without an at position past their departure")

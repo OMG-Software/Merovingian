@@ -123,6 +123,21 @@ if [ -n "$RANGES_LITERAL_HITS" ]; then
   exit 1
 fi
 
+# Ranges algorithms and views that GCC 12's libstdc++ lacks (ADR-0992). NetBSD 11 builds against that library, and no
+# pull request job does, so such a call merged unnoticed and broke main. Write std::ranges::find(range, value) !=
+# range.end(), std::ranges::any_of, or an index loop. Runs after the rule above, whose message is the more precise one
+# for a call that breaks both. A line that is only a comment may name them.
+RANGES_LATE_ALGORITHMS='contains|contains_subrange|starts_with|ends_with|find_last|find_last_if|find_last_if_not|fold_left|fold_left_first|fold_right|fold_right_last|shift_left|shift_right|iota|to'
+RANGES_LATE_VIEWS='zip|zip_transform|enumerate|adjacent|adjacent_transform|pairwise|pairwise_transform|chunk|chunk_by|slide|stride|cartesian_product|join_with|as_const|as_rvalue|repeat|concat|cache_latest'
+RANGES_LATE_HITS=$("$PCRE_GREP" -Rn --perl-regexp "${CPP_INCLUDES[@]}" \
+  "std::ranges::(${RANGES_LATE_ALGORITHMS})\\b|std::(ranges::)?views::(${RANGES_LATE_VIEWS})\\b" "${ROOTS[@]}" \
+  | grep -vE '^[^:]*:[0-9]+:[[:space:]]*//' || true)
+if [ -n "$RANGES_LATE_HITS" ]; then
+  printf '%s\n' "$RANGES_LATE_HITS"
+  echo "Rejected pattern detected: ranges feature that NetBSD's standard library lacks (write std::ranges::find(...) != end(), std::ranges::any_of or a loop, per ADR-0992)"
+  exit 1
+fi
+
 # std::shared_ptr is allowed only with an explicit per-line annotation.
 # Add "// SHARED_PTR: reviewed — <reason>" on the same line to exempt.
 SHARED_PTR_HITS=$("$PCRE_GREP" -Rn --perl-regexp "${CPP_INCLUDES[@]}" 'std::shared_ptr' "${ROOTS[@]}" \

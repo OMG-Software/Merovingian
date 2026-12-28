@@ -3688,7 +3688,7 @@ SCENARIO("a sliding sync room entering the account_data or receipts scope answer
         };
         auto const first_only = sliding_sync(rt, rooms.alice_token, subscribed_scope_request(rooms, extension, false));
         REQUIRE(first_only.response.status == 200U);
-        REQUIRE_FALSE(std::ranges::contains(extension_room_ids(first_only.response.body, extension), rooms.second));
+        REQUIRE(std::ranges::count(extension_room_ids(first_only.response.body, extension), rooms.second) == 0);
 
         WHEN("alice's next long poll puts the second room in scope")
         {
@@ -3697,7 +3697,7 @@ SCENARIO("a sliding sync room entering the account_data or receipts scope answer
             {
                 REQUIRE(entered.status == merovingian::homeserver::DispatchResult::Status::complete);
                 REQUIRE(entered.response.status == 200U);
-                REQUIRE(std::ranges::contains(extension_room_ids(entered.response.body, extension), rooms.second));
+                REQUIRE(std::ranges::count(extension_room_ids(entered.response.body, extension), rooms.second) != 0);
                 REQUIRE(sliding_sync_pos(entered.response.body) != sliding_sync_pos(first_only.response.body));
             }
 

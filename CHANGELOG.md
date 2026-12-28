@@ -588,6 +588,18 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
   when the SARIF filter can be skipped, or can fail, before the upload.
+* The code builds on NetBSD again: `std::ranges::contains` and `std::views::zip`, which GCC 12's library lacks, are
+  gone, and `reject-unsafe.sh` refuses such features on every pull request (ADR-0992).
+* The Fedora and AlmaLinux packages build again: GCC took a map that is never empty for one that can be, in the code
+  that makes room for a waiting response.
+* The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
+  `libcurl.a` as well, which the OSV check does not cover.
+* The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
+  as an address.
+* The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
+  than its time limit on OpenBSD.
+* Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
+  now skips there instead of failing.
 
 ## Release notes
 

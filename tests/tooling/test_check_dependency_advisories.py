@@ -103,13 +103,17 @@ def next_minor(version: str) -> str:
 
 
 class Workspace:
-    """A temporary copy of subprojects/ and an exception list, with a run helper."""
+    """A temporary copy of the wrap files in subprojects/ and an exception list, with a run helper."""
 
     def __init__(self, test: unittest.TestCase) -> None:
         self.root = Path(tempfile.mkdtemp(prefix="advisory-check-"))
         test.addCleanup(shutil.rmtree, self.root)
         self.subprojects = self.root / "subprojects"
-        shutil.copytree(REPO_ROOT / "subprojects", self.subprojects)
+        # The wrap files only: meson unpacks the sources of each wrap beside them, thousands of files that no
+        # test reads, and to copy those for every test took longer than the test's time limit on OpenBSD.
+        self.subprojects.mkdir()
+        for wrap in (REPO_ROOT / "subprojects").glob("*.wrap"):
+            shutil.copy(wrap, self.subprojects)
         self.exceptions = self.root / "exceptions.json"
         self.write_exceptions([])
 

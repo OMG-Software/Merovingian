@@ -201,6 +201,18 @@
     ],
     "no-smtp": [
       {
+        "test": "Large events the user is not notified of do not suppress the email about an unread message",
+        "message": "libcurl was built without SMTP",
+        "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Seen on the rhel job; which BSD runners link such a libcurl has not been confirmed.",
+        "unverified": true
+      },
+      {
+        "test": "A relay that offers only TLS 1.2 is not sent mail",
+        "message": "libcurl was built without SMTP",
+        "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Seen on the rhel job; which BSD runners link such a libcurl has not been confirmed.",
+        "unverified": true
+      },
+      {
         "test": "A notification for an email pusher is mailed, as an unread count only, after the delay",
         "message": "libcurl was built without SMTP",
         "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Which runners link such a libcurl has not been confirmed.",

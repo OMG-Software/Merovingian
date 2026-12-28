@@ -765,6 +765,11 @@ SCENARIO("No email is sent when the user has read everything before it is due", 
 SCENARIO("Large events the user is not notified of do not suppress the email about an unread message",
          "[integration][push][email][push-badge][security]")
 {
+    if (!smtp_supported(RelayMode::implicit_tls))
+    {
+        SKIP(smtp_unsupported);
+    }
+
     GIVEN("a relay and Alice's email pusher")
     {
         auto const relay = MockSmtpRelay{RelayMode::implicit_tls};

@@ -702,8 +702,6 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
         REQUIRE(park_pair(parker, taken, "a", true));
         REQUIRE(collector.wait_for_count(1U, 2000ms));
         auto pair = make_tcp_pair();
-        // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
-        auto const parked_fd = pair.parked.get();
         auto const given_up =
             std::make_shared<std::atomic<bool>>(false); // SHARED_PTR: reviewed — test and connection share it
         auto const closed_unserved = [&] {
@@ -762,6 +760,8 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
         // Elsewhere poll() does not tell of a socket that this end shut down.
         WHEN("its socket is shut down while it waits for the share")
         {
+            // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
+            auto const parked_fd = pair.parked.get();
             REQUIRE(park_response(60s));
             REQUIRE_FALSE(peer_sees_close(pair.peer, 300ms));
             REQUIRE(::shutdown(parked_fd, SHUT_RDWR) == 0);

@@ -2173,8 +2173,8 @@ SCENARIO("PostgreSQL forgets the named federation destinations and keeps the oth
             THEN("only the third is still there")
             {
                 auto const stored = [&reopened](std::string const& name) {
-                    return std::ranges::contains(reopened.store.federation_destinations, name,
-                                                 &db::PersistentFederationDestination::server_name);
+                    return std::ranges::count(reopened.store.federation_destinations, name,
+                                              &db::PersistentFederationDestination::server_name) != 0;
                 };
                 REQUIRE(stored(kept));
                 REQUIRE_FALSE(stored(gone.front()));

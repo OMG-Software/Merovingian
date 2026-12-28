@@ -188,8 +188,13 @@ See the [header guidance](../include/merovingian/AGENTS.md) and
   code or tests: the NetBSD libc++ does not ship it. Build strings with `std::to_string`,
   `std::to_chars` and concatenation. See
   [ADR-0755](adr/0755-no-std-format-the-netbsd-libc-has-no-format-header.md).
+- Do not use a `std::ranges` algorithm or `std::views` adaptor that C++23 or later added
+  (`contains`, `find_last`, `fold_left`, `to`, `zip`, `enumerate`, `chunk` and the like): NetBSD builds
+  against GCC 12's standard library, which lacks them. Write `std::ranges::find(range, value) != range.end()`,
+  `std::ranges::any_of` or a loop. `scripts/reject-unsafe.sh` rejects them. See
+  [ADR-0992](adr/0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md).
 - Pass a typed value, never a bare string literal, to a `std::ranges` algorithm that
-  compares elements with a value (`find`, `find_last`, `count`, `contains`, `remove`):
+  compares elements with a value (`find`, `count`, `remove`):
   write `"text"sv` (with `using namespace std::string_view_literals;`, scoped to the
   function in production code), `"text"s` or `std::string_view{"text"}`. A literal is
   a `char` array, C++26 removed array comparison, and GCC 16 then refuses the call
@@ -273,7 +278,7 @@ defects on executed paths; a clean run does not prove that all paths are safe.
 
 | Check | What it checks |
 |---|---|
-| `scripts/reject-unsafe.sh` | Selected allocation patterns, void-cast discards, a bare string literal as a `std::ranges` algorithm's value (ADR-0870), required review markers on `std::shared_ptr` and manual lock release, and the libsodium boundary |
+| `scripts/reject-unsafe.sh` | Selected allocation patterns, void-cast discards, a bare string literal as a `std::ranges` algorithm's value (ADR-0870), a ranges feature GCC 12's library lacks (ADR-0992), required review markers on `std::shared_ptr` and manual lock release, and the libsodium boundary |
 | `scripts/check-catch2-bdd-tests.sh` | Required BDD macro patterns in unit test files |
 | `scripts/check-unit-test-registration.sh` | Unit test source registration |
 | `scripts/check-unit-test-isolation.sh` | No file under `tests/unit/` names a function that builds a runtime or drives the client-server stack (ADR-0593); meson test `unit-test-isolation`, covered by `unit-test-isolation-tooling` |

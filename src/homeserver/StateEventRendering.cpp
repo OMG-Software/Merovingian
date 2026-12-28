@@ -88,8 +88,9 @@ auto client_event_of(StoredClientEvent const& event) -> std::optional<canonicalj
     std::erase_if(client_event, [](canonicaljson::ObjectMember const& member) {
         return member.key == "unsigned" || member.key == "event_id";
     });
-    auto const names_room =
-        std::ranges::contains(client_event, std::string_view{"room_id"}, &canonicaljson::ObjectMember::key);
+    auto const names_room = std::ranges::any_of(client_event, [](canonicaljson::ObjectMember const& member) {
+        return member.key == "room_id";
+    });
     client_event.push_back(canonicaljson::make_member("event_id", canonicaljson::Value{event.event_id}));
     // Room version 12 leaves it out of the m.room.create event; a client needs it.
     if (!names_room && !event.room_id.empty())
