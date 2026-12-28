@@ -99,7 +99,7 @@ auto PushRetryQueue::displace_for(std::string_view sent_by, std::function<bool(P
     auto const most = std::ranges::max_element(held, {}, [](auto const& entry) {
         return entry.second;
     });
-    if (most->second <= own)
+    if (most == held.end() || most->second <= own)
     {
         return false;
     }
