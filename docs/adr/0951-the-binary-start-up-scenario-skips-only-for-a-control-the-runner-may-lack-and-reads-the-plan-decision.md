@@ -1,6 +1,6 @@
 # The binary start-up scenario skips only for a control the runner may lack, and reads the plan decision
 
-* Status: proposed
+* Status: accepted
 * Date: 2026-12-24
 
 Technical Story: test review of the files merged by OMG-Software/Merovingian#614 (CASA v2.1.1 requirement 6.2.1).
