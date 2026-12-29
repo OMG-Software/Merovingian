@@ -590,6 +590,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   when the SARIF filter can be skipped, or can fail, before the upload.
 * The code builds on NetBSD again: `std::ranges::contains` and `std::views::zip`, which GCC 12's library lacks, are
   gone, and `reject-unsafe.sh` refuses such features on every pull request (ADR-0992).
+* Two tests no longer depend on what NetBSD lacks: one filled a socket with `MSG_DONTWAIT`, which NetBSD ignores on
+  `send()`, so it never ended, and one read file modes with `find -printf`.
 * The Fedora and AlmaLinux packages build again: GCC took maps that are never empty for ones that can be, where room is
   made for a waiting response and for a push retry.
 * The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
