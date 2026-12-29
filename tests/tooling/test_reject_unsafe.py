@@ -295,6 +295,8 @@ class RejectUnsafeLateRangesTests(GateRunner):
         for call in (
             "std::ranges::find_last(names, wanted)",
             "std::ranges::fold_left(sizes, 0, std::plus{})",
+            "std::ranges::fold_left_with_iter(sizes, 0, std::plus{})",
+            "std::ranges::fold_left_first_with_iter(sizes, std::plus{})",
             "names | std::ranges::to<std::vector>()",
             "std::views::zip(ids, positions)",
             "std::ranges::views::enumerate(ids)",
@@ -303,6 +305,12 @@ class RejectUnsafeLateRangesTests(GateRunner):
                 # WHEN the gate runs.
                 # THEN it rejects the file.
                 self.assert_rejected(f"auto a = {call};\n")
+
+    def test_a_call_between_two_comments_is_rejected(self) -> None:
+        # GIVEN a line that begins and ends with a block comment and has a call between them.
+        # WHEN the gate runs.
+        # THEN it rejects the file.
+        self.assert_rejected("/* a */ auto a = std::ranges::contains(names, wanted); /* b */\n")
 
     def test_the_cpp20_forms_and_comments_are_accepted(self) -> None:
         # GIVEN the C++20 forms, names that only begin like a refused one, a member of our own, and a comment.
@@ -313,6 +321,7 @@ class RejectUnsafeLateRangesTests(GateRunner):
             "auto d = std::ranges::total_order();\n"
             "auto e = held.contains(wanted);\n"
             "// std::ranges::contains(names, wanted) is not available on NetBSD.\n"
+            "/* std::ranges::contains(names, wanted) is not either. */\n"
         )
         # WHEN the gate runs.
         # THEN none of them is rejected.
@@ -370,6 +379,49 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
         # THEN it fails and says why, rather than passing without checking.
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("grep with -P", result.stdout)
+
+    def test_the_late_ranges_rule_refuses_to_pass_when_its_grep_fails(self) -> None:
+        bash = shutil.which("bash")
+        real_grep = shutil.which("grep")
+        if bash is None or real_grep is None:
+            self.skipTest("bash or grep is not available")
+        with tempfile.TemporaryDirectory(prefix="reject-unsafe-greperror-") as scratch:
+            root = Path(scratch)
+            # GIVEN a grep that has -P but exits 2, with no output, on the late ranges rule's pattern alone.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for name in ("grep", "ggrep"):
+                fake = fake_bin / name
+                fake.write_text(
+                    "#!/bin/sh\n"
+                    'for arg in "$@"; do\n'
+                    '  case "$arg" in *contains_subrange*) exit 2;; esac\n'
+                    "done\n"
+                    f'exec "{real_grep}" "$@"\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                fake.chmod(0o755)
+            # AND a tree with nothing to reject, so a silent pass would look like success.
+            for directory in ("include", "src", "tests"):
+                (root / "tree" / directory).mkdir(parents=True)
+            (root / "tree" / "src" / "a.cpp").write_text("int f() { return 0; }\n", encoding="utf-8")
+            environment = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            # WHEN the gate runs.
+            result = subprocess.run(
+                [bash, str(GATE)],
+                cwd=root / "tree",
+                env=environment,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+
+        # THEN it fails and names the rule it could not check.
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("could not check late ranges features", result.stdout)
 
 
 if __name__ == "__main__":

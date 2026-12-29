@@ -593,13 +593,13 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The Fedora and AlmaLinux packages build again: GCC took maps that are never empty for ones that can be, where room is
   made for a waiting response and for a push retry.
 * The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
-  `libcurl.a` as well, which the OSV check does not cover.
+  `libcurl.a` as well, which the OSV check does not cover (CASA 6.1.1, ADR-0883).
 * The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
   than its time limit on OpenBSD.
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
-  now skips there instead of failing.
+  now skips there instead of failing (ADR-0546).
 
 ## Release notes
 

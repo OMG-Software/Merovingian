@@ -191,7 +191,7 @@ See the [header guidance](../include/merovingian/AGENTS.md) and
 - Do not use a `std::ranges` algorithm or `std::views` adaptor that C++23 or later added
   (`contains`, `find_last`, `fold_left`, `to`, `zip`, `enumerate`, `chunk` and the like): NetBSD builds
   against GCC 12's standard library, which lacks them. Write `std::ranges::find(range, value) != range.end()`,
-  `std::ranges::any_of` or a loop. `scripts/reject-unsafe.sh` rejects them. See
+  `std::ranges::any_of` or a loop. `scripts/reject-unsafe.sh` rejects the names on its list, which is kept by hand. See
   [ADR-0992](adr/0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md).
 - Pass a typed value, never a bare string literal, to a `std::ranges` algorithm that
   compares elements with a value (`find`, `count`, `remove`):
