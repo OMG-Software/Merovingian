@@ -329,6 +329,18 @@ class RejectUnsafeLateRangesTests(GateRunner):
         self.assertEqual(result.returncode, 0, result.stdout)
 
 
+def pcre_grep() -> str | None:
+    """The path of the first of grep and ggrep that has -P, as the gate chooses it."""
+    for name in ("grep", "ggrep"):
+        path = shutil.which(name)
+        if path is None:
+            continue
+        probe = subprocess.run([path, "-qP", "x"], input="x\n", text=True, check=False, stderr=subprocess.DEVNULL)
+        if probe.returncode == 0:
+            return path
+    return None
+
+
 class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
     """Without a grep that has -P the gate fails closed instead of checking nothing.
 
@@ -382,9 +394,10 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
 
     def test_the_late_ranges_rule_refuses_to_pass_when_its_grep_fails(self) -> None:
         bash = shutil.which("bash")
-        real_grep = shutil.which("grep")
+        # The BSDs' own grep has no -P and GNU grep is ggrep there, so use the one the gate itself would.
+        real_grep = pcre_grep()
         if bash is None or real_grep is None:
-            self.skipTest("bash or grep is not available")
+            self.skipTest("bash or a grep with -P is not available")
         with tempfile.TemporaryDirectory(prefix="reject-unsafe-greperror-") as scratch:
             root = Path(scratch)
             # GIVEN a grep that has -P but exits 2, with no output, on the late ranges rule's pattern alone.
