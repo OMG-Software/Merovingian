@@ -13,11 +13,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE = REPO_ROOT / "scripts" / "reject-unsafe.sh"
 
 
-def pcre_grep_available() -> bool:
-    """True when the gate can find a grep with -P, as it looks for one: grep, then ggrep.
+def pcre_grep() -> str | None:
+    """The path of the grep that the gate uses: the first of grep and ggrep that has -P.
 
-    The BSD greps have no -P (NetBSD, FreeBSD and OpenBSD CI hosts), and there the
-    gate refuses to run at all; see RejectUnsafeNeedsPcreGrepTests.
+    The BSD greps have no -P (NetBSD, FreeBSD and OpenBSD CI hosts), and without a grep
+    that has it the gate refuses to run at all; see RejectUnsafeNeedsPcreGrepTests.
     """
     for candidate in ("grep", "ggrep"):
         path = shutil.which(candidate)
@@ -25,8 +25,13 @@ def pcre_grep_available() -> bool:
             continue
         probe = subprocess.run([path, "-qP", "x"], input="x\n", text=True, capture_output=True, check=False)
         if probe.returncode == 0:
-            return True
-    return False
+            return path
+    return None
+
+
+def pcre_grep_available() -> bool:
+    """True when the gate can find a grep with -P."""
+    return pcre_grep() is not None
 
 
 class GateRunner(unittest.TestCase):
@@ -327,18 +332,6 @@ class RejectUnsafeLateRangesTests(GateRunner):
         # THEN none of them is rejected.
         result = self.run_gate({"src/a.cpp": source})
         self.assertEqual(result.returncode, 0, result.stdout)
-
-
-def pcre_grep() -> str | None:
-    """The path of the first of grep and ggrep that has -P, as the gate chooses it."""
-    for name in ("grep", "ggrep"):
-        path = shutil.which(name)
-        if path is None:
-            continue
-        probe = subprocess.run([path, "-qP", "x"], input="x\n", text=True, check=False, stderr=subprocess.DEVNULL)
-        if probe.returncode == 0:
-            return path
-    return None
 
 
 class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):

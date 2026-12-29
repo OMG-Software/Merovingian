@@ -126,7 +126,8 @@ fi
 # Ranges algorithms and views that GCC 12's libstdc++ lacks (ADR-0992). NetBSD 11 builds against that library, and no
 # pull request job does, so such a call merged unnoticed and broke main. Write std::ranges::find(range, value) !=
 # range.end(), std::ranges::any_of, or an index loop. Runs after the rule above, whose message is the more precise one
-# for a call that breaks both. A line that is only a comment, // or /* */, may name them.
+# for a call that breaks both. A line that is one whole comment, // or /* */, may name them. A line inside a longer
+# block comment may not: a filter for its leading * would also pass code such as *found = std::ranges::contains(a, b).
 RANGES_LATE_ALGORITHMS='contains|contains_subrange|starts_with|ends_with|find_last|find_last_if|find_last_if_not|fold_left|fold_left_first|fold_left_with_iter|fold_left_first_with_iter|fold_right|fold_right_last|shift_left|shift_right|iota|to'
 RANGES_LATE_VIEWS='zip|zip_transform|enumerate|adjacent|adjacent_transform|pairwise|pairwise_transform|chunk|chunk_by|slide|stride|cartesian_product|join_with|as_const|as_rvalue|repeat|concat|cache_latest'
 set +e
