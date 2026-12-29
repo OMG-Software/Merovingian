@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -359,7 +360,7 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
                     '  case "$arg" in -P|--perl-regexp|-[A-Za-z]*P*) '
                     'echo "grep: The -P option is not supported" >&2; exit 2;; esac\n'
                     "done\n"
-                    f'exec "{real_grep}" "$@"\n',
+                    f'exec {shlex.quote(os.path.abspath(real_grep))} "$@"\n',
                     encoding="utf-8",
                     newline="\n",
                 )
@@ -403,7 +404,7 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
                     'for arg in "$@"; do\n'
                     '  case "$arg" in *contains_subrange*) exit 2;; esac\n'
                     "done\n"
-                    f'exec "{real_grep}" "$@"\n',
+                    f'exec {shlex.quote(os.path.abspath(real_grep))} "$@"\n',
                     encoding="utf-8",
                     newline="\n",
                 )
