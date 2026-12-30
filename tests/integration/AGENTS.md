@@ -15,6 +15,9 @@ records a `SKIP` when there is no database, and is named in the `no-postgresql` 
 Never use `SUCCEED` and `return` for this, and never read the variable yourself: `expected-skips-tooling` fails on both
 (ADR-0995).
 
+A `[postgresql]` scenario that reaches no database takes no URI and is not in the group. Name it in
+`NEEDS_NO_DATABASE` in `tests/tooling/test_expected_skips.py` instead.
+
 ## File naming
 
 `test_<domain>_flow.cpp` — the `_flow` suffix distinguishes these from unit tests.
