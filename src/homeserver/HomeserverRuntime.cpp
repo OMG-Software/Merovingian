@@ -117,8 +117,10 @@ namespace
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_outbox_dropped)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::typing_users)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::room_typing_stream_id)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::typing_expiry_wake)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::client_outbound_proxy_policy)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::deferred_pdu_next_attempt)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::deferred_pdu_retry_wake)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::orphan_futures_)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::push_delivery_in_flight_by_user_)>);
     static_assert(moves_without_throwing<decltype(HomeserverRuntime::admin_step_ups)>);
