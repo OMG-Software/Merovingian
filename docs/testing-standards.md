@@ -76,7 +76,9 @@ production stalls turned on.
 
 `merovingian-runtime-move-tests` replaces the global `operator new` and fails if `HomeserverRuntime`'s move constructor
 or move assignment allocates ([ADR-0994](adr/0994-the-runtimes-move-operations-allocate-nothing.md)). The replacement
-applies to the whole program, so do not add it, or scenarios that need no allocation count, to another test binary.
+applies to the whole program, so do not add it to another test binary, and do not add scenarios that need no allocation
+count to this one. In clang's AddressSanitizer and ThreadSanitizer builds the binary counts through the sanitizer's
+allocation hook, because those runtimes define `operator new` themselves.
 
 ## Password hashing cost in the test binaries
 

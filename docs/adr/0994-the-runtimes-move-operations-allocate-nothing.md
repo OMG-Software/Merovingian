@@ -44,7 +44,9 @@ Chosen option: "Allocate nothing in either operation, and count the allocations 
 * `HomeserverRuntime.cpp` asserts that the type of each moved member that is not a `std::unique_ptr` or a plain value
   has nothrow moves.
 * `merovingian-runtime-move-tests` replaces the global `operator new` and requires zero allocations in each operation.
-  It is a binary of its own because the replacement applies to a whole program.
+  It is a binary of its own because the replacement applies to a whole program. In clang's
+  AddressSanitizer and ThreadSanitizer builds it counts through the sanitizer's allocation hook, because clang links
+  ThreadSanitizer's own `operator new` statically and a second definition does not link.
 
 Rules for a new member of `HomeserverRuntime`:
 

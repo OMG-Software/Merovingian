@@ -10,7 +10,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
-#include <optional>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -41,9 +41,10 @@ using merovingian::homeserver::HomeserverRuntime;
 
 SCENARIO("A moved runtime keeps the LiveKit webhook IDs it has seen, oldest first", "[homeserver][runtime][move]")
 {
+    auto const expected = std::vector<std::string>{"EV_first", "EV_second", "EV_third"};
+
     GIVEN("a runtime that has seen three webhook events")
     {
-        auto const expected = std::vector<std::string>{"EV_first", "EV_second", "EV_third"};
         auto source = HomeserverRuntime{};
         source.livekit_webhook_seen_ids.assign(expected.begin(), expected.end());
 
@@ -56,11 +57,17 @@ SCENARIO("A moved runtime keeps the LiveKit webhook IDs it has seen, oldest firs
                 REQUIRE(seen_ids(moved) == expected);
             }
         }
+    }
 
-        WHEN("it is move-assigned to a runtime that has seen another event")
+    GIVEN("a runtime that has seen three webhook events, and one that has seen another event")
+    {
+        auto source = HomeserverRuntime{};
+        source.livekit_webhook_seen_ids.assign(expected.begin(), expected.end());
+        auto target = HomeserverRuntime{};
+        target.livekit_webhook_seen_ids.emplace_back("EV_of_the_target");
+
+        WHEN("the first is move-assigned to the second")
         {
-            auto target = HomeserverRuntime{};
-            target.livekit_webhook_seen_ids.emplace_back("EV_of_the_target");
             target = std::move(source);
 
             THEN("the target remembers the source's events in order, and not its own")
@@ -87,13 +94,19 @@ SCENARIO("A moved runtime takes the objects held for a stable address with it", 
                 REQUIRE(held_objects(moved) == expected);
             }
         }
+    }
 
-        WHEN("it is move-assigned to another runtime")
+    GIVEN("two runtimes and the addresses of the objects the first holds")
+    {
+        auto source = HomeserverRuntime{};
+        auto const expected = held_objects(source);
+        auto target = HomeserverRuntime{};
+
+        WHEN("the first is move-assigned to the second")
         {
-            auto target = HomeserverRuntime{};
             target = std::move(source);
 
-            THEN("the target holds the same objects")
+            THEN("the second holds the first's objects")
             {
                 REQUIRE(held_objects(target) == expected);
             }
@@ -105,12 +118,12 @@ SCENARIO("The audit sink follows a runtime that is moved", "[homeserver][runtime
 {
     GIVEN("a runtime whose construction pointed the audit sink at its database")
     {
-        auto source = std::optional<HomeserverRuntime>{std::in_place};
+        auto source = std::make_unique<HomeserverRuntime>();
         REQUIRE(current_audit_database() == &source->database);
 
         WHEN("another runtime is move-constructed from it and the source is destroyed")
         {
-            auto moved = std::optional<HomeserverRuntime>{std::move(*source)};
+            auto moved = std::make_unique<HomeserverRuntime>(std::move(*source));
             auto* const after_move = current_audit_database();
             source.reset();
             auto* const after_source_destroyed = current_audit_database();
@@ -124,13 +137,16 @@ SCENARIO("The audit sink follows a runtime that is moved", "[homeserver][runtime
                 REQUIRE(current_audit_database() == nullptr);
             }
         }
+    }
 
-        WHEN("it is move-assigned to another runtime and the source is destroyed")
+    GIVEN("two runtimes, with the audit sink at the database of the one built last")
+    {
+        auto target = std::make_unique<HomeserverRuntime>();
+        auto source = std::make_unique<HomeserverRuntime>();
+        REQUIRE(current_audit_database() == &source->database);
+
+        WHEN("the last one is move-assigned to the first and then destroyed")
         {
-            // Building the target pointed the sink at it. Put the sink back on the source, so that only the assignment
-            // can move it to the target.
-            auto target = std::optional<HomeserverRuntime>{std::in_place};
-            merovingian::homeserver::set_current_audit_database(&source->database);
             *target = std::move(*source);
             auto* const after_move = current_audit_database();
             source.reset();

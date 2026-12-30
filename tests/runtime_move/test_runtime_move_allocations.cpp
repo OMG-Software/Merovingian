@@ -5,7 +5,10 @@
 // (ADR-0994). A static_assert cannot see an allocation there: the compiler trusts the declaration, and a member the
 // move constructor does not name runs its default initialiser instead. This binary counts the allocations.
 //
-// It is an executable of its own because it replaces the global operator new and operator delete.
+// It is an executable of its own because it replaces the global operator new and operator delete. In clang's
+// AddressSanitizer and ThreadSanitizer builds it counts through the sanitizer's allocation hook instead: those runtimes
+// define the operators themselves, clang links them statically, and ThreadSanitizer's refuses a second definition. GCC
+// links its runtimes as shared libraries, which a replacement overrides, and does not ship the hook's header.
 
 #include "merovingian/homeserver/HomeserverRuntime.hpp"
 
@@ -16,13 +19,21 @@
 #include <string>
 #include <utility>
 
+#ifdef __clang__
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define MEROVINGIAN_TEST_COUNTS_WITH_SANITIZER_HOOK 1
+#endif
+#endif
+
+#ifdef MEROVINGIAN_TEST_COUNTS_WITH_SANITIZER_HOOK
+#include <sanitizer/allocator_interface.h>
+#endif
+
 namespace
 {
 
-// The calling thread's allocations through the global operator new since the thread started.
+// The calling thread's counted allocations.
 thread_local auto allocation_count = std::size_t{0U};
-
-constexpr auto default_new_alignment = std::align_val_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__};
 
 // A runtime whose containers hold something, so a member that is copied instead of moved allocates.
 auto fill(merovingian::homeserver::HomeserverRuntime& runtime) -> void
@@ -35,8 +46,29 @@ auto fill(merovingian::homeserver::HomeserverRuntime& runtime) -> void
     runtime.config.server().server_name = long_text;
 }
 
+#ifdef MEROVINGIAN_TEST_COUNTS_WITH_SANITIZER_HOOK
+auto count_allocation(void const volatile*, std::size_t) -> void
+{
+    ++allocation_count;
+}
+
+auto ignore_release(void const volatile*) -> void
+{
+}
+
+// Installs the counter once; the sanitizer then calls it for every allocation, whatever made it.
+[[nodiscard]] auto count_with_sanitizer_hook() -> bool
+{
+    static auto const installed = __sanitizer_install_malloc_and_free_hooks(&count_allocation, &ignore_release);
+    return installed != 0;
+}
+#else
+constexpr auto default_new_alignment = std::align_val_t{__STDCPP_DEFAULT_NEW_ALIGNMENT__};
+#endif
+
 } // namespace
 
+#ifndef MEROVINGIAN_TEST_COUNTS_WITH_SANITIZER_HOOK
 // The replacements count, then hand over to the aligned forms, which the standard library implements separately. An
 // array or nothrow new reaches the plain form by default. An allocation of an over-aligned type is not counted.
 auto operator new(std::size_t size) -> void*
@@ -60,9 +92,14 @@ auto operator delete(void* memory, std::size_t) noexcept -> void
 {
     ::operator delete(memory, default_new_alignment);
 }
+#endif
 
 SCENARIO("Moving a homeserver runtime allocates nothing", "[homeserver][runtime][move]")
 {
+#ifdef MEROVINGIAN_TEST_COUNTS_WITH_SANITIZER_HOOK
+    REQUIRE(count_with_sanitizer_hook());
+#endif
+
     GIVEN("a runtime that holds state, whose construction the counter saw")
     {
         auto const before_construction = allocation_count;
@@ -82,11 +119,19 @@ SCENARIO("Moving a homeserver runtime allocates nothing", "[homeserver][runtime]
                 REQUIRE(moved.livekit_webhook_seen_ids.size() == 1U);
             }
         }
+    }
 
-        WHEN("it is move-assigned to a runtime that holds state of its own")
+    GIVEN("two runtimes that hold state, whose construction the counter saw")
+    {
+        auto const before_construction = allocation_count;
+        auto source = merovingian::homeserver::HomeserverRuntime{};
+        auto target = merovingian::homeserver::HomeserverRuntime{};
+        REQUIRE(allocation_count > before_construction);
+        fill(source);
+        fill(target);
+
+        WHEN("one is move-assigned to the other")
         {
-            auto target = merovingian::homeserver::HomeserverRuntime{};
-            fill(target);
             auto const before = allocation_count;
             target = std::move(source);
             auto const after = allocation_count;
