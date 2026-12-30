@@ -278,16 +278,420 @@
         "reason": "The linked libcurl was built without SMTP (RHEL's libcurl-minimal) so there is no SMTP session to test. Which runners link such a libcurl has not been confirmed.",
         "unverified": true
       }
+    ],
+    "no-postgresql": [
+      {
+        "test": "The secret and the last used step survive a restart of a PostgreSQL server, and step-ups do not",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL schema is built at v1 and stops there",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL schema is never migrated past this build",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL database migrated from v1 holds exactly the schema a fresh one does",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A fresh PostgreSQL database has every column and index of the v1 schema",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL database a pre-1.0 build created is refused, not upgraded",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "The 1.0.3 release's own PostgreSQL database is migrated and served by this build",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "The mark of a listed state is read back from PostgreSQL",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "The configured PostgreSQL URI is allowed and opens a hydrated store",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL bootstrap brings the schema to the current version",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL persistent rows survive an open/close/reopen cycle",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL user profiles survive an open/close/reopen cycle",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL to-device messages reload in numeric stream-id order across a digit boundary",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL retired remote signing keys survive a reload and stay retired",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL users tokens rooms and events survive an open/close/reopen cycle",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL account data policy rules and federation queues survive restart",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL media metadata survives an open/close/reopen cycle",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL media blob bytes round-trip exactly through a real BYTEA column, including embedded NULs",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL server signing key secret survives an open/close/reopen cycle unchanged",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL BLOB columns round-trip arbitrary non-UTF-8 bytes including 0x00 and 0xFF",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL-backed runtime reloads its own signing key after a restart",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL role separation: runtime role cannot execute DDL",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL transaction rollback leaves no partial rows",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL migrations apply in contiguous order and bootstrap is idempotent",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL role separation: the migration role can execute DDL the runtime role cannot",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL savepoints isolate a failing statement without losing prior work",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL concurrent connections enforce isolation and commit visibility",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL reload_room picks up a room committed by a different store handle",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL store open assumes the configured roles and fails closed otherwise",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL migrations execute as the migration role, never as the login role",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL audit rows outlive the in-memory window and hydrate newest-last",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "DB-6 PostgreSQL inbound admission rejects escaped NUL state keys before any write",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "DB-6 PostgreSQL admission preserves Unicode state keys escaped NUL content and binary media",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL hydration finds events by ID and walks them in stream order after their rows move",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL store_notifications writes a batch in one commit and upserts over reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL store_federation_transactions writes a batch in one commit and upserts over reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL store_cross_signing_keys writes a batch in one commit and upserts over reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL store_key_backup_sessions writes a batch in one commit and upserts over reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL audit retention deletes by age in bounded batches and keeps unstamped rows",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL audit rows keep their order after retention has freed and reused space",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL credential retention deletes only the named rows",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL registration and logout writes commit together or not at all",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL one-time keys are claimed once and the claim survives a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL keeps one fallback key per algorithm and drops a device's keys with the device",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL login tokens are single use across a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL stores a device and its access token in one transaction",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL retained federation PDUs are inserted, updated and removed durably",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL client transaction IDs keep the first result and age out to-device records in SQL",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL pushers and room aliases are replaced in place and deleted durably",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL account state changes and invites are upserted and survive a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL receipts are upserted per key and removed durably",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL appservice cursor, outbox and directory survive a reopen and a completed delivery",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL third-party IDs, filters, OpenID and refresh tokens keep their fields across a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL key backup versions and sessions are deleted at the right scope",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL presence and capped account data keep their numbers and flags across a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL rooms, memberships and profiles are updated in place and survive a reopen",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL policy rules, media state and membership projections change durably",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL hydrates a row of every table the store loads, with its numeric and boolean columns",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A removal from current state survives a reopen on PostgreSQL",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL OAuth clients and sessions survive a reopen and a session goes with its device",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL delayed events of every status survive a reopen with every column and index",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL hydration skips delayed event rows that are not read exactly and counts them",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL LiveKit delegations survive a reopen, replace by key and by delay ID, and leave with the account",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL sticky events survive a reopen, keep the per-sender cap, and leave with the account",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL forgets the named federation destinations and keeps the others",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL stores a valid event whatever its unverified signature entries say",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL finds a replaced device-list row by its whole primary key",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL keeps one request's keys in one transaction",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "a batch PostgreSQL refuses does not let a restart give its sync positions out again",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL rows that harm the server are removed when the store is opened",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL invites are held oldest first after a restart, whatever order the table has",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "a PostgreSQL database whose encoding is not UTF8 is refused",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "Registration tokens and their uses survive a restart of a PostgreSQL server",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "DB-4 on PostgreSQL a ban commits with its membership row, and stale rows are reconciled",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "DB-4 on PostgreSQL the federation worker's load profile never writes membership rows",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL media moderation commits shared-blob references and audit records durably",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL reload_room hydrates room event relations beyond the prepared-query parameter limit",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "A PostgreSQL room snapshot reads one committed state of the room even while another handle commits between its reads",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "DB-7 concurrent writes to PostgreSQL reuse at most database.pool_size connections, and replace dead ones",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      },
+      {
+        "test": "PostgreSQL bootstrap creates the ADR-0064 phase A tables",
+        "message": "MEROVINGIAN_TEST_POSTGRESQL_URI is not set",
+        "reason": "The job runs no PostgreSQL server. coverage and postgres-integration run this scenario and must not list this group (ADR-0993)."
+      }
     ]
   },
   "jobs": {
     "ubuntu": [
       "landlock",
-      "non-root-linux"
+      "non-root-linux",
+      "no-postgresql"
     ],
     "release-linux": [
       "landlock",
-      "non-root-linux"
+      "non-root-linux",
+      "no-postgresql"
     ],
     "coverage": [
       "landlock",
@@ -296,53 +700,65 @@
     "asan-ubsan": [
       "landlock",
       "asan",
-      "non-root-linux"
+      "non-root-linux",
+      "no-postgresql"
     ],
     "tsan": [
       "landlock",
       "tsan",
-      "non-root-linux"
+      "non-root-linux",
+      "no-postgresql"
     ],
     "fedora": [
       "landlock",
-      "root-container"
+      "root-container",
+      "no-postgresql"
     ],
     "debian": [
       "landlock",
-      "root-container"
+      "root-container",
+      "no-postgresql"
     ],
     "ubuntu-interim": [
       "landlock",
-      "root-container"
+      "root-container",
+      "no-postgresql"
     ],
     "opensuse": [
       "landlock",
-      "root-container"
+      "root-container",
+      "no-postgresql"
     ],
     "opensuse-leap": [
       "landlock",
-      "root-container"
+      "root-container",
+      "no-postgresql"
     ],
     "rhel": [
       "landlock",
       "root-container",
-      "no-smtp"
+      "no-smtp",
+      "no-postgresql"
     ],
     "freebsd": [
       "bsd",
-      "no-smtp"
+      "no-smtp",
+      "no-postgresql"
     ],
     "openbsd": [
       "bsd",
-      "no-smtp"
+      "no-smtp",
+      "no-postgresql"
     ],
     "netbsd": [
       "bsd",
-      "no-smtp"
+      "no-smtp",
+      "no-postgresql"
     ],
     "release-freebsd": [
       "bsd",
-      "no-smtp"
+      "no-smtp",
+      "no-postgresql"
     ],
     "postgres-integration": []
   }

@@ -25,9 +25,9 @@ Sources: `tests/unit/AGENTS.md#Unit vs. other test directories`, `tests/integrat
   `tests/smoke/meson.build`) and fuzz targets are not Catch2, so the rule does not apply to them.
 - Tags: unit `[module]` matching the directory; conformance `[conformance]` plus an area tag; fuzz regression
   `[<surface>][fuzz][regression]`. **A scenario that reaches PostgreSQL carries `[postgresql]`.** That tag is the
-  whole of what the PostgreSQL CI job runs (ADR-0511). An untagged one skips in CI and passes having tested
-  nothing. `tests/tooling/test_ci_run_scope.py` reads only the scenario's own text, so it misses a helper that
-  opens the connection.
+  whole of what the PostgreSQL CI job runs (ADR-0511). `tests/tooling/test_ci_run_scope.py` reads only the
+  scenario's own text, so it misses a helper that opens the connection. The scenario takes its URI from
+  `live_postgresql_uri()`, which skips without a database. `SUCCEED` and `return` is a false pass (ADR-0993).
 - Conformance: a citation block above every SCENARIO (Spec, Endpoint/Section, URL into `docs/matrix-v1.19-spec/`,
   the MUST in a sentence). Never weaken, remove or comment out a `REQUIRE`. Never change an expected value
   without citing the spec section. The spec outranks Synapse, Complement and audit reports.

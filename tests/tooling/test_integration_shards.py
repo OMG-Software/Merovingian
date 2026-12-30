@@ -188,7 +188,7 @@ class IntegrationShardRegistrationTests(unittest.TestCase):
             ],
         )
         self.assertIn("integration_shard_filter = '~[postgresql]~[serial]'", self.active)
-        self.assertIn("args: ['[postgresql]'],", self.active)
+        self.assertIn("args: ['[postgresql]', '--allow-running-no-tests'],", self.active)
         self.assertIn("args: ['[serial]', '--allow-running-no-tests'],", self.active)
 
     def registration(self, name: str) -> str:
@@ -209,8 +209,9 @@ class IntegrationShardRegistrationTests(unittest.TestCase):
         self.assertIn("args: [integration_shard_filter] + integration_shard_order_args + [", shards)
         self.assertIn("integration_shard_filter = '~[postgresql]~[serial]'", self.active)
         self.assertRegex(self.active, r"integration_shard_order_args = \[[^\]]*'--rng-seed', integration_shard_seed")
-        # AND the PostgreSQL scenarios run in one process, selected by their tag.
-        self.assertIn("args: ['[postgresql]'],", postgresql)
+        # AND the PostgreSQL scenarios run in one process, selected by their tag, and may all skip: without a database
+        # those that need one do (ADR-0993).
+        self.assertIn("args: ['[postgresql]', '--allow-running-no-tests'],", postgresql)
         # AND the serial scenarios run in one process with no other test running. Catch2 exits 4 when every test it
         # selects skips, which the one serial scenario does wherever the server cannot start under full hardening, so
         # the serial test allows a run with no test passed; the coverage check above still fails an empty [serial].
@@ -272,6 +273,17 @@ class CheckIntegrationShardsTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("do not run every scenario exactly once", result.stderr)
         self.assertIn("Scenario: scenario 5", result.stderr)
+
+    def test_a_filter_that_selects_nothing_fails(self) -> None:
+        # GIVEN a binary with no [postgresql] scenario, or with no [serial] one. Meson lets either test run nothing.
+        for tag in ("[postgresql]", "[serial]"):
+            with self.subTest(tag=tag):
+                # WHEN the check runs.
+                result = self.run_check(scenario_text=scenarios().replace(tag, ""))
+
+                # THEN it fails and names the filter.
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn(f"The filter '{tag}' selects no scenario.", result.stderr)
 
     def test_a_scenario_selected_twice_fails(self) -> None:
         # GIVEN a scenario tagged both [postgresql] and [serial], with the default filters: the PostgreSQL test and the

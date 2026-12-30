@@ -14,6 +14,7 @@
 #include "../support/JsonTestSupport.hpp"
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/TempDirectory.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/ParseError.hpp"
@@ -49,8 +50,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <ios>
@@ -257,12 +258,6 @@ struct PgClear final
     auto indexes = pg_texts(conninfo, "SELECT indexdef FROM pg_indexes WHERE schemaname = 'public' ORDER BY indexname");
     shape.insert(shape.end(), std::make_move_iterator(indexes.begin()), std::make_move_iterator(indexes.end()));
     return shape;
-}
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string{} : std::string{value};
 }
 
 [[nodiscard]] auto has_table(merovingian::database::SchemaState const& state, std::string_view table) -> bool
@@ -1084,12 +1079,7 @@ SCENARIO("A PostgreSQL schema is built at v1 and stops there", "[database][upgra
 {
     GIVEN("an empty PostgreSQL database")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
 
@@ -1126,12 +1116,7 @@ SCENARIO("A PostgreSQL schema is never migrated past this build", "[database][up
 {
     GIVEN("a PostgreSQL database at the current version")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         REQUIRE(merovingian::database::migrate_postgresql_schema_to(scratch.conninfo(),
@@ -1226,12 +1211,7 @@ SCENARIO("A PostgreSQL database migrated from v1 holds exactly the schema a fres
 {
     GIVEN("a database built at v1 and an empty one")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const migrated_scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         auto const fresh_scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(migrated_scratch.created());
@@ -1272,12 +1252,7 @@ SCENARIO("A fresh PostgreSQL database has every column and index of the v1 schem
 {
     GIVEN("an empty PostgreSQL database")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
 
@@ -1318,12 +1293,7 @@ SCENARIO("A PostgreSQL database a pre-1.0 build created is refused, not upgraded
 {
     GIVEN("a PostgreSQL database whose ledger records the 26 migrations a pre-1.0 build applied")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         REQUIRE(merovingian::database::migrate_postgresql_schema_to(scratch.conninfo(), 1U).ok);
@@ -1479,12 +1449,7 @@ SCENARIO("The 1.0.3 release's own PostgreSQL database is migrated and served by 
 {
     GIVEN("a PostgreSQL database restored from the dump the last 1.0.x release wrote")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const expected = load_fixture_expectations("postgresql");
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
