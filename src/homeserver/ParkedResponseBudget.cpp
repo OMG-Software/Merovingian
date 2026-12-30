@@ -98,7 +98,7 @@ auto ParkedResponseBudget::make_room(std::string const& client_key, std::uint64_
         auto const most = std::ranges::max_element(held_by_client, {}, [](auto const& client) {
             return client.second;
         });
-        if (most->second <= would_hold)
+        if (most == held_by_client.end() || most->second <= would_hold)
         {
             return false;
         }

@@ -1477,7 +1477,7 @@ namespace
             }
             auto const held_event = held(key);
             return !held_event.has_value() ||
-                   (!std::ranges::contains(auth_event_ids, *held_event) &&
+                   (std::ranges::find(auth_event_ids, *held_event) == auth_event_ids.end() &&
                     events::auth_chain_has(auth_event_ids, *held_event, [&store](std::string_view id) {
                         return stored_auth_event_ids(store, id);
                     }).value_or(true));
@@ -2004,9 +2004,9 @@ namespace
     {
         auto extremities = database::find_forward_extremities(store, room_id);
         std::erase_if(extremities, [&replaced](std::string const& extremity) {
-            return std::ranges::contains(replaced, extremity);
+            return std::ranges::find(replaced, extremity) != replaced.end();
         });
-        if (!std::ranges::contains(extremities, event_id))
+        if (std::ranges::find(extremities, event_id) == extremities.end())
         {
             extremities.push_back(event_id);
         }

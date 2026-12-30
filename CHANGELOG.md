@@ -591,6 +591,20 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The test of the library advisory check refuses a key it does not list on the workflow, the job or the check's step,
   and a step whose whole command is not the check (CASA 6.1.1, ADR-0883).
 * The rule for when the binary start-up hardening scenario may skip is accepted, with its text unchanged (ADR-0951).
+* The code builds on NetBSD again: `std::ranges::contains` and `std::views::zip`, which GCC 12's library lacks, are
+  gone, and `reject-unsafe.sh` refuses such features on every pull request (ADR-0992).
+* Two tests no longer depend on what NetBSD lacks: one filled a socket with `MSG_DONTWAIT`, which NetBSD ignores on
+  `send()`, so it never ended, and one read file modes with `find -printf`.
+* The Fedora and AlmaLinux packages build again: GCC took maps that are never empty for ones that can be, where room is
+  made for a waiting response and for a push retry.
+* The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
+  `libcurl.a` as well, which the OSV check does not cover (CASA 6.1.1, ADR-0883).
+* The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
+  as an address.
+* The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
+  than its time limit on OpenBSD.
+* Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
+  now skips there instead of failing (ADR-0546).
 
 ## Release notes
 

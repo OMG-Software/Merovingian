@@ -842,3 +842,4 @@
 * [0982 - A decision on a remote file holds for every spelling of the server it names](0982-a-decision-on-a-remote-file-holds-for-every-spelling-of-the-server-it-names.md)
 * [0990 - Relations and threads choose a page from the relation index and end it at a budget of bytes](0990-relations-and-threads-choose-a-page-from-the-relation-index-and-end-it-at-a-budget-of-bytes.md)
 * [0991 - Main does nothing for a relayed event without a live verified request of its origin](0991-main-does-nothing-for-a-relayed-event-without-a-live-verified-request-of-its-origin.md)
+* [0992 - No ranges feature that GCC 12's standard library lacks](0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md)

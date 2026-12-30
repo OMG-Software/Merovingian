@@ -3,7 +3,9 @@
 
 #include "merovingian/core/DestinationDomain.hpp"
 
+#include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <netinet/in.h>
 
 #include <string>
 #include <string_view>
@@ -16,6 +18,11 @@ SCENARIO("All server names of one owner have one domain", "[federation][dispatch
 {
     GIVEN("server names and the domain each belongs to")
     {
+        // C libraries differ on a part that is only "0x": OpenBSD's reads it as 0, glibc's reads no address. Either way
+        // the name has one domain, that of the address the platform reads or the one all unreadable addresses share.
+        auto address = in_addr{};
+        auto const bare_prefix_domain =
+            ::inet_aton("1.2.3.0x", &address) != 0 ? std::string_view{"1.2.3.0/24"} : std::string_view{"ip"};
         auto const cases = std::vector<std::pair<std::string_view, std::string_view>>{
             {"evil.example",             "evil.example"     },
             {"a.evil.example",           "evil.example"     },
@@ -56,8 +63,8 @@ SCENARIO("All server names of one owner have one domain", "[federation][dispatch
             {"0x1.0x2.0x3.0x4",          "1.2.3.0/24"       },
             {"1.2.772",                  "1.2.3.0/24"       },
             {"16909060",                 "1.2.3.0/24"       },
+            {"1.2.3.0x",                 bare_prefix_domain },
             // No address, but no name either.
-            {"1.2.3.0x",                 "ip"               },
             {"example.0xyz",             "ip"               },
             {"1.2.3.999",                "ip"               },
             {"[2001:db8::1::]",          "ip"               },

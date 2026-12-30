@@ -473,7 +473,7 @@ SCENARIO("What is read of an auth chain is limited, and what is cut off gives no
             // Where it is not, she has what this server knows of the room without it: the padding only costs her.
             room.held()["m.room.power_levels|"] = "$levels";
             CHECK(room.facts({"$promoted"}) == Ids{"$promoted"});
-            CHECK_FALSE(std::ranges::contains(room.facts({"$promoted", padding}), padding));
+            CHECK(std::ranges::count(room.facts({"$promoted", padding}), padding) == 0);
         }
     }
 }

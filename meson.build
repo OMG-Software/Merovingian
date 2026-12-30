@@ -38,7 +38,6 @@ _pgport         = cpp.find_library('pgport_shlib', required: false, static: true
 if not _pgport.found()
   _pgport       = cpp.find_library('pgport', required: false, static: true)
 endif
-libpq_dep       = declare_dependency(dependencies: [_libpq, _pgcommon, _pgport])
 sqlite_dep = dependency(
   'sqlite3',
   fallback: ['sqlite3', 'sqlite3_dep'],
@@ -58,6 +57,21 @@ yyjson_dep = dependency(
 # --without-libpsl --without-libidn2) is the only viable path.
 libcurl_dep = dependency('libcurl', include_type: 'system',
     allow_fallback: get_option('static_curl_wrap'))
+# From PostgreSQL 19 on, Alpine's libpq.pc asks a static link for libpq-oauth.a and, for it, the system libcurl.a. That
+# would link a second curl, one that the pinned wrap is there to replace and the OSV check does not look at (ADR-0883),
+# before the wrap's. So the static build names libpq's archives itself, and libpq-oauth.a takes the wrap's curl.
+if get_option('static_curl_wrap')
+  _libpq_links = [
+    _libpq.partial_dependency(compile_args: true, includes: true),
+    cpp.find_library('pq', static: true),
+    cpp.find_library('pq-oauth', required: false, static: true),
+    openssl_dep,
+    libcurl_dep,
+  ]
+else
+  _libpq_links = [_libpq]
+endif
+libpq_dep       = declare_dependency(dependencies: _libpq_links + [_pgcommon, _pgport])
 resolv_dep = cpp.find_library('resolv', required: false)
 
 warning_flags = [

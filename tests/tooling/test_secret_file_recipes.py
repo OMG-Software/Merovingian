@@ -8,8 +8,10 @@ chmod does not close it. So the final mode proves nothing; the mode between the 
 from __future__ import annotations
 
 import re
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -32,6 +34,17 @@ STUB_COMMANDS = {
     "install": 'args=()\nwhile [ $# -gt 0 ]; do\n  case "$1" in -o|-g) shift 2 ;; *) args+=("$1"); shift ;; esac\ndone\n'
     + 'exec {install} "${args[@]}"\n',
 }
+
+# Appends "MODE NAME" for each file below the directory argv[1] to the file argv[2]. Not `find -printf`:
+# NetBSD's find has no such option.
+RECORDER = """import os, stat, sys
+with open(sys.argv[2], "a", encoding="utf-8") as seen:
+    for directory, _, names in os.walk(sys.argv[1]):
+        for name in names:
+            mode = os.lstat(os.path.join(directory, name)).st_mode
+            if stat.S_ISREG(mode):
+                seen.write(f"{stat.S_IMODE(mode):o} {name}\\n")
+"""
 
 
 def documents() -> list[Path]:
@@ -71,8 +84,9 @@ def run_block(block: str) -> tuple[subprocess.CompletedProcess[str], list[tuple[
             stub.write_text(f"#!{shutil.which('bash')}\n" + body.replace("{install}", str(shutil.which("install"))))
             stub.chmod(0o755)
 
-        find = shutil.which("find")
-        record = f"{find} {files} -type f -printf '%m %f\\n' >> {seen} 2>/dev/null"
+        recorder = root / "record.py"
+        recorder.write_text(RECORDER, encoding="utf-8")
+        record = shlex.join([sys.executable, "-I", str(recorder), str(files), str(seen)])
         # The DEBUG trap runs before every simple command, with -T in subshells too; the last line sees the end state.
         script = f'trap "{record}" DEBUG\n' + CONFIG_DIR.sub(str(files / "etc"), block) + f"\n{record}\n"
         result = subprocess.run(

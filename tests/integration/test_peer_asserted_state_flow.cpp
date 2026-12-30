@@ -789,7 +789,7 @@ public:
     {
         auto const group = tests::require_value(database::find_event_state_group(store(), event.id));
         auto const entries = tests::require_value(database::read_state_group_full_state(store(), group));
-        return std::ranges::contains(entries, held.id, &database::PersistentStateGroupStateEntry::event_id);
+        return std::ranges::count(entries, held.id, &database::PersistentStateGroupStateEntry::event_id) != 0;
     }
 
     // Whether the administrator's client is shown the event by /sync, /messages, /event or /state.
@@ -1153,7 +1153,7 @@ private:
         auto const lock = std::scoped_lock{m_history_mutex};
         m_history.add(event);
         std::erase_if(m_tips, [&event](std::string const& tip) {
-            return std::ranges::contains(event.prev, tip);
+            return std::ranges::find(event.prev, tip) != event.prev.end();
         });
         m_tips.push_back(event.id);
     }
@@ -3153,7 +3153,7 @@ auto check_state_repeats_nothing(PeerStateFixture const& fixture, std::string co
     for (auto const& id : state)
     {
         INFO(id);
-        CHECK(!std::ranges::contains(timeline, id));
+        CHECK(std::ranges::count(timeline, id) == 0);
     }
 }
 
@@ -3468,7 +3468,7 @@ SCENARIO("The state before an event that was placed on the held state is one sta
                 }
                 auto const listed = fixture.state_ids_before(change);
                 CHECK(std::set<std::string>{listed.begin(), listed.end()} == expected);
-                CHECK(std::ranges::contains(listed, levels) == std::ranges::contains(listed, new_topic.id));
+                CHECK((std::ranges::count(listed, levels) != 0) == (std::ranges::count(listed, new_topic.id) != 0));
             }
         }
     }
@@ -3527,7 +3527,7 @@ SCENARIO("A change that a user cannot see in the timeline is in the state of a r
                 {
                     REQUIRE(answer.status == 200U);
                     auto const timeline = synced_part(answer.body, fixture.room(), "timeline").event_ids;
-                    REQUIRE(!std::ranges::contains(timeline, change.id));
+                    REQUIRE(std::ranges::count(timeline, change.id) == 0);
                     check_state_repeats_nothing(fixture, answer.body);
                     // Any other timeline begins with an old event, or a late one, and has the state before that.
                     auto const begins_on_list = fixture.rests_on_a_list(timeline.front());
@@ -3650,7 +3650,7 @@ SCENARIO("A sync that begins at an event placed on a list of later events does n
             {
                 auto const timeline = synced_part(answer.body, fixture.room(), "timeline").event_ids;
                 REQUIRE(timeline.front() == renamed.id);
-                REQUIRE(std::ranges::contains(timeline, later_topic));
+                REQUIRE(std::ranges::count(timeline, later_topic) != 0);
                 check_state_repeats_nothing(fixture, answer.body);
                 CHECK(state_of_client(answer.body, fixture.room()) == room_state);
             }

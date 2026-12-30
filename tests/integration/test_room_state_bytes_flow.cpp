@@ -931,7 +931,7 @@ SCENARIO("a sync that begins at an event on two branches resolves nothing for it
             {
                 REQUIRE(answered.status == 200U);
                 REQUIRE(parsed.value() == parsed_before);
-                REQUIRE(std::ranges::contains(expected, kept));
+                REQUIRE(std::ranges::count(expected, kept) != 0);
                 REQUIRE(names_each_once(answered.body, expected));
                 REQUIRE(count(answered.body, R"("n":"changed")") == 1U);
             }
@@ -974,7 +974,7 @@ SCENARIO("a sync that begins at an event on two branches resolves nothing for it
             {
                 REQUIRE(answered.status == 200U);
                 REQUIRE(parsed.value() == parsed_before);
-                REQUIRE(std::ranges::contains(expected, on_one));
+                REQUIRE(std::ranges::count(expected, on_one) != 0);
                 REQUIRE(names_each_once(answered.body, expected));
             }
         }

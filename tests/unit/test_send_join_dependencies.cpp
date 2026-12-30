@@ -15,7 +15,6 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 
-#include <algorithm>
 #include <cstddef>
 #include <map>
 #include <string>
@@ -64,10 +63,12 @@ using merovingian::homeserver::send_join_key_turns;
 [[nodiscard]] auto needed_by_join(Array const& state, Array const& auth_chain, Value const& join) -> std::vector<bool>
 {
     auto const turns = send_join_key_turns(state, auth_chain, join, policy());
-    auto needed = std::vector<bool>(turns.size(), false);
-    std::ranges::transform(turns, needed.begin(), [](JoinKeyTurn turn) {
-        return turn == JoinKeyTurn::needed_by_the_join;
-    });
+    // A loop: std::vector<bool> takes no output of a ranges algorithm in GCC 12's library, which NetBSD builds with.
+    auto needed = std::vector<bool>{};
+    for (auto const turn : turns)
+    {
+        needed.push_back(turn == JoinKeyTurn::needed_by_the_join);
+    }
     return needed;
 }
 

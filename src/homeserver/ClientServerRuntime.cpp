@@ -915,11 +915,12 @@ namespace
         }
         auto previous = std::vector<std::int64_t>{};
         auto edus = OutboundEduBatch{rt.homeserver};
-        for (auto const& [device_id, position] : std::views::zip(device_ids, positions))
+        // Fewer positions than devices when the counter is at its ceiling: the rest go unannounced.
+        for (auto index = std::size_t{0U}; index < std::min(device_ids.size(), positions.size()); ++index)
         {
-            auto const stream_id = static_cast<std::int64_t>(position);
+            auto const stream_id = static_cast<std::int64_t>(positions[index]);
             auto const content =
-                federation::build_device_deleted_update_content(user_id, device_id, stream_id, previous);
+                federation::build_device_deleted_update_content(user_id, device_ids[index], stream_id, previous);
             previous = {stream_id};
             if (!content.has_value())
             {
@@ -7469,7 +7470,8 @@ namespace
         {
             return;
         }
-        if (std::ranges::contains(events, push_rules_account_data_type, &sync::AccountDataEvent::event_type))
+        if (std::ranges::find(events, push_rules_account_data_type, &sync::AccountDataEvent::event_type) !=
+            events.end())
         {
             return;
         }

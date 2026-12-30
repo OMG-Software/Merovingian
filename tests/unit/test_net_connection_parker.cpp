@@ -10,6 +10,7 @@
 
 #include <arpa/inet.h>
 #include <catch2/catch_test_macros.hpp>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -139,6 +140,19 @@ auto make_readable(FileDescriptor const& peer) -> void
 {
     auto const byte = char{'x'};
     REQUIRE(::send(peer.get(), &byte, 1U, MSG_NOSIGNAL) == 1);
+}
+
+// Fills the send buffer of `end`. The descriptor is made non-blocking, as the server makes its own: NetBSD ignores
+// MSG_DONTWAIT on send(), and would wait here for ever.
+auto fill_send_buffer(FileDescriptor const& end) -> void
+{
+    auto const flags = ::fcntl(end.get(), F_GETFL, 0);
+    REQUIRE(flags >= 0);
+    REQUIRE(::fcntl(end.get(), F_SETFL, flags | O_NONBLOCK) == 0);
+    auto const block = std::array<char, 4096U>{};
+    while (::send(end.get(), block.data(), block.size(), MSG_NOSIGNAL) > 0)
+    {
+    }
 }
 
 // True once the parked end has been closed: the peer reads EOF. Bounded.
@@ -657,10 +671,7 @@ SCENARIO("A connection parked for room to write is dispatched when its peer has 
         };
         REQUIRE(parker.start());
         auto pair = make_pair();
-        auto const block = std::array<char, 4096U>{};
-        while (::send(pair.parked.get(), block.data(), block.size(), MSG_DONTWAIT | MSG_NOSIGNAL) > 0)
-        {
-        }
+        fill_send_buffer(pair.parked);
         make_readable(pair.peer);
         auto connection = std::make_unique<PairConnection>(std::move(pair.parked), false, nullptr);
         connection->await_room(far_deadline());
@@ -702,8 +713,6 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
         REQUIRE(park_pair(parker, taken, "a", true));
         REQUIRE(collector.wait_for_count(1U, 2000ms));
         auto pair = make_tcp_pair();
-        // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
-        auto const parked_fd = pair.parked.get();
         auto const given_up =
             std::make_shared<std::atomic<bool>>(false); // SHARED_PTR: reviewed — test and connection share it
         auto const closed_unserved = [&] {
@@ -762,6 +771,8 @@ SCENARIO("A response that waits for its client's share is neither cut off early 
         // Elsewhere poll() does not tell of a socket that this end shut down.
         WHEN("its socket is shut down while it waits for the share")
         {
+            // As ParkedResponseBudget holds it: the descriptor of a connection that something else owns.
+            auto const parked_fd = pair.parked.get();
             REQUIRE(park_response(60s));
             REQUIRE_FALSE(peer_sees_close(pair.peer, 300ms));
             REQUIRE(::shutdown(parked_fd, SHUT_RDWR) == 0);

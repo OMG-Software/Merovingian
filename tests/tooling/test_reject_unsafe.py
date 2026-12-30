@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -13,11 +14,11 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 GATE = REPO_ROOT / "scripts" / "reject-unsafe.sh"
 
 
-def pcre_grep_available() -> bool:
-    """True when the gate can find a grep with -P, as it looks for one: grep, then ggrep.
+def pcre_grep() -> str | None:
+    """The path of the grep that the gate uses: the first of grep and ggrep that has -P.
 
-    The BSD greps have no -P (NetBSD, FreeBSD and OpenBSD CI hosts), and there the
-    gate refuses to run at all; see RejectUnsafeNeedsPcreGrepTests.
+    The BSD greps have no -P (NetBSD, FreeBSD and OpenBSD CI hosts), and without a grep
+    that has it the gate refuses to run at all; see RejectUnsafeNeedsPcreGrepTests.
     """
     for candidate in ("grep", "ggrep"):
         path = shutil.which(candidate)
@@ -25,8 +26,13 @@ def pcre_grep_available() -> bool:
             continue
         probe = subprocess.run([path, "-qP", "x"], input="x\n", text=True, capture_output=True, check=False)
         if probe.returncode == 0:
-            return True
-    return False
+            return path
+    return None
+
+
+def pcre_grep_available() -> bool:
+    """True when the gate can find a grep with -P."""
+    return pcre_grep() is not None
 
 
 class GateRunner(unittest.TestCase):
@@ -211,7 +217,7 @@ class RejectUnsafeRangesStringLiteralTests(GateRunner):
             "using namespace std::string_view_literals;\n"
             'auto a = std::ranges::find(names, "x"sv);\n'
             'auto b = std::ranges::count(names, "x"s);\n'
-            'auto c = std::ranges::contains(names, std::string_view{"x"});\n'
+            'auto c = std::ranges::remove(names, std::string_view{"x"});\n'
             'auto d = std::ranges::find(keys, std::pair<std::string, std::string>{"t", "k"});\n'
             "auto e = std::ranges::find(names, wanted);\n"
             'auto f = std::find(names.begin(), names.end(), "x");\n'
@@ -270,6 +276,65 @@ class RejectUnsafeRangesStringLiteralTests(GateRunner):
         self.assert_rejected({"src/a.cpp": source})
 
 
+@unittest.skipUnless(pcre_grep_available(), "no grep with -P on this host; the gate refuses to run here")
+class RejectUnsafeLateRangesTests(GateRunner):
+    """reject-unsafe.sh refuses the ranges features GCC 12's libstdc++ lacks (ADR-0992).
+
+    NetBSD builds against that library and no pull request job does.
+    """
+
+    def assert_rejected(self, source: str, path: str = "src/a.cpp") -> None:
+        result = self.run_gate({path: source})
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("ranges feature that NetBSD's standard library lacks", result.stdout)
+
+    def test_a_late_algorithm_is_rejected_in_every_root(self) -> None:
+        # GIVEN the calls that broke the NetBSD build, in src/, include/ or tests/.
+        for path in ("src/a.cpp", "include/merovingian/a.hpp", "tests/unit/test_a.cpp"):
+            with self.subTest(path=path):
+                # WHEN the gate runs.
+                # THEN it rejects the file.
+                self.assert_rejected("auto a = std::ranges::contains(names, wanted);\n", path)
+
+    def test_other_late_algorithms_and_views_are_rejected(self) -> None:
+        # GIVEN other names that arrived in GCC 13 or later, under both spellings of the views namespace.
+        for call in (
+            "std::ranges::find_last(names, wanted)",
+            "std::ranges::fold_left(sizes, 0, std::plus{})",
+            "std::ranges::fold_left_with_iter(sizes, 0, std::plus{})",
+            "std::ranges::fold_left_first_with_iter(sizes, std::plus{})",
+            "names | std::ranges::to<std::vector>()",
+            "std::views::zip(ids, positions)",
+            "std::ranges::views::enumerate(ids)",
+        ):
+            with self.subTest(call=call):
+                # WHEN the gate runs.
+                # THEN it rejects the file.
+                self.assert_rejected(f"auto a = {call};\n")
+
+    def test_a_call_between_two_comments_is_rejected(self) -> None:
+        # GIVEN a line that begins and ends with a block comment and has a call between them.
+        # WHEN the gate runs.
+        # THEN it rejects the file.
+        self.assert_rejected("/* a */ auto a = std::ranges::contains(names, wanted); /* b */\n")
+
+    def test_the_cpp20_forms_and_comments_are_accepted(self) -> None:
+        # GIVEN the C++20 forms, names that only begin like a refused one, a member of our own, and a comment.
+        source = (
+            "auto a = std::ranges::find(names, wanted) != names.end();\n"
+            "auto b = std::ranges::count(names, wanted) != 0;\n"
+            "auto c = names | std::views::reverse | std::views::take(2);\n"
+            "auto d = std::ranges::total_order();\n"
+            "auto e = held.contains(wanted);\n"
+            "// std::ranges::contains(names, wanted) is not available on NetBSD.\n"
+            "/* std::ranges::contains(names, wanted) is not either. */\n"
+        )
+        # WHEN the gate runs.
+        # THEN none of them is rejected.
+        result = self.run_gate({"src/a.cpp": source})
+        self.assertEqual(result.returncode, 0, result.stdout)
+
+
 class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
     """Without a grep that has -P the gate fails closed instead of checking nothing.
 
@@ -295,7 +360,7 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
                     '  case "$arg" in -P|--perl-regexp|-[A-Za-z]*P*) '
                     'echo "grep: The -P option is not supported" >&2; exit 2;; esac\n'
                     "done\n"
-                    f'exec "{real_grep}" "$@"\n',
+                    f'exec {shlex.quote(os.path.abspath(real_grep))} "$@"\n',
                     encoding="utf-8",
                     newline="\n",
                 )
@@ -320,6 +385,50 @@ class RejectUnsafeNeedsPcreGrepTests(unittest.TestCase):
         # THEN it fails and says why, rather than passing without checking.
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("grep with -P", result.stdout)
+
+    def test_the_late_ranges_rule_refuses_to_pass_when_its_grep_fails(self) -> None:
+        bash = shutil.which("bash")
+        # The BSDs' own grep has no -P and GNU grep is ggrep there, so use the one the gate itself would.
+        real_grep = pcre_grep()
+        if bash is None or real_grep is None:
+            self.skipTest("bash or a grep with -P is not available")
+        with tempfile.TemporaryDirectory(prefix="reject-unsafe-greperror-") as scratch:
+            root = Path(scratch)
+            # GIVEN a grep that has -P but exits 2, with no output, on the late ranges rule's pattern alone.
+            fake_bin = root / "bin"
+            fake_bin.mkdir()
+            for name in ("grep", "ggrep"):
+                fake = fake_bin / name
+                fake.write_text(
+                    "#!/bin/sh\n"
+                    'for arg in "$@"; do\n'
+                    '  case "$arg" in *contains_subrange*) exit 2;; esac\n'
+                    "done\n"
+                    f'exec {shlex.quote(os.path.abspath(real_grep))} "$@"\n',
+                    encoding="utf-8",
+                    newline="\n",
+                )
+                fake.chmod(0o755)
+            # AND a tree with nothing to reject, so a silent pass would look like success.
+            for directory in ("include", "src", "tests"):
+                (root / "tree" / directory).mkdir(parents=True)
+            (root / "tree" / "src" / "a.cpp").write_text("int f() { return 0; }\n", encoding="utf-8")
+            environment = dict(os.environ, PATH=f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
+
+            # WHEN the gate runs.
+            result = subprocess.run(
+                [bash, str(GATE)],
+                cwd=root / "tree",
+                env=environment,
+                check=False,
+                text=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+            )
+
+        # THEN it fails and names the rule it could not check.
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("could not check late ranges features", result.stdout)
 
 
 if __name__ == "__main__":

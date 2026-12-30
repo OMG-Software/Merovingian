@@ -3647,7 +3647,8 @@ namespace
         }
         auto const needed = plan_remote_invite(store, candidate);
         return !needed.has_value() || !std::ranges::all_of(*needed, [&making_room](InviteKey const& key) {
-            return std::ranges::contains(making_room.left, key) || std::ranges::contains(making_room.records_only, key);
+            return std::ranges::find(making_room.left, key) != making_room.left.end() ||
+                   std::ranges::find(making_room.records_only, key) != making_room.records_only.end();
         });
     }
 

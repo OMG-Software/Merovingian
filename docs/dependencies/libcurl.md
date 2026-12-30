@@ -78,7 +78,10 @@ optional backend it does not need turned off (`--without-libpsl`,
 `--without-libidn2`, compression, HTTP/2 and HTTP/3, SSH, GSS-API). Check its
 `configure` options against each new curl release: autoconf only warns about an
 option it no longer knows, so a removed one fails silently (RTMP support, and
-with it `--without-librtmp`, was removed in curl 8.20.0). `<curl/curl.h>`
+with it `--without-librtmp`, was removed in curl 8.20.0). From PostgreSQL 19 on,
+Alpine's `libpq.pc` asks a static link for its `libcurl.a` too, so with
+`-Dstatic_curl_wrap=true` `meson.build` names libpq's archives itself and the
+wrap stays the only curl in the binaries. `<curl/curl.h>`
 resolves from the installed include root the same way on Linux and BSD.
 
 ## License
