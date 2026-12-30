@@ -13,7 +13,7 @@ touches the shared database, and `[serial]` when it needs a port to stay free be
 A `[postgresql]` scenario takes its URI from `merovingian::tests::live_postgresql_uri()` (`LivePostgresql.hpp`), which
 records a `SKIP` when there is no database, and is named in the `no-postgresql` group of `tests/expected_skips.json`.
 Never use `SUCCEED` and `return` for this, and never read the variable yourself: `expected-skips-tooling` fails on both
-(ADR-0993).
+(ADR-0994).
 
 ## File naming
 

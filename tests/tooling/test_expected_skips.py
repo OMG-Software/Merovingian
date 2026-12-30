@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Tests for scripts/check_expected_skips.py and the allow-list it reads (ADR-0546).
 
-They also hold the live PostgreSQL scenarios to a recorded SKIP when there is no database (ADR-0993).
+They also hold the live PostgreSQL scenarios to a recorded SKIP when there is no database (ADR-0994).
 """
 from __future__ import annotations
 
