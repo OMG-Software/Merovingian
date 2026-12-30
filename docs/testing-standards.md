@@ -72,6 +72,12 @@ production stalls turned on.
 - Prove a new scenario fails against the unfixed code before trusting it. A
   regression test that passes either way documents nothing.
 
+## Allocations in the runtime's moves
+
+`merovingian-runtime-move-tests` replaces the global `operator new` and fails if `HomeserverRuntime`'s move constructor
+or move assignment allocates ([ADR-0994](adr/0994-the-runtimes-move-operations-allocate-nothing.md)). The replacement
+applies to the whole program, so do not add it, or scenarios that need no allocation count, to another test binary.
+
 ## Password hashing cost in the test binaries
 
 The unit, conformance and integration binaries hash passwords at libsodium's minimum Argon2id cost
