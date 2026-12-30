@@ -55,8 +55,11 @@ ALLOW = {
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A literal is matched first, so a `//` or a quote inside one never starts a comment or another literal.
 LITERAL_OR_COMMENT = re.compile(rf'(R"([^()\\\s]*)\(.*?\)\2"|{STRING})|//[^\n]*|/\*.*?\*/', re.DOTALL)
-SCENARIO_START = re.compile(r"^\w*(?:SCENARIO|TEST_CASE)\w*\(", re.MULTILINE)
-SCENARIO_HEAD = re.compile(rf"(?:SCENARIO|TEST_CASE)\(\s*((?:{STRING}\s*)+),\s*((?:{STRING}\s*)+)\)\s*\{{")
+# Any use of a scenario macro, wherever it stands on its line, so that one in an unknown form is refused, not missed.
+SCENARIO_START = re.compile(r"\b\w*(?:SCENARIO|TEST_CASE)\w*\s*\(")
+SCENARIO_HEAD = re.compile(rf"(?:SCENARIO|TEST_CASE)\s*\(\s*((?:{STRING}\s*)+),\s*((?:{STRING}\s*)+)\)\s*\{{")
+
+SCENARIO_END = re.compile(r"^\}[ \t]*$", re.MULTILINE)
 
 
 def without_comments(text: str) -> str:
@@ -74,20 +77,24 @@ def scenarios(text: str, file_name: str) -> tuple[list[tuple[str, str, str]], st
 
     A scenario this cannot read is an error, never passed over: it could pass without a database unseen.
     """
+    def refuse(start: int) -> None:
+        raise ValueError(
+            f"{file_name}: cannot read the scenario that starts `{text[start:].splitlines()[0]}`. "
+            'Write it as SCENARIO("name", "tags") or TEST_CASE("name", "tags"), with string literals and its closing '
+            "brace at the start of a line, or teach scenarios() in tests/tooling/test_expected_skips.py the new form."
+        )
+
     found, outside, position = [], "", 0
-    for start in SCENARIO_START.finditer(text):
-        head = SCENARIO_HEAD.match(text, start.start())
-        closing = text.find("\n}\n", start.start())
-        if head is None or closing == -1:
-            raise ValueError(
-                f"{file_name}: cannot read the scenario that starts `{text[start.start():].splitlines()[0]}`. "
-                'Write it as SCENARIO("name", "tags") or TEST_CASE("name", "tags"), with string literals and its '
-                "closing brace at the start of a line, or teach scenarios() in tests/tooling/test_expected_skips.py "
-                "the new form."
-            )
-        found.append((joined(head.group(1)), joined(head.group(2)), text[head.end():closing]))
-        outside += text[position:start.start()]
-        position = closing
+    starts = [match.start() for match in SCENARIO_START.finditer(text)]
+    for start, next_start in zip(starts, starts[1:] + [len(text)]):
+        head = SCENARIO_HEAD.match(text, start)
+        closing = SCENARIO_END.search(text, start)
+        # An end past the next scenario is that scenario's own: this one's was not found.
+        if head is None or closing is None or closing.start() > next_start:
+            refuse(start)
+        found.append((joined(head.group(1)), joined(head.group(2)), text[head.end():closing.start()]))
+        outside += text[position:start]
+        position = closing.end()
     return found, outside + text[position:]
 
 
@@ -366,6 +373,11 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
             "a helper that takes the URI": (
                 "auto open()\n{\n    return tests::live_postgresql_uri();\n}\n" + scenario.format("    open();"), 2,
             ),
+            "a space before the parenthesis": (scenario.format("    SUCCEED(); return;").replace("(", " (", 1), 2),
+            "an indented macro": ("    " + scenario.format("    SUCCEED(); return;"), 2),
+            "a comment after the closing brace, before a scenario that takes the URI": (
+                scenario.format("    return;").rstrip() + " // Live\n" + scenario.format(good), 1,
+            ),
             "another tag": ('SCENARIO("Unit", "[database]")\n{\n    SUCCEED();\n}\n', 0),
         }
         for label, (source, faults) in cases.items():
@@ -381,6 +393,10 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
             "a fixture": 'TEST_CASE_METHOD(Fixture, "Live", "[postgresql]")' + body,
             "a template": 'TEMPLATE_TEST_CASE("Live", "[postgresql]", int)' + body,
             "no closing brace at the start of a line": 'SCENARIO("Live", "[postgresql]")\n{\n    SUCCEED(); }\n',
+            "an indented closing brace, before a scenario that takes the URI": (
+                'SCENARIO("Live", "[postgresql]")\n{\n    return;\n  }\n'
+                'SCENARIO("Next", "[postgresql]")\n{\n    live_postgresql_uri();\n}\n'
+            ),
         }
         for label, source in cases.items():
             # WHEN the file is read, THEN the error names the file, the scenario and what to do about it.

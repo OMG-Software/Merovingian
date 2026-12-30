@@ -26,8 +26,8 @@ Sources: `tests/unit/AGENTS.md#Unit vs. other test directories`, `tests/integrat
 - Tags: unit `[module]` matching the directory; conformance `[conformance]` plus an area tag; fuzz regression
   `[<surface>][fuzz][regression]`. **A scenario that reaches PostgreSQL carries `[postgresql]`.** That tag is the
   whole of what the PostgreSQL CI job runs (ADR-0511). `tests/tooling/test_ci_run_scope.py` reads only the
-  scenario's own text, so it misses a helper that opens the connection. The scenario takes its URI from
-  `live_postgresql_uri()`, which skips without a database. `SUCCEED` and `return` is a false pass (ADR-0995).
+  scenario's own text, so it misses a helper that opens the connection. How it skips without a database:
+  `docs/testing-standards.md#live-postgresql-scenarios` (ADR-0995).
 - Conformance: a citation block above every SCENARIO (Spec, Endpoint/Section, URL into `docs/matrix-v1.19-spec/`,
   the MUST in a sentence). Never weaken, remove or comment out a `REQUIRE`. Never change an expected value
   without citing the spec section. The spec outranks Synapse, Complement and audit reports.
