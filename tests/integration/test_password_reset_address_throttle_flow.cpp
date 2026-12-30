@@ -517,11 +517,13 @@ SCENARIO("A reset mail whose send throws is logged and still counts for its addr
         WHEN("the owner asks for a code")
         {
             auto const capture = ConsoleLogCapture{};
-            REQUIRE(request_token(runtime, "owner", 1, "203.0.113.9", address, false).response.status == 200U);
-            REQUIRE(reset_sends_drained(runtime));
+            auto const answer = request_token(runtime, "owner", 1, "203.0.113.9", address, false);
+            auto const drained = reset_sends_drained(runtime);
 
             THEN("it is logged and counted in the same way")
             {
+                REQUIRE(answer.response.status == 200U);
+                REQUIRE(drained);
                 REQUIRE(capture.has_line("WARNING", "password_reset.mail_failed"));
                 REQUIRE_FALSE(mails(runtime).front().never_left());
             }
