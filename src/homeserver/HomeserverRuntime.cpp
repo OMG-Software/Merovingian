@@ -476,7 +476,8 @@ auto reset_runtime_crypto_provider(HomeserverRuntime& runtime) -> void
 }
 
 HomeserverRuntime::HomeserverRuntime()
-    : argon2id_admission{std::make_unique<auth::Argon2idAdmission>(auth::default_argon2id_capacity())}
+    : audit_sink_scope{database}
+    , argon2id_admission{std::make_unique<auth::Argon2idAdmission>(auth::default_argon2id_capacity())}
 {
 }
 

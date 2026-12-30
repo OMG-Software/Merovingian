@@ -200,8 +200,10 @@ struct HomeserverRuntime final
     // detects the mismatch and becomes a no-op on its own dtor.
     // Held by value, so a move allocates nothing (ADR-0994). It is
     // not movable: each runtime's scope names its own `database`.
-    // Declared after `database`, which it refers to.
-    LocalDatabaseScope audit_sink_scope{database};
+    // Declared after `database`, which it refers to. It has no
+    // default initialiser, so a constructor that forgets it does not
+    // compile.
+    LocalDatabaseScope audit_sink_scope;
     federation::FederationRuntimeState federation{};
     media::LocalMediaRepository media_repository{};
     // G15, ADR-0565: the clamd malware scanner, null while security.media.clamd_socket_path is empty. Built once at
