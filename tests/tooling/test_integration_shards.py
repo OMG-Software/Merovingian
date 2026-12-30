@@ -210,7 +210,7 @@ class IntegrationShardRegistrationTests(unittest.TestCase):
         self.assertIn("integration_shard_filter = '~[postgresql]~[serial]'", self.active)
         self.assertRegex(self.active, r"integration_shard_order_args = \[[^\]]*'--rng-seed', integration_shard_seed")
         # AND the PostgreSQL scenarios run in one process, selected by their tag, and may all skip: without a database
-        # those that need one do (ADR-0994).
+        # those that need one do (ADR-0995).
         self.assertIn("args: ['[postgresql]', '--allow-running-no-tests'],", postgresql)
         # AND the serial scenarios run in one process with no other test running. Catch2 exits 4 when every test it
         # selects skips, which the one serial scenario does wherever the server cannot start under full hardening, so

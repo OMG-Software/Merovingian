@@ -120,7 +120,7 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
 - `integration-tests-postgresql`: every `[postgresql]` scenario in one process. They share one database
   (`MEROVINGIAN_TEST_POSTGRESQL_URI`), so two processes must not run them at once. It passes
   `--allow-running-no-tests`, for the same reason as `integration-tests-serial` below: without a database nearly every
-  scenario it selects skips, and Catch2 exits 4 when all of them do (ADR-0994).
+  scenario it selects skips, and Catch2 exits 4 when all of them do (ADR-0995).
 - `integration-tests-serial` (`is_parallel: false`): scenarios tagged `[serial]`, which must run with no other test
   running. The only one probes a free port and lets a spawned `merovingian-server` bind it later; another process's
   sockets could take that port in between. Tag a scenario `[serial]` when it needs a port, or another machine-wide
@@ -128,7 +128,7 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   connection refused is accepted: it would need a listener on that exact port to fail.
   The test passes `--allow-running-no-tests`: Catch2 exits 4 when every test it selects skips, and the one serial
   scenario skips wherever the server cannot start under full hardening. The skip still reaches the skip gate, and
-  `integration-shard-coverage` fails a `[serial]` or `[postgresql]` filter that selects nothing (ADR-0951, ADR-0994).
+  `integration-shard-coverage` fails a `[serial]` or `[postgresql]` filter that selects nothing (ADR-0951, ADR-0995).
 - `integration-shard-coverage`: `scripts/check-integration-shards.sh` lists what the tests above select and fails unless
   every scenario of the binary is selected exactly once. Changing the shard count, seed or filters means changing them
   in the one place `tests/meson.build` defines them; `tests/tooling/test_integration_shards.py` checks the registration.
@@ -148,7 +148,7 @@ A scenario that reaches PostgreSQL carries the `[postgresql]` tag, because that 
 checks for it, but it reads the scenario's own text, so it cannot see a helper that opens a connection for the scenario.
 
 Without a database such a scenario records a Catch2 `SKIP`, never a pass
-([ADR-0994](adr/0994-a-live-postgresql-scenario-without-a-database-is-a-recorded-skip.md)):
+([ADR-0995](adr/0995-a-live-postgresql-scenario-without-a-database-is-a-recorded-skip.md)):
 
 - Take the URI in the scenario itself from `merovingian::tests::live_postgresql_uri()`
   (`tests/integration/LivePostgresql.hpp`). It skips when `MEROVINGIAN_TEST_POSTGRESQL_URI` is not set or is empty.

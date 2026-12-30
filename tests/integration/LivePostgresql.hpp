@@ -6,7 +6,7 @@
 //
 // A `live_` function records a Catch2 SKIP when its variable is not set, and a SKIP ends the scenario, so its caller
 // always gets a value. SUCCEED and return would count as a pass, and the skip gate would never learn that the scenario
-// did not run (ADR-0994, ADR-0546). This is the only file that may name the variables: `expected-skips-tooling` fails
+// did not run (ADR-0995, ADR-0546). This is the only file that may name the variables: `expected-skips-tooling` fails
 // on another one, so no scenario can read them and pass without a database.
 //
 // Call these as a statement of the scenario, never inside REQUIRE or CHECK, which report a SKIP as an unexpected

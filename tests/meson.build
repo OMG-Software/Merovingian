@@ -1248,7 +1248,7 @@ shell = find_program('sh')
 
   # Without MEROVINGIAN_TEST_POSTGRESQL_URI every scenario here that needs the database skips, and Catch2 exits 4 when
   # every test it selects skips. --allow-running-no-tests keeps that from failing the suite, as for the serial test
-  # below; the skips still reach the skip gate's report, which fails a job that has a database (ADR-0994).
+  # below; the skips still reach the skip gate's report, which fails a job that has a database (ADR-0995).
   test(
     'integration-tests-postgresql',
     integration_tests,
