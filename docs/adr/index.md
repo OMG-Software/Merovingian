@@ -843,3 +843,4 @@
 * [0990 - Relations and threads choose a page from the relation index and end it at a budget of bytes](0990-relations-and-threads-choose-a-page-from-the-relation-index-and-end-it-at-a-budget-of-bytes.md)
 * [0991 - Main does nothing for a relayed event without a live verified request of its origin](0991-main-does-nothing-for-a-relayed-event-without-a-live-verified-request-of-its-origin.md)
 * [0992 - No ranges feature that GCC 12's standard library lacks](0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md)
+* [0993 - The thumbnail worker's path comes only from the build](0993-the-thumbnail-worker-s-path-comes-only-from-the-build.md)

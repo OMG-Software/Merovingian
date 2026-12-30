@@ -72,6 +72,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
   registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
+* The thumbnail worker's path comes only from the build, never from a request (ADR-0993), and CASA row 5.1.9 says how
+  each worker is really started.
 
 ## Security Fixes
 
