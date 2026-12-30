@@ -584,6 +584,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
   a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
+* The cached signing-secret box key test runs as root too, where it used to pass without running: root can open the
+  file whose permission bits are cleared, and the server still refuses it because its mode is not 0400.
 * The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails

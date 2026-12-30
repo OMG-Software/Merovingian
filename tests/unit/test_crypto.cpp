@@ -1763,26 +1763,18 @@ SCENARIO("The signing-secret box key is cached rather than re-derived from the m
 {
     GIVEN("a master key file that has been used once")
     {
-        if (::geteuid() == 0U)
-        {
-            // Root ignores the permission bits, so the unreadable-file lever
-            // below would be a no-op and this scenario would pass without
-            // proving anything. Skip loudly rather than pass trivially -- some
-            // CI jobs run in a container as root.
-            SUCCEED("skipped: running as root, where the unreadable-file probe cannot bite");
-            return;
-        }
-
         auto const path = write_master_key_file("cache-probe-master-key-material-32");
         auto const first = merovingian::crypto::signing_secret_box_key(path.string());
         REQUIRE(first.has_value());
 
-        WHEN("the file is made unreadable but its identity is unchanged")
+        WHEN("every permission bit of the file is cleared")
         {
-            // stat() still succeeds, so the cached identity still matches, but
-            // an open() would now fail. A second call that returned a key can
-            // therefore only have come from the cache -- which is exactly the
-            // property the finding asks for, observed without a test seam.
+            // The path and the material stay the same, so a key returned below
+            // would be one the server may no longer validate. This needs no
+            // skip under root, which the container and BSD CI jobs run as: an
+            // ordinary user's open() fails, and root's succeeds but the file
+            // is refused because its mode is not 0400
+            // (platform::open_secure_secret_file).
             std::filesystem::permissions(path, std::filesystem::perms::none);
 
             auto const second = merovingian::crypto::signing_secret_box_key(path.string());
