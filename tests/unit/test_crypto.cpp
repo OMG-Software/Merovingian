@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "../support/RemoveOnExit.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Ed25519Provider.hpp"
@@ -1764,6 +1765,7 @@ SCENARIO("The signing-secret box key is cached rather than re-derived from the m
     GIVEN("a master key file that has been used once")
     {
         auto const path = write_master_key_file("cache-probe-master-key-material-32");
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         auto const first = merovingian::crypto::signing_secret_box_key(path.string());
         REQUIRE(first.has_value());
 
@@ -1783,12 +1785,7 @@ SCENARIO("The signing-secret box key is cached rather than re-derived from the m
             {
                 REQUIRE_FALSE(second.has_value());
             }
-
-            std::filesystem::permissions(path,
-                                         std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
         }
-
-        std::filesystem::remove(path);
     }
 }
 

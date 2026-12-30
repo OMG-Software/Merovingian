@@ -7,6 +7,7 @@
 // than a fresh pair of locked key copies, and they are only ever derived from
 // the file whose identity they are cached under.
 
+#include "../support/RemoveOnExit.hpp"
 #include "../support/TempDirectory.hpp"
 #include "merovingian/crypto/SecureKeyBytes.hpp"
 #include "merovingian/crypto/TokenHmacKeys.hpp"
@@ -21,7 +22,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <utility>
 
 namespace
@@ -44,27 +44,6 @@ auto write_owner_read_only(std::filesystem::path const& path, std::string_view c
     std::filesystem::permissions(path, std::filesystem::perms::owner_read);
 }
 
-class RemoveOnExit final
-{
-public:
-    explicit RemoveOnExit(std::filesystem::path path)
-        : path_{std::move(path)}
-    {
-    }
-    RemoveOnExit(RemoveOnExit const&) = delete;
-    auto operator=(RemoveOnExit const&) -> RemoveOnExit& = delete;
-    RemoveOnExit(RemoveOnExit&&) = delete;
-    auto operator=(RemoveOnExit&&) -> RemoveOnExit& = delete;
-    ~RemoveOnExit()
-    {
-        auto ignored = std::error_code{};
-        std::filesystem::remove(path_, ignored);
-    }
-
-private:
-    std::filesystem::path path_{};
-};
-
 } // namespace
 
 SCENARIO("Token HMAC keys are derived once per master key file and then shared", "[crypto][cry4][token_key]")
@@ -72,7 +51,7 @@ SCENARIO("Token HMAC keys are derived once per master key file and then shared",
     GIVEN("a valid owner-only master key file")
     {
         auto const path = unique_path("merovingian-cry4-token-keys");
-        auto const cleanup = RemoveOnExit{path};
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         write_owner_read_only(path, std::string(32U, 'k'));
 
         WHEN("the keys are looked up twice while the file is unchanged")
@@ -148,7 +127,7 @@ SCENARIO("Token HMAC keys are derived once per master key file and then shared",
     GIVEN("a master key file that is group-readable")
     {
         auto const path = unique_path("merovingian-cry4-token-keys-open");
-        auto const cleanup = RemoveOnExit{path};
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         write_owner_read_only(path, std::string(32U, 'g'));
         std::filesystem::permissions(path, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
 
@@ -172,10 +151,10 @@ SCENARIO("The OAuth client ID key is derived on demand from the master key file"
     GIVEN("two valid owner-only master key files with different keys")
     {
         auto const path = unique_path("merovingian-oauth-client-id-key");
-        auto const cleanup = RemoveOnExit{path};
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         write_owner_read_only(path, std::string(32U, 'c'));
         auto const other_path = unique_path("merovingian-oauth-client-id-key-other");
-        auto const other_cleanup = RemoveOnExit{other_path};
+        auto const other_cleanup = merovingian::tests::RemoveOnExit{other_path};
         write_owner_read_only(other_path, std::string(32U, 'd'));
 
         WHEN("the key is derived twice from one file and once from the other")
@@ -242,7 +221,7 @@ SCENARIO("The OAuth client ID key is derived on demand from the master key file"
     GIVEN("a master key file that is group-readable")
     {
         auto const path = unique_path("merovingian-oauth-client-id-key-open");
-        auto const cleanup = RemoveOnExit{path};
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         write_owner_read_only(path, std::string(32U, 'g'));
         std::filesystem::permissions(path, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
 
