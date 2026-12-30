@@ -244,6 +244,10 @@ struct HomeserverRuntime final
     // server.email.smtp_url's host, and trusts this PEM instead of the system CA store, so tests
     // can stand up a local mock relay. Always empty in production.
     std::optional<email::SmtpTestResolution> test_forced_smtp_resolution{};
+    // Test-only: called by the background task of a password-reset mail after its SMTP session and before the outcome
+    // is read, on the task's thread with no lock held, so a test can make the send throw where an allocation failure
+    // after the relay was handed the message would (ADR-0973). Copied when the send starts. Always empty in production.
+    std::function<void()> test_password_reset_send_hook{};
     // Test-only: when set, every event this runtime composes carries this
     // origin_server_ts (Unix ms) instead of the system clock's reading — a
     // clock that stands still, as two requests inside one millisecond see it,

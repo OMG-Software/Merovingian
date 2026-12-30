@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "merovingian/homeserver/PasswordReset.hpp"
 
+#include "merovingian/core/CurrentException.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Random.hpp"
 #include "merovingian/email/NotificationEmail.hpp"
@@ -18,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -41,6 +43,23 @@ namespace
                                           {"detail", std::string{detail}, false}
         },
                                       severity);
+    }
+
+    // Called from a handler of the send task: logs the type of the exception and never its message, which may quote the
+    // recipient. Lets nothing escape, as nobody reads the task's future.
+    auto log_send_exception() noexcept -> void
+    {
+        try
+        {
+            log_reset("password_reset.mail_failed",
+                      std::string{"the send threw "} + core::current_exception_type_name(),
+                      observability::LogEventSeverity::warning);
+        }
+        // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
+        catch (...)
+        {
+            // Best effort: the send most likely failed for want of memory, and the log line needs some too.
+        }
     }
 
     // One slot of HomeserverRuntime::password_reset_sends_in_flight_. Released by the destructor, so every exit path
@@ -157,16 +176,29 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
         // destructor if this throws.)
         runtime.orphan_futures_.reserve(runtime.orphan_futures_.size() + 1U);
         auto send = std::async(std::launch::async, [settings = std::move(*settings), recipient = std::move(recipient),
-                                                    message = std::move(*message), permit = std::move(*permit),
-                                                    fate]() mutable {
+                                                    message = std::move(*message), permit = std::move(*permit), fate,
+                                                    test_hook = runtime.test_password_reset_send_hook]() mutable {
             // The slot goes back when the send ends, not when the future's retained closure is destroyed.
             auto const completion = std::move(permit);
-            auto const outcome = email::send_smtp_message(settings, recipient, message);
-            if (outcome.result != email::SmtpSendResult::sent)
+            try
             {
-                // Before the slot goes back: who sees the send ended also sees this.
-                fate->never_left.store(!outcome.message_offered);
-                log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
+                auto const outcome = email::send_smtp_message(settings, recipient, message);
+                if (test_hook)
+                {
+                    std::invoke(test_hook);
+                }
+                if (outcome.result != email::SmtpSendResult::sent)
+                {
+                    // Before the slot goes back: who sees the send ended also sees this.
+                    fate->never_left.store(!outcome.message_offered);
+                    log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
+                }
+            }
+            catch (...)
+            {
+                // never_left stays as it is. The send can throw after the relay was handed the message (it allocates
+                // to build the outcome), and nothing here can tell, so the mail counts: the limit is an abuse control.
+                log_send_exception();
             }
         });
         runtime.orphan_futures_.push_back(std::move(send));

@@ -605,6 +605,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   than its time limit on OpenBSD.
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
   now skips there instead of failing (ADR-0546).
+* A password-reset mail whose send throws, such as for want of memory, is now logged as `password_reset.mail_failed`. It
+  still counts towards the address's mails, as the relay may have taken it (ADR-0973).
 
 ## Release notes
 

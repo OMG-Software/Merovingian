@@ -55,6 +55,9 @@ with the most waiting, at most one line a minute with the sum since the last.
 
 `password_reset.mail_paced` (debug, `user_id`) means that a reset mail was not sent because the
 address had its share (ADR-0973). Whoever asked is answered as usual, so only the log tells.
+`password_reset.mail_failed` (warning, `detail`) means that the send of a reset mail ended without
+success: `detail` is libcurl's error or the reason the send was refused or, when the send threw, the
+type of the exception and never its message. None of these lines holds the address or the code.
 Logging itself is best-effort on this already-persisted-event path.
 
 Push retries (R14, ADR-0206) log under the `rooms` logger, never with a gateway URL or pushkey:

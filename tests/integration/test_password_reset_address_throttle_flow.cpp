@@ -10,6 +10,7 @@
 // Spec: Matrix Client-Server API v1.19, "POST /account/password/email/requestToken" and "POST /account/password"
 // (`m.login.email.identity`). ../../docs/matrix-v1.19-spec/client-server-api.md
 
+#include "../support/ConsoleLogCapture.hpp"
 #include "../support/JsonTestSupport.hpp"
 #include "../support/MasterKey.hpp"
 #include "../support/RegistrationToken.hpp"
@@ -29,6 +30,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <future>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -428,6 +432,98 @@ SCENARIO("Reset mails that never left the server do not make the owner wait",
             {
                 std::ranges::sort(codes);
                 REQUIRE(std::ranges::adjacent_find(codes) == codes.end());
+            }
+        }
+    }
+}
+
+// The send can throw after the relay was handed the message (building the outcome allocates), and the task cannot tell.
+// So a send that threw keeps its place in the day's mails, which are an abuse control (ADR-0973), and is logged.
+SCENARIO("A reset mail whose send throws is logged and still counts for its address",
+         "[password-reset][security][integration][reset-pace]")
+{
+    GIVEN("an account with an address, and a send that throws an exception quoting the address")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = hs::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        prepare(runtime);
+        runtime.homeserver.test_password_reset_send_hook = [] {
+            throw std::runtime_error{std::string{"no memory for "} + address};
+        };
+
+        WHEN("the owner asks for a code")
+        {
+            auto const capture = ConsoleLogCapture{};
+            auto const answer = request_token(runtime, "owner", 1, "203.0.113.9", address, false);
+            auto const drained = reset_sends_drained(runtime);
+            auto const log = capture.text();
+
+            THEN("the request is answered as usual and the slot of the send is given back")
+            {
+                REQUIRE(answer.response.status == 200U);
+                REQUIRE(drained);
+            }
+            THEN("one warning tells that the send threw, without the address, the code or the exception's message")
+            {
+                REQUIRE(drained);
+                REQUIRE(capture.has_line("WARNING", "password_reset.mail_failed"));
+                REQUIRE(log.contains("runtime_error"));
+                REQUIRE_FALSE(log.contains("no memory for"));
+                REQUIRE_FALSE(log.contains(address));
+                REQUIRE_FALSE(log.contains(mails(runtime).front().code));
+            }
+            THEN("the mail is not taken for one that never left the server")
+            {
+                REQUIRE(drained);
+                REQUIRE_FALSE(mails(runtime).front().never_left());
+            }
+            THEN("no exception is left in the task's future")
+            {
+                REQUIRE(drained);
+                auto const lock = std::lock_guard{runtime.homeserver.orphan_futures_mutex_};
+                REQUIRE(runtime.homeserver.orphan_futures_.size() == 1U);
+                REQUIRE_NOTHROW(runtime.homeserver.orphan_futures_.front().get());
+            }
+        }
+        WHEN("one client asks once more than its share of the day's mails")
+        {
+            for (auto attempt = 1; attempt <= static_cast<int>(hs::password_reset_mails_per_client) + 1; ++attempt)
+            {
+                REQUIRE(request_token(runtime, "owner", attempt, "203.0.113.9", address, false).response.status ==
+                        200U);
+                REQUIRE(reset_sends_drained(runtime));
+                let_a_minute_pass(runtime);
+            }
+
+            THEN("the sends that threw used up the share")
+            {
+                REQUIRE(mails(runtime).size() == hs::password_reset_mails_per_client);
+            }
+        }
+    }
+    GIVEN("an account with an address, and a send that throws something that is not a standard exception")
+    {
+        REQUIRE(sodium_init() >= 0);
+        auto started = hs::start_client_server(make_config());
+        REQUIRE(started.started);
+        auto& runtime = started.runtime;
+        prepare(runtime);
+        runtime.homeserver.test_password_reset_send_hook = [] {
+            throw 7;
+        };
+
+        WHEN("the owner asks for a code")
+        {
+            auto const capture = ConsoleLogCapture{};
+            REQUIRE(request_token(runtime, "owner", 1, "203.0.113.9", address, false).response.status == 200U);
+            REQUIRE(reset_sends_drained(runtime));
+
+            THEN("it is logged and counted in the same way")
+            {
+                REQUIRE(capture.has_line("WARNING", "password_reset.mail_failed"));
+                REQUIRE_FALSE(mails(runtime).front().never_left());
             }
         }
     }
