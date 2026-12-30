@@ -69,27 +69,35 @@ def joined(literals: str) -> str:
     return "".join(literal[1:-1] for literal in re.findall(STRING, literals))
 
 
-def scenarios(text: str) -> tuple[list[tuple[str, str, str]], str]:
-    """Each scenario of comment-free `text` as (name, tags, body), and the text outside every scenario."""
+def scenarios(text: str, file_name: str) -> tuple[list[tuple[str, str, str]], str]:
+    """Each scenario of comment-free `text` as (name, tags, body), and the text outside every scenario.
+
+    A scenario this cannot read is an error, never passed over: it could pass without a database unseen.
+    """
     found, outside, position = [], "", 0
     for start in SCENARIO_START.finditer(text):
         head = SCENARIO_HEAD.match(text, start.start())
         closing = text.find("\n}\n", start.start())
         if head is None or closing == -1:
-            raise ValueError(f"unreadable scenario: {text[start.start():].splitlines()[0]}")
+            raise ValueError(
+                f"{file_name}: cannot read the scenario that starts `{text[start.start():].splitlines()[0]}`. "
+                'Write it as SCENARIO("name", "tags") or TEST_CASE("name", "tags"), with string literals and its '
+                "closing brace at the start of a line, or teach scenarios() in tests/tooling/test_expected_skips.py "
+                "the new form."
+            )
         found.append((joined(head.group(1)), joined(head.group(2)), text[head.end():closing]))
         outside += text[position:start.start()]
         position = closing
     return found, outside + text[position:]
 
 
-def postgresql_gate_faults(source: str) -> list[str]:
-    """How the test file `source` could let a [postgresql] scenario pass without a database."""
+def postgresql_gate_faults(source: str, file_name: str) -> list[str]:
+    """How `source`, the text of `file_name`, could let a [postgresql] scenario pass without a database."""
     text = without_comments(source)
     faults = []
     if "MEROVINGIAN_TEST_POSTGRESQL" in text:
         faults.append("reads a live PostgreSQL variable itself: use tests/integration/LivePostgresql.hpp")
-    found, outside = scenarios(text)
+    found, outside = scenarios(text, file_name)
     if "live_postgresql_" in outside:
         faults.append("calls a live_postgresql_ function outside a scenario, where this test cannot see who skips")
     for name, tags, body in found:
@@ -295,7 +303,7 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
                 continue
             text = path.read_text(encoding="utf-8")
             if path.parent == INTEGRATION_TESTS:
-                self.assertEqual(postgresql_gate_faults(text), [], path.name)
+                self.assertEqual(postgresql_gate_faults(text, path.name), [], path.name)
             else:
                 self.assertNotIn("MEROVINGIAN_TEST_POSTGRESQL", without_comments(text), path.name)
 
@@ -311,7 +319,7 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
         # GIVEN the scenarios that take the URI, and the ones listed as needing none.
         needs, tagged = [], set()
         for path in sorted(INTEGRATION_TESTS.glob("test_*.cpp")):
-            for name, tags, body in scenarios(without_comments(path.read_text(encoding="utf-8")))[0]:
+            for name, tags, body in scenarios(without_comments(path.read_text(encoding="utf-8")), path.name)[0]:
                 needs += [name] if "live_postgresql_uri()" in body else []
                 tagged |= {name} if "[postgresql]" in tags else set()
         # THEN the group lists the first kind once each, and only for the missing URI: a missing role is no reason.
@@ -362,10 +370,27 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
         }
         for label, (source, faults) in cases.items():
             with self.subTest(case=label):
-                self.assertEqual(len(postgresql_gate_faults(source)), faults, postgresql_gate_faults(source))
-        # AND a scenario whose name or tags are not literals is refused, not passed over.
-        with self.assertRaises(ValueError):
-            postgresql_gate_faults('SCENARIO(name, "[postgresql]")\n{\n}\n')
+                found = postgresql_gate_faults(source, "test_a_flow.cpp")
+                self.assertEqual(len(found), faults, found)
+
+    def test_a_scenario_the_reader_cannot_read_is_refused_with_its_file_and_the_remedy(self) -> None:
+        # GIVEN scenarios in a form the reader does not know, each of which would pass without a database.
+        body = '\n{\n    SUCCEED("skipped");\n    return;\n}\n'
+        cases = {
+            "a name that is no literal": 'SCENARIO(name, "[postgresql]")' + body,
+            "a fixture": 'TEST_CASE_METHOD(Fixture, "Live", "[postgresql]")' + body,
+            "a template": 'TEMPLATE_TEST_CASE("Live", "[postgresql]", int)' + body,
+            "no closing brace at the start of a line": 'SCENARIO("Live", "[postgresql]")\n{\n    SUCCEED(); }\n',
+        }
+        for label, source in cases.items():
+            # WHEN the file is read, THEN the error names the file, the scenario and what to do about it.
+            with self.subTest(case=label):
+                with self.assertRaises(ValueError) as refused:
+                    postgresql_gate_faults(source, "test_a_flow.cpp")
+                message = str(refused.exception)
+                self.assertIn("test_a_flow.cpp: cannot read the scenario", message)
+                self.assertIn(source.splitlines()[0], message)
+                self.assertIn("or teach scenarios()", message)
 
 
 if __name__ == "__main__":
