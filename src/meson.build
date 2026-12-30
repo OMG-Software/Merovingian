@@ -51,7 +51,7 @@ executable(
 
 # Out-of-process, sandboxed image thumbnail worker. Built only when the system
 # image codecs are available; when they are not, the server degrades gracefully
-# (thumbnail requests fall back to serving the original media bytes).
+# (a thumbnail request then gets 404, never the original media bytes).
 libpng_dep = dependency('libpng16', required: false)
 turbojpeg_dep = dependency('libturbojpeg', required: false)
 thumbnail_worker_available = libpng_dep.found() and turbojpeg_dep.found()

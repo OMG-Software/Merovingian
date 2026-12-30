@@ -67,7 +67,7 @@ struct RuntimeMediaConfig final
     // ADR-0120: the remote cache's own byte budget; 0 means no limit.
     std::uint64_t remote_media_cache_max_bytes{0U};
     // Absolute path to the out-of-process thumbnail worker. Empty disables
-    // resampling (the original media bytes are served instead). Set from the
+    // thumbnails: a request gets 404, never the original media bytes. Set from the
     // build-time install location in make_runtime_media_config; tests may set it to
     // a worker they built. Never derive it from a request, a remote server or a
     // stored row (ADR-0993).
