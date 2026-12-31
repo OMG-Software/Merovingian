@@ -72,6 +72,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
   registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
+* The testing standards say that a test never reports an unmet precondition with `SUCCEED` or `WARN` and a `return`,
+  which Catch2 counts as a pass that the skip gate cannot see (ADR-0546).
 
 ## Security Fixes
 
@@ -584,6 +586,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
   a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
+* The cached signing-secret box key test runs as root too, where it used to pass without running, and its name now
+  says what it proves: the server refuses a master key file whose mode is not 0400, even to root (ADR-0546).
 * The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
