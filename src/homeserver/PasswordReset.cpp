@@ -45,20 +45,43 @@ namespace
                                       severity);
     }
 
-    // Called from a handler of the send task: logs the type of the exception and never its message, which may quote the
-    // recipient. Lets nothing escape, as nobody reads the task's future.
-    auto log_send_exception() noexcept -> void
+    // Logs that a send ended without success, with the detail that `make_detail` builds. Lets nothing escape, as nobody
+    // reads the future of the send task.
+    template <typename MakeDetail>
+    auto log_mail_failed(MakeDetail const& make_detail) noexcept -> void
     {
         try
         {
-            log_reset("password_reset.mail_failed",
-                      std::string{"the send threw "} + core::current_exception_type_name(),
-                      observability::LogEventSeverity::warning);
+            log_reset("password_reset.mail_failed", std::invoke(make_detail), observability::LogEventSeverity::warning);
         }
         // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
         catch (...)
         {
-            // Best effort: the send most likely failed for want of memory, and the log line needs some too.
+            // Best effort: building the detail and the line needs memory, which may be what the send lacked.
+        }
+    }
+
+    // Sends the message, and returns nothing when the send threw. Then the log has the type of the exception and never
+    // its message, which may quote the recipient.
+    [[nodiscard]] auto send_or_log_exception(email::SmtpSettings const& settings, std::string_view recipient,
+                                             std::string_view message, std::function<void()> const& test_hook) noexcept
+        -> std::optional<email::SmtpSendOutcome>
+    {
+        try
+        {
+            auto outcome = email::send_smtp_message(settings, recipient, message);
+            if (test_hook)
+            {
+                std::invoke(test_hook);
+            }
+            return outcome;
+        }
+        catch (...)
+        {
+            log_mail_failed([] {
+                return std::string{"the send threw "} + core::current_exception_type_name();
+            });
+            return std::nullopt;
         }
     }
 
@@ -180,26 +203,21 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
                                                     test_hook = runtime.test_password_reset_send_hook]() mutable {
             // The slot goes back when the send ends, not when the future's retained closure is destroyed.
             auto const completion = std::move(permit);
-            try
-            {
-                auto const outcome = email::send_smtp_message(settings, recipient, message);
-                if (test_hook)
-                {
-                    std::invoke(test_hook);
-                }
-                if (outcome.result != email::SmtpSendResult::sent)
-                {
-                    // Before the slot goes back: who sees the send ended also sees this.
-                    fate->never_left.store(!outcome.message_offered);
-                    log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
-                }
-            }
-            catch (...)
+            auto const outcome = send_or_log_exception(settings, recipient, message, test_hook);
+            if (!outcome.has_value())
             {
                 // never_left stays as it is. The send can throw after the relay was handed the message (it allocates
                 // to build the outcome), and nothing here can tell, so the mail counts: the limit is an abuse control
                 // (ADR-0996).
-                log_send_exception();
+                return;
+            }
+            if (outcome->result != email::SmtpSendResult::sent)
+            {
+                // Before the slot goes back: who sees the send ended also sees this.
+                fate->never_left.store(!outcome->message_offered);
+                log_mail_failed([&outcome] {
+                    return std::string_view{outcome->detail};
+                });
             }
         });
         runtime.orphan_futures_.push_back(std::move(send));

@@ -434,6 +434,23 @@ SCENARIO("Reset mails that never left the server do not make the owner wait",
                 REQUIRE(std::ranges::adjacent_find(codes) == codes.end());
             }
         }
+        WHEN("the owner asks once")
+        {
+            auto const capture = ConsoleLogCapture{};
+            auto const answer = request_token(runtime, "owner", 1, "203.0.113.9", address, false);
+            auto const drained = reset_sends_drained(runtime);
+            auto const log = capture.text();
+
+            THEN("one warning tells why the send failed, and does not say that it threw")
+            {
+                REQUIRE(answer.response.status == 200U);
+                REQUIRE(drained);
+                REQUIRE(capture.has_line("WARNING", "password_reset.mail_failed"));
+                REQUIRE_FALSE(log.contains("the send threw"));
+                REQUIRE_FALSE(log.contains(address));
+                REQUIRE_FALSE(log.contains(mails(runtime).front().code));
+            }
+        }
     }
 }
 
