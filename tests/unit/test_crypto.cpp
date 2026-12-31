@@ -1759,7 +1759,7 @@ SCENARIO("The multi-key signing provider takes ownership of secrets in locked me
 // key against the file's identity instead -- the same fix #487 applied to the
 // access-token HMAC keys.
 
-SCENARIO("The signing-secret box key is cached rather than re-derived from the master key file",
+SCENARIO("A cached signing-secret box key is refused once the master key file's permissions are cleared",
          "[crypto][master_key][secret_box][security]")
 {
     GIVEN("a master key file that has been used once")
@@ -1776,7 +1776,8 @@ SCENARIO("The signing-secret box key is cached rather than re-derived from the m
             // skip under root, which the container and BSD CI jobs run as: an
             // ordinary user's open() fails, and root's succeeds but the file
             // is refused because its mode is not 0400
-            // (platform::open_secure_secret_file).
+            // (platform::open_secure_secret_file). It proves the refusal, not a
+            // cache hit: the mode is part of the cached file identity.
             std::filesystem::permissions(path, std::filesystem::perms::none);
 
             auto const second = merovingian::crypto::signing_secret_box_key(path.string());
