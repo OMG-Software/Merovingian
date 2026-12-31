@@ -605,6 +605,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   than its time limit on OpenBSD.
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
   now skips there instead of failing (ADR-0546).
+* Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also
+  keeps the seen LiveKit webhook IDs and the push, email and media queues it used to replace (ADR-0994).
 
 ## Release notes
 
