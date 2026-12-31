@@ -70,10 +70,10 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   reports any entry it cannot read, such as a list item or a row that starts with the header's word (ADR-0892).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
-* Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
-  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
 * The thumbnail worker's path comes only from the build, never from a request (ADR-0993), and CASA row 5.1.9 says how
   each worker is really started.
+* Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
+  registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
 
 ## Security Fixes
 
@@ -607,6 +607,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   than its time limit on OpenBSD.
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
   now skips there instead of failing (ADR-0546).
+* Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also
+  keeps the seen LiveKit webhook IDs and the push, email and media queues it used to replace (ADR-0994).
 
 ## Release notes
 
