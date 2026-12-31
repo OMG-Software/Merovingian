@@ -81,6 +81,7 @@
 #include <ranges>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -91,6 +92,40 @@ namespace merovingian::homeserver
 {
 namespace
 {
+
+    // HomeserverRuntime's move operations are noexcept, so the compiler checks nothing about them, and an assertion on
+    // the runtime itself would only repeat the declaration. These check the types of the members they move, one line
+    // each so that a failure names the member; the std::unique_ptr members and the plain values cannot throw. See
+    // ADR-0994; `runtime-move-tests` covers what a type cannot show.
+    template <typename Member>
+    constexpr auto moves_without_throwing =
+        std::is_nothrow_move_constructible_v<Member> && std::is_nothrow_move_assignable_v<Member>;
+
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::config)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::listeners)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::database)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::federation)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::media_repository)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::hardening)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::trust_safety_policy_server)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservices)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_delivery_wake)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::livekit_webhook_seen_ids)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_delivery_backoff)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_ephemeral)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_pending_ephemeral)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::appservice_outbox_dropped)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::typing_users)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::room_typing_stream_id)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::typing_expiry_wake)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::client_outbound_proxy_policy)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::deferred_pdu_next_attempt)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::deferred_pdu_retry_wake)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::orphan_futures_)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::push_delivery_in_flight_by_user_)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::admin_step_ups)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::admin_mfa_failures)>);
+    static_assert(moves_without_throwing<decltype(HomeserverRuntime::admin_scrape_token_hash)>);
 
     auto log_diagnostic(std::string_view event, std::vector<observability::StructuredLogField> fields,
                         observability::LogEventSeverity severity = observability::LogEventSeverity::debug) -> void
@@ -443,7 +478,7 @@ auto reset_runtime_crypto_provider(HomeserverRuntime& runtime) -> void
 }
 
 HomeserverRuntime::HomeserverRuntime()
-    : audit_sink_scope{std::make_unique<LocalDatabaseScope>(database)}
+    : audit_sink_scope{database}
     , argon2id_admission{std::make_unique<auth::Argon2idAdmission>(auth::default_argon2id_capacity())}
 {
 }
@@ -515,9 +550,9 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     // is destroyed, its scope's dtor will see the thread_local now
     // points at the new `database` (this runtime's), and the
     // `current != m_installed` check makes the clear a no-op.
-    // Re-install a fresh scope against the new `database` so the
-    // thread_local tracks the moved-into runtime, not the source.
-    , audit_sink_scope{std::make_unique<LocalDatabaseScope>(database)}
+    // Install this runtime's own scope against the new `database` so
+    // the thread_local tracks the moved-into runtime, not the source.
+    , audit_sink_scope{database}
     , federation(std::move(other.federation))
     , media_repository(std::move(other.media_repository))
     , clamd_scanner(std::move(other.clamd_scanner))
@@ -531,6 +566,7 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , appservices(std::move(other.appservices))
     , appservice_delivery_wake(std::move(other.appservice_delivery_wake))
     , typing_expiry_wake(std::move(other.typing_expiry_wake))
+    , livekit_webhook_seen_ids(std::move(other.livekit_webhook_seen_ids))
     , appservice_delivery_backoff(std::move(other.appservice_delivery_backoff))
     , appservice_ephemeral(std::move(other.appservice_ephemeral))
     , appservice_pending_ephemeral(std::move(other.appservice_pending_ephemeral))
@@ -549,7 +585,11 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , leave_reserve_budget(std::move(other.leave_reserve_budget))
     , policy_server_budget(std::move(other.policy_server_budget))
     , policy_decision_cache(std::move(other.policy_decision_cache))
+    , send_join_plan_cache(std::move(other.send_join_plan_cache))
     , client_outbound_proxy_policy(other.client_outbound_proxy_policy)
+    , remote_media_fetch_coalescer(std::move(other.remote_media_fetch_coalescer))
+    , media_upload_notifier(std::move(other.media_upload_notifier))
+    , pending_upload_waits(std::move(other.pending_upload_waits))
     , argon2id_admission(std::move(other.argon2id_admission))
     , deferred_pdu_next_attempt(std::move(other.deferred_pdu_next_attempt))
     , deferred_pdu_retry_wake(std::move(other.deferred_pdu_retry_wake))
@@ -558,9 +598,12 @@ HomeserverRuntime::HomeserverRuntime(HomeserverRuntime&& other) noexcept
     , password_reset_sends_in_flight_(other.password_reset_sends_in_flight_.exchange(0U))
     , push_delivery_in_flight_by_user_(std::move(other.push_delivery_in_flight_by_user_))
     , push_gateway_breaker_(std::move(other.push_gateway_breaker_))
+    , push_gateway_in_flight_(std::move(other.push_gateway_in_flight_))
     , push_batch_admission_(std::move(other.push_batch_admission_))
     , push_waiting_line_(std::move(other.push_waiting_line_))
     , push_recipient_rules_(std::move(other.push_recipient_rules_))
+    , push_retry_queue_(std::move(other.push_retry_queue_))
+    , email_digest_queue_(std::move(other.email_digest_queue_))
 {
     // G3 (ADR-0887): the scrape token's hash is read once at start-up, before `main` moves the runtime to its final
     // place, so it must move with it; so do the step-ups, the throttle and the tests' clock.
@@ -583,13 +626,12 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     listeners = std::move(other.listeners);
     database = std::move(other.database);
     public_room_summaries.clear();
-    // `database` is now the new storage; re-seat the audit-sink
-    // install on it. The old scope (which pointed at the previous
-    // `database` address) is destroyed by `reset()` first; its dtor
-    // clears the thread_local only if the install is still ours, so
-    // it is always safe to call.
-    audit_sink_scope.reset();
-    audit_sink_scope = std::make_unique<LocalDatabaseScope>(database);
+    // This runtime's scope already names this `database`, but the
+    // thread_local may name another runtime's (usually `other`'s, the
+    // last one built). Take it, so that it does not dangle once `other`
+    // is destroyed; `other`'s scope then finds it is no longer the
+    // owner and clears nothing.
+    audit_sink_scope.reset(database);
     federation = std::move(other.federation);
     media_repository = std::move(other.media_repository);
     clamd_scanner = std::move(other.clamd_scanner);
@@ -603,6 +645,7 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     appservices = std::move(other.appservices);
     appservice_delivery_wake = std::move(other.appservice_delivery_wake);
     typing_expiry_wake = std::move(other.typing_expiry_wake);
+    livekit_webhook_seen_ids = std::move(other.livekit_webhook_seen_ids);
     appservice_delivery_backoff = std::move(other.appservice_delivery_backoff);
     appservice_ephemeral = std::move(other.appservice_ephemeral);
     appservice_pending_ephemeral = std::move(other.appservice_pending_ephemeral);
@@ -622,7 +665,11 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     leave_reserve_budget = std::move(other.leave_reserve_budget);
     policy_server_budget = std::move(other.policy_server_budget);
     policy_decision_cache = std::move(other.policy_decision_cache);
+    send_join_plan_cache = std::move(other.send_join_plan_cache);
     client_outbound_proxy_policy = other.client_outbound_proxy_policy;
+    remote_media_fetch_coalescer = std::move(other.remote_media_fetch_coalescer);
+    media_upload_notifier = std::move(other.media_upload_notifier);
+    pending_upload_waits = std::move(other.pending_upload_waits);
     argon2id_admission = std::move(other.argon2id_admission);
     deferred_pdu_next_attempt = std::move(other.deferred_pdu_next_attempt);
     deferred_pdu_retry_wake = std::move(other.deferred_pdu_retry_wake);
@@ -631,9 +678,12 @@ auto HomeserverRuntime::operator=(HomeserverRuntime&& other) noexcept -> Homeser
     password_reset_sends_in_flight_ = other.password_reset_sends_in_flight_.exchange(0U);
     push_delivery_in_flight_by_user_ = std::move(other.push_delivery_in_flight_by_user_);
     push_gateway_breaker_ = std::move(other.push_gateway_breaker_);
+    push_gateway_in_flight_ = std::move(other.push_gateway_in_flight_);
     push_batch_admission_ = std::move(other.push_batch_admission_);
     push_waiting_line_ = std::move(other.push_waiting_line_);
     push_recipient_rules_ = std::move(other.push_recipient_rules_);
+    push_retry_queue_ = std::move(other.push_retry_queue_);
+    email_digest_queue_ = std::move(other.email_digest_queue_);
     admin_step_ups = std::move(other.admin_step_ups);
     admin_mfa_failures = std::move(other.admin_mfa_failures);
     test_admin_second_factor_clock_advance_ms = other.test_admin_second_factor_clock_advance_ms;
@@ -1105,7 +1155,7 @@ auto start_runtime(RuntimeStartOptions opts) -> RuntimeStartResult
     // route through the *current* `database` member (which is the
     // one the caller will see via NRVO in the returned
     // `RuntimeStartResult`).
-    runtime.audit_sink_scope->reset(runtime.database);
+    runtime.audit_sink_scope.reset(runtime.database);
     // ADR-0733: a federation worker's store is filled from main. When main does not answer (it is stopping, or it
     // refused the request), say so: the schema message below would send an operator looking at a database the worker
     // never opens.
