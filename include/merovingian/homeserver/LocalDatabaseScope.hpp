@@ -3,9 +3,6 @@
 #pragma once
 
 #include "merovingian/homeserver/LocalDatabase.hpp"
-#include "merovingian/observability/SingleLog.hpp"
-
-#include <memory>
 
 namespace merovingian::homeserver
 {
@@ -36,8 +33,8 @@ auto set_current_audit_database(LocalDatabase* database) noexcept -> void;
 // a later scope at an inner block) disables the dtor's clear: a
 // scope is only allowed to undo an install it actually owns.
 //
-// The intended owner is `HomeserverRuntime`, which embeds a
-// `std::unique_ptr<LocalDatabaseScope> audit_sink_scope` as a member
+// The intended owner is `HomeserverRuntime`, which holds a
+// `LocalDatabaseScope audit_sink_scope` by value,
 // so the install is installed on runtime construction and cleared on
 // runtime destruction — no call site needs to remember it. Storing
 // the `LocalDatabase&` by address means the dtor can compare against

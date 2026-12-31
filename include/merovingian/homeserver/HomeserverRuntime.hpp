@@ -33,6 +33,7 @@
 #include "merovingian/homeserver/InboundTypingUser.hpp"
 #include "merovingian/homeserver/LiveKitDelegationProgress.hpp"
 #include "merovingian/homeserver/LocalDatabase.hpp"
+#include "merovingian/homeserver/LocalDatabaseScope.hpp"
 #include "merovingian/homeserver/LocalRoom.hpp"
 #include "merovingian/homeserver/MediaUploadNotifier.hpp"
 #include "merovingian/homeserver/PendingAuthorisationStore.hpp"
@@ -83,9 +84,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <future>
+#include <list>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -171,15 +172,6 @@ constexpr auto federation_typing_timeout = std::chrono::milliseconds{60'000};
 // (ADR-0962). Each server forgets a typing user by itself after 30 seconds or more, so this must stay well below that.
 constexpr auto typing_announcement_interval = std::chrono::milliseconds{10'000};
 
-// RAII scope guard that wires the active `LocalDatabase` into the
-// audit sink on construction and *clears* the install on destruction
-// (if the install still belongs to this scope). The full definition
-// lives in `merovingian/homeserver/LocalServices.hpp`; the
-// forward-declaration here lets `HomeserverRuntime` own one as a
-// pimpl-typed member without dragging the audit-sink functions into
-// this header. See the class definition for the full contract.
-class LocalDatabaseScope;
-
 // FED-11: solicited outbound joins own bounded, transient receipt queues. These
 // are never database state. Guard every access with HomeserverRuntime::mutex.
 constexpr auto max_pending_join_rooms = std::size_t{32U};
@@ -191,6 +183,9 @@ struct HomeserverRuntime final
     HomeserverRuntime();
     HomeserverRuntime(HomeserverRuntime const& other) = delete;
     auto operator=(HomeserverRuntime const& other) -> HomeserverRuntime& = delete;
+    // Neither move operation may allocate: both are noexcept, so a failed allocation would end the process (ADR-0994).
+    // A member the move constructor does not name runs its default initialiser there, so one whose initialiser
+    // allocates (`std::make_unique`) must be moved in both. `runtime-move-tests` counts the allocations.
     HomeserverRuntime(HomeserverRuntime&& other) noexcept;
     auto operator=(HomeserverRuntime&& other) noexcept -> HomeserverRuntime&;
     ~HomeserverRuntime();
@@ -203,9 +198,12 @@ struct HomeserverRuntime final
     // `database` and cleared in the dtor; if a different runtime
     // takes over the install (e.g. via move), the source's scope
     // detects the mismatch and becomes a no-op on its own dtor.
-    // `std::unique_ptr` keeps the runtime movable without requiring
-    // `LocalDatabaseScope` to be a complete type in this header.
-    std::unique_ptr<LocalDatabaseScope> audit_sink_scope{};
+    // Held by value, so a move allocates nothing (ADR-0994). It is
+    // not movable: each runtime's scope names its own `database`.
+    // Declared after `database`, which it refers to. It has no
+    // default initialiser, so a constructor that forgets it does not
+    // compile.
+    LocalDatabaseScope audit_sink_scope;
     federation::FederationRuntimeState federation{};
     media::LocalMediaRepository media_repository{};
     // G15, ADR-0565: the clamd malware scanner, null while security.media.clamd_socket_path is empty. Built once at
@@ -352,7 +350,7 @@ struct HomeserverRuntime final
     std::multimap<std::string, std::string, std::less<>> livekit_delegation_participants{};
     // The `id`s of the last `livekit_webhook_seen_ids` authenticated LiveKit webhook events, oldest first, so a replay
     // inside a token's lifetime prompts nothing (ADR-0833). In memory only. Guarded by `mutex`.
-    std::deque<std::string> livekit_webhook_seen_ids{};
+    std::list<std::string> livekit_webhook_seen_ids{};
     // Users whose profile change has rooms left to reach, with where to resume from (F-11, ADR-0353). No token and no
     // event body: the job sends as the user and reads the profile when it sends. In memory only: a restart leaves
     // those rooms for the next profile change (ADR-0182). Guarded by `mutex`.

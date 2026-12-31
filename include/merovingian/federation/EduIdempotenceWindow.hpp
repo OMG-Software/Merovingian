@@ -4,7 +4,7 @@
 
 #include <chrono>
 #include <cstddef>
-#include <deque>
+#include <list>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -76,7 +76,9 @@ private:
 
     std::size_t capacity_;
     Clock::duration lifetime_;
-    std::deque<Entry> order_{};
+    // A list, not a deque: libstdc++'s deque allocates even when it is default-constructed, which would make the
+    // constructor's `noexcept` untrue and make every move of HomeserverRuntime allocate (ADR-0519, ADR-0994).
+    std::list<Entry> order_{};
     std::unordered_map<std::string, Clock::time_point> keys_{};
 };
 
