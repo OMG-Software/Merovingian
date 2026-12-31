@@ -843,4 +843,5 @@
 * [0990 - Relations and threads choose a page from the relation index and end it at a budget of bytes](0990-relations-and-threads-choose-a-page-from-the-relation-index-and-end-it-at-a-budget-of-bytes.md)
 * [0991 - Main does nothing for a relayed event without a live verified request of its origin](0991-main-does-nothing-for-a-relayed-event-without-a-live-verified-request-of-its-origin.md)
 * [0992 - No ranges feature that GCC 12's standard library lacks](0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md)
+* [0994 - The runtime's move operations allocate nothing](0994-the-runtimes-move-operations-allocate-nothing.md)
 * [0995 - A live PostgreSQL scenario without a database is a recorded skip](0995-a-live-postgresql-scenario-without-a-database-is-a-recorded-skip.md)

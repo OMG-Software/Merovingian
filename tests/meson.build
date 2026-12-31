@@ -587,6 +587,7 @@ shell = find_program('sh')
       'unit/test_join_routing.cpp',
       'unit/test_key_api.cpp',
       'unit/test_log_severity_routing.cpp',
+      'unit/test_homeserver_runtime_move.cpp',
       'unit/test_local_database_scope.cpp',
       'unit/test_media_clamd.cpp',
       'unit/test_media_decoder_hardening.cpp',
@@ -801,6 +802,21 @@ shell = find_program('sh')
   )
 
   test('password-cost-tests', password_cost_tests)
+
+  # Replaces the global operator new to count allocations, so it is a binary of its own (ADR-0994).
+  runtime_move_tests = executable(
+    'merovingian-runtime-move-tests',
+    sources: files(
+      'integration/test_main.cpp',
+      'runtime_move/test_runtime_move_allocations.cpp',
+      'support/UnhardenedTestProcess.cpp',
+    ),
+    include_directories: inc,
+    dependencies: [catch2_dep, thread_dep, libsodium_dep, openssl_dep, libpq_dep, sqlite_dep, libcurl_dep, resolv_dep],
+    link_with: [appservice_lib, auth_lib, canonicaljson_lib, core_lib, config_lib, crypto_lib, database_lib, email_lib, events_lib, federation_lib, federation_worker_lib, homeserver_lib, http_lib, identity_lib, ipc_lib, media_lib, net_lib, oauth_lib, observability_lib, platform_lib, push_lib, rooms_lib, sync_lib, trust_safety_lib],
+  )
+
+  test('runtime-move-tests', runtime_move_tests)
 
   conformance_tests = executable(
     'merovingian-conformance-tests',

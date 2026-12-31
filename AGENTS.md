@@ -145,6 +145,7 @@ the same name in `include/`: `src/appservice/RegistrationYaml.cpp`, `src/databas
 │   ├── fuzz/              #   Fuzz targets
 │   ├── smoke/             #   Smoke tests
 │   ├── password_cost/     #   Proves the production Argon2id cost, in a binary without the tests' cheap hash
+│   ├── runtime_move/      #   Proves that moving the homeserver runtime allocates nothing, in a binary that counts allocations
 │   ├── complement/        #   Docker image that runs the release package under Complement
 │   ├── fixtures/          #   Test fixtures: complement/ (JSON flow fixtures) and upgrade/ (the 1.0.3 release's SQLite database, PostgreSQL dump and manifest)
 │   ├── support/           #   Test helpers (JsonTestSupport, MasterKey, RegistrationToken, TempDirectory, TlsMockServer)

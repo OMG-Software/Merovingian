@@ -607,6 +607,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   now skips there instead of failing (ADR-0546).
 * The 80 live PostgreSQL scenarios record a skip when there is no database, where they counted as passed, and the
   `coverage` and `postgres-integration` jobs fail on such a skip, so a lost database is seen (ADR-0995).
+* Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also
+  keeps the seen LiveKit webhook IDs and the push, email and media queues it used to replace (ADR-0994).
 
 ## Release notes
 
