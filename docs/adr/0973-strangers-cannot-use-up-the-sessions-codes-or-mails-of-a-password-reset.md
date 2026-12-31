@@ -1,6 +1,6 @@
 # Strangers cannot use up the sessions, codes or mails of a password reset
 
-* Status: accepted; amends [ADR-0481](0481-password-reset-by-email-is-answered-alike-and-completed-with-a-short-code.md) (the code is kept with the address, not with a session), [ADR-0684](0684-identity-validation-sessions-are-capped-per-rate-limit-client-key.md) (each purpose has its own pool) and [ADR-0685](0685-a-password-reset-address-keeps-one-code-per-interval-and-a-daily-mail-cap.md) (its claim that nobody can stop the owner was wrong)
+* Status: accepted; amends [ADR-0481](0481-password-reset-by-email-is-answered-alike-and-completed-with-a-short-code.md) (the code is kept with the address, not with a session), [ADR-0684](0684-identity-validation-sessions-are-capped-per-rate-limit-client-key.md) (each purpose has its own pool) and [ADR-0685](0685-a-password-reset-address-keeps-one-code-per-interval-and-a-daily-mail-cap.md) (its claim that nobody can stop the owner was wrong); amended by [ADR-0996](0996-a-reset-mail-whose-send-throws-counts-towards-the-limits-of-its-address.md): a mail whose send threw takes a place
 * Deciders: James Chapman
 * Date: 2026-12-25
 

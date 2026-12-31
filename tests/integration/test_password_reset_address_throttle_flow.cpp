@@ -438,7 +438,7 @@ SCENARIO("Reset mails that never left the server do not make the owner wait",
 }
 
 // The send can throw after the relay was handed the message (building the outcome allocates), and the task cannot tell.
-// So a send that threw keeps its place in the day's mails, which are an abuse control (ADR-0973), and is logged.
+// So a send that threw keeps its place in the day's mails, which are an abuse control (ADR-0996), and is logged.
 SCENARIO("A reset mail whose send throws is logged and still counts for its address",
          "[password-reset][security][integration][reset-pace]")
 {

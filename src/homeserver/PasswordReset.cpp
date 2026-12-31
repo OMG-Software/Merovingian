@@ -197,7 +197,8 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
             catch (...)
             {
                 // never_left stays as it is. The send can throw after the relay was handed the message (it allocates
-                // to build the outcome), and nothing here can tell, so the mail counts: the limit is an abuse control.
+                // to build the outcome), and nothing here can tell, so the mail counts: the limit is an abuse control
+                // (ADR-0996).
                 log_send_exception();
             }
         });

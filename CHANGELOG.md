@@ -600,7 +600,7 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
 * The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
   `libcurl.a` as well, which the OSV check does not cover (CASA 6.1.1, ADR-0883).
 * A password-reset mail whose send throws, such as for want of memory, is now logged as `password_reset.mail_failed`. It
-  still counts towards the address's mails, as the relay may have taken it (ADR-0973).
+  still counts towards the address's mails, as the relay may have taken it (ADR-0996).
 * The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
