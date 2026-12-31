@@ -1336,10 +1336,11 @@ holds the address. Without a relay `POST /account/password/email/requestToken` i
 Phone-number reset is not supported (no SMS).
 A reset mail goes to one address at most ten times a day, whoever asks: the first five at least a minute apart, each later
 one 4 hours after the one before, and at most three for one client address. A mail that the relay was never handed does
-not count, unless its send ended with an internal error (logged as `password_reset.mail_failed`, "the send threw"):
-the server cannot tell then whether the relay has the mail, so it counts (ADR-0996). A locked account is sent none, and
-its password cannot be reset; a suspended one can. A request that may not send a mail is still answered as usual. Every
-code mailed in the last 15 minutes is good in any session for the address (ADR-0973).
+not count, unless its send ended with an internal error: the server cannot tell then whether the relay has the mail, so
+it counts (ADR-0996). The log shows such an error as `password_reset.mail_failed` with "the send threw", unless the
+server cannot write the line either, such as for want of memory. A locked account is sent none, and its password cannot
+be reset; a suspended one can. A request that may not send a mail is still answered as usual. Every code mailed in the
+last 15 minutes is good in any session for the address (ADR-0973).
 
 Email pushers (`kind: "email"` in `POST /pushers/set`) are **refused unless
 `server.email.smtp_url` is set**; the section is independent of

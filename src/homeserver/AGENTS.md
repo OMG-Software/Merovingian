@@ -337,8 +337,8 @@ and no access token are answered before the authentication gate. Rules for chang
   Add a mail with `add`, never to `mails`: a mail that never left the server (`PasswordResetMail::never_left`) takes no
   place, but its wrong guesses go to the next one.
 - **A send that throws counts (ADR-0996).** `send_smtp_message` can throw after the relay was handed the message (it
-  allocates when it builds the outcome), so the task's handler logs `password_reset.mail_failed` and never sets
-  `never_left`: only an outcome that says `message_offered == false` may.
+  allocates when it builds the outcome), so the task's handler logs `password_reset.mail_failed` (best effort: a
+  failure to log is swallowed) and never sets `never_left`: only an outcome that says `message_offered == false` may.
   `HomeserverRuntime::test_password_reset_send_hook` makes a send throw.
 - **`password_may_be_reset` decides whether a password may be set without a session**: not for a locked account.
 - **The reset pool never refuses.** `admit_password_reset_session` drops the oldest open session of a client at its cap,
