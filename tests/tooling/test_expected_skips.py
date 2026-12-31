@@ -54,7 +54,8 @@ ALLOW = {
 
 STRING = r'"(?:[^"\\\n]|\\.)*"'
 # A literal is matched first, so a `//` or a quote inside one never starts a comment or another literal.
-LITERAL_OR_COMMENT = re.compile(rf'(R"([^()\\\s]*)\(.*?\)\2"|{STRING})|//[^\n]*|/\*.*?\*/', re.DOTALL)
+CHARACTER = r"'(?:[^'\\\n]|\\[^'\n]+|\\')'"
+LITERAL_OR_COMMENT = re.compile(rf'(R"([^()\\\s]*)\(.*?\)\2"|{STRING}|{CHARACTER})|//[^\n]*|/\*.*?\*/', re.DOTALL)
 # Any use of a scenario macro, wherever it stands on its line, so that one in an unknown form is refused, not missed.
 SCENARIO_START = re.compile(r"\b\w*(?:SCENARIO|TEST_CASE)\w*\s*\(")
 SCENARIO_HEAD = re.compile(rf"(?:SCENARIO|TEST_CASE)\s*\(\s*((?:{STRING}\s*)+),\s*((?:{STRING}\s*)+)\)\s*\{{")
@@ -67,6 +68,11 @@ def without_comments(text: str) -> str:
     return LITERAL_OR_COMMENT.sub(lambda match: match.group(1) or " ", text)
 
 
+def without_literals(text: str) -> str:
+    """Comment-free C++ `text` with each literal blanked to the same length, so that only code is left to search."""
+    return LITERAL_OR_COMMENT.sub(lambda match: " " * len(match.group()), text)
+
+
 def joined(literals: str) -> str:
     """The text of adjacent C++ string literals."""
     return "".join(literal[1:-1] for literal in re.findall(STRING, literals))
@@ -75,6 +81,7 @@ def joined(literals: str) -> str:
 def scenarios(text: str, file_name: str) -> tuple[list[tuple[str, str, str]], str]:
     """Each scenario of comment-free `text` as (name, tags, body), and the text outside every scenario.
 
+    The bodies and the text outside have their literals blanked: a word in a string is no call.
     A scenario this cannot read is an error, never passed over: it could pass without a database unseen.
     """
     def refuse(start: int) -> None:
@@ -84,18 +91,19 @@ def scenarios(text: str, file_name: str) -> tuple[list[tuple[str, str, str]], st
             "brace at the start of a line, or teach scenarios() in tests/tooling/test_expected_skips.py the new form."
         )
 
+    code = without_literals(text)
     found, outside, position = [], "", 0
-    starts = [match.start() for match in SCENARIO_START.finditer(text)]
+    starts = [match.start() for match in SCENARIO_START.finditer(code)]
     for start, next_start in zip(starts, starts[1:] + [len(text)]):
         head = SCENARIO_HEAD.match(text, start)
-        closing = SCENARIO_END.search(text, start)
+        closing = SCENARIO_END.search(code, start)
         # An end past the next scenario is that scenario's own: this one's was not found.
         if head is None or closing is None or closing.start() > next_start:
             refuse(start)
-        found.append((joined(head.group(1)), joined(head.group(2)), text[head.end():closing.start()]))
-        outside += text[position:start]
+        found.append((joined(head.group(1)), joined(head.group(2)), code[head.end():closing.start()]))
+        outside += code[position:start]
         position = closing.end()
-    return found, outside + text[position:]
+    return found, outside + code[position:]
 
 
 def postgresql_gate_faults(source: str, file_name: str) -> list[str]:
@@ -378,6 +386,16 @@ class LivePostgresqlScenarioTests(unittest.TestCase):
             "a comment after the closing brace, before a scenario that takes the URI": (
                 scenario.format("    return;").rstrip() + " // Live\n" + scenario.format(good), 1,
             ),
+            "SUCCEED and a macro named only in literals": (
+                scenario.format(good + '\n    INFO("no SUCCEED, no SCENARIO(");\n    use(R"(\n}\n)");'), 0,
+            ),
+            "a raw string with its own delimiter, before SUCCEED": (
+                scenario.format(good + '\n    use(R"sql(SCENARIO( )" )sql"); SUCCEED("skipped");'), 1,
+            ),
+            "the helper named only in a literal": (
+                scenario.format('    INFO("live_postgresql_uri()");\n    return;'), 1,
+            ),
+            "SUCCEED after a quote character": (scenario.format(good + """\n    use('"'); SUCCEED("skipped");"""), 1),
             "another tag": ('SCENARIO("Unit", "[database]")\n{\n    SUCCEED();\n}\n', 0),
         }
         for label, (source, faults) in cases.items():
