@@ -822,26 +822,31 @@ SCENARIO("The origins of retained PDUs take turns, the one that waited longest f
 
         WHEN("the retry job runs twice")
         {
-            // Whoever has used the least time goes first (ADR-0896). On a loaded machine one answer can take longer than
-            // the others, so each pass starts when nothing used is left and only the waiting counts.
-            auto const nothing_used = [&origin_of] {
-                auto const now = std::chrono::steady_clock::now();
-                return std::ranges::all_of(origin_of, [now](auto const& entry) {
-                    return homeserver::PduRecoveryLedger::process().view(entry.second, now).used.count() == 0;
-                });
-            };
-            auto const give_up = std::chrono::steady_clock::now() + std::chrono::seconds{120};
-            auto const wait_until_nothing_is_used = [&nothing_used, give_up] {
-                while (!nothing_used() && std::chrono::steady_clock::now() < give_up)
+            // Whoever has used the least time goes first (ADR-0896), and an answer takes longer on a loaded machine. So
+            // each pass starts as if no recovery had taken any time, and only the waiting counts.
+            auto const forget_used_time = [&origin_of] {
+                using Ledger = homeserver::PduRecoveryLedger;
+                auto& ledger = Ledger::process();
+                auto last_turns = std::map<std::string, Ledger::Clock::time_point>{};
+                for (auto const& [event_id, origin] : origin_of)
                 {
-                    std::this_thread::sleep_for(std::chrono::milliseconds{20});
+                    auto const last_ended = ledger.view(origin, Ledger::Clock::now()).last_ended;
+                    REQUIRE(last_ended.has_value());
+                    last_turns.insert_or_assign(origin, *last_ended);
                 }
-                REQUIRE(nothing_used());
+                ledger.forget();
+                for (auto const& [origin, last_ended] : last_turns)
+                {
+                    REQUIRE(ledger.try_begin(origin, Ledger::Work::retry_job, 1U, Ledger::short_time, last_ended)
+                                .has_value());
+                    ledger.finish(origin, Ledger::Work::retry_job, Ledger::Outcome::in_time,
+                                  std::chrono::milliseconds{0}, last_ended);
+                }
             };
-            wait_until_nothing_is_used();
+            forget_used_time();
             fixture.retry();
             auto const after_one = origins_asked();
-            wait_until_nothing_is_used();
+            forget_used_time();
             fixture.retry();
             auto const after_two = origins_asked();
 

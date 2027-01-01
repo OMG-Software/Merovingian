@@ -607,6 +607,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   now skips there instead of failing (ADR-0546).
 * Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also
   keeps the seen LiveKit webhook IDs and the push, email and media queues it used to replace (ADR-0994).
+* Two tests that failed on a busy machine, as on OpenBSD in CI, no longer depend on its speed: what a withdrawal from
+  the outbound queue costs, and whose retained events are retried first (ADR-0995).
 
 ## Release notes
 
