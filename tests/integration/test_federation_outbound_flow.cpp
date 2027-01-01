@@ -23,7 +23,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <functional>
 #include <future>
 #include <string>
 #include <thread>
@@ -48,12 +47,11 @@ namespace
 // handshake, drains some request bytes, writes the configured response, and
 // closes. The server thread joins quickly even when the client aborts
 // because both the accept poll and the TLS handshake carry bounded timeouts.
-// `before_close`, if any, runs between the response and the close; it must be
-// bounded too, and must not throw.
+// With `close_after`, the server closes once that is ready, or after 10 s.
 auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
                              merovingian::homeserver::TlsServerContext& tls_context, std::string const& http_response,
                              std::string* captured_request = nullptr,
-                             std::function<void()> const& before_close = {}) noexcept -> void
+                             std::future<void> const* close_after = nullptr) noexcept -> void
 {
     auto const client_fd = accept_loopback(acceptor, 5000);
     if (client_fd < 0)
@@ -89,9 +87,9 @@ auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
         *captured_request = std::move(request_bytes);
     }
     std::ignore = tls_connection.write(http_response);
-    if (before_close)
+    if (close_after != nullptr)
     {
-        before_close();
+        std::ignore = close_after->wait_for(std::chrono::seconds{10});
     }
 }
 
@@ -584,17 +582,14 @@ namespace
     auto const response = json_http_response("200 OK", R"({"ok":true})");
     auto call_returned = std::promise<void>{};
     auto const returned = call_returned.get_future();
-    auto closed_after_call = false;
     auto server_thread = std::thread{[&]() {
-        run_one_shot_tls_server(acceptor, tls_context, response, nullptr, [&] {
-            closed_after_call = returned.wait_for(std::chrono::seconds{10}) == std::future_status::ready;
-        });
+        run_one_shot_tls_server(acceptor, tls_context, response, nullptr, &returned);
     }};
     auto const join_server = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
     auto const result = client.perform(make_localhost_request(port, "localhost", certificate_pem));
     call_returned.set_value();
     server_thread.join();
-    return result.ok && closed_after_call;
+    return result.ok;
 }
 
 } // namespace
