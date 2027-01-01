@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "LivePostgresql.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentAdminAction.hpp"
 #include "merovingian/database/PersistentAuditEvent.hpp"
@@ -11,19 +12,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 
 namespace
 {
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string_view
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string_view{} : std::string_view{value};
-}
 
 [[nodiscard]] auto unique_test_suffix() -> std::string
 {
@@ -92,12 +87,7 @@ SCENARIO("PostgreSQL media moderation commits shared-blob references and audit r
 {
     GIVEN("two store handles and two media records sharing one binary blob")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         auto opened_a = merovingian::database::open_postgresql_persistent_store(uri);
         auto opened_b = merovingian::database::open_postgresql_persistent_store(uri);

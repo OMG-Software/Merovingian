@@ -4,6 +4,7 @@
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RemoteRoomFixture.hpp"
 #include "../support/TempDirectory.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/canonicaljson/Parser.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
@@ -30,8 +31,8 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <iterator>
 #include <optional>
@@ -43,17 +44,6 @@
 
 namespace
 {
-
-[[nodiscard]] auto env_string(char const* name) -> std::string_view
-{
-    auto const* value = std::getenv(name);
-    return value == nullptr ? std::string_view{} : std::string_view{value};
-}
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string_view
-{
-    return env_string("MEROVINGIAN_TEST_POSTGRESQL_URI");
-}
 
 // Returns a process-unique, monotonically distinct suffix. The live
 // PostgreSQL database persists across both the meson-test run and the
@@ -70,48 +60,24 @@ namespace
     return std::to_string(base) + "-" + std::to_string(counter++);
 }
 
-// Optional role-separation knobs. The CI workflow creates two PostgreSQL
-// roles (a migration role with DDL grants and a runtime role with DML-only
-// grants) and exposes them through these env vars. Locally, leaving them
-// unset skips the role-enforcement scenario but still runs the rest.
-[[nodiscard]] auto runtime_role_from_environment() -> std::string_view
-{
-    return env_string("MEROVINGIAN_TEST_POSTGRESQL_RUNTIME_ROLE");
-}
-
-[[nodiscard]] auto migration_role_from_environment() -> std::string_view
-{
-    return env_string("MEROVINGIAN_TEST_POSTGRESQL_MIGRATION_ROLE");
-}
-
 } // namespace
 
-SCENARIO("PostgreSQL persistence integration is gated by an explicit test URI", "[database][postgresql][integration]")
+SCENARIO("The configured PostgreSQL URI is allowed and opens a hydrated store", "[database][postgresql][integration]")
 {
-    GIVEN("the PostgreSQL integration test environment")
+    GIVEN("a live PostgreSQL URI")
     {
-        auto const uri = postgresql_uri_from_environment();
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
-        WHEN("the URI is absent")
+        WHEN("the URI is checked and a persistent store is opened on it")
         {
-            if (uri.empty())
-            {
-                THEN("the gate is explicit and does not attempt an ambient database connection")
-                {
-                    REQUIRE(uri.empty());
-                }
-            }
-            else
-            {
-                auto const policy = merovingian::database::validate_postgresql_conninfo(uri);
-                auto opened = merovingian::database::open_postgresql_persistent_store(uri);
+            auto const policy = merovingian::database::validate_postgresql_conninfo(uri);
+            auto opened = merovingian::database::open_postgresql_persistent_store(uri);
 
-                THEN("the provided PostgreSQL URI bootstraps and hydrates a live test store")
-                {
-                    REQUIRE(policy.allowed);
-                    REQUIRE(opened.ok);
-                    REQUIRE(opened.store.open);
-                }
+            THEN("the URI is allowed and the store is open")
+            {
+                REQUIRE(policy.allowed);
+                REQUIRE(opened.ok);
+                REQUIRE(opened.store.open);
             }
         }
     }
@@ -121,12 +87,7 @@ SCENARIO("PostgreSQL bootstrap brings the schema to the current version", "[data
 {
     GIVEN("a live PostgreSQL URI")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         WHEN("the persistent store is opened")
         {
@@ -156,12 +117,7 @@ SCENARIO("PostgreSQL persistent rows survive an open/close/reopen cycle",
 {
     GIVEN("a live PostgreSQL URI and a freshly-bootstrapped store")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -198,12 +154,7 @@ SCENARIO("PostgreSQL user profiles survive an open/close/reopen cycle", "[databa
 {
     GIVEN("a live PostgreSQL store holding one user's profile")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const user_id = "@profile-" + unique_test_suffix() + ":example.org";
@@ -237,12 +188,7 @@ SCENARIO("PostgreSQL to-device messages reload in numeric stream-id order across
 {
     GIVEN("a live PostgreSQL store holding queued to-device messages whose ids cross a power of ten")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const recipient = "@pg-todevice-" + unique_test_suffix() + ":example.org";
@@ -290,12 +236,7 @@ SCENARIO("PostgreSQL retired remote signing keys survive a reload and stay retir
 {
     GIVEN("a live PostgreSQL store that cached a response listing one current and one retired key")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const server = "pg-retired-" + unique_test_suffix() + ".example.org";
@@ -347,12 +288,7 @@ SCENARIO("PostgreSQL users tokens rooms and events survive an open/close/reopen 
 {
     GIVEN("a live PostgreSQL URI and a freshly-bootstrapped store")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -419,12 +355,7 @@ SCENARIO("PostgreSQL account data policy rules and federation queues survive res
 {
     GIVEN("a live PostgreSQL URI with account data policy rules and federation queue rows")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -487,12 +418,7 @@ SCENARIO("PostgreSQL media metadata survives an open/close/reopen cycle",
 {
     GIVEN("a live PostgreSQL URI with local and remote media rows")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -545,12 +471,7 @@ SCENARIO("PostgreSQL media blob bytes round-trip exactly through a real BYTEA co
 {
     GIVEN("a live PostgreSQL URI and a blob payload covering every byte value")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -641,12 +562,7 @@ SCENARIO("PostgreSQL server signing key secret survives an open/close/reopen cyc
 {
     GIVEN("a live PostgreSQL URI and a stored secretbox:v1: signing key")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -697,12 +613,7 @@ SCENARIO("PostgreSQL BLOB columns round-trip arbitrary non-UTF-8 bytes including
 {
     GIVEN("a live PostgreSQL URI and a secret_key holding every byte value in a non-UTF-8 order")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -751,12 +662,7 @@ SCENARIO("A PostgreSQL-backed runtime reloads its own signing key after a restar
 {
     GIVEN("a live PostgreSQL URI and a runtime that has minted and encrypted its signing key")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         auto const uri_file =
             merovingian::tests::temporary_directory() / ("merovingian-pg-uri-" + unique_test_suffix() + ".txt");
@@ -809,14 +715,9 @@ SCENARIO("PostgreSQL role separation: runtime role cannot execute DDL", "[databa
 {
     GIVEN("a live PostgreSQL URI plus migration and runtime role names")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const runtime_role = runtime_role_from_environment();
-        auto const migration_role = migration_role_from_environment();
-        if (uri.empty() || runtime_role.empty() || migration_role.empty())
-        {
-            SUCCEED("skipped: live PG URI or role env vars are not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const runtime_role = merovingian::tests::live_postgresql_runtime_role();
+        auto const migration_role = merovingian::tests::live_postgresql_migration_role();
         auto connection = merovingian::database::open_postgresql_connection(uri);
         REQUIRE(connection.ok);
 
@@ -849,13 +750,8 @@ SCENARIO("PostgreSQL transaction rollback leaves no partial rows", "[database][p
 {
     GIVEN("a live PostgreSQL connection")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const migration_role = migration_role_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const migration_role = merovingian::tests::optional_postgresql_migration_role();
         auto connection = merovingian::database::open_postgresql_connection(uri);
         REQUIRE(connection.ok);
         auto& executor = connection.connection;
@@ -914,12 +810,7 @@ SCENARIO("PostgreSQL migrations apply in contiguous order and bootstrap is idemp
 {
     GIVEN("a live PostgreSQL URI")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         WHEN("the persistent store is opened and then opened a second time")
         {
@@ -964,13 +855,8 @@ SCENARIO("PostgreSQL role separation: the migration role can execute DDL the run
 {
     GIVEN("a live PostgreSQL URI plus a migration role name")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const migration_role = migration_role_from_environment();
-        if (uri.empty() || migration_role.empty())
-        {
-            SUCCEED("skipped: live PG URI or migration role env var is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const migration_role = merovingian::tests::live_postgresql_migration_role();
         auto connection = merovingian::database::open_postgresql_connection(uri);
         REQUIRE(connection.ok);
         auto& executor = connection.connection;
@@ -1005,13 +891,8 @@ SCENARIO("PostgreSQL savepoints isolate a failing statement without losing prior
 {
     GIVEN("a live PostgreSQL connection with a scratch table inside an open transaction")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const migration_role = migration_role_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const migration_role = merovingian::tests::optional_postgresql_migration_role();
         auto connection = merovingian::database::open_postgresql_connection(uri);
         REQUIRE(connection.ok);
         auto& executor = connection.connection;
@@ -1064,12 +945,7 @@ SCENARIO("PostgreSQL concurrent connections enforce isolation and commit visibil
 {
     GIVEN("two independent live PostgreSQL connections sharing one committed scratch table")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto writer = merovingian::database::open_postgresql_connection(uri);
         auto reader = merovingian::database::open_postgresql_connection(uri);
         REQUIRE(writer.ok);
@@ -1128,12 +1004,7 @@ SCENARIO("PostgreSQL reload_room picks up a room committed by a different store 
           "PersistentStore (handle A, hydrated once at worker startup) and the main process's PersistentStore "
           "(handle B, which keeps writing after that point)")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         // Two handles on one database model the main process and a federation worker: handle B commits, handle A must
         // learn of it only by reloading.
         auto opened_a = merovingian::database::open_postgresql_persistent_store(uri);
@@ -1270,13 +1141,8 @@ SCENARIO("PostgreSQL store open assumes the configured roles and fails closed ot
 {
     GIVEN("a live PostgreSQL URI plus migration and runtime role names")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const runtime_role = runtime_role_from_environment();
-        if (uri.empty() || runtime_role.empty())
-        {
-            SUCCEED("skipped: live PG URI or role env vars are not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const runtime_role = merovingian::tests::live_postgresql_runtime_role();
 
         WHEN("the store is opened with the provisioned runtime role")
         {
@@ -1462,14 +1328,9 @@ SCENARIO("PostgreSQL migrations execute as the migration role, never as the logi
 {
     GIVEN("a live PostgreSQL URI plus migration and runtime role names")
     {
-        auto const uri = postgresql_uri_from_environment();
-        auto const runtime_role = runtime_role_from_environment();
-        auto const migration_role = migration_role_from_environment();
-        if (uri.empty() || runtime_role.empty() || migration_role.empty())
-        {
-            SUCCEED("skipped: live PG URI or role env vars are not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
+        auto const runtime_role = merovingian::tests::live_postgresql_runtime_role();
+        auto const migration_role = merovingian::tests::live_postgresql_migration_role();
         // Establish "already current" whatever ran before: on a fresh database
         // this scenario may be the first to open the store, and the login role
         // would then own the v1 tables that the migration role cannot ALTER.
@@ -1559,12 +1420,7 @@ SCENARIO("PostgreSQL audit rows outlive the in-memory window and hydrate newest-
 {
     GIVEN("a live PostgreSQL store holding earlier reports and then more rows than the window keeps")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto& store = opened.store;
@@ -1889,12 +1745,7 @@ SCENARIO("DB-6 PostgreSQL inbound admission rejects escaped NUL state keys befor
 {
     GIVEN("an explicitly configured PostgreSQL runtime on a database of its own, with a persisted locally joined room")
     {
-        auto const server_uri = postgresql_uri_from_environment();
-        if (server_uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const server_uri = merovingian::tests::live_postgresql_uri();
         // Not the shared test database: the runtime would replay the outbound
         // federation transactions earlier scenarios left there, and the dispatch
         // worker's retries would then land in the capture window below. Declared
@@ -1991,12 +1842,7 @@ SCENARIO("DB-6 PostgreSQL admission preserves Unicode state keys escaped NUL con
 {
     GIVEN("an explicitly configured PostgreSQL runtime and a persisted locally joined room")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const connection_file = PgAdmissionUriFile{uri};
         auto started = merovingian::homeserver::start_runtime(pg_admission_config(connection_file.path()));
         REQUIRE(started.started);
@@ -2081,12 +1927,7 @@ SCENARIO("PostgreSQL hydration finds events by ID and walks them in stream order
 {
     GIVEN("a PostgreSQL store whose events were committed out of stream order")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
 
@@ -2137,12 +1978,7 @@ SCENARIO("PostgreSQL store_notifications writes a batch in one commit and upsert
 {
     GIVEN("a live PostgreSQL store")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const suffix = unique_test_suffix();
@@ -2235,12 +2071,7 @@ SCENARIO("PostgreSQL store_federation_transactions writes a batch in one commit 
 {
     GIVEN("a live PostgreSQL store")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const suffix = unique_test_suffix();
@@ -2324,12 +2155,7 @@ SCENARIO("PostgreSQL store_cross_signing_keys writes a batch in one commit and u
 {
     GIVEN("a live PostgreSQL store")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const user_id = "@batch-xsign-" + unique_test_suffix() + ":example.org";
@@ -2395,12 +2221,7 @@ SCENARIO("PostgreSQL store_key_backup_sessions writes a batch in one commit and 
 {
     GIVEN("a live PostgreSQL store holding a key backup version")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto const suffix = unique_test_suffix();

@@ -8,6 +8,7 @@
 // and tests/integration/AGENTS.md.
 
 #include "../support/SqliteInsertFault.hpp"
+#include "LivePostgresql.hpp"
 #include "merovingian/database/Migration.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PostgresqlStore.hpp"
@@ -21,7 +22,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -154,42 +154,12 @@ SCENARIO("event_edges has a usable index for prev_event_id lookups in the v1 sch
     }
 }
 
-namespace
-{
-
-[[nodiscard]] auto env_string(char const* name) -> std::string_view
-{
-    auto const* value = std::getenv(name);
-    return value == nullptr ? std::string_view{} : std::string_view{value};
-}
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string_view
-{
-    return env_string("MEROVINGIAN_TEST_POSTGRESQL_URI");
-}
-
-} // namespace
-
 SCENARIO("PostgreSQL bootstrap creates the ADR-0064 phase A tables",
          "[state_groups][database][postgresql][integration]")
 {
     GIVEN("a live PostgreSQL URI")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            // This suite cannot exercise a live PostgreSQL server from this
-            // sandbox (no server is reachable and no
-            // MEROVINGIAN_TEST_POSTGRESQL_URI is configured here); the CI
-            // workflow that does set it runs this scenario for real. The
-            // deeper pre-existing-room seeding scenario above is SQLite-only
-            // for the same reason test_postgresql_persistence_flow.cpp's own
-            // scenarios are all gated the same way -- see this file's header
-            // comment and the project report for why the PostgreSQL seeding
-            // path was not additionally replicated here.
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         WHEN("the persistent store is opened, bootstrapping the v1 schema for real")
         {
