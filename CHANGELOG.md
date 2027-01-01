@@ -609,6 +609,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
   than its time limit on OpenBSD.
+* The index of safety reports keeps its order in a `std::list`, so the client-server runtime and its start result can
+  be moved without a possible exception, and the build checks it (ADR-0519).
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
   now skips there instead of failing (ADR-0546).
 * Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also

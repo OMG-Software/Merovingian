@@ -7,9 +7,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -57,10 +59,13 @@ private:
     auto remember(std::string key, std::size_t capacity) -> void;
 
     std::unordered_set<std::string> keys_{};
-    // Oldest first.
-    std::deque<std::string> order_{};
+    // Oldest first. A list, not a deque: libstdc++'s deque allocates when it is moved (ADR-0519).
+    std::list<std::string> order_{};
     // Each reporter's report times, oldest first.
     std::unordered_map<std::string, std::deque<std::uint64_t>> reporter_times_{};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<SafetyReportIndex> &&
+              std::is_nothrow_move_assignable_v<SafetyReportIndex>);
 
 } // namespace merovingian::homeserver
