@@ -72,6 +72,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
   registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
+* The testing standards say that a test never reports an unmet precondition with `SUCCEED` or `WARN` and a `return`,
+  which Catch2 counts as a pass that the skip gate cannot see (ADR-0546).
 
 ## Security Fixes
 
@@ -342,8 +344,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   drops a session that its `sid` brings back (ADR-0973).
 * A password-reset code belongs to the address: a stranger's wrong codes no longer void it. The day's ten mails are
   paced, and one client causes at most three (ADR-0973).
-* A locked account is sent no reset mail and gets no new password by email. A reset mail that never left the server no
-  longer counts towards the day's ten (ADR-0973).
+* A locked account is sent no reset mail and gets no new password by email. A reset mail known never to have left the
+  server no longer counts towards the day's ten (ADR-0973, ADR-0996).
 * A password-reset code is refused once its 15 minutes are over; before, it was still good at that very moment.
 * A locked user is refused by the join itself too, as a suspended one is.
 * An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of
@@ -584,6 +586,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
   a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
+* The cached signing-secret box key test runs as root too, where it used to pass without running, and its name now
+  says what it proves: the server refuses a master key file whose mode is not 0400, even to root (ADR-0546).
 * The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
@@ -599,6 +603,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   made for a waiting response and for a push retry.
 * The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
   `libcurl.a` as well, which the OSV check does not cover (CASA 6.1.1, ADR-0883).
+* A password-reset mail whose send throws is now logged as `password_reset.mail_failed` when the line can be written. It
+  still counts towards the address's mails, as the relay may have taken it (ADR-0996).
 * The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer

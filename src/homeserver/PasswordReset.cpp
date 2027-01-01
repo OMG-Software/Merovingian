@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "merovingian/homeserver/PasswordReset.hpp"
 
+#include "merovingian/core/CurrentException.hpp"
 #include "merovingian/core/SecretBuffer.hpp"
 #include "merovingian/crypto/Random.hpp"
 #include "merovingian/email/NotificationEmail.hpp"
@@ -18,6 +19,7 @@
 #include <cctype>
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -41,6 +43,46 @@ namespace
                                           {"detail", std::string{detail}, false}
         },
                                       severity);
+    }
+
+    // Logs that a send ended without success, with the detail that `make_detail` builds. Lets nothing escape, as nobody
+    // reads the future of the send task.
+    template <typename MakeDetail>
+    auto log_mail_failed(MakeDetail const& make_detail) noexcept -> void
+    {
+        try
+        {
+            log_reset("password_reset.mail_failed", std::invoke(make_detail), observability::LogEventSeverity::warning);
+        }
+        // NOLINTNEXTLINE(bugprone-empty-catch): nothing is left to do, and nothing may leave a noexcept function.
+        catch (...)
+        {
+            // Best effort: building the detail and the line needs memory, which may be what the send lacked.
+        }
+    }
+
+    // Sends the message, and returns nothing when the send threw. Then the log has the type of the exception and never
+    // its message, which may quote the recipient.
+    [[nodiscard]] auto send_or_log_exception(email::SmtpSettings const& settings, std::string_view recipient,
+                                             std::string_view message, std::function<void()> const& test_hook) noexcept
+        -> std::optional<email::SmtpSendOutcome>
+    {
+        try
+        {
+            auto outcome = email::send_smtp_message(settings, recipient, message);
+            if (test_hook)
+            {
+                std::invoke(test_hook);
+            }
+            return outcome;
+        }
+        catch (...)
+        {
+            log_mail_failed([] {
+                return std::string{"the send threw "} + core::current_exception_type_name();
+            });
+            return std::nullopt;
+        }
     }
 
     // One slot of HomeserverRuntime::password_reset_sends_in_flight_. Released by the destructor, so every exit path
@@ -157,16 +199,25 @@ auto send_password_reset_email(HomeserverRuntime& runtime, std::string recipient
         // destructor if this throws.)
         runtime.orphan_futures_.reserve(runtime.orphan_futures_.size() + 1U);
         auto send = std::async(std::launch::async, [settings = std::move(*settings), recipient = std::move(recipient),
-                                                    message = std::move(*message), permit = std::move(*permit),
-                                                    fate]() mutable {
+                                                    message = std::move(*message), permit = std::move(*permit), fate,
+                                                    test_hook = runtime.test_password_reset_send_hook]() mutable {
             // The slot goes back when the send ends, not when the future's retained closure is destroyed.
             auto const completion = std::move(permit);
-            auto const outcome = email::send_smtp_message(settings, recipient, message);
-            if (outcome.result != email::SmtpSendResult::sent)
+            auto const outcome = send_or_log_exception(settings, recipient, message, test_hook);
+            if (!outcome.has_value())
+            {
+                // never_left stays as it is. The send can throw after the relay was handed the message (it allocates
+                // to build the outcome), and nothing here can tell, so the mail counts: the limit is an abuse control
+                // (ADR-0996).
+                return;
+            }
+            if (outcome->result != email::SmtpSendResult::sent)
             {
                 // Before the slot goes back: who sees the send ended also sees this.
-                fate->never_left.store(!outcome.message_offered);
-                log_reset("password_reset.mail_failed", outcome.detail, observability::LogEventSeverity::warning);
+                fate->never_left.store(!outcome->message_offered);
+                log_mail_failed([&outcome] {
+                    return std::string_view{outcome->detail};
+                });
             }
         });
         runtime.orphan_futures_.push_back(std::move(send));
