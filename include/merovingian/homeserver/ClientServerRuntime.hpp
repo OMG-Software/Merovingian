@@ -37,6 +37,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <vector>
 
@@ -121,6 +122,10 @@ struct ClientServerRuntime final
     // connection IDs, tokens, or event content.
     bool sliding_sync_debug_diagnostics_enabled{false};
 };
+
+// A member that can throw when it is moved fails the build here (ADR-0519).
+static_assert(std::is_nothrow_move_constructible_v<ClientServerRuntime> &&
+              std::is_nothrow_move_assignable_v<ClientServerRuntime>);
 
 // Convenience accessor that lazily attaches a SyncNotifier to the runtime
 // and republishes the persistent store's current sync stream id. Called by
