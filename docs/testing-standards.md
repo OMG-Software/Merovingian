@@ -449,6 +449,9 @@ Skip only what the host cannot do. Drop a privilege in a forked child, or test t
 adding a skip. Ask the kernel, not the code under test, whether the host lacks a facility, and accept only the errors
 that say so; otherwise a defect in the code reads as a missing facility and skips.
 
+Never report an unmet precondition with `SUCCEED` or `WARN` and a `return`: Catch2 counts that as a pass, so the gate
+cannot see that the test did not run. Use `SKIP`.
+
 To add an expected skip: add an entry to the group whose runners skip it (or a new group, then name it under
 each job that needs it), with a one-line reason; add `message` when only one reason is acceptable. To add a job,
 add it under `jobs` and pass its name to the build script in the workflow. `tests/tooling/test_expected_skips.py`

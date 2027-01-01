@@ -845,3 +845,4 @@
 * [0992 - No ranges feature that GCC 12's standard library lacks](0992-no-ranges-feature-that-gcc-12-s-standard-library-lacks.md)
 * [0994 - The runtime's move operations allocate nothing](0994-the-runtimes-move-operations-allocate-nothing.md)
 * [0995 - A live PostgreSQL scenario without a database is a recorded skip](0995-a-live-postgresql-scenario-without-a-database-is-a-recorded-skip.md)
+* [0996 - A reset mail whose send throws counts towards the limits of its address](0996-a-reset-mail-whose-send-throws-counts-towards-the-limits-of-its-address.md)
