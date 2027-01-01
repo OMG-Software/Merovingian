@@ -114,7 +114,8 @@ On a busy machine both fail with correct code.
 
 - Count the work. To count the reads of a large JSON document, fill the parse memory with
   `merovingian::tests::take_free_parse_memory` and compare `core::ParseMemoryGate::refusals_on_this_thread()` before and
-  after. Read one such document in the scenario first, and `REQUIRE` that the count grows.
+  after. Read one such document in the scenario first, and `REQUIRE` that the count grows. The counter belongs to its
+  thread: do all of this on the thread that runs the code under test. It does not see reads on a worker thread.
 - Set the state that depends on time through the type's own functions, which take `now`.
 
 ## Socket calls in integration tests
