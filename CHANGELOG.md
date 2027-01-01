@@ -611,6 +611,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
   than its time limit on OpenBSD.
+* The test that calls to many servers leave no descriptors open no longer depends on how fast each server closes, which
+  made it fail on OpenBSD: its servers now close only after the call has returned.
 * The index of safety reports keeps its order in a `std::list`, so the client-server runtime and its start result can
   be moved without a possible exception, and the build checks it (ADR-0519).
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
