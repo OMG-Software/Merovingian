@@ -112,11 +112,19 @@ A scenario that proves what work costs, or in what order it is done, never compa
 time to change a state ([ADR-0997](adr/0997-a-scenario-about-cost-or-order-counts-the-work-and-does-not-time-it.md)).
 On a busy machine both fail with correct code.
 
-- Count the work. To count the reads of a large JSON document, fill the parse memory with
-  `merovingian::tests::take_free_parse_memory` and compare `core::ParseMemoryGate::refusals_on_this_thread()` before and
-  after. Read one such document in the scenario first, and `REQUIRE` that the count grows. The counter belongs to its
-  thread: do all of this on the thread that runs the code under test. It does not see reads on a worker thread.
+- Count the work. A read of a JSON document that costs more than `core::unmetered_parse_cost` can be counted, because it
+  is refused while there is no parse memory. `tests/unit/test_dispatch_invites.cpp` is the model:
+  1. `REQUIRE` that `merovingian::tests::take_free_parse_memory` returned true, and hold its permit until the last
+     count is taken. No other thread may parse a costly document in that time: the memory it gives back lets a read
+     succeed, and that read is not counted.
+  2. Read one such document, and `REQUIRE` that `core::ParseMemoryGate::refusals_on_this_thread()` grew by one.
+  3. Take the count before and after the work. Each thread has its own count, so take both on the thread that does the
+     work, and assert on the scenario's thread.
+
+  The count includes answers that are refused memory (ADR-0932), so the work must not write one that needs a permit.
 - Set the state that depends on time through the type's own functions, which take `now`.
+
+A scenario that proves a timeout is not about cost or order, and may wait for its deadline.
 
 ## Socket calls in integration tests
 

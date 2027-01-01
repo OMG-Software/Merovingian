@@ -29,10 +29,9 @@ Chosen option: "Count the work, and set the state that depends on time", because
 machine.
 
 * A scenario about cost counts what made the cost. The reading of a large JSON document can be counted with no change to
-  production code: fill the parse memory with `merovingian::tests::take_free_parse_memory`, and each read of a document
-  that costs more than `core::unmetered_parse_cost` adds one to `core::ParseMemoryGate::refusals_on_this_thread()`.
-  The scenario first reads one such document itself and requires that the count grows. The counter belongs to its
-  thread, so this works only for code that runs on the scenario's own thread.
+  production code: while there is no parse memory, each read of a costly document is a refusal, and
+  `core::ParseMemoryGate` counts those. [The testing standards](../testing-standards.md#scenarios-about-cost-or-order)
+  have the steps and their limits.
 * A scenario about order sets the state that time would change. It does not wait for time to change it.
 
 Rejected:

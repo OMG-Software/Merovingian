@@ -59,7 +59,7 @@ Sources: `tests/unit/AGENTS.md#Unit vs. other test directories`, `tests/integrat
 - **`wire_federation_callbacks` after `remote_key_resolver`** overwrites the test double.
 - **Timing-dependent scenarios** use `test_frozen_event_clock_ms`, not loops.
 - **A scenario about cost or order** that compares measured times, or waits for time to change a state, fails on a busy
-  machine. A scenario that waits for a deadline to prove the timeout itself is not meant.
+  machine. This does not apply to a scenario that proves a timeout, which may wait for its deadline.
   `docs/testing-standards.md#Scenarios about cost or order` (ADR-0997)
 - **An older test pinning the old behaviour.** When the change alters a visibility, auth or cap rule, search for
   tests that asserted the old outcome, and run the **full** suite, not only the new tags. Tag-filtered runs have
