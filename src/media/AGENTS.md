@@ -141,8 +141,10 @@ thumbnail call it first and assert the refusal where it is false.
 Every request to the worker goes through `exchange_with_worker` in `Thumbnailer.cpp`, including
 the library report the server asks for at startup (`query_thumbnail_worker_libraries`, 0.12.45).
 Do not spawn the worker any other way: the environment, descriptor sweep, `NO_NEW_PRIVS`, FreeBSD
-`fexecve` and deadline live there once. The worker answers the report request, and `--version`,
-only after `apply_decoder_hardening()`, and writes them with `write(2)`, never iostreams.
+`fexecve` and deadline live there once. The worker's path, arguments and environment never come from
+a request, a remote server or a stored row; a request reaches the worker only as a frame on stdin
+(ADR-0993). The worker answers the report request, and `--version`, only after
+`apply_decoder_hardening()`, and writes them with `write(2)`, never iostreams.
 
 ## Key spec section
 

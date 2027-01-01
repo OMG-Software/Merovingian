@@ -1797,6 +1797,12 @@ media-fetch-pool task.
   contained to a throwaway process instead of the main server.
   Source: `src/media/AGENTS.md`, `docs/threat-model.md`.
 
+- **The thumbnail worker's path, arguments and environment never come from a request, a remote server or a stored
+  row.**
+  Why: they reach `execve` unchecked, so a value a client could influence would choose the program the server runs.
+  The path is a build-time constant, and a request reaches the worker only as a frame on stdin (ADR-0993).
+  Source: `src/media/AGENTS.md`.
+
 - **A federation media `multipart/mixed` boundary longer than 70 characters is refused, and
   delimiters are found with a linear scan.**
   Why: a remote server chooses the boundary and the body, and the parse runs under the runtime

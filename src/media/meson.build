@@ -11,9 +11,9 @@ media_sources = files(
   'UrlPreviewCache.cpp',
 )
 
-# Default install location of the out-of-process thumbnail worker. The runtime
-# uses this when the operator does not override it in config; tests and the
-# build tree pass an explicit path instead.
+# Install location of the out-of-process thumbnail worker, and the only path the
+# runtime starts it from: no config key overrides it (ADR-0993). Tests pass an
+# explicit path instead.
 thumbnail_worker_install_path = get_option('prefix') / get_option('libexecdir') / 'merovingian' / 'merovingian-thumbnail-worker'
 
 media_lib = static_library(
