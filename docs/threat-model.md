@@ -1939,7 +1939,8 @@ threats they represent, and the mitigations now in place:
   filled the one pool, six wrong codes deleted a mailed code, and one client spent an address's ten mails of a day in ten
   minutes. Mitigation: resets have a pool that refuses nobody, a code is kept with its address and not with a session, its
   wrong guesses are capped for each client and in all, and the mails are paced (ADR-0973). A mail
-  that never left the server takes no place, and a locked account gets neither a mail nor a new password. The answers
+  that never left the server takes no place, but one whose send threw does, as the relay may have it (ADR-0996). A
+  locked account gets neither a mail nor a new password. The answers
   still do not tell whether an address has an account. Residual: with two or more client addresses a stranger can make
   the owner of one address wait up to 4 hours for the next mail, and with 512 can use up the guesses at one code. With
   1024, and a token for a trusted identity server, strangers can still fill the pool for registration or for

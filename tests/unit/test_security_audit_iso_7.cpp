@@ -6,6 +6,7 @@
 // file identity and material came from two opens) and the TLS private key
 // (checked at startup, then loaded by OpenSSL from the path).
 
+#include "../support/RemoveOnExit.hpp"
 #include "../support/TempDirectory.hpp"
 #include "../support/TlsMockServer.hpp"
 #include "merovingian/crypto/MasterKey.hpp"
@@ -20,9 +21,7 @@
 #include <fstream>
 #include <string>
 #include <string_view>
-#include <system_error>
 #include <tuple>
-#include <utility>
 
 #include <sys/stat.h>
 
@@ -46,27 +45,6 @@ auto write_owner_read_only(std::filesystem::path const& path, std::string_view c
     std::filesystem::permissions(path, std::filesystem::perms::owner_read);
 }
 
-class RemoveOnExit final
-{
-public:
-    explicit RemoveOnExit(std::filesystem::path path)
-        : path_{std::move(path)}
-    {
-    }
-    RemoveOnExit(RemoveOnExit const&) = delete;
-    auto operator=(RemoveOnExit const&) -> RemoveOnExit& = delete;
-    RemoveOnExit(RemoveOnExit&&) = delete;
-    auto operator=(RemoveOnExit&&) -> RemoveOnExit& = delete;
-    ~RemoveOnExit()
-    {
-        auto ignored = std::error_code{};
-        std::filesystem::remove(path_, ignored);
-    }
-
-private:
-    std::filesystem::path path_{};
-};
-
 } // namespace
 
 SCENARIO("ISO-7 a master key file's identity and material come from one opened file", "[iso7][crypto][master_key]")
@@ -74,7 +52,7 @@ SCENARIO("ISO-7 a master key file's identity and material come from one opened f
     GIVEN("a master key file opened once, then replaced by rename with a different key")
     {
         auto const path = unique_path("merovingian-iso7-master");
-        auto const cleanup = RemoveOnExit{path};
+        auto const cleanup = merovingian::tests::RemoveOnExit{path};
         auto const first = std::string(32U, 'a');
         write_owner_read_only(path, first);
         auto const opened = merovingian::crypto::open_master_key_file(path.string());

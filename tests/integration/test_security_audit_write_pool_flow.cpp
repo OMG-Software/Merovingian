@@ -7,6 +7,7 @@
 // (ADR-0834).
 
 #include "../support/TempDirectory.hpp"
+#include "LivePostgresql.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
 #include "merovingian/database/PreparedStatement.hpp"
@@ -21,8 +22,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <future>
 #include <memory>
@@ -119,12 +120,6 @@ public:
 private:
     std::filesystem::path path_;
 };
-
-[[nodiscard]] auto postgresql_uri() -> std::string
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string{} : std::string{value};
-}
 
 struct PgFinish final
 {
@@ -268,12 +263,7 @@ SCENARIO("DB-7 concurrent writes to PostgreSQL reuse at most database.pool_size 
 {
     GIVEN("a PostgreSQL store whose write connections are limited to four")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto& store = opened.store;

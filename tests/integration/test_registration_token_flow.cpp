@@ -10,6 +10,7 @@
 #include "../support/MasterKey.hpp"
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchFile.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/auth/Token.hpp"
@@ -39,7 +40,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
@@ -871,12 +871,7 @@ SCENARIO("Registration tokens and their uses survive a restart of a PostgreSQL s
 {
     GIVEN("a PostgreSQL server of its own where a token allowing two uses has registered one account")
     {
-        auto const* const server_uri = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (server_uri == nullptr || *server_uri == '\0')
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const server_uri = merovingian::tests::live_postgresql_uri();
         // Not the shared test database: the tokens and accounts other runs left there would be hydrated with these.
         // Declared first, so it is dropped after every connection to it has closed.
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{std::string{server_uri}};

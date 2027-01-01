@@ -342,8 +342,9 @@ surface), so it runs in a short-lived, sandboxed child process:
   without bytes, content type or dimensions. No image decoder or CRC/image-data
   validation runs in the parent. Reported dimensions need not equal requested
   dimensions: an aspect-ratio-preserving scale can legitimately be smaller.
-- The worker path defaults to the build-time install location
-  (`-DMEROVINGIAN_THUMBNAIL_WORKER_PATH`, mirroring `MEROVINGIAN_SYSCONFDIR`).
+- The worker path is fixed at build time to the install location
+  (`-DMEROVINGIAN_THUMBNAIL_WORKER_PATH`, mirroring `MEROVINGIAN_SYSCONFDIR`); no configuration key overrides it
+  ([ADR-0993](adr/0993-the-thumbnail-worker-s-path-comes-only-from-the-build.md)).
   When the worker is missing, the content type is unsupported (only PNG and JPEG
   are resampled), or decoding fails, the request returns `404` rather than
   serving the original media bytes, so a thumbnail request cannot be used to

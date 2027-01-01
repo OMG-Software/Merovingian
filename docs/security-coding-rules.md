@@ -398,6 +398,12 @@ quickly finding everything a given `AGENTS.md` file contributed.
   (CWE-770, CWE-645; security audit run-1). ADR-0973.
   Source: `src/homeserver/AGENTS.md`.
 
+- **A password-reset mail whose send throws counts towards the limits of its address.** An exception does not prove that
+  the relay was never offered the message. Only an outcome that says `message_offered == false` may set `never_left`.
+  Why: a mail that the relay delivered would not count, and an address could be sent more mails than its limit allows
+  (CWE-770). ADR-0996.
+  Source: `src/homeserver/AGENTS.md`.
+
 - **A gate that reads the path of a request is not the only check.** The service that acts refuses too: `join_room`
   refuses a locked and a suspended user, and a suspended user's redaction names an event of their own in the room of
   the request. A password reset has no session, so no gate sees it: `password_may_be_reset` is asked before the mail
@@ -1790,6 +1796,12 @@ media-fetch-pool task.
   `setrlimit`, no filesystem/network access beyond stdio pipes) means a decoder exploit is
   contained to a throwaway process instead of the main server.
   Source: `src/media/AGENTS.md`, `docs/threat-model.md`.
+
+- **The thumbnail worker's path, arguments and environment never come from a request, a remote server or a stored
+  row.**
+  Why: they reach `execve` unchecked, so a value a client could influence would choose the program the server runs.
+  The path is a build-time constant, and a request reaches the worker only as a frame on stdin (ADR-0993).
+  Source: `src/media/AGENTS.md`.
 
 - **A federation media `multipart/mixed` boundary longer than 70 characters is refused, and
   delimiters are found with a linear scan.**

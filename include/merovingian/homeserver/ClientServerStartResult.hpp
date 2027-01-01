@@ -5,6 +5,7 @@
 #include "merovingian/homeserver/ClientServerRuntime.hpp"
 
 #include <string>
+#include <type_traits>
 
 namespace merovingian::homeserver
 {
@@ -15,5 +16,8 @@ struct ClientServerStartResult final
     std::string reason{};
     ClientServerRuntime runtime{};
 };
+
+static_assert(std::is_nothrow_move_constructible_v<ClientServerStartResult> &&
+              std::is_nothrow_move_assignable_v<ClientServerStartResult>);
 
 } // namespace merovingian::homeserver

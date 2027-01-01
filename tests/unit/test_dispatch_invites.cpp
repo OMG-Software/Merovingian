@@ -692,7 +692,7 @@ SCENARIO("An invite whose retry cannot be stored can still be withdrawn",
 
 // ADR-0945: a body is read once in its life in the queue. Every withdrawal that was refused, cut or too old read the
 // bodies of all the server's invites again, up to 15 s under the worker's mutex. The reads are counted, not timed
-// (ADR-0995): a body this costly needs parse memory (ADR-0910), so while there is none each read of one is a refusal.
+// (ADR-0997): a body this costly needs parse memory (ADR-0910), so while there is none each read of one is a refusal.
 SCENARIO("A withdrawal that leaves the queue does not read what is queued again",
          "[federation][dispatch-worker][dispatch-invite][security]")
 {

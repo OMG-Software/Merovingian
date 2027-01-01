@@ -70,8 +70,12 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   reports any entry it cannot read, such as a list item or a row that starts with the header's word (ADR-0892).
 * TLS 1.3 is the minimum on every TLS connection, and every reverse-proxy example now accepts TLS 1.3 only; the
   documented cleartext exceptions, such as `appservice.allow_cleartext_hosts`, stay (ADR-0880, ADR-0881).
+* The thumbnail worker's path comes only from the build, never from a request (ADR-0993), and CASA row 5.1.9 says how
+  each worker is really started.
 * Operator routes `GET`, `POST /_merovingian/admin/registration_tokens` and `DELETE …/{tokenId}` list, mint and revoke
   registration tokens; a token may carry a use limit, and minting and revoking are audited (ADR-0886).
+* The testing standards say that a test never reports an unmet precondition with `SUCCEED` or `WARN` and a `return`,
+  which Catch2 counts as a pass that the skip gate cannot see (ADR-0546).
 
 ## Security Fixes
 
@@ -342,8 +346,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   drops a session that its `sid` brings back (ADR-0973).
 * A password-reset code belongs to the address: a stranger's wrong codes no longer void it. The day's ten mails are
   paced, and one client causes at most three (ADR-0973).
-* A locked account is sent no reset mail and gets no new password by email. A reset mail that never left the server no
-  longer counts towards the day's ten (ADR-0973).
+* A locked account is sent no reset mail and gets no new password by email. A reset mail known never to have left the
+  server no longer counts towards the day's ten (ADR-0973, ADR-0996).
 * A password-reset code is refused once its 15 minutes are over; before, it was still good at that very moment.
 * A locked user is refused by the join itself too, as a suspended one is.
 * An administrator's quarantine or removal of a remote file lasts until an administrator ends it, whatever becomes of
@@ -584,6 +588,8 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   over `include/`, `src/` and `tests/`; four files used angle brackets, one above its SPDX header.
 * The locked-memory cache test runs as root too, and the worker socket-family test proves the filter admits IPv6 on
   a host without it; the IPv6 outbound test skips, as a recorded skip, only when the host has no IPv6 loopback.
+* The cached signing-secret box key test runs as root too, where it used to pass without running, and its name now
+  says what it proves: the server refuses a master key file whose mode is not 0400, even to root (ADR-0546).
 * The test that every CI artifact stages its docs with the one stager reads the job's steps and settings, so a
   disabled step, a stager chained to `|| true`, or a job that sets `defaults` or `continue-on-error` fails it.
 * The workflow tests refuse YAML their reader does not know instead of passing over it, and the CodeQL test fails
@@ -599,16 +605,22 @@ Changes before 1.0.0 are in [CHANGELOG-pre-release.md](CHANGELOG-pre-release.md)
   made for a waiting response and for a push retry.
 * The static Linux tarball links again, and only the pinned curl: PostgreSQL 19's libpq asked for Alpine's own
   `libcurl.a` as well, which the OSV check does not cover (CASA 6.1.1, ADR-0883).
+* A password-reset mail whose send throws is now logged as `password_reset.mail_failed` when the line can be written. It
+  still counts towards the address's mails, as the relay may have taken it (ADR-0996).
 * The connection parker test builds on OpenBSD, and the test of server domains takes OpenBSD's reading of `1.2.3.0x`
   as an address.
 * The dependency advisory test copies only the wrap files, not the unpacked sources beside them, which took longer
   than its time limit on OpenBSD.
+* The index of safety reports keeps its order in a `std::list`, so the client-server runtime and its start result can
+  be moved without a possible exception, and the build checks it (ADR-0519).
 * Two email scenarios that need an SMTP session are on the list of expected skips for RHEL's libcurl, and one of them
   now skips there instead of failing (ADR-0546).
+* The 80 live PostgreSQL scenarios record a skip when there is no database, where they counted as passed, and the
+  `coverage` and `postgres-integration` jobs fail on such a skip, so a lost database is seen (ADR-0995).
 * Moving the homeserver runtime allocates nothing, so memory exhaustion there cannot end the process; the move also
   keeps the seen LiveKit webhook IDs and the push, email and media queues it used to replace (ADR-0994).
 * Two tests that failed on a busy machine, as on OpenBSD in CI, no longer depend on its speed: what a withdrawal from
-  the outbound queue costs, and whose retained events are retried first (ADR-0995).
+  the outbound queue costs, and whose retained events are retried first (ADR-0997).
 
 ## Release notes
 

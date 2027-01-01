@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 James Chapman
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "LivePostgresql.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -11,7 +12,6 @@
 
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <memory>
 #include <optional>
 #include <string>
@@ -46,12 +46,6 @@ struct FreeEscaped final
         PQfreemem(text);
     }
 };
-
-[[nodiscard]] auto env_or_empty(char const* name) -> std::string
-{
-    auto const* value = std::getenv(name);
-    return value == nullptr ? std::string{} : std::string{value};
-}
 
 // `name` as a quoted SQL identifier: a role name read from the environment can only ever name a role.
 [[nodiscard]] auto quoted_identifier(std::string const& conninfo, std::string const& name) -> std::string
@@ -104,8 +98,8 @@ struct OpenedStore final
 
 [[nodiscard]] auto open_on(std::string const& conninfo) -> OpenedStore
 {
-    auto const runtime_role = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_RUNTIME_ROLE");
-    auto const migration_role = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_MIGRATION_ROLE");
+    auto const runtime_role = merovingian::tests::optional_postgresql_runtime_role();
+    auto const migration_role = merovingian::tests::optional_postgresql_migration_role();
     if (!runtime_role.empty())
     {
         // The schema is created by the connecting (owner) role, then the runtime role gets what
@@ -133,12 +127,7 @@ SCENARIO("PostgreSQL audit retention deletes by age in bounded batches and keeps
 {
     GIVEN("a PostgreSQL database holding old, recent and unstamped audit rows")
     {
-        auto const uri = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = open_on(scratch.conninfo());
@@ -194,12 +183,7 @@ SCENARIO("PostgreSQL audit rows keep their order after retention has freed and r
 {
     GIVEN("a kept row, old rows deleted and vacuumed away, then newer rows appended into the freed space")
     {
-        auto const uri = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto const now = now_ms();
@@ -252,12 +236,7 @@ SCENARIO("PostgreSQL credential retention deletes only the named rows",
 {
     GIVEN("a revoked and a live access token and an expired and a live refresh token")
     {
-        auto const uri = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = open_on(scratch.conninfo());
@@ -297,12 +276,7 @@ SCENARIO("PostgreSQL registration and logout writes commit together or not at al
 {
     GIVEN("a PostgreSQL store")
     {
-        auto const uri = env_or_empty("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = open_on(scratch.conninfo());

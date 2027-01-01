@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include "LivePostgresql.hpp"
 #include "merovingian/database/ExaminedRows.hpp"
 #include "merovingian/database/PersistentEventAuth.hpp"
 #include "merovingian/database/PersistentEventEdge.hpp"
@@ -13,8 +14,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,12 +23,6 @@
 
 namespace
 {
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string_view
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string_view{} : std::string_view{value};
-}
 
 [[nodiscard]] auto unique_test_suffix() -> std::string
 {
@@ -72,12 +67,7 @@ SCENARIO("PostgreSQL reload_room hydrates room event relations beyond the prepar
     // A must see B's writes only through reload_room.
     GIVEN("two independent PostgreSQL store handles and a room whose ACL initially allows an origin")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
 
         auto opened_a = merovingian::database::open_postgresql_persistent_store(uri);
         auto opened_b = merovingian::database::open_postgresql_persistent_store(uri);
@@ -232,12 +222,7 @@ SCENARIO("A PostgreSQL room snapshot reads one committed state of the room even 
     // it state naming an event its snapshot did not hold.
     GIVEN("a room with one event that is current state, and a second store handle")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened_b = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened_b.ok);
         auto const suffix = unique_test_suffix();

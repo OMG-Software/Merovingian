@@ -10,6 +10,7 @@
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/SqliteInsertFault.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchFile.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/config/AdminListenerConfig.hpp"
@@ -44,7 +45,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <mutex>
 #include <random>
@@ -911,12 +911,7 @@ SCENARIO("The secret and the last used step survive a restart of a PostgreSQL se
 {
     GIVEN("a PostgreSQL store of its own with an administrator who stepped up")
     {
-        auto const* const server_uri = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (server_uri == nullptr || *server_uri == '\0')
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const server_uri = merovingian::tests::live_postgresql_uri();
         // Not the shared test database: another run's @admin:example.org and its secret would be hydrated with it.
         // Declared first, so it is dropped after every connection to it has closed.
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{std::string{server_uri}};
