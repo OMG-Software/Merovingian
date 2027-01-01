@@ -11,6 +11,7 @@
 #include "../support/OwnerReadOnlyFile.hpp"
 #include "../support/RegistrationToken.hpp"
 #include "../support/TempDirectory.hpp"
+#include "LivePostgresql.hpp"
 #include "merovingian/config/ClientRateLimitsConfig.hpp"
 #include "merovingian/config/Config.hpp"
 #include "merovingian/config/DatabaseBackend.hpp"
@@ -38,7 +39,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -245,12 +245,6 @@ struct DurableMembership final
         return candidate.room_id == room_id && candidate.json.find(R"("membership":"ban")") != std::string::npos;
     });
     return durable;
-}
-
-[[nodiscard]] auto postgresql_uri_from_environment() -> std::string
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string{} : std::string{value};
 }
 
 struct PgConnectionCloser final
@@ -525,12 +519,7 @@ SCENARIO("DB-4 on PostgreSQL a ban commits with its membership row, and stale ro
 {
     GIVEN("a PostgreSQL store where bob has joined a room")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto& store = opened.store;
@@ -645,12 +634,7 @@ SCENARIO("DB-4 on PostgreSQL the federation worker's load profile never writes m
 {
     GIVEN("a PostgreSQL store holding a durable ban whose membership row still says join")
     {
-        auto const uri = postgresql_uri_from_environment();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = merovingian::database::open_postgresql_persistent_store(uri);
         REQUIRE(opened.ok);
         auto& store = opened.store;

@@ -19,6 +19,7 @@
 #include "../support/RequireValue.hpp"
 #include "../support/TempDirectory.hpp"
 #include "../support/TlsMockServer.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/canonicaljson/CanonicalJsonError.hpp"
 #include "merovingian/canonicaljson/Serializer.hpp"
@@ -57,7 +58,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <filesystem>
 #include <functional>
 #include <iterator>
@@ -1886,12 +1886,7 @@ SCENARIO("The mark of a listed state is read back from PostgreSQL",
 {
     GIVEN("a live PostgreSQL URI")
     {
-        auto const* uri = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-        if (uri == nullptr || std::string_view{uri}.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto fixture = PeerStateFixture{"12", scratch.conninfo()};

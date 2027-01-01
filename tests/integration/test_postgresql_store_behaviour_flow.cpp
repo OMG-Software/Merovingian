@@ -6,6 +6,7 @@
 // on the same database and asserts the loaded state. A scenario skips, visibly, when
 // MEROVINGIAN_TEST_POSTGRESQL_URI is not set; a skip is not a pass.
 
+#include "LivePostgresql.hpp"
 #include "merovingian/database/BoundValue.hpp"
 #include "merovingian/database/DelayedEventOutcomeResult.hpp"
 #include "merovingian/database/DelayedEventStatus.hpp"
@@ -25,7 +26,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -36,12 +36,6 @@ namespace
 {
 
 namespace db = merovingian::database;
-
-[[nodiscard]] auto postgresql_uri() -> std::string
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string{} : std::string{value};
-}
 
 // A suffix that differs between scenarios and between processes, because the live database outlives
 // a run and the rows of an earlier run must not collide with this one's primary keys.
@@ -73,12 +67,7 @@ SCENARIO("PostgreSQL one-time keys are claimed once and the claim survives a reo
 {
     GIVEN("a user with a device holding two signed_curve25519 keys and one curve25519 key")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@otk-" + suffix + ":example.org";
@@ -123,12 +112,7 @@ SCENARIO("PostgreSQL keeps one fallback key per algorithm and drops a device's k
 {
     GIVEN("a device with a fallback key, a one-time key, and a second device")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@fallback-" + suffix + ":example.org";
@@ -187,12 +171,7 @@ SCENARIO("PostgreSQL login tokens are single use across a reopen", "[database][p
 {
     GIVEN("a user with one valid login token and one that has already expired")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@login-" + suffix + ":example.org";
@@ -227,12 +206,7 @@ SCENARIO("PostgreSQL stores a device and its access token in one transaction",
 {
     GIVEN("a user with no devices")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@session-" + suffix + ":example.org";
@@ -292,12 +266,7 @@ SCENARIO("PostgreSQL retained federation PDUs are inserted, updated and removed 
 {
     GIVEN("a retained PDU")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const event_id = "$deferred-" + suffix + ":example.org";
@@ -348,12 +317,7 @@ SCENARIO("PostgreSQL client transaction IDs keep the first result and age out to
 {
     GIVEN("a room send and a to-device send recorded by the same user")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@txn-" + suffix + ":example.org";
@@ -395,12 +359,7 @@ SCENARIO("PostgreSQL pushers and room aliases are replaced in place and deleted 
 {
     GIVEN("a pusher and a room alias")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@push-" + suffix + ":example.org";
@@ -478,12 +437,7 @@ SCENARIO("PostgreSQL account state changes and invites are upserted and survive 
 {
     GIVEN("a user and an invite to a room")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@account-" + suffix + ":example.org";
@@ -548,12 +502,7 @@ SCENARIO("PostgreSQL receipts are upserted per key and removed durably",
 {
     GIVEN("a read receipt in a room")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@receipt-" + suffix + ":example.org";
@@ -624,12 +573,7 @@ SCENARIO("PostgreSQL appservice cursor, outbox and directory survive a reopen an
 {
     GIVEN("an application service with a pending transaction, three queued events and two directory entries")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const as_id = "bridge-" + suffix;
@@ -704,13 +648,8 @@ SCENARIO("PostgreSQL third-party IDs, filters, OpenID and refresh tokens keep th
     GIVEN("a user with a device")
     {
         // Integration tests in this file require a live PostgreSQL instance. If no URI is configured,
-        // this scenario is explicitly skipped (reported as success-with-message, not as a real pass).
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        // this scenario ends here as a recorded skip, not as a pass.
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
 
         // Use a unique suffix so concurrent/previous runs do not collide on primary keys or addresses.
@@ -818,12 +757,7 @@ SCENARIO("PostgreSQL key backup versions and sessions are deleted at the right s
 {
     GIVEN("a user with two backup versions and sessions in two rooms")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@backup-" + suffix + ":example.org";
@@ -946,12 +880,7 @@ SCENARIO("PostgreSQL presence and capped account data keep their numbers and fla
 {
     GIVEN("a user with presence and account data")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@syncdata-" + suffix + ":example.org";
@@ -1057,12 +986,7 @@ SCENARIO("PostgreSQL rooms, memberships and profiles are updated in place and su
 {
     GIVEN("a user and a room created together with the creator's membership")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@roomer-" + suffix + ":example.org";
@@ -1134,12 +1058,7 @@ SCENARIO("PostgreSQL policy rules, media state and membership projections change
 {
     GIVEN("a policy rule, an uploaded file and a room with a member")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@moderated-" + suffix + ":example.org";
@@ -1235,12 +1154,7 @@ SCENARIO("PostgreSQL hydrates a row of every table the store loads, with its num
 {
     GIVEN("one row written to every hydrated table through the store API")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto& store = opened.store;
         auto const s = unique_suffix();
@@ -1638,12 +1552,7 @@ SCENARIO("PostgreSQL hydrates a row of every table the store loads, with its num
 // it.
 SCENARIO("A removal from current state survives a reopen on PostgreSQL", "[postgresql][gate-m][state_retraction]")
 {
-    auto const uri = postgresql_uri();
-    if (uri.empty())
-    {
-        SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-        return;
-    }
+    auto const uri = merovingian::tests::live_postgresql_uri();
 
     GIVEN("a member's current-state row and membership")
     {
@@ -1692,12 +1601,7 @@ SCENARIO("PostgreSQL OAuth clients and sessions survive a reopen and a session g
 {
     GIVEN("a client, a second client to touch, and a device holding an OAuth session")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const user_id = "@oauth-" + suffix + ":example.org";
@@ -1813,15 +1717,9 @@ SCENARIO("PostgreSQL delayed events of every status survive a reopen with every 
 {
     GIVEN("a scheduled state event, a sent row, a cancelled row and a failed row of two users")
     {
-        // This scenario needs a live PostgreSQL server. With no URI configured it ends here with a message. That is one
-        // passing assertion and no test of the store, so only a run that sets the URI, as the PostgreSQL CI job does,
-        // proves anything about the loader.
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        // This scenario needs a live PostgreSQL server. With no URI configured it ends here as a recorded skip, so only
+        // a run that sets the URI, as the PostgreSQL CI job does, proves anything about the loader.
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         // The database is shared by every test and every run, so each ID carries a suffix that no other run uses. A row
         // of another test can then never collide with these, and the counts below are the counts of these users alone.
@@ -1903,12 +1801,7 @@ SCENARIO("PostgreSQL hydration skips delayed event rows that are not read exactl
 {
     GIVEN("a valid scheduled row and rows with a damaged number or boolean, written with bound parameters")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const suffix = unique_suffix();
         auto const user = "@strict-" + suffix + ":example.org";
         // The shared database may already hold skipped rows from other tests, so the count is judged as a difference
@@ -2008,12 +1901,7 @@ SCENARIO("PostgreSQL LiveKit delegations survive a reopen, replace by key and by
 {
     GIVEN("three delegations of two users, one of them replaced by a new delay ID for the same key")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const alice = "@delegation-a-" + suffix + ":example.org";
@@ -2075,12 +1963,7 @@ SCENARIO("PostgreSQL sticky events survive a reopen, keep the per-sender cap, an
 {
     GIVEN("a sender holding three sticky events under a cap of two, and a delayed event with a sticky duration")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const alice = "@sticky-a-" + suffix + ":example.org";
@@ -2149,12 +2032,7 @@ SCENARIO("PostgreSQL forgets the named federation destinations and keeps the oth
 {
     GIVEN("three stored destinations, one of them with a name that is no server name")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto opened = reopen(uri);
         auto const suffix = unique_suffix();
         auto const kept = "kept-" + suffix + ".example.org";

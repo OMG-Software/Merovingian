@@ -1262,10 +1262,13 @@ shell = find_program('sh')
     )
   endforeach
 
+  # Without MEROVINGIAN_TEST_POSTGRESQL_URI every scenario here that needs the database skips, and Catch2 exits 4 when
+  # every test it selects skips. --allow-running-no-tests keeps that from failing the suite, as for the serial test
+  # below; the skips still reach the skip gate's report, which fails a job that has a database (ADR-0995).
   test(
     'integration-tests-postgresql',
     integration_tests,
-    args: ['[postgresql]'],
+    args: ['[postgresql]', '--allow-running-no-tests'],
     timeout: integration_tests_timeout,
     depends: thumbnail_test_depends,
     priority: 100,
@@ -1274,7 +1277,7 @@ shell = find_program('sh')
   # Its one scenario skips wherever the server cannot start under full hardening (root, a debug or sanitizer build,
   # no CAP_SETPCAP), and Catch2 exits 4 when every test it selects skips. --allow-running-no-tests keeps that from
   # failing the suite; the skip still reaches the skip gate's report (ADR-0546), and integration-shard-coverage
-  # still fails a [serial] filter that selects nothing (ADR-0951).
+  # still fails a [serial] or [postgresql] filter that selects nothing (ADR-0951).
   test(
     'integration-tests-serial',
     integration_tests,

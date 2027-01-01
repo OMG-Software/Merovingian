@@ -9,6 +9,7 @@
 
 #include "../support/RefusedSyncBatch.hpp"
 #include "../support/RequireValue.hpp"
+#include "LivePostgresql.hpp"
 #include "ScratchPostgresqlDatabase.hpp"
 #include "merovingian/database/BoundValue.hpp"
 #include "merovingian/database/OneTimeKeyClaim.hpp"
@@ -31,7 +32,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <iterator>
 #include <memory>
 #include <string>
@@ -61,12 +61,6 @@ struct ResultClearer final
         PQclear(result);
     }
 };
-
-[[nodiscard]] auto postgresql_uri() -> std::string
-{
-    auto const* value = std::getenv("MEROVINGIAN_TEST_POSTGRESQL_URI");
-    return value == nullptr ? std::string{} : std::string{value};
-}
 
 [[nodiscard]] auto epoch_ms_ago(std::int64_t age_ms) -> std::string
 {
@@ -109,12 +103,7 @@ SCENARIO("PostgreSQL stores a valid event whatever its unverified signature entr
 {
     GIVEN("an event with one real signature, junk signature entries and a repeated reference")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = db::open_postgresql_persistent_store(scratch.conninfo());
@@ -170,12 +159,7 @@ SCENARIO("PostgreSQL finds a replaced device-list row by its whole primary key",
 {
     GIVEN("an observer who holds a change about each of five thousand users")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = db::open_postgresql_persistent_store(scratch.conninfo());
@@ -224,12 +208,7 @@ SCENARIO("PostgreSQL keeps one request's keys in one transaction", "[database][p
 {
     GIVEN("a store that took an upload of twenty one-time keys and two fallback keys of one algorithm")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         auto opened = db::open_postgresql_persistent_store(scratch.conninfo());
@@ -289,12 +268,7 @@ SCENARIO("a batch PostgreSQL refuses does not let a restart give its sync positi
 {
     GIVEN("a store, and a batch with text that the statement check or the database refuses")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const batch = GENERATE(from_range(merovingian::tests::refused_sync_batches()));
         // NUL is refused before a statement is sent, 0xFF by the server, which then rolls back.
         auto const poison = GENERATE(std::string(1U, '\0'), std::string{"\xFF"});
@@ -332,12 +306,7 @@ SCENARIO("PostgreSQL rows that harm the server are removed when the store is ope
 {
     GIVEN("a database with an attacker's rows beside honest ones, written by an earlier version")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         REQUIRE(db::open_postgresql_persistent_store(scratch.conninfo()).ok);
@@ -442,12 +411,7 @@ SCENARIO("PostgreSQL invites are held oldest first after a restart, whatever ord
 {
     GIVEN("two invites, of which the later one was stored first")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const scratch = merovingian::tests::ScratchPostgresqlDatabase{uri};
         REQUIRE(scratch.created());
         {
@@ -487,12 +451,7 @@ SCENARIO("a PostgreSQL database whose encoding is not UTF8 is refused",
 {
     GIVEN("databases made with the encodings SQL_ASCII, LATIN1 and UTF8")
     {
-        auto const uri = postgresql_uri();
-        if (uri.empty())
-        {
-            SUCCEED("skipped: MEROVINGIAN_TEST_POSTGRESQL_URI is not set");
-            return;
-        }
+        auto const uri = merovingian::tests::live_postgresql_uri();
         auto const make = [&uri](std::string const& encoding) {
             return merovingian::tests::ScratchPostgresqlDatabase{
                 uri, "ENCODING '" + encoding + "' LC_COLLATE 'C' LC_CTYPE 'C' TEMPLATE template0"};

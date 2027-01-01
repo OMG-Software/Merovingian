@@ -10,6 +10,14 @@ No mocks. Use a real in-process SQLite store or a PostgreSQL test database.
 processes. Bind listeners to port 0, build temp paths with `unique_temporary_path`, and tag a scenario `[postgresql]` when it
 touches the shared database, and `[serial]` when it needs a port to stay free between choosing it and using it.
 
+A `[postgresql]` scenario takes its URI from `merovingian::tests::live_postgresql_uri()` (`LivePostgresql.hpp`), which
+records a `SKIP` when there is no database, and is named in the `no-postgresql` group of `tests/expected_skips.json`.
+Never use `SUCCEED` and `return` for this, and never read the variable yourself: `expected-skips-tooling` fails on both
+(ADR-0995).
+
+A `[postgresql]` scenario that reaches no database takes no URI and is not in the group. Name it in
+`NEEDS_NO_DATABASE` in `tests/tooling/test_expected_skips.py` instead.
+
 ## File naming
 
 `test_<domain>_flow.cpp` — the `_flow` suffix distinguishes these from unit tests.

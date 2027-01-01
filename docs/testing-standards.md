@@ -126,7 +126,9 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   given the same order and a numeric seed, or shards overlap and drop scenarios. The fixed seed spreads the heavy files
   over the shards. Local runs of the binary itself stay randomly ordered.
 - `integration-tests-postgresql`: every `[postgresql]` scenario in one process. They share one database
-  (`MEROVINGIAN_TEST_POSTGRESQL_URI`), so two processes must not run them at once.
+  (`MEROVINGIAN_TEST_POSTGRESQL_URI`), so two processes must not run them at once. It passes
+  `--allow-running-no-tests`, for the same reason as `integration-tests-serial` below: without a database nearly every
+  scenario it selects skips, and Catch2 exits 4 when all of them do (ADR-0995).
 - `integration-tests-serial` (`is_parallel: false`): scenarios tagged `[serial]`, which must run with no other test
   running. The only one probes a free port and lets a spawned `merovingian-server` bind it later; another process's
   sockets could take that port in between. Tag a scenario `[serial]` when it needs a port, or another machine-wide
@@ -134,7 +136,7 @@ returned. Bound reads and writes with `poll` or `SO_RCVTIMEO`/`SO_SNDTIMEO`.
   connection refused is accepted: it would need a listener on that exact port to fail.
   The test passes `--allow-running-no-tests`: Catch2 exits 4 when every test it selects skips, and the one serial
   scenario skips wherever the server cannot start under full hardening. The skip still reaches the skip gate, and
-  `integration-shard-coverage` fails a `[serial]` filter that selects nothing (ADR-0951).
+  `integration-shard-coverage` fails a `[serial]` or `[postgresql]` filter that selects nothing (ADR-0951, ADR-0995).
 - `integration-shard-coverage`: `scripts/check-integration-shards.sh` lists what the tests above select and fails unless
   every scenario of the binary is selected exactly once. Changing the shard count, seed or filters means changing them
   in the one place `tests/meson.build` defines them; `tests/tooling/test_integration_shards.py` checks the registration.
@@ -151,8 +153,24 @@ not through several processes of your own.
 
 A scenario that reaches PostgreSQL carries the `[postgresql]` tag, because that tag is the whole of what the
 `postgres-integration` job runs ([ADR-0511](adr/0511-a-commit-runs-each-workflow-once.md)). `tests/tooling/test_ci_run_scope.py`
-checks for it, but it reads the scenario's own text, so it cannot see a helper that opens a connection for the scenario. Without
-`MEROVINGIAN_TEST_POSTGRESQL_URI` these scenarios skip, so an untagged one passes in CI having tested nothing.
+checks for it, but it reads the scenario's own text, so it cannot see a helper that opens a connection for the scenario.
+
+Without a database such a scenario records a Catch2 `SKIP`, never a pass
+([ADR-0995](adr/0995-a-live-postgresql-scenario-without-a-database-is-a-recorded-skip.md)):
+
+- Take the URI in the scenario itself from `merovingian::tests::live_postgresql_uri()`
+  (`tests/integration/LivePostgresql.hpp`). It skips when `MEROVINGIAN_TEST_POSTGRESQL_URI` is not set or is empty.
+  Never read the variable another way, and never use `SUCCEED` and `return`: Catch2 counts that as a pass, and the skip
+  gate does not see it.
+- A scenario that needs a role takes it from `live_postgresql_runtime_role()` or `live_postgresql_migration_role()`, after
+  the URI. One that also runs without a role uses the `optional_` functions. No job lists a skip for a missing role, so a
+  job with a database and no role fails.
+- Add the scenario to the `no-postgresql` group of `tests/expected_skips.json`. Every job without a database names that
+  group. `coverage` and `postgres-integration` have one and must not, so a job that loses its database fails.
+
+`expected-skips-tooling` fails on a scenario that does not follow these rules, on a group that does not match the
+scenarios, and on a job that names the group when its workflow sets the URI (or does not name it when the workflow does
+not). A `[postgresql]` scenario that reaches no database is named in that test's `NEEDS_NO_DATABASE`.
 
 ### The upgrade fixture
 
@@ -430,6 +448,9 @@ would pass with the test silently not run. Each CI job that runs Catch2 therefor
 Skip only what the host cannot do. Drop a privilege in a forked child, or test the property another way, before
 adding a skip. Ask the kernel, not the code under test, whether the host lacks a facility, and accept only the errors
 that say so; otherwise a defect in the code reads as a missing facility and skips.
+
+Never report an unmet precondition with `SUCCEED` or `WARN` and a `return`: Catch2 counts that as a pass, so the gate
+cannot see that the test did not run. Use `SKIP`.
 
 To add an expected skip: add an entry to the group whose runners skip it (or a new group, then name it under
 each job that needs it), with a one-line reason; add `message` when only one reason is acceptable. To add a job,
