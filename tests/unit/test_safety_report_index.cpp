@@ -172,11 +172,18 @@ SCENARIO("Moving the index keeps its reports and cannot throw", "[trust-safety][
                 STATIC_REQUIRE(std::is_nothrow_move_assignable_v<SafetyReportIndex>);
             }
         }
+    }
 
-        WHEN("it is move-assigned over an index with a report of its own, which admits one more report")
+    GIVEN("another full index with a capacity of two reports, and an index with a report of its own")
+    {
+        auto source = SafetyReportIndex{};
+        REQUIRE(source.admit(event_type, "@a:example.org", "@t0:example.org", 1000U, 2U) == Admission::admitted);
+        REQUIRE(source.admit(event_type, "@a:example.org", "@t1:example.org", 1000U, 2U) == Admission::admitted);
+        auto index = SafetyReportIndex{};
+        REQUIRE(index.admit(event_type, "@b:example.org", "@t9:example.org", 1000U, 2U) == Admission::admitted);
+
+        WHEN("the first is move-assigned over the second, which admits one more report")
         {
-            auto index = SafetyReportIndex{};
-            REQUIRE(index.admit(event_type, "@b:example.org", "@t9:example.org", 1000U, 2U) == Admission::admitted);
             index = std::move(source);
             auto const replaced = index.reporter_reports("@b:example.org");
             auto const repeat = index.admit(event_type, "@a:example.org", "@t0:example.org", 2000U, 2U);
