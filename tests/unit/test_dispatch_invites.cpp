@@ -5,10 +5,14 @@
 // message, ban and receipt for that server for 2.2 hours. Transactions no longer wait for an invite, a refusal is
 // final, and an invite is never delivered after the event that withdrew it.
 
+#include "../support/FreeParseMemory.hpp"
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
-#include "../support/WithoutAllocationFill.hpp"
 #include "FederationSigningTestSupport.hpp"
+#include "merovingian/canonicaljson/ParseError.hpp"
+#include "merovingian/canonicaljson/Parser.hpp"
+#include "merovingian/core/ParseMemoryGate.hpp"
+#include "merovingian/core/ParseMemoryPermit.hpp"
 #include "merovingian/database/PersistentFederationDestination.hpp"
 #include "merovingian/database/PersistentFederationTransaction.hpp"
 #include "merovingian/database/PersistentStore.hpp"
@@ -28,7 +32,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <memory>
 #include <optional>
 #include <semaphore>
@@ -42,6 +45,7 @@
 namespace
 {
 
+namespace core = merovingian::core;
 namespace database = merovingian::database;
 namespace federation = merovingian::federation;
 namespace tls_mock = merovingian::tests::tls_mock;
@@ -686,86 +690,82 @@ SCENARIO("An invite whose retry cannot be stored can still be withdrawn",
     }
 }
 
-// ADR-0945. Every withdrawal that was refused, cut or too old read the bodies of all the server's invites again, up to
-// 15 s under the worker's mutex. Eight times the invites may not take eight times as long. The two are compared with
-// each other, each as the best of several, so the speed of the machine does not matter.
-SCENARIO("What a withdrawal costs does not grow with the invites of its server",
+// ADR-0945: a body is read once in its life in the queue. Every withdrawal that was refused, cut or too old read the
+// bodies of all the server's invites again, up to 15 s under the worker's mutex. The reads are counted, not timed
+// (ADR-0997): a body this costly needs parse memory (ADR-0910), so while there is none each read of one is a refusal.
+SCENARIO("A withdrawal that leaves the queue does not read what is queued again",
          "[federation][dispatch-worker][dispatch-invite][security]")
 {
-    auto const add_invites = [](SilentNetwork& network, federation::DispatchWorker& worker, std::size_t count) {
+    GIVEN("costly invites and withdrawals of one server that fill its share, and no memory left to read one again")
+    {
+        auto const costly = [](std::string event) {
+            constexpr auto content = std::string_view{R"({"content":{)"};
+            REQUIRE(event.starts_with(content));
+            constexpr auto cost_of_a_value = merovingian::canonicaljson::parse_cost_bytes(0U, 1U);
+            auto values = std::string{"0"};
+            for (auto count = std::uint64_t{0U}; count < core::unmetered_parse_cost / cost_of_a_value; ++count)
+            {
+                values += ",0";
+            }
+            return event.insert(content.size(), R"("costly":[)" + values + "],");
+        };
+        auto const user = [](std::string_view kind, std::size_t index) {
+            return "@" + std::string{kind} + std::to_string(index) + ":peer.example.org";
+        };
+        auto network = SilentNetwork{};
+        auto worker = network.worker(1024U);
         REQUIRE(database::store_federation_destination(network.opened().store,
                                                        {std::string{peer}, "backoff", start_ms + 1U, 1U, 1U}));
         REQUIRE(worker.replay_pending() == 0U);
-        // As large as an invite to a big room: its state is most of the body.
-        auto state = std::string{};
-        for (auto index = 0; index < 100; ++index)
+        for (auto index = std::size_t{0U}; index < 4U; ++index)
         {
-            state += (index == 0 ? "" : ",") + member_event("@m" + std::to_string(index) + ":x.example", "join");
-        }
-        for (auto index = std::size_t{0U}; index < count; ++index)
-        {
-            auto transaction = invite("i" + std::to_string(index), std::string{peer},
-                                      "@u" + std::to_string(index) + ":peer.example.org");
-            auto const place = transaction.body.find("[]");
-            REQUIRE(place != std::string::npos);
-            transaction.body.insert(place + 1U, state);
+            auto const number = std::to_string(index);
+            auto transaction = invite("i" + number, std::string{peer}, user("invited", index));
+            transaction.body = R"({"event":)" + costly(member_event(user("invited", index), "invite")) + "}";
             auto const queued = worker.enqueue(std::move(transaction));
             REQUIRE(queued);
+            REQUIRE(worker.enqueue(
+                sending("k" + number, std::string{peer}, costly(member_event(user("other", index), "leave")))));
         }
-    };
-    auto const kick = [](std::size_t index) {
-        return sending("k" + std::to_string(index), std::string{peer},
-                       member_event("@other" + std::to_string(index) + ":peer.example.org", "leave"));
-    };
-    auto const time_of = [](auto const& work) {
-        auto const begin = std::chrono::steady_clock::now();
-        work();
-        return std::chrono::duration<double>{std::chrono::steady_clock::now() - begin}.count();
-    };
-
-    GIVEN("servers with 32 and with 256 large invites, and as many withdrawals of others as they may have queued")
-    {
-        auto const without_fill = merovingian::tests::WithoutAllocationFill{};
-        auto refused = std::map<std::size_t, double>{
-            {32U,  1e9},
-            {256U, 1e9}
-        };
-        auto swept = refused;
-
-        WHEN("a withdrawal more is refused, and all of them become too old")
+        auto is_full = false;
+        for (auto index = std::size_t{0U}; index < 1024U && !is_full; ++index)
         {
-            for (auto round = 0; round < 3; ++round)
-            {
-                for (auto const count : {std::size_t{32U}, std::size_t{256U}})
-                {
-                    auto network = SilentNetwork{};
-                    auto worker = network.worker(4096U);
-                    add_invites(network, worker, count);
-                    for (auto index = std::size_t{0U}; index < 256U; ++index)
-                    {
-                        REQUIRE(worker.enqueue(kick(index)));
-                    }
-                    for (auto index = std::size_t{0U}; index < 5U; ++index)
-                    {
-                        auto more = kick(1000U + index);
-                        refused[count] = std::min(refused[count], time_of([&worker, &more] {
-                                                      auto const queued = worker.enqueue(std::move(more));
-                                                      REQUIRE(!queued);
-                                                  }));
-                    }
-                    network.now() += std::uint64_t{25U} * 60U * 60U * 1000U;
-                    swept[count] = std::min(swept[count], time_of([&worker] {
-                                                std::ignore = worker.run_once();
-                                            }));
-                    REQUIRE(worker.summary().pending == 0U);
-                }
-            }
+            is_full = !worker.enqueue(sending("small" + std::to_string(index), std::string{peer}));
+        }
+        REQUIRE(is_full);
 
-            THEN("neither takes in proportion to the invites")
+        auto memory = std::optional<core::ParseMemoryPermit>{};
+        REQUIRE(merovingian::tests::take_free_parse_memory(memory));
+        auto const before_control = core::ParseMemoryGate::refusals_on_this_thread();
+        REQUIRE(merovingian::canonicaljson::parse_lossless(costly(member_event(user("other", 0U), "leave"))).error ==
+                merovingian::canonicaljson::ParseError::memory_unavailable);
+        auto const before = core::ParseMemoryGate::refusals_on_this_thread();
+        REQUIRE(before == before_control + 1U);
+
+        WHEN("a withdrawal of one of the invites is refused")
+        {
+            auto const queued =
+                worker.enqueue(sending("more", std::string{peer}, member_event(user("invited", 0U), "leave")));
+
+            THEN("that invite is gone, the others are not, and no queued body was read")
             {
-                REQUIRE(refused[256U] < 4.0 * refused[32U]);
-                // 512 rows go in place of 288.
-                REQUIRE(swept[256U] < 4.0 * swept[32U]);
+                REQUIRE(!queued);
+                REQUIRE(!has_row(network.opened().store, "i0"));
+                REQUIRE(has_row(network.opened().store, "i1"));
+                REQUIRE(core::ParseMemoryGate::refusals_on_this_thread() == before);
+            }
+        }
+
+        WHEN("all of them become too old")
+        {
+            network.now() += std::uint64_t{25U} * 60U * 60U * 1000U;
+            std::ignore = worker.run_once();
+
+            THEN("the queue is empty and no queued body was read")
+            {
+                REQUIRE(worker.summary().pending == 0U);
+                REQUIRE(network.opened().store.federation_transactions.empty());
+                REQUIRE(core::ParseMemoryGate::refusals_on_this_thread() == before);
             }
         }
     }

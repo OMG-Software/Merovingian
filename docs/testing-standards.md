@@ -106,6 +106,26 @@ production code's call to `tests/support/RealPasswordHashCost.cpp`, so no produc
 - Do not add a new test binary that registers users without the same link argument and support file, unless it exists to
   see the real cost.
 
+## Scenarios about cost or order
+
+A scenario that proves what work costs, or in what order it is done, never compares measured times and never waits for
+time to change a state ([ADR-0997](adr/0997-a-scenario-about-cost-or-order-counts-the-work-and-does-not-time-it.md)).
+On a busy machine both fail with correct code.
+
+- Count the work. A read of a JSON document that costs more than `core::unmetered_parse_cost` can be counted, because it
+  is refused while there is no parse memory. `tests/unit/test_dispatch_invites.cpp` is the model:
+  1. `REQUIRE` that `merovingian::tests::take_free_parse_memory` returned true, and hold its permit until the last
+     count is taken. No other thread may parse a costly document in that time: the memory it gives back lets a read
+     succeed, and that read is not counted.
+  2. Read one such document, and `REQUIRE` that `core::ParseMemoryGate::refusals_on_this_thread()` grew by one.
+  3. Take the count before and after the work. Each thread has its own count, so take both on the thread that does the
+     work, and assert on the scenario's thread.
+
+  The count includes answers that are refused memory (ADR-0932), so the work must not write one that needs a permit.
+- Set the state that depends on time through the type's own functions, which take `now`.
+
+A scenario that proves a timeout is not about cost or order, and may wait for its deadline.
+
 ## Socket calls in integration tests
 
 Every socket call in an integration test has a deadline, so a server that never
