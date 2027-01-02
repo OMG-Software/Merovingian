@@ -42,6 +42,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <sstream>
@@ -232,13 +233,17 @@ inline auto write_certificate_pem(std::string const& path, X509* certificate) ->
     return ::accept(acceptor.fd(), nullptr, nullptr);
 }
 
-[[nodiscard]] inline auto json_http_response(std::string const& status_line, std::string const& body) -> std::string
+// `extra_headers`, if any, is whole header lines, each ending in CRLF.
+[[nodiscard]] inline auto json_http_response(std::string const& status_line, std::string const& body,
+                                             std::string const& extra_headers = {}) -> std::string
 {
     auto response = std::string{"HTTP/1.1 "};
     response += status_line;
     response += "\r\nContent-Length: ";
     response += std::to_string(body.size());
-    response += "\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+    response += "\r\nContent-Type: application/json\r\nConnection: close\r\n";
+    response += extra_headers;
+    response += "\r\n";
     response += body;
     return response;
 }
@@ -247,11 +252,12 @@ inline auto write_certificate_pem(std::string const& path, X509* certificate) ->
 // drains some request bytes, writes the configured response, and closes. The
 // server thread joins quickly even when the client aborts because both the
 // accept poll and the TLS handshake carry bounded timeouts. If
-// `captured_request` is non-null the raw request bytes are stored there.
+// `captured_request` is non-null the raw request bytes are stored there. With
+// `close_after`, the server closes once that is ready, or after 10 s.
 inline auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
                                     merovingian::homeserver::TlsServerContext& tls_context,
-                                    std::string const& http_response, std::string* captured_request = nullptr) noexcept
-    -> void
+                                    std::string const& http_response, std::string* captured_request = nullptr,
+                                    std::future<void> const* close_after = nullptr) -> void
 {
     auto const client_fd = accept_loopback(acceptor, 5000);
     if (client_fd < 0)
@@ -287,6 +293,10 @@ inline auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
         *captured_request = std::move(request_bytes);
     }
     std::ignore = tls_connection.write(http_response);
+    if (close_after != nullptr)
+    {
+        std::ignore = close_after->wait_for(std::chrono::seconds{10});
+    }
 }
 
 // Multi-shot path-dispatching TLS server. Loops `responses.size()` iterations,

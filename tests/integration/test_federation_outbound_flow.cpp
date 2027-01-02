@@ -2,7 +2,6 @@
 
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
-#include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/http/OutboundClient.hpp"
@@ -14,93 +13,20 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <fcntl.h>
 #include <openssl/ssl.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <future>
 #include <string>
 #include <thread>
-#include <tuple>
-#include <utility>
 
 namespace
 {
 
-[[nodiscard]] auto accept_loopback(merovingian::net::TcpAcceptor& acceptor, int timeout_ms) -> int
-{
-    auto pollfd_entry = ::pollfd{acceptor.fd(), POLLIN, 0};
-    auto const ready = ::poll(&pollfd_entry, 1U, timeout_ms);
-    if (ready <= 0)
-    {
-        return -1;
-    }
-    return ::accept(acceptor.fd(), nullptr, nullptr);
-}
-
-// One-shot TLS server: waits for a single connection, completes the
-// handshake, drains some request bytes, writes the configured response, and
-// closes. The server thread joins quickly even when the client aborts
-// because both the accept poll and the TLS handshake carry bounded timeouts.
-auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
-                             merovingian::homeserver::TlsServerContext& tls_context, std::string const& http_response,
-                             std::string* captured_request = nullptr) noexcept -> void
-{
-    auto const client_fd = accept_loopback(acceptor, 5000);
-    if (client_fd < 0)
-    {
-        return;
-    }
-    // Owns the accepted descriptor: TlsConnection only borrows it, so without
-    // this every served connection stayed open for the rest of the run.
-    auto const owned_client_fd = merovingian::core::SocketHandle{client_fd};
-    auto tls_result = merovingian::homeserver::accept_tls_connection(tls_context, client_fd, 5000);
-    if (!tls_result.connection.has_value())
-    {
-        return;
-    }
-    auto& tls_connection = *tls_result.connection;
-    auto buffer = std::array<char, 8192>{};
-    auto request_bytes = std::string{};
-    while (request_bytes.find("\r\n\r\n") == std::string::npos)
-    {
-        auto const bytes_read = tls_connection.read(buffer.data(), buffer.size());
-        if (bytes_read <= 0)
-        {
-            break;
-        }
-        request_bytes.append(buffer.data(), static_cast<std::size_t>(bytes_read));
-        if (static_cast<std::size_t>(bytes_read) < buffer.size())
-        {
-            break;
-        }
-    }
-    if (captured_request != nullptr)
-    {
-        *captured_request = std::move(request_bytes);
-    }
-    std::ignore = tls_connection.write(http_response);
-}
-
-[[nodiscard]] auto json_http_response(std::string const& status_line, std::string const& body,
-                                      std::string const& extra_headers = {}) -> std::string
-{
-    auto response = std::string{"HTTP/1.1 "};
-    response += status_line;
-    response += "\r\nContent-Length: ";
-    response += std::to_string(body.size());
-    response += "\r\nContent-Type: application/json\r\nConnection: close\r\n";
-    if (!extra_headers.empty())
-    {
-        response += extra_headers;
-    }
-    response += "\r\n";
-    response += body;
-    return response;
-}
+using merovingian::tests::tls_mock::json_http_response;
+using merovingian::tests::tls_mock::run_one_shot_tls_server;
 
 // Narrows a mock peer's server context to exactly one protocol version and, for TLS 1.2 and below, one cipher list
 // (`cipher_list` may be null to keep the library's suites), at OpenSSL security level 0, so the peer offers only
@@ -556,7 +482,11 @@ namespace
 }
 
 // Serves one "Connection: close" response from a fresh TLS server on its own
-// port and returns whether the call succeeded.
+// port and returns whether the call succeeded. The server closes only after the
+// call has returned. libcurl then keeps the client's socket, which waits for the
+// server's close, until the handle's next call. A server that closed at its own
+// speed would leave that socket after some calls and not after others, and the
+// descriptor counts would depend on the machine.
 [[nodiscard]] auto call_one_fresh_server(merovingian::http::OutboundClient& client,
                                          merovingian::homeserver::TlsServerContext& tls_context,
                                          std::string const& certificate_pem) -> bool
@@ -568,10 +498,14 @@ namespace
     }
     auto const port = acceptor.bound_port();
     auto const response = json_http_response("200 OK", R"({"ok":true})");
+    auto call_returned = std::promise<void>{};
+    auto const returned = call_returned.get_future();
     auto server_thread = std::thread{[&]() {
-        run_one_shot_tls_server(acceptor, tls_context, response);
+        run_one_shot_tls_server(acceptor, tls_context, response, nullptr, &returned);
     }};
+    auto const join_server = merovingian::tests::tls_mock::ScopedThreadJoin{server_thread};
     auto const result = client.perform(make_localhost_request(port, "localhost", certificate_pem));
+    call_returned.set_value();
     server_thread.join();
     return result.ok;
 }
@@ -585,7 +519,8 @@ namespace
 // descriptor limit made later tests unable to open sockets or files. The
 // client side matters just as much: OutboundClient keeps one libcurl handle per
 // thread for the thread's lifetime, so anything it retained per destination
-// would grow with every federation peer a server thread ever talks to.
+// would grow with every federation peer a server thread ever talks to. Both
+// counts include the one socket of the latest call that libcurl still keeps.
 SCENARIO("OutboundClient does not accumulate descriptors across many destinations on one thread",
          "[http][outbound][tls][integration][descriptor_leak]")
 {
