@@ -2,7 +2,6 @@
 
 #include "../support/ScopedThreadJoin.hpp"
 #include "../support/TlsMockServer.hpp"
-#include "merovingian/core/SocketHandle.hpp"
 #include "merovingian/homeserver/TlsServerContext.hpp"
 #include "merovingian/homeserver/Tls.hpp"
 #include "merovingian/http/OutboundClient.hpp"
@@ -14,101 +13,20 @@
 #include <catch2/generators/catch_generators.hpp>
 #include <fcntl.h>
 #include <openssl/ssl.h>
-#include <poll.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
-#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <future>
 #include <string>
 #include <thread>
-#include <tuple>
-#include <utility>
 
 namespace
 {
 
-[[nodiscard]] auto accept_loopback(merovingian::net::TcpAcceptor& acceptor, int timeout_ms) -> int
-{
-    auto pollfd_entry = ::pollfd{acceptor.fd(), POLLIN, 0};
-    auto const ready = ::poll(&pollfd_entry, 1U, timeout_ms);
-    if (ready <= 0)
-    {
-        return -1;
-    }
-    return ::accept(acceptor.fd(), nullptr, nullptr);
-}
-
-// One-shot TLS server: waits for a single connection, completes the
-// handshake, drains some request bytes, writes the configured response, and
-// closes. The server thread joins quickly even when the client aborts
-// because both the accept poll and the TLS handshake carry bounded timeouts.
-// With `close_after`, the server closes once that is ready, or after 10 s.
-auto run_one_shot_tls_server(merovingian::net::TcpAcceptor& acceptor,
-                             merovingian::homeserver::TlsServerContext& tls_context, std::string const& http_response,
-                             std::string* captured_request = nullptr,
-                             std::future<void> const* close_after = nullptr) noexcept -> void
-{
-    auto const client_fd = accept_loopback(acceptor, 5000);
-    if (client_fd < 0)
-    {
-        return;
-    }
-    // Owns the accepted descriptor: TlsConnection only borrows it, so without
-    // this every served connection stayed open for the rest of the run.
-    auto const owned_client_fd = merovingian::core::SocketHandle{client_fd};
-    auto tls_result = merovingian::homeserver::accept_tls_connection(tls_context, client_fd, 5000);
-    if (!tls_result.connection.has_value())
-    {
-        return;
-    }
-    auto& tls_connection = *tls_result.connection;
-    auto buffer = std::array<char, 8192>{};
-    auto request_bytes = std::string{};
-    while (request_bytes.find("\r\n\r\n") == std::string::npos)
-    {
-        auto const bytes_read = tls_connection.read(buffer.data(), buffer.size());
-        if (bytes_read <= 0)
-        {
-            break;
-        }
-        request_bytes.append(buffer.data(), static_cast<std::size_t>(bytes_read));
-        if (static_cast<std::size_t>(bytes_read) < buffer.size())
-        {
-            break;
-        }
-    }
-    if (captured_request != nullptr)
-    {
-        *captured_request = std::move(request_bytes);
-    }
-    std::ignore = tls_connection.write(http_response);
-    if (close_after != nullptr)
-    {
-        std::ignore = close_after->wait_for(std::chrono::seconds{10});
-    }
-}
-
-[[nodiscard]] auto json_http_response(std::string const& status_line, std::string const& body,
-                                      std::string const& extra_headers = {}) -> std::string
-{
-    auto response = std::string{"HTTP/1.1 "};
-    response += status_line;
-    response += "\r\nContent-Length: ";
-    response += std::to_string(body.size());
-    response += "\r\nContent-Type: application/json\r\nConnection: close\r\n";
-    if (!extra_headers.empty())
-    {
-        response += extra_headers;
-    }
-    response += "\r\n";
-    response += body;
-    return response;
-}
+using merovingian::tests::tls_mock::json_http_response;
+using merovingian::tests::tls_mock::run_one_shot_tls_server;
 
 // Narrows a mock peer's server context to exactly one protocol version and, for TLS 1.2 and below, one cipher list
 // (`cipher_list` may be null to keep the library's suites), at OpenSSL security level 0, so the peer offers only
